@@ -154,6 +154,7 @@ from app.agent_context.signal_decider_performance_criteria import (
 from app.agent_context.signal_decider_weekly_learning_service import (
     signal_decider_weekly_learning_service,
 )
+from app.analytics import monitor_learning
 from app.core.settings import settings
 from app.db import session_scope, session_timeout_budget
 from app.db_models import AgentContextFeedback, EODCollectionRun
@@ -3647,6 +3648,32 @@ class AgentFeedbackOrchestrator:
         self._cleanup_prequeue_lock = threading.Lock()
 
     @staticmethod
+    def _attach_monitor_learning_context(
+        *,
+        policy_context: dict[str, Any],
+        role: str,
+        market_date: date,
+        source_knowledge_cutoff_at: str | None,
+    ) -> dict[str, Any]:
+        try:
+            try:
+                cutoff = datetime.fromisoformat(source_knowledge_cutoff_at or '')
+            except (TypeError, ValueError):
+                cutoff = None
+            if cutoff is None or cutoff.utcoffset() is None:
+                # Missing replay boundaries must never expose a later report.
+                cutoff = min(
+                    datetime.now(timezone.utc),
+                    datetime.combine(market_date, datetime.max.time(), ZoneInfo('Asia/Seoul')),
+                )
+            context = monitor_learning.get_learning_context(role=role, as_of=cutoff)
+            if isinstance(context, dict):
+                return {**policy_context, 'monitor_learning': context}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('Monitor learning context unavailable: %s', type(exc).__name__)
+        return policy_context
+
+    @staticmethod
     def _build_upstream_feedback_bundle(
         *,
         symbol: str,
@@ -3686,6 +3713,12 @@ class AgentFeedbackOrchestrator:
             signal_decider_agent_name=agent_name,
             signal_decider_policy=signal_decider_policy,
             previous_decision_context=previous_decision_context,
+        )
+        payload['signal_decider_policy'] = AgentFeedbackOrchestrator._attach_monitor_learning_context(
+            policy_context=payload['signal_decider_policy'],
+            role=agent_name,
+            market_date=market_date,
+            source_knowledge_cutoff_at=source_knowledge_cutoff_at,
         )
         payload['orchestration']['required_upstream_roles'] = list(UPSTREAM_SUMMARY_ROLES)
         payload['decision_input_generation'] = _build_decider_input_generation(
@@ -4069,6 +4102,13 @@ class AgentFeedbackOrchestrator:
                 else:
                     refreshed_item.pop('agent_feedback_eligibility', None)
             refreshed_policy_context = refreshed_policy_by_role.get(decision_role, {})
+            dispatched_policy = source_item.get('signal_decider_policy')
+            if isinstance(dispatched_policy, dict) and isinstance(dispatched_policy.get('monitor_learning'), dict):
+                # Optional learning is frozen request evidence, not a live policy gate.
+                refreshed_policy_context = {
+                    **refreshed_policy_context,
+                    'monitor_learning': dispatched_policy['monitor_learning'],
+                }
             if decision_role in policy_error_by_role:
                 reasons.append(
                     {

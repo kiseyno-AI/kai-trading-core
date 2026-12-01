@@ -58,6 +58,9 @@ class Settings(BaseSettings):
     # Weekly agent improvement loop (docs/AGENT_IMPROVEMENT_LOOP.md), started by the
     # background runner on Saturday from 09:00 KST, once per ISO week.
     agent_improvement_loop_enabled: bool = True
+    # Independent weekly monitor-learning report: Saturday 09:00 KST with catch-up,
+    # checked hourly without gating the daily pipeline or trading readiness.
+    monitor_learning_enabled: bool = True
     daily_bar_reconciliation_sample_size: int = Field(default=200, ge=1, le=3000)
 
     db_auto_upgrade: bool = True

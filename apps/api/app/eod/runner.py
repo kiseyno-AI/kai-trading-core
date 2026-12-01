@@ -50,6 +50,8 @@ DAILY_BAR_RECONCILIATION_STEP = 'daily_bar_reconciliation'
 DAILY_BAR_RECONCILIATION_MIN_INTERVAL = timedelta(minutes=30)
 AGENT_IMPROVEMENT_LOOP_STEP = 'agent_improvement_loop'
 AGENT_IMPROVEMENT_LOOP_CHECK_INTERVAL = timedelta(hours=1)
+MONITOR_LEARNING_STEP = 'monitor_learning'
+MONITOR_LEARNING_CHECK_INTERVAL = timedelta(hours=1)
 SEOUL_TZ = ZoneInfo('Asia/Seoul')
 
 
@@ -89,6 +91,7 @@ class EODBackgroundRunner:
         self._last_daily_bar_reconciliation_at: datetime | None = None
         self._daily_bar_reconciliation: dict | None = None
         self._last_agent_improvement_check_at: datetime | None = None
+        self._last_monitor_learning_check_at: datetime | None = None
         self._last_portfolio_equity_date: str | None = None
 
     def snapshot(self, *, now: datetime | None = None) -> dict:
@@ -405,6 +408,20 @@ class EODBackgroundRunner:
         from app.analytics.improvement_loop_schedule import run
 
         self._start_background_thread_step(AGENT_IMPROVEMENT_LOOP_STEP, run)
+
+    def _start_monitor_learning_if_due(self, *, now: datetime | None = None) -> None:
+        if not settings.monitor_learning_enabled:
+            return
+        current = now or datetime.now(timezone.utc)
+        if (
+            self._last_monitor_learning_check_at is not None
+            and current - self._last_monitor_learning_check_at < MONITOR_LEARNING_CHECK_INTERVAL
+        ):
+            return
+        from app.analytics.monitor_learning import run_due
+
+        self._last_monitor_learning_check_at = current
+        self._start_background_thread_step(MONITOR_LEARNING_STEP, run_due)
 
     async def start(self) -> None:
         if self._task and not self._task.done():
@@ -744,6 +761,7 @@ class EODBackgroundRunner:
             tick_failed = False
             market: object | None = None
             try:
+                self._start_monitor_learning_if_due()
                 market = await async_get_market_state()
                 portfolio_capture_due = self._start_portfolio_equity_capture_if_due(market)
                 await self._run_pending_session_cleanup()

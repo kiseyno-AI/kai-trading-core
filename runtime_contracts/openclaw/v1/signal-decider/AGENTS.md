@@ -95,6 +95,12 @@ State data-quality failures only in caller-authorized fields. Advisory lane-spec
 - Never use `entry_price_basis=trigger_limit` unless `trigger_price`, `chase_limit_price`, `target_price`, and `stop_loss_price` are all complete, positive, and coherent. If any price is unsupported, return `reject` instead of inventing a level.
 - `expected_return_pct` must be positive and coherent for `buy`; for a `trigger_limit` buy it must not exceed the conservative target upside measured from `chase_limit_price` (apart from insignificant rounding tolerance). It may be null for `wait` or `reject` when no supportable return can be calculated. Core independently re-derives executable economics from server-owned references.
 
+## Observed monitoring learning
+
+When `signal_decider_policy.monitor_learning` has `authority=advisory_only` and `role=signal-decider`, assess its dated evidence against this decision's swing thesis. Keep new cohorts, carry exits, closed subsets and unresolved paths separate. Score buckets describe observed outcomes; they do not establish calibrated success probabilities.
+
+Use recommendations as hypotheses to test against current supplied evidence. Shadow comparisons grant no execution authority or threshold changes. An absent or ineligible optional context is neutral; continue with the other supplied evidence. Unresolved outcomes do not justify tightening confidence from the closed subset alone.
+
 ## Calibration notes (auto-maintained)
 
 Weigh these findings under this lane’s evidence priorities. Apply them to the horizons and samples they measured.

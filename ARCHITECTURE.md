@@ -36,6 +36,7 @@
 - **`app/overnight_rebound/`** — disabled-by-default, independent US-rebound observations and separately gated rule-origin handoff using current history seals; explicit policy/evidence, whole-share sizing, a private outbox and bounded standalone operation. `observe` performs no execution/evidence HTTP and does not enter daily agents. See [operation and rollback](docs/US_REBOUND_OPERATION.md) and [the rule contract](docs/US_REBOUND_EXECUTION_CONTRACT.md); actual paper/live enablement remains separate.
 - **`app/quotes/`**, **`app/market/`**, **`app/scanner/`**, **`app/eod/`**, **`app/signals/`** — domain services and background behavior, including pykrx-based historical EOD backfill and daily KIS ranking signal features.
 - **`app/analytics/`** — read-only signal evaluation and deterministic improvement findings; the opt-in weekly improvement script proposes bounded contract-note PRs or code issues, with merge and deployment remaining separate (see [signal lab](docs/architecture/README.md#signal-lab) and [improvement loop](docs/architecture/README.md#agent-improvement)).
+- **`app/analytics/monitor_learning.py`** — independent weekly stored WAIT analysis, role-specific advisory evidence in both decider inputs, and a descriptive adjacent-score shadow comparison. Existing execution gates remain authoritative. See [observed learning](docs/MONITOR_LEARNING.md).
 
 ## Documentation
 
