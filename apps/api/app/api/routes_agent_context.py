@@ -2022,6 +2022,16 @@ def get_daily_reviews(
     return list_daily_reviews(market_date=market_date, limit=limit)
 
 
+@router.get('/monitor-learning')
+def get_monitor_learning_reports(
+    week_start: date | None = Query(default=None),
+    limit: int = Query(default=8, ge=1, le=12),
+) -> dict:
+    from app.analytics.monitor_learning import list_reports
+
+    return list_reports(week_start=week_start, limit=limit)
+
+
 @router.post('/signal-decider/weekly-learning/publish')
 async def publish_signal_decider_weekly_learning(
     payload: SignalDeciderWeeklyLearningPublishRequest,

@@ -95,6 +95,12 @@ Advisory lane-specific levels are allowed only when requested by the caller sche
 - `reject` may keep unsupported advisory numeric levels null when the caller schema permits it. `avoid_chase` remains a non-WAIT conservative outcome and may also keep unsupported advisory levels null when the caller schema permits it.
 - `scalp_buy_candidate` and `watch_for_trigger` must continue to follow the caller's complete actionable geometry, evidence, holding-period, and risk requirements.
 
+## Observed monitoring learning
+
+When `signal_decider_policy.monitor_learning` has `authority=advisory_only` and `role=short-term-decider`, assess its dated evidence against this decision's 2–3-session thesis. Keep new cohorts, carry exits, closed subsets and unresolved paths separate. Score buckets describe observed outcomes; they do not establish calibrated success probabilities.
+
+Use recommendations as hypotheses to test against current supplied evidence. Shadow comparisons grant no execution authority or threshold changes. An absent or ineligible optional context is neutral; continue with the other supplied evidence. Unresolved outcomes do not justify tightening confidence from the closed subset alone.
+
 ## Calibration notes (auto-maintained)
 
 Weigh these findings under this lane’s evidence priorities. Apply them to the horizons and samples they measured.

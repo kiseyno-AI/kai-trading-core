@@ -113,6 +113,13 @@ Core/Exec/daily services and all checkpoints, seals and evaluations.
 
 ## Health checks
 
+Weekly observed WAIT learning runs in its own hourly Core worker when
+`MONITOR_LEARNING_ENABLED=true`, with Saturday 09:00 KST admission and weekday
+catch-up. Inspect `GET /agent-context/monitor-learning` without refreshing or
+rerunning agents. For stored-only manual catch-up, load the service environment
+and run `python -m app.analytics.monitor_learning` from `apps/api`. See
+[operation, evidence limits and the web handoff](docs/MONITOR_LEARNING.md).
+
 - `GET /health`
 - `GET /broker/kis/health`
 - `GET /quotes/realtime/monitored`
