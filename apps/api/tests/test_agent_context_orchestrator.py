@@ -2653,7 +2653,7 @@ class RepairJsonTailTests(unittest.TestCase):
         self.assertEqual(latest.call_count, 2)
         live_calibration.assert_not_called()
 
-    def test_no_weekly_artifact_preserves_short_term_empty_policy_context(self):
+    def test_no_weekly_artifact_keeps_short_term_advisory_planning_context(self):
         service = AgentFeedbackOrchestrator()
 
         with patch.object(
@@ -2666,7 +2666,8 @@ class RepairJsonTailTests(unittest.TestCase):
                 market_date=date(2026, 10, 13),
             )
 
-        self.assertEqual(policy, {})
+        self.assertEqual(set(policy), {'advisory_planning'})
+        self.assertEqual(policy['advisory_planning']['authority'], 'advisory_only')
 
     def test_bound_weekly_policy_requires_exact_published_artifact_identity(self):
         service = AgentFeedbackOrchestrator()
@@ -8629,7 +8630,7 @@ class AgentFeedbackOrchestratorTests(unittest.TestCase):
         )
         self.assertTrue(
             decider_payload['decision_support_constraints']['missing_context_policy'][
-                'quarterly_financial_detail_confidence_only_unless_thesis_depends_on_it'
+                'auxiliary_absence_is_neutral_unless_thesis_depends'
             ]
         )
         self.assertTrue(

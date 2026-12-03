@@ -110,17 +110,17 @@ def test_fundamental_summarizer_requires_earnings_quality_and_hard_flags() -> No
     assert "not a timing engine" in text
 
 
-# Safety sentences that existed before the professional-standard section was added.
+# Authority boundaries must survive changes to the planning method.
 PRESERVED_DECIDER_SENTENCES = {
     "signal-decider": (
-        "Your output may only preserve a deterministic allowance or make it safer",
+        "has no authority to confirm a gate or authorize execution",
         "Never increase size, urgency, leverage, risk budget, or allowed scope.",
         "Do not recalculate, reinterpret, round, widen, or change risk/reward or net-edge thresholds.",
         "You have no tools.",
         "the only allowed actions are `buy`, `wait`, or `reject`",
     ),
     "short-term-decider": (
-        "Your output may only preserve an already-valid deterministic candidate",
+        "cannot create or confirm a deterministic pass or authorize execution",
         "Never increase urgency, leverage, risk budget, price tolerance, or allowed scope.",
         "Do not recalculate, reinterpret, round, widen, or change risk/reward or net-edge thresholds.",
         "You have no tools.",
@@ -155,6 +155,23 @@ def test_decider_professional_standard_is_subordinate_and_precedes_output_contra
     lowered = section.lower()
     for forbidden in ("you may increase", "raise the size", "override the gate", "ignore the gate"):
         assert forbidden not in lowered
+
+
+@pytest.mark.parametrize("agent", DECIDERS)
+def test_decider_planning_contract_does_not_require_future_execution_passes(agent: str) -> None:
+    text = _read(agent)
+    planning = _section(text, "Advisory planning stage")
+    assert "signal_decider_policy.advisory_planning" in planning
+    assert "advisory_price_plan" in planning
+    assert "pending" in planning
+    assert "not a pass" in planning
+    assert "confidence penalty" in planning
+    assert "hard_blocks" in planning
+    assert "non_spread_round_trip_cost_bps" in planning
+    assert "conditional upside" in planning
+    assert "execution authority" in planning
+    assert "preserve an already-valid deterministic candidate" not in text
+    assert "requested output would need a new calculation" not in text
 
 
 @pytest.mark.parametrize("agent", DECIDERS)
@@ -242,4 +259,6 @@ def test_decider_plan_rule_refers_to_its_own_output(agent: str) -> None:
     section = _section(_read(agent), "Professional standard")
     assert "The request does not have to supply a plan" in section
     assert "No written plan" not in section
-    assert "do not default to waiting" in section
+    assert "required pre-decision gates pass" in section
+    assert "advisory buy-side answer" in section
+    assert "keeping declared deferred checks pending" in section

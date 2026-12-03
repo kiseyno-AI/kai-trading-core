@@ -19,6 +19,7 @@ from app.agent_context.signal_decider_loop_service import signal_decider_loop_se
 from app.agent_context.response_contract import build_agent_contract_provenance
 from app.agent_context.model_identity import build_runtime_contract_provenance
 from app.agent_context.roles import DECISION_SUPPORT_AGENT_NAMES
+from app.core.settings import settings
 from app.forecast_context.service import timesfm_forecast_service
 
 logger = logging.getLogger(__name__)
@@ -2780,6 +2781,35 @@ def build_upstream_feedback_bundle(
     return upstream_summaries, upstream_traceability, missing_roles
 
 
+def with_decider_advisory_planning(policy_context: dict[str, Any]) -> dict[str, Any]:
+    cost_bps = float(settings.signal_decider_next_open_non_spread_round_trip_cost_bps)
+    if not math.isfinite(cost_bps) or not 0 <= cost_bps <= 1000:
+        raise ValueError('Advisory planning non-spread cost must be finite and between 0 and 1000 bps')
+    return {
+        **policy_context,
+        'advisory_planning': {
+            'schema_version': 'decider_advisory_planning_v1',
+            'decision_stage': 'advisory_price_plan',
+            'authority': 'advisory_only',
+            'non_spread_round_trip_cost_bps': cost_bps,
+            'cost_basis': 'server_configured_planning_assumption_not_measured_full_cost',
+            'unmeasured_costs': ['live_spread', 'slippage'],
+            'deferred_checks': [
+                'core_post_response_revalidation',
+                'live_quote_freshness',
+                'full_cost_net_edge',
+                'account_and_exposure',
+                'order_authorization',
+            ],
+            'missing_deferred_checks_policy': 'pending_never_pass_not_a_thesis_veto_or_confidence_penalty',
+            'explicit_current_failures_and_hard_blocks_remain_authoritative': True,
+            'conditional_price_and_cost_scenarios_only': True,
+            'calibrated_expected_edge_claim_allowed': False,
+            'execution_authority': False,
+        },
+    }
+
+
 def build_signal_decider_payload(
     *,
     item: dict[str, Any],
@@ -2854,7 +2884,7 @@ def build_signal_decider_payload(
         existing_envelopes=existing_signal_envelopes,
     )
     requested_at = datetime.now(timezone.utc).isoformat()
-    resolved_signal_decider_policy = jsonable_encoder(
+    resolved_signal_decider_policy = jsonable_encoder(with_decider_advisory_planning(
         signal_decider_policy
         if signal_decider_policy is not None
         else (
@@ -2862,7 +2892,7 @@ def build_signal_decider_payload(
             if signal_decider_agent_name == 'signal-decider'
             else {}
         )
-    )
+    ))
     required_feedback_fields = [
         'role',
         'agent_name',
@@ -2946,6 +2976,7 @@ def build_signal_decider_payload(
         'upstream_traceability': jsonable_encoder(upstream_traceability),
         'previous_decision_context': jsonable_encoder(previous_decision_context or {}),
         'decision_support_constraints': {
+            'decision_stage': 'advisory_price_plan',
             'decision_support_only': True,
             'allow_execution_logic': False,
             'allow_position_sizing': False,
@@ -2983,8 +3014,8 @@ def build_signal_decider_payload(
                 ],
                 'auxiliary_context_blocks': ['disclosures_news', 'financials_cashflow'],
                 'auxiliary_context_absence_not_tradeability_blocker': True,
+                'auxiliary_absence_is_neutral_unless_thesis_depends': True,
                 'empty_recent_news_is_neutral': True,
-                'quarterly_financial_detail_confidence_only_unless_thesis_depends_on_it': True,
                 'forbid_untradeable_from_auxiliary_absence_only': True,
                 'pre_decider_enrichment_context_authoritative': True,
                 'market_regime_context_authoritative': True,
