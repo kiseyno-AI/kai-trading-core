@@ -58,6 +58,11 @@ Downstream core planning may persist guarded handoff rows for `kai-trading-exec`
 
 ## Allowed actions
 
+An optional [cost-aware outcome context](./EXPECTED_NET_EDGE.md) may provide a
+supported, dated one-session next-open estimate. It is separate from the
+model's confidence and never supplies execution permission or a prediction for
+another holding horizon. Missing or unsupported evidence remains neutral.
+
 The [advisory planning stage](./DECIDER_ADVISORY_PLANNING.md) supplies a
 server-owned cost assumption and separates plan creation from pending execution
 checks. Pending checks grant no pass or execution authority; current supplied

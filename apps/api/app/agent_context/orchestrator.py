@@ -155,7 +155,7 @@ from app.agent_context.signal_decider_performance_criteria import (
 from app.agent_context.signal_decider_weekly_learning_service import (
     signal_decider_weekly_learning_service,
 )
-from app.analytics import monitor_learning
+from app.analytics import expected_net_edge_context, monitor_learning
 from app.core.settings import settings
 from app.db import session_scope, session_timeout_budget
 from app.db_models import AgentContextFeedback, EODCollectionRun
@@ -3675,6 +3675,33 @@ class AgentFeedbackOrchestrator:
         return policy_context
 
     @staticmethod
+    def _attach_expected_net_edge_context(
+        *, payload: dict[str, Any], role: str, market_date: date,
+        source_knowledge_cutoff_at: str | None,
+    ) -> dict[str, Any]:
+        policy_context = {
+            key: value for key, value in payload['signal_decider_policy'].items()
+            if key != 'expected_net_edge'
+        }
+        try:
+            try:
+                cutoff = datetime.fromisoformat(source_knowledge_cutoff_at or '')
+            except (TypeError, ValueError):
+                cutoff = None
+            if cutoff is None or cutoff.utcoffset() is None:
+                cutoff = min(datetime.now(timezone.utc), datetime.combine(
+                    market_date, datetime.max.time(), ZoneInfo('Asia/Seoul'),
+                ))
+            context = expected_net_edge_context.get_expected_net_edge_context(
+                payload, role=role, market_date=market_date, as_of=cutoff,
+            )
+            if isinstance(context, dict):
+                return {**policy_context, 'expected_net_edge': context}
+        except Exception as exc:  # Optional evidence never blocks dispatch or recovery.
+            logger.warning('Expected net edge context unavailable: %s', type(exc).__name__)
+        return policy_context
+
+    @staticmethod
     def _build_upstream_feedback_bundle(
         *,
         symbol: str,
@@ -3719,6 +3746,10 @@ class AgentFeedbackOrchestrator:
             policy_context=payload['signal_decider_policy'],
             role=agent_name,
             market_date=market_date,
+            source_knowledge_cutoff_at=source_knowledge_cutoff_at,
+        )
+        payload['signal_decider_policy'] = AgentFeedbackOrchestrator._attach_expected_net_edge_context(
+            payload=payload, role=agent_name, market_date=market_date,
             source_knowledge_cutoff_at=source_knowledge_cutoff_at,
         )
         payload['orchestration']['required_upstream_roles'] = list(UPSTREAM_SUMMARY_ROLES)
@@ -4113,6 +4144,12 @@ class AgentFeedbackOrchestrator:
                 refreshed_policy_context = {
                     **refreshed_policy_context,
                     'monitor_learning': dispatched_policy['monitor_learning'],
+                }
+            if isinstance(dispatched_policy, dict) and isinstance(dispatched_policy.get('expected_net_edge'), dict):
+                # Predictions are frozen advisory evidence, not a live policy gate.
+                refreshed_policy_context = {
+                    **refreshed_policy_context,
+                    'expected_net_edge': dispatched_policy['expected_net_edge'],
                 }
             if decision_role in policy_error_by_role:
                 reasons.append(
