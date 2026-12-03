@@ -51,6 +51,11 @@ excluded from profitability aggregation and policy-promotion evidence.
 
 ## Allowed actions
 
+The [advisory planning stage](./DECIDER_ADVISORY_PLANNING.md) supplies a
+server-owned cost assumption and separates plan creation from pending execution
+checks. Pending checks grant no pass or execution authority; current supplied
+failures and required input-quality hard blocks remain binding.
+
 `preferred_action` and `next_day_open_action` must both use exactly one of `buy`, `wait`, `reject`.
 
 - `buy` requires supportable entry, target, stop, execution quality, and invalidation evidence. It may use ordinary `entry_price_basis=next_open` or the complete bounded `trigger_limit` contract.
@@ -97,7 +102,7 @@ Short-term quality authority is defined by the separate [Short-Term Decider Agen
 
 - Operator-facing prose is Korean; machine-readable enum values remain the exact English tokens above.
 - Core execution inputs such as quote freshness, liquidity, slippage, and hard blocks take precedence over auxiliary news or detailed financial gaps.
-- Missing auxiliary context reduces confidence by default and must not become a standalone reason to reject an otherwise supported setup.
+- Auxiliary absence alone is neutral unless the thesis depends on it; genuine input-quality failures remain authoritative and must not be hidden.
 - Unsupported prices remain `null`; the model must not invent precision.
 - A batch response contains exactly one item per assigned symbol. Prompt-budget compression must preserve every assigned symbol and the authoritative item count or fail before dispatch.
 

@@ -58,6 +58,12 @@ Downstream core planning may persist guarded handoff rows for `kai-trading-exec`
 
 ## Allowed actions
 
+The [advisory planning stage](./DECIDER_ADVISORY_PLANNING.md) supplies a
+server-owned cost assumption and separates plan creation from pending execution
+checks. Pending checks grant no pass or execution authority; current supplied
+failures and required input-quality hard blocks remain binding. Auxiliary
+absence alone is neutral unless the tactical thesis depends on it.
+
 `tactical_action` and `preferred_action` must be exactly one of:
 
 - `scalp_buy_candidate` — only when momentum, participation, liquidity, trigger level, target, stop, and chase control are all supportable.

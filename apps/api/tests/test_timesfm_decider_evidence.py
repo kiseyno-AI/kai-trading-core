@@ -11,6 +11,7 @@ from app.agent_context.orchestrator_helpers import (
     validate_timesfm_forecast_evidence,
     compressed_batch_item_for_prompt,
     trim_batch_item_for_prompt,
+    with_decider_advisory_planning,
 )
 from app.eod.live_progress import DailyPipelineLiveProgress
 from app.forecast_context.service import unavailable_evidence
@@ -412,7 +413,7 @@ class TimesFMDeciderEvidenceTests(unittest.TestCase):
                     patch.object(orchestrator_module, '_split_requested_symbols_by_agent_feedback_eligibility_with_diagnostics', return_value=(['005930'], [], {'records_by_symbol': {}})),
                     patch.object(orchestrator_module.runtime_feedback_state_store, 'get_run', return_value=None),
                     patch.object(orchestrator_module.agent_context_reuse_service, 'build_latest_decisions', return_value={}),
-                    patch.object(service, '_build_decider_policy_context', return_value={}),
+                    patch.object(service, '_build_decider_policy_context', return_value=with_decider_advisory_planning({})),
                     patch.object(orchestrator_module, 'UPSTREAM_SUMMARY_ROLES', ()),
                     patch.object(orchestrator_module.timesfm_forecast_service, 'validate_evidence', return_value=invalid),
                     patch.object(orchestrator_module.timesfm_forecast_service, 'build_for_symbols') as infer,
@@ -453,7 +454,7 @@ class TimesFMDeciderEvidenceTests(unittest.TestCase):
         policy_by_role = dict.fromkeys(DECIDERS, original_policy)
 
         def load_policy(*, role, **kwargs):
-            return policy_by_role[role]
+            return with_decider_advisory_planning(policy_by_role[role])
 
         with (
             patch.object(orchestrator_module.agent_context_read_service, 'get_symbol_day_context', return_value={'items': originals}),

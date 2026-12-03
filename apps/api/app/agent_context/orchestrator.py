@@ -57,6 +57,7 @@ from app.agent_context.orchestrator_helpers import (
     build_decider_source_context_generation as _build_decider_source_context_generation,
     durable_decider_source_context_fingerprint_matches as _durable_decider_source_context_fingerprint_matches,
     build_signal_decider_payload as _build_signal_decider_payload_helper,
+    with_decider_advisory_planning as _with_decider_advisory_planning,
     canonical_decider_price_issue as _canonical_decider_price_issue,
     build_upstream_feedback_bundle as _build_upstream_feedback_bundle_helper,
     coerce_decoded_batch_response as _coerce_decoded_batch_response,
@@ -2499,13 +2500,13 @@ class OpenClawAgentClient:
             "All operator-facing natural-language fields inside the JSON must be written in Korean.\n"
             "For WAIT outputs in either decider lane, provide complete coherent trigger_price, chase_limit_price, target_price, and stop_loss_price; signal-decider WAIT must use entry_price_basis=trigger_limit. trigger_conditions are optional audit prose and never a second execution gate. If that complete WAIT price contract is not supportable, return REJECT instead of inventing levels.\n"
             "If previous_decision_context is present, use it to populate decision_delta, avoid copy-pasting the prior wait narrative, and explain both the stable blockers and the concrete upgrade trigger.\n"
-            "Interpret decider_data_quality_context.decision_priority literally: core_execution gaps can justify conservative wait/reject, while auxiliary_context gaps are confidence reducers only by default.\n"
+            "Use decider_data_quality_context.decision_priority for tier categories. decision_input_quality_context actual block effects override generic default_missing_effect labels: core_execution failures remain authoritative, and auxiliary absence is neutral unless the stated thesis depends on it.\n"
             "Interpret decision_input_quality_context.final_judgment and execution_feasibility as the source-attributed buy-quality guardrail; hard_blocks should prevent buy/watch upgrades unless directly contradicted by fresher supplied evidence.\n"
             "Interpret signal_decider_policy.performance_criteria as auditable replay context only when usage_policy.model_guidance_eligible=true. It may support conservative review or tighter buy thresholds; when manual_review_only=true it must never relax wait/reject into buy or authorize a buy. Deterministic execution may consume it only when usage_policy.deterministic_gate_eligible=true, and that eligibility never activates rule candidates or grants buy authority.\n"
             "Interpret market_regime_context as the authoritative market/sector regime guardrail: defensive/risk_off should default to wait/reject unless exceptional relative/sector leadership is evident; normal preserves existing sizing/entry rules; aggressive_open and trend_day may support faster or continuation-oriented entries only inside the supplied bounded window, while quantity_multiplier remains an exec-side capped hint and never bypasses stop-loss or account/symbol/notional safety gates.\n"
             "Empty recent news means no captured recent news and is neutral unless separate risk evidence exists.\n"
             "Do not forecast price reaction from news alone; use external news only as source-backed material/noise context, and do not treat headline-only, paywalled, or fetch-failed items as full-text summaries.\n"
-            "Missing detailed quarterly/cash-flow context should usually reduce confidence only, not make the symbol untradeable on its own.\n"
+            "Missing auxiliary news/disclosure or quarterly/cash-flow detail is neutral unless the stated thesis depends on it.\n"
             f"{signal_decider_batch_rules}"
             "Do not mention subagents, children, spawning, waiting, or internal orchestration.\n"
             "Do not output tool_code, python, print(...), json.dumps(...), markdown fences, code blocks, intent tags, analysis, reasoning, or explanatory prose.\n"
@@ -2534,13 +2535,13 @@ class OpenClawAgentClient:
             "No tool_code, no print(json.dumps(...)), no markdown fences, no intent tags, no prose, no request restatement, raw JSON object only.\n"
             "All operator-facing natural-language fields inside the JSON must be written in Korean.\n"
             "For WAIT outputs in either decider lane, provide complete coherent trigger_price, chase_limit_price, target_price, and stop_loss_price; signal-decider WAIT must use entry_price_basis=trigger_limit. trigger_conditions are optional audit prose and never a second execution gate. If that complete WAIT price contract is not supportable, return REJECT instead of inventing levels.\n"
-            "Interpret decider_data_quality_context.decision_priority literally: core_execution gaps can justify conservative wait/reject, while auxiliary_context gaps are confidence reducers only by default.\n"
+            "Use decider_data_quality_context.decision_priority for tier categories. decision_input_quality_context actual block effects override generic default_missing_effect labels: core_execution failures remain authoritative, and auxiliary absence is neutral unless the stated thesis depends on it.\n"
             "Interpret decision_input_quality_context.final_judgment and execution_feasibility as the source-attributed buy-quality guardrail; hard_blocks should prevent buy/watch upgrades unless directly contradicted by fresher supplied evidence.\n"
             "Interpret signal_decider_policy.performance_criteria as auditable replay context only when usage_policy.model_guidance_eligible=true. It may support conservative review or tighter buy thresholds; when manual_review_only=true it must never relax wait/reject into buy or authorize a buy. Deterministic execution may consume it only when usage_policy.deterministic_gate_eligible=true, and that eligibility never activates rule candidates or grants buy authority.\n"
             "Interpret market_regime_context as the authoritative market/sector regime guardrail: defensive/risk_off should default to wait/reject unless exceptional relative/sector leadership is evident; normal preserves existing sizing/entry rules; aggressive_open and trend_day may support faster or continuation-oriented entries only inside the supplied bounded window, while quantity_multiplier remains an exec-side capped hint and never bypasses stop-loss or account/symbol/notional safety gates.\n"
             "Empty recent news means no captured recent news and is neutral unless separate risk evidence exists.\n"
             "Do not forecast price reaction from news alone; use external news only as source-backed material/noise context, and do not treat headline-only, paywalled, or fetch-failed items as full-text summaries.\n"
-            "Missing detailed quarterly/cash-flow context should usually reduce confidence only, not make the symbol untradeable on its own.\n"
+            "Missing auxiliary news/disclosure or quarterly/cash-flow detail is neutral unless the stated thesis depends on it.\n"
             f"{contract_prompt_suffix}\n"
             f"Market date: {market_date.isoformat()}\n"
             "Assigned batch payload:\n"
@@ -4103,6 +4104,10 @@ class AgentFeedbackOrchestrator:
                     refreshed_item.pop('agent_feedback_eligibility', None)
             refreshed_policy_context = refreshed_policy_by_role.get(decision_role, {})
             dispatched_policy = source_item.get('signal_decider_policy')
+            if isinstance(dispatched_policy, dict) and 'advisory_planning' not in dispatched_policy:
+                # A new optional planning input cannot retroactively revoke a stored decision.
+                refreshed_policy_context = dict(refreshed_policy_context)
+                refreshed_policy_context.pop('advisory_planning', None)
             if isinstance(dispatched_policy, dict) and isinstance(dispatched_policy.get('monitor_learning'), dict):
                 # Optional learning is frozen request evidence, not a live policy gate.
                 refreshed_policy_context = {
@@ -5500,7 +5505,7 @@ class AgentFeedbackOrchestrator:
             policy_context_as_of_date or market_date
         )
         if role == SIGNAL_DECIDER_AGENT_NAME:
-            return self._attach_signal_decider_performance_criteria(
+            policy_context = self._attach_signal_decider_performance_criteria(
                 policy_context=(
                     signal_decider_loop_service.get_active_policy_context()
                 ),
@@ -5512,19 +5517,21 @@ class AgentFeedbackOrchestrator:
                     expected_weekly_policy_binding
                 ),
             )
-        if role == SHORT_TERM_DECIDER_AGENT_NAME:
+        elif role == SHORT_TERM_DECIDER_AGENT_NAME:
             criteria = self._load_published_weekly_performance_criteria(
                 market_date=resolved_policy_context_as_of_date,
                 expected_weekly_policy_binding=(
                     expected_weekly_policy_binding
                 ),
             )
-            return (
+            policy_context = (
                 {'performance_criteria': criteria}
                 if isinstance(criteria, dict)
                 else {}
             )
-        return {}
+        else:
+            return {}
+        return _with_decider_advisory_planning(policy_context)
 
     @staticmethod
     def _load_published_weekly_performance_criteria(

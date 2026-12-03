@@ -10,6 +10,7 @@ from app.agent_context.orchestrator import AgentFeedbackOrchestrator
 from app.agent_context.orchestrator_helpers import (
     compressed_batch_item_for_prompt,
     trim_batch_item_for_prompt,
+    with_decider_advisory_planning,
 )
 from app.agent_context.wait_paper_ledger import WaitPaperLedger
 from app.agent_context.wait_price_observations import WaitPriceObservations, WaitPriceWatch
@@ -100,7 +101,7 @@ def test_both_deciders_receive_only_their_stored_advisory_context_in_every_promp
         contexts[role] = expected
         for render in (lambda item: item, trim_batch_item_for_prompt, compressed_batch_item_for_prompt):
             policy = render(payload)['signal_decider_policy']
-            assert policy == {**original_policy, 'monitor_learning': expected}
+            assert policy == {**with_decider_advisory_planning(original_policy), 'monitor_learning': expected}
     assert contexts[ROLES[0]] != contexts[ROLES[1]]
     assert POLICY == original_policy
 
@@ -110,14 +111,14 @@ def test_exact_aware_source_cutoff_excludes_a_future_report(tmp_path, monkeypatc
     save_report(tmp_path, monkeypatch)
     before = decider_payload(role, cutoff=(PUBLISHED - timedelta(microseconds=1)).isoformat())
     at_publication = decider_payload(role, cutoff=PUBLISHED.isoformat())
-    assert before['signal_decider_policy'] == POLICY
+    assert before['signal_decider_policy'] == with_decider_advisory_planning(POLICY)
     assert at_publication['signal_decider_policy']['monitor_learning']['role'] == role
 
 
 @pytest.mark.parametrize('cutoff', (None, 'invalid', '2026-11-30T08:00:00'))
 def test_missing_or_invalid_cutoff_bounds_historical_learning_to_market_date(tmp_path, monkeypatch, cutoff):
     save_report(tmp_path, monkeypatch)
-    assert decider_payload(ROLES[0], market_date=date(2026, 11, 27), cutoff=cutoff)['signal_decider_policy'] == POLICY
+    assert decider_payload(ROLES[0], market_date=date(2026, 11, 27), cutoff=cutoff)['signal_decider_policy'] == with_decider_advisory_planning(POLICY)
 
 
 def test_missing_cutoff_cannot_see_a_report_after_now_even_for_a_future_market_date(tmp_path, monkeypatch):
@@ -129,7 +130,7 @@ def test_missing_cutoff_cannot_see_a_report_after_now_even_for_a_future_market_d
             return (PUBLISHED - timedelta(microseconds=1)).astimezone(tz or timezone.utc)
 
     monkeypatch.setattr(orchestrator_module, 'datetime', EarlierDatetime)
-    assert decider_payload(ROLES[0], cutoff=None)['signal_decider_policy'] == POLICY
+    assert decider_payload(ROLES[0], cutoff=None)['signal_decider_policy'] == with_decider_advisory_planning(POLICY)
 
 
 @pytest.mark.parametrize('role', ROLES)
@@ -147,7 +148,7 @@ def test_missing_or_unreadable_learning_preserves_the_existing_policy(tmp_path, 
             def unavailable(*args, **kwargs):
                 raise OSError('stored report unreadable')
             monkeypatch.setattr(SideAgentStore, 'load_result', unavailable)
-    assert decider_payload(role)['signal_decider_policy'] == POLICY
+    assert decider_payload(role)['signal_decider_policy'] == with_decider_advisory_planning(POLICY)
 
 
 @pytest.mark.parametrize('role', ROLES)
@@ -155,7 +156,7 @@ def test_expired_report_is_not_a_decider_input(tmp_path, monkeypatch, role):
     save_report(tmp_path, monkeypatch)
     assert decider_payload(
         role, market_date=date(2026, 12, 14), cutoff='2026-12-14T08:00:00+00:00',
-    )['signal_decider_policy'] == POLICY
+    )['signal_decider_policy'] == with_decider_advisory_planning(POLICY)
 
 
 @pytest.mark.parametrize('role', ROLES)
@@ -198,7 +199,7 @@ def test_later_learning_read_failure_cannot_revoke_dispatched_evidence(tmp_path,
     )
     monkeypatch.setattr(orchestrator_module.runtime_feedback_state_store, 'get_run', lambda *args, **kwargs: None)
     monkeypatch.setattr(orchestrator_module.agent_context_reuse_service, 'build_latest_decisions', lambda **kwargs: {})
-    monkeypatch.setattr(service, '_build_decider_policy_context', lambda **kwargs: deepcopy(POLICY))
+    monkeypatch.setattr(service, '_build_decider_policy_context', lambda **kwargs: with_decider_advisory_planning(POLICY))
     monkeypatch.setattr(orchestrator_module, 'UPSTREAM_SUMMARY_ROLES', ())
 
     def unavailable(**kwargs):

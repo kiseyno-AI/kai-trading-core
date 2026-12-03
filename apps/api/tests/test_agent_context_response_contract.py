@@ -1062,6 +1062,19 @@ class AgentContextResponseContractTests(unittest.TestCase):
         self.assertIn('`watch_for_trigger` is a monitor candidate', short_term_doc)
         self.assertIn('not buy-eligible or planned', short_term_doc)
 
+    def test_both_decider_prompt_contracts_separate_planning_and_execution(self):
+        for role in ('signal-decider', 'short-term-decider'):
+            with self.subTest(role=role):
+                suffix = build_contract_prompt_suffix(role=role)
+                self.assertIn('signal_decider_policy.advisory_planning', suffix)
+                self.assertIn('advisory_price_plan', suffix)
+                self.assertIn('pending, not passed', suffix)
+                self.assertIn('hard_blocks remain authoritative', suffix)
+                self.assertIn('non_spread_round_trip_cost_bps', suffix)
+                self.assertIn('conditional upside, not calibrated expected profit', suffix)
+                self.assertIn('absence alone is neutral', suffix)
+                self.assertNotIn('Missing detailed quarterly/cash-flow fields should usually reduce confidence only.', suffix)
+
     def test_signal_decider_contract_makes_exact_symbol_and_self_check_mandatory(self):
         suffix = build_contract_prompt_suffix(role='signal-decider')
 

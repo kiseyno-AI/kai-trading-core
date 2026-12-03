@@ -67,7 +67,8 @@ def test_retry_admission_waits_for_an_inflight_heartbeat_before_takeover():
                     started_at=fresh_at,
                 )
                 deadline = monotonic() + 5
-                with engine.connect() as observer:
+                # Each poll must see new backends rather than a cached statistics snapshot.
+                with engine.connect().execution_options(isolation_level='AUTOCOMMIT') as observer:
                     while not reader_selected.is_set():
                         waiting_on_heartbeat = observer.execute(text(
                             'SELECT EXISTS (SELECT 1 FROM pg_stat_activity '
