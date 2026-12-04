@@ -57,9 +57,13 @@ GET /agent-context/signal-decider/weekly-learning/latest?as_of_date=2026-10-13
 }
 ```
 
-Every signal-decider and short-term-decider dispatch/revalidation reads this
-surface internally and, when available, places the exact context under
+Signal-decider dispatch/revalidation reads this surface internally and, when
+available, places the exact context under
 `signal_decider_policy.performance_criteria`. Signal-decider retains the
 existing rolling calibration fallback when no eligible artifact exists;
-short-term-decider retains its prior empty policy context. No learning artifact
+new short-term requests do not consume this signal-cohort report and retain
+their own role-specific `monitor_learning`. Already-dispatched short-term
+requests preserve exact published advisory criteria only when deterministic
+eligibility is explicitly false, solely for input-fingerprint continuity.
+No learning artifact
 grants buy/sell authority or activates policy changes.

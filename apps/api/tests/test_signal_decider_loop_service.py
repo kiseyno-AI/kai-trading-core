@@ -1091,28 +1091,33 @@ def _build_rule_candidate_calibration_fixture(
     outcome_kind: str,
     sample_count: int = 3,
 ):
-    if outcome_kind not in {'bad_buy', 'missed_opportunity'}:
-        raise ValueError('outcome_kind must be bad_buy or missed_opportunity')
+    if outcome_kind not in {'bad_buy', 'missed_opportunity', 'mixed'}:
+        raise ValueError('outcome_kind must be bad_buy, missed_opportunity, or mixed')
 
     symbols = [f'90{index:04d}' for index in range(1, sample_count + 1)]
     rows = []
     bars_by_symbol = {}
     for index, symbol in enumerate(symbols, start=1):
-        action = 'buy' if outcome_kind == 'bad_buy' else 'wait'
+        item_kind = (
+            'bad_buy' if outcome_kind == 'bad_buy'
+            or (outcome_kind == 'mixed' and index <= sample_count // 2)
+            else 'missed_opportunity'
+        )
+        action = 'buy' if item_kind == 'bad_buy' else 'wait'
         row = _feedback_row(
             feedback_id=400 + index,
             snapshot_id=900 + index,
             market_date='2026-04-20',
             symbol=symbol,
             action=action,
-            target_price=105 if outcome_kind == 'bad_buy' else 55,
-            stop_loss_price=96 if outcome_kind == 'bad_buy' else 47,
+            target_price=105 if item_kind == 'bad_buy' else 55,
+            stop_loss_price=96 if item_kind == 'bad_buy' else 47,
         )
         _apply_calibration_context(
             row,
-            confidence_score_10=8.4 if outcome_kind == 'bad_buy' else 5.2,
+            confidence_score_10=8.4 if item_kind == 'bad_buy' else 5.2,
             signal_score=82.0,
-            close_location_ratio=0.86 if outcome_kind == 'bad_buy' else 0.48,
+            close_location_ratio=0.86 if item_kind == 'bad_buy' else 0.48,
             unified_value_score=0.72,
             momentum_score=0.88,
             quality_score=0.73,
@@ -1120,7 +1125,7 @@ def _build_rule_candidate_calibration_fixture(
             passes_liquidity_floor=True,
         )
         rows.append(row)
-        if outcome_kind == 'bad_buy':
+        if item_kind == 'bad_buy':
             bars_by_symbol[symbol] = [
                 {'trade_date': '2026-04-20', 'open_price': 99, 'high_price': 100, 'low_price': 98, 'close_price': 99, 'volume': 1000},
                 {'trade_date': '2026-04-21', 'open_price': 100, 'high_price': 101, 'low_price': 95, 'close_price': 96, 'volume': 1000},
@@ -4957,6 +4962,11 @@ class SignalDeciderLoopServiceTests(unittest.TestCase):
         }
         self.assertEqual(decision_groups['buy']['sample_count'], 2)
         self.assertEqual(decision_groups['wait']['sample_count'], 2)
+        self.assertAlmostEqual(decision_groups['buy']['avg_buy_close_return_pct'], 0.105)
+        self.assertIsNone(decision_groups['wait']['avg_buy_close_return_pct'])
+        liquidity_group = result['group_summaries']['liquidity_buckets']['items'][0]
+        self.assertEqual(liquidity_group['sample_count'], 4)
+        self.assertAlmostEqual(liquidity_group['avg_buy_close_return_pct'], 0.105)
         confidence_groups = {
             item['bucket_value']: item
             for item in result['group_summaries']['confidence_buckets']['items']
@@ -5370,6 +5380,13 @@ class SignalDeciderLoopServiceTests(unittest.TestCase):
     def test_signal_decider_calibration_rule_candidates_warn_on_missed_opportunity_cluster(self):
         result = _build_rule_candidate_report(outcome_kind='missed_opportunity')
 
+        self.assertEqual(result['calibration_hints']['scoring_guidance'], [])
+        opportunity_hints = list(result['calibration_hints']['prompt_guidance']) + list(
+            result['calibration_hints']['operator_review']
+        )
+        self.assertTrue(opportunity_hints)
+        self.assertTrue(any('missed' in hint['action'].lower() for hint in opportunity_hints))
+        self.assertTrue(all(hint['title'].startswith('Missed-opportunity cluster:') for hint in opportunity_hints))
         warning_candidates = [
             candidate
             for candidate in result['rule_candidates']['items']
@@ -5390,6 +5407,26 @@ class SignalDeciderLoopServiceTests(unittest.TestCase):
                 for condition in candidate['predicate']['all']
             )
         )
+
+    def test_signal_decider_calibration_separates_mixed_buy_risk_and_missed_opportunity_hints(self):
+        result = _build_rule_candidate_report(outcome_kind='mixed', sample_count=6)
+
+        hints = [
+            hint for group in result['calibration_hints'].values() for hint in group
+        ]
+        mixed_hints = [
+            hint for hint in hints
+            if hint['evidence'].get('bad_buy_count', 0) > 0
+            and hint['evidence'].get('missed_opportunity_count', 0) > 0
+        ]
+        self.assertTrue(mixed_hints)
+        for hint in mixed_hints:
+            self.assertEqual(hint['kind'], 'operator_review')
+            self.assertEqual(hint['evidence']['buy_sample_count'], 3)
+            self.assertEqual(hint['evidence']['bad_buy_count'], 3)
+            self.assertEqual(hint['evidence']['wait_reject_sample_count'], 3)
+            self.assertEqual(hint['evidence']['missed_opportunity_count'], 3)
+            self.assertIn('separately', hint['action'])
 
     def test_signal_decider_calibration_rule_candidate_ids_are_deterministic(self):
         loop_service, calibration_service, bars_by_symbol = _build_rule_candidate_calibration_fixture(

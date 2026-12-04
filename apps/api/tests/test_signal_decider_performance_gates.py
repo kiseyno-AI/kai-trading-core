@@ -1,6 +1,173 @@
 from decimal import Decimal
 
+import pytest
+
+from app.agent_context.signal_decider_performance_criteria import compact_performance_buckets
 from app.orders.signal_decider_performance_gates import evaluate_next_open_performance_gate
+
+
+def _evaluate_feedback(criteria: dict, *, scores: dict | None = None) -> dict:
+    return evaluate_next_open_performance_gate(
+        request_payload={
+            'signal_decider_policy': {'performance_criteria': criteria},
+            'scores': scores or {},
+        },
+        decision_action='buy', confidence_score_10=6.5, expected_return_pct=10,
+        reference_price=100, target_price=120, stop_loss_price=95,
+        expected_slippage_bps=5, expected_slippage_basis='quote_spread_bps',
+        server_non_spread_round_trip_cost_bps=50,
+        base_min_confidence_score_10=6, base_min_expected_return_pct=0,
+        base_min_reward_risk_ratio='1.30',
+    )
+
+
+def test_missed_wait_opportunities_do_not_tighten_buy_thresholds() -> None:
+    result = _evaluate_feedback({
+        'schema_version': 'signal_decider_performance_criteria_v1',
+        'status': 'ready', 'sample_count': 30,
+        'usage_policy': {'deterministic_gate_eligible': True, 'manual_review_only': True},
+        'overall': {
+            'decision_action_counts': {'wait': 30},
+            'grade_label_counts': {'missed_opportunity_after_wait': 27, 'correct_wait': 3},
+            'negative_outcome_rate': 0.9, 'positive_outcome_rate': 0.1,
+        },
+    })
+
+    assert result['adjusted_min_confidence_score_10'] == '6'
+    assert result['adjusted_min_expected_return_pct'] == '0'
+    assert result['blocking_reasons'] == []
+
+
+def test_mixed_negative_bucket_without_buy_evidence_does_not_tighten() -> None:
+    result = _evaluate_feedback({
+        'schema_version': 'signal_decider_performance_criteria_v1',
+        'status': 'ready', 'sample_count': 30,
+        'usage_policy': {'deterministic_gate_eligible': True},
+        'performance_buckets': [{
+            'bucket_key': 'factor.momentum.bucket', 'bucket_value': 'available:high',
+            'sample_count': 30, 'negative_rate': 0.9, 'bad_buy_rate': None,
+            'avg_close_return_pct': 0.05,
+        }],
+    }, scores={'momentum': {'status': 'available', 'score': 90}})
+
+    assert result['matched_negative_buckets'] == []
+    assert result['adjusted_min_confidence_score_10'] == '6'
+    assert result['blocking_reasons'] == []
+
+
+def test_compacted_bucket_preserves_bad_buy_support_and_buy_only_return() -> None:
+    buckets = compact_performance_buckets({'factor_momentum_buckets': {'items': [{
+        'bucket_key': 'factor.momentum.bucket', 'bucket_value': 'available:high',
+        'sample_count': 30,
+        'decision_action_counts': {'buy': 3, 'wait': 27},
+        'grade_label_counts': {'bad_buy': 2, 'good_buy': 1, 'correct_wait': 27},
+        'bad_buy_rate': 2 / 3, 'negative_rate': 2 / 30,
+        'avg_close_return_pct': 0.02, 'avg_buy_close_return_pct': -0.05,
+    }]}})
+    result = _evaluate_feedback({
+        'schema_version': 'signal_decider_performance_criteria_v1',
+        'status': 'ready', 'sample_count': 30,
+        'usage_policy': {'deterministic_gate_eligible': True},
+        'performance_buckets': buckets,
+    }, scores={'momentum': {'status': 'available', 'score': 90}})
+
+    assert len(result['matched_negative_buckets']) == 1
+    assert result['adjusted_min_confidence_score_10'] == '7.0'
+    assert {reason['code'] for reason in result['blocking_reasons']} == {
+        'performance_adjusted_confidence_below_threshold',
+    }
+
+
+def test_overall_bad_buy_risk_uses_buy_denominator_despite_many_correct_waits() -> None:
+    result = _evaluate_feedback({
+        'schema_version': 'signal_decider_performance_criteria_v1',
+        'status': 'ready', 'sample_count': 30,
+        'usage_policy': {'deterministic_gate_eligible': True},
+        'overall': {
+            'decision_action_counts': {'buy': 3, 'wait': 27},
+            'grade_label_counts': {'bad_buy': 3, 'correct_wait': 27},
+            'negative_outcome_rate': 0.1, 'positive_outcome_rate': 0.9,
+        },
+    })
+
+    assert result['adjusted_min_confidence_score_10'] == '7.0'
+    assert {reason['code'] for reason in result['blocking_reasons']} == {
+        'performance_adjusted_confidence_below_threshold',
+    }
+
+
+def test_good_buys_are_not_punished_for_missed_reject_opportunities() -> None:
+    result = _evaluate_feedback({
+        'schema_version': 'signal_decider_performance_criteria_v1',
+        'status': 'ready', 'sample_count': 30,
+        'usage_policy': {'deterministic_gate_eligible': True},
+        'overall': {
+            'decision_action_counts': {'buy': 3, 'reject': 27},
+            'grade_label_counts': {'good_buy': 3, 'missed_opportunity_after_reject': 27},
+            'negative_outcome_rate': 0.9, 'positive_outcome_rate': 0.1,
+        },
+    })
+
+    assert result['adjusted_min_confidence_score_10'] == '6'
+    assert result['blocking_reasons'] == []
+
+
+@pytest.mark.parametrize(('buys', 'good', 'bad', 'total'), [
+    (2, 0, 2, 30),  # Many WAIT rows cannot supply three resolved BUY observations.
+    (3, 0, 4, 30),
+    (3, 0, 2, 30),  # Partial grading does not prove the complete BUY denominator.
+    (3, 0, 3, 2),
+    ('3', 0, 3, 30),
+    (3, False, 3, 30),
+    (3, 0, float('nan'), 30),
+    (3, -1, 4, 30),
+    (3, 0, 3, None),
+])
+def test_unproven_buy_counts_do_not_tighten_overall_or_buckets(buys, good, bad, total) -> None:
+    counts = {
+        'decision_action_counts': {'buy': buys},
+        'grade_label_counts': {'good_buy': good, 'bad_buy': bad},
+    }
+    result = _evaluate_feedback({
+        'schema_version': 'signal_decider_performance_criteria_v1',
+        'status': 'ready', 'sample_count': total,
+        'usage_policy': {'deterministic_gate_eligible': True},
+        'overall': {**counts, 'negative_outcome_rate': 1, 'positive_outcome_rate': 0},
+        'performance_buckets': [{
+            **counts, 'sample_count': total, 'bad_buy_rate': 1, 'negative_rate': 1,
+            'avg_buy_close_return_pct': -1,
+            'bucket_key': 'factor.momentum.bucket', 'bucket_value': 'available:high',
+        }],
+    }, scores={'momentum': {'status': 'available', 'score': 90}})
+
+    assert result['matched_negative_buckets'] == []
+    assert result['adjusted_min_confidence_score_10'] == '6'
+    assert result['blocking_reasons'] == []
+
+
+@pytest.mark.parametrize(('buy_mean', 'mixed_mean', 'tightened'), [
+    (-0.05, 0.02, True),
+    (0.05, -0.02, False),
+    (None, -0.02, False),
+    (float('nan'), -0.02, False),
+])
+def test_bucket_negative_return_check_uses_only_buy_returns(buy_mean, mixed_mean, tightened) -> None:
+    result = _evaluate_feedback({
+        'schema_version': 'signal_decider_performance_criteria_v1',
+        'status': 'ready', 'sample_count': 30,
+        'usage_policy': {'deterministic_gate_eligible': True},
+        'performance_buckets': [{
+            'bucket_key': 'factor.momentum.bucket', 'bucket_value': 'available:high',
+            'sample_count': 30,
+            'decision_action_counts': {'buy': 3, 'wait': 27},
+            'grade_label_counts': {'good_buy': 1, 'bad_buy': 2, 'correct_wait': 27},
+            'avg_buy_close_return_pct': buy_mean, 'avg_close_return_pct': mixed_mean,
+            'negative_rate': 0.9,
+        }],
+    }, scores={'momentum': {'status': 'available', 'score': 90}})
+
+    assert bool(result['matched_negative_buckets']) is tightened
+    assert result['adjusted_min_confidence_score_10'] == ('7.0' if tightened else '6')
 
 
 def _evaluate(*, target_price: int | Decimal, stop_loss_price: int, action: str = 'buy') -> dict:

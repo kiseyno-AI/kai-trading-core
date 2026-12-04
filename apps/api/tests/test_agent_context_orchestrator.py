@@ -2588,7 +2588,7 @@ class RepairJsonTailTests(unittest.TestCase):
         self.assertTrue(criteria['usage_policy']['reward_risk_and_outcome_path_override_name_only_reasoning'])
         self.assertFalse(criteria['usage_policy']['auto_apply_policy_changes'])
 
-    def test_every_decider_payload_receives_latest_published_weekly_learning_context(self):
+    def test_only_signal_payload_receives_published_signal_weekly_learning_context(self):
         service = AgentFeedbackOrchestrator()
         published = {
             'schema_version': 'signal_decider_performance_criteria_v1',
@@ -2643,14 +2643,17 @@ class RepairJsonTailTests(unittest.TestCase):
                     agent_name=role,
                 )
 
-                artifact = payload['signal_decider_policy'][
-                    'performance_criteria'
-                ]['artifact']
-                self.assertEqual(artifact['source_fingerprint'], 'f' * 64)
-                self.assertEqual(artifact['week_start'], '2026-10-05')
-                self.assertEqual(artifact['week_end'], '2026-10-09')
+                if role == 'signal-decider':
+                    artifact = payload['signal_decider_policy'][
+                        'performance_criteria'
+                    ]['artifact']
+                    self.assertEqual(artifact['source_fingerprint'], 'f' * 64)
+                    self.assertEqual(artifact['week_start'], '2026-10-05')
+                    self.assertEqual(artifact['week_end'], '2026-10-09')
+                else:
+                    self.assertNotIn('performance_criteria', payload['signal_decider_policy'])
 
-        self.assertEqual(latest.call_count, 2)
+        self.assertEqual(latest.call_count, 1)
         live_calibration.assert_not_called()
 
     def test_no_weekly_artifact_keeps_short_term_advisory_planning_context(self):
@@ -2685,13 +2688,20 @@ class RepairJsonTailTests(unittest.TestCase):
             },
         }
 
-        with patch.object(
-            orchestrator_module.signal_decider_weekly_learning_service,
-            'get_latest_performance_criteria',
-            return_value=exact,
+        with (
+            patch.object(
+                orchestrator_module.signal_decider_weekly_learning_service,
+                'get_latest_performance_criteria',
+                return_value=exact,
+            ),
+            patch.object(
+                orchestrator_module.signal_decider_loop_service,
+                'get_active_policy_context',
+                return_value={'current_version': 'signal_decider_policy_v1'},
+            ),
         ):
             policy = service._build_decider_policy_context(
-                role='short-term-decider',
+                role='signal-decider',
                 market_date=date(2026, 10, 16),
                 policy_context_as_of_date=date(2026, 10, 19),
                 expected_weekly_policy_binding=expected_binding,
@@ -2719,13 +2729,18 @@ class RepairJsonTailTests(unittest.TestCase):
                     'get_latest_performance_criteria',
                     return_value=latest,
                 ),
+                patch.object(
+                    orchestrator_module.signal_decider_loop_service,
+                    'get_active_policy_context',
+                    return_value={'current_version': 'signal_decider_policy_v1'},
+                ),
                 self.assertRaisesRegex(
                     RuntimeError,
                     'bound weekly performance criteria',
                 ),
             ):
                 service._build_decider_policy_context(
-                    role='short-term-decider',
+                    role='signal-decider',
                     market_date=date(2026, 10, 16),
                     policy_context_as_of_date=date(2026, 10, 19),
                     expected_weekly_policy_binding=expected_binding,

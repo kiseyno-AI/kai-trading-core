@@ -418,6 +418,8 @@ class IntradayAutoSellServiceTests(unittest.IsolatedAsyncioTestCase):
                     'bucket_key': 'decision.reward_risk_bucket',
                     'bucket_value': 'reward_risk_1_3_to_2_0',
                     'sample_count': 5,
+                    'decision_action_counts': {'buy': 5},
+                    'grade_label_counts': {'bad_buy': 4, 'good_buy': 1},
                     'bad_buy_rate': 0.80,
                     'negative_rate': 0.80,
                     'avg_close_return_pct': -1.2,

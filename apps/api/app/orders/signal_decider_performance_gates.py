@@ -5,8 +5,7 @@ from typing import Any
 
 
 BAD_BUY_RATE_BLOCK_THRESHOLD = Decimal('0.70')
-NEGATIVE_RATE_BLOCK_THRESHOLD = Decimal('0.70')
-NEGATIVE_RATE_TIGHTEN_THRESHOLD = Decimal('0.60')
+BAD_BUY_RATE_TIGHTEN_THRESHOLD = Decimal('0.60')
 MIN_PERFORMANCE_SAMPLE_COUNT = 3
 CONFIDENCE_TIGHTEN_DELTA = Decimal('1.0')
 EXPECTED_RETURN_TIGHTEN_DELTA = Decimal('1.0')
@@ -526,9 +525,19 @@ def _maybe_list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
-def _rate_is_blocking(value: Any, *, threshold: Decimal) -> bool:
-    parsed = _to_decimal(value)
-    return parsed is not None and parsed >= threshold
+def _buy_grade_rates(
+    evidence: dict[str, Any], *, total_sample_count: Any,
+) -> tuple[Decimal, Decimal] | None:
+    actions = _maybe_dict(evidence.get('decision_action_counts'))
+    grades = _maybe_dict(evidence.get('grade_label_counts'))
+    counts = (actions.get('buy', 0), grades.get('good_buy', 0), grades.get('bad_buy', 0))
+    if any(type(value) is not int or value < 0 for value in (*counts, total_sample_count)):
+        return None
+    buys, good, bad = counts
+    # Mixed negative labels also include missed WAIT/REJECT opportunities.
+    if buys < MIN_PERFORMANCE_SAMPLE_COUNT or good + bad != buys or buys > total_sample_count:
+        return None
+    return Decimal(good) / Decimal(buys), Decimal(bad) / Decimal(buys)
 
 
 def _confidence_bucket(score_10: Decimal | None) -> str | None:
@@ -947,11 +956,8 @@ def evaluate_next_open_performance_gate(
         }
 
     overall = _maybe_dict(criteria.get('overall'))
-    if (
-        _to_decimal(overall.get('negative_outcome_rate')) is not None
-        and _to_decimal(overall.get('positive_outcome_rate')) is not None
-        and _to_decimal(overall.get('negative_outcome_rate')) > _to_decimal(overall.get('positive_outcome_rate')) + Decimal('0.10')
-    ):
+    buy_rates = _buy_grade_rates(overall, total_sample_count=criteria.get('sample_count'))
+    if buy_rates is not None and buy_rates[1] > buy_rates[0] + Decimal('0.10'):
         adjusted_min_confidence += CONFIDENCE_TIGHTEN_DELTA
         adjusted_min_expected_return += EXPECTED_RETURN_TIGHTEN_DELTA
 
@@ -959,17 +965,18 @@ def evaluate_next_open_performance_gate(
     for bucket in _maybe_list(criteria.get('performance_buckets')):
         if not isinstance(bucket, dict):
             continue
-        sample_count = int(bucket.get('sample_count') or 0)
+        buy_rates = _buy_grade_rates(bucket, total_sample_count=bucket.get('sample_count'))
         bucket_key = str(bucket.get('bucket_key') or '')
         bucket_value = str(bucket.get('bucket_value') or '')
-        if sample_count < MIN_PERFORMANCE_SAMPLE_COUNT or feature_values.get(bucket_key) != bucket_value:
+        if buy_rates is None or feature_values.get(bucket_key) != bucket_value:
             continue
+        bad_buy_rate = buy_rates[1]
+        buy_close_return = _to_decimal(bucket.get('avg_buy_close_return_pct'))
         negative_match = (
-            _rate_is_blocking(bucket.get('bad_buy_rate'), threshold=BAD_BUY_RATE_BLOCK_THRESHOLD)
-            or _rate_is_blocking(bucket.get('negative_rate'), threshold=NEGATIVE_RATE_BLOCK_THRESHOLD)
+            bad_buy_rate >= BAD_BUY_RATE_BLOCK_THRESHOLD
             or (
-                _rate_is_blocking(bucket.get('negative_rate'), threshold=NEGATIVE_RATE_TIGHTEN_THRESHOLD)
-                and (_to_decimal(bucket.get('avg_close_return_pct')) or Decimal('0')) < Decimal('0')
+                bad_buy_rate >= BAD_BUY_RATE_TIGHTEN_THRESHOLD
+                and buy_close_return is not None and buy_close_return < 0
             )
         )
         if negative_match:
