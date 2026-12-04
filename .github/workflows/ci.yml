@@ -52,6 +52,7 @@ jobs:
           cache-dependency-path: |
             apps/api/requirements.txt
             apps/api/requirements-dev.txt
+            apps/api/constraints.txt
 
       - name: Install dependencies
         run: python -m pip install -r requirements-dev.txt

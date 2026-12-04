@@ -1,0 +1,4 @@
+# FastAPI's telemetry still calls the pre-1.46 positional logger API.
+# https://github.com/open-telemetry/opentelemetry-python/releases/tag/v1.46.0
+# This constrains a transitive dependency without installing optional telemetry.
+opentelemetry-api<1.46.0
