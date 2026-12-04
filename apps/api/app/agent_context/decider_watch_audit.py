@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, load_only
 
 from app.agent_context.decider_evaluation_service import SUPPORTED_DECIDER_AGENT_NAMES
-from app.agent_context.wait_price_observations import wait_price_observations
+from app.agent_context.wait_price_observations import wait_price_observations, watch_from_snapshot
 from app.db_models import (
     AgentContextFeedbackFailure,
     DailyPriceBar,
@@ -79,6 +79,7 @@ def _simulate(
     known_at: datetime,
     as_of: date,
     levels: dict | None,
+    watch_snapshot: Any | None,
     next_session: Callable[[date], date | None],
     price_bar: Callable[[date], Any],
 ) -> dict:
@@ -118,11 +119,23 @@ def _simulate(
 
     entry, exit_price, exit_reason = bar.open_price, bar.close_price, 'session_close'
     if levels is not None:
-        entry = max(bar.open_price, trigger)
-        if bar.high_price < trigger or entry > chase:
+        watch = watch_from_snapshot(watch_snapshot, market_date=trade_date) if watch_snapshot is not None else None
+        direction = watch.buy_direction if watch is not None else None
+        result.update(
+            buy_direction=direction,
+            buy_direction_basis='current_snapshot_resolver' if direction is not None else 'unavailable',
+        )
+        if direction not in {'at_or_above', 'at_or_below'}:
+            return {**result, 'status': 'unknown_watch_direction'}
+        entry = max(bar.open_price, trigger) if direction == 'at_or_above' else min(bar.open_price, trigger)
+        if direction == 'at_or_above' and entry > chase and bar.low_price <= chase:
+            entry = chase
+        touched = bar.high_price >= trigger if direction == 'at_or_above' else bar.low_price <= trigger
+        if not touched or entry > chase or entry <= stop:
             return {
                 **result, 'status': 'no_entry', 'price_source': bar.source,
                 'gross_pnl_krw_per_share': 0, 'exit_reason': (
+                    'opened_at_or_below_stop' if entry <= stop else
                     'opened_above_chase_limit' if entry > chase else 'trigger_not_touched'
                 ),
             }
@@ -130,7 +143,11 @@ def _simulate(
             exit_price = stop
             exit_reason = 'stop_first_same_bar' if bar.high_price >= target_price else 'stop'
         elif bar.high_price >= target_price:
-            exit_price, exit_reason = target_price, 'target'
+            if bar.open_price > entry and bar.close_price < target_price:
+                # The day's high may precede a later pullback entry.
+                exit_reason = 'session_close_target_order_unknown'
+            else:
+                exit_price, exit_reason = target_price, 'target'
     return {
         **result, 'status': 'simulated', 'price_source': bar.source,
         'entry_price': float(entry), 'exit_price': float(exit_price), 'exit_reason': exit_reason,
@@ -172,7 +189,8 @@ def build_decider_watch_audit(
         select(
             snapshot.id, snapshot.market_date, snapshot.symbol, snapshot.agent_name,
             snapshot.decision_run_id, snapshot.created_at, received_at.label('received_at'),
-            snapshot.next_day_open_action, snapshot.confidence_score_10,
+            snapshot.next_day_open_action, snapshot.decision_action,
+            snapshot.entry_price_basis, snapshot.feedback_received_at, snapshot.confidence_score_10,
             snapshot.target_price, snapshot.stop_loss_price, snapshot.response_payload,
             snapshot.traceability_payload,
             symbol_day['market'].as_string().label('symbol_day_market_claim'),
@@ -260,7 +278,7 @@ def build_decider_watch_audit(
             **details,
             'simulation': _simulate(
                 source_date=row.market_date, known_at=known_at, as_of=as_of_market_date,
-                levels=levels, next_session=cached_next,
+                levels=levels, watch_snapshot=row if kind == 'wait' else None, next_session=cached_next,
                 price_bar=lambda day: bars.get((row.symbol, day)),
             ),
         })
@@ -274,6 +292,7 @@ def build_decider_watch_audit(
             'calendar': 'local_krx_exchange_calendar', 'session_open_kst': '09:00',
             'late_input_rule': 'first_full_session_after_evidence',
             'same_bar_rule': 'stop_first_when_order_unknown',
+            'entry_direction': 'current_snapshot_resolver_not_historical_execution_proof',
             'monitoring_evidence': 'persisted_exec_observation_only',
         },
         'summary': {

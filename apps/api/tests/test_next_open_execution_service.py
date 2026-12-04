@@ -5633,14 +5633,18 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
             'status': 'ready',
             'sample_count': 12,
             'overall': {
-                'positive_outcome_rate': 0.30,
-                'negative_outcome_rate': 0.65,
+                'decision_action_counts': {'buy': 10, 'wait': 2},
+                'grade_label_counts': {'bad_buy': 8, 'good_buy': 2, 'correct_wait': 2},
+                'positive_outcome_rate': 0.333333,
+                'negative_outcome_rate': 0.666667,
             },
             'performance_buckets': [
                 {
                     'bucket_key': 'decision.reward_risk_bucket',
                     'bucket_value': 'reward_risk_lt_1_3',
                     'sample_count': 5,
+                    'decision_action_counts': {'buy': 5},
+                    'grade_label_counts': {'bad_buy': 4, 'good_buy': 1},
                     'bad_buy_rate': 0.80,
                     'negative_rate': 0.80,
                     'avg_close_return_pct': -1.7,

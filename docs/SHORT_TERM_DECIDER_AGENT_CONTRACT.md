@@ -133,6 +133,10 @@ Each batch response must be raw JSON only:
 
 ## Hard rules
 
+- Published signal-cohort five-session performance criteria are not short-term
+  learning evidence. New short-term requests retain their own role-specific
+  `monitor_learning`; unavailable matching evidence remains neutral. See
+  [outcome and role separation](./research/decider-learning-outcomes-2026-12-04.md).
 - Korean for all operator-facing natural-language fields.
 - Machine enums stay English exactly as specified.
 - Preserve symbol strings exactly, including leading zeroes.

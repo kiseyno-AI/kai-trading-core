@@ -295,6 +295,8 @@ def _new_bucket_stats(
         'missed_opportunity_count': 0,
         'close_return_sum': 0.0,
         'close_return_count': 0,
+        'buy_close_return_sum': 0.0,
+        'buy_close_return_count': 0,
         'max_upside_sum': 0.0,
         'max_upside_count': 0,
         'max_drawdown_sum': 0.0,
@@ -329,6 +331,9 @@ def _update_bucket_stats(bucket: dict[str, Any], *, item: dict[str, Any]) -> Non
     if close_return_pct is not None:
         bucket['close_return_sum'] += close_return_pct
         bucket['close_return_count'] += 1
+        if decision_action == 'buy' and grade_label in {'good_buy', 'bad_buy'}:
+            bucket['buy_close_return_sum'] += close_return_pct
+            bucket['buy_close_return_count'] += 1
     max_upside_return_pct = _to_float(item.get('max_upside_return_pct'))
     if max_upside_return_pct is not None:
         bucket['max_upside_sum'] += max_upside_return_pct
@@ -393,6 +398,10 @@ def _finalize_bucket_stats(bucket: dict[str, Any]) -> dict[str, Any]:
         'avg_close_return_pct': _summed_average(
             total=float(bucket['close_return_sum'] or 0.0),
             count=int(bucket['close_return_count'] or 0),
+        ),
+        'avg_buy_close_return_pct': _summed_average(
+            total=float(bucket['buy_close_return_sum'] or 0.0),
+            count=int(bucket['buy_close_return_count'] or 0),
         ),
         'avg_max_upside_return_pct': _summed_average(
             total=float(bucket['max_upside_sum'] or 0.0),
@@ -1182,7 +1191,28 @@ class SignalDeciderCalibrationService:
         cluster_label = str(cluster.get('bucket_label') or cluster.get('cluster_key') or '')
         if not cluster_label:
             return None
-        if 'wait_reason_taxonomy' in categories:
+        title = f'{"Positive" if direction == "positive" else "Negative"} cluster: {cluster_label}'
+        missed_count = int(cluster.get('missed_opportunity_count') or 0)
+        bad_buy_count = int(cluster.get('bad_buy_count') or 0)
+        if direction == 'negative' and missed_count > 0 and bad_buy_count == 0:
+            kind = 'prompt_guidance'
+            title = f'Missed-opportunity cluster: {cluster_label}'
+            action = (
+                f'Review entry and WAIT/REJECT conditions for {cluster_label.lower()}: '
+                'these negative grades describe missed opportunities, not adverse BUY outcomes. '
+                'They do not support a BUY confidence downgrade or purchase authorization.'
+            )
+        elif direction == 'negative' and missed_count > 0:
+            kind = 'operator_review'
+            title = f'Mixed decision-grade cluster: {cluster_label}'
+            action = (
+                f'Review {bad_buy_count}/{int(cluster.get("buy_sample_count") or 0)} BUY decisions '
+                f'graded bad_buy separately from {missed_count}/'
+                f'{int(cluster.get("wait_reject_sample_count") or 0)} missed WAIT/REJECT opportunities '
+                f'in {cluster_label.lower()}. Preserve BUY-risk review and investigate entry conditions '
+                'for missed opportunities; the mixed negative rate is not a BUY failure rate.'
+            )
+        elif 'wait_reason_taxonomy' in categories:
             kind = 'operator_review'
             action = (
                 f'Review whether {cluster_label.lower()} is weighted too aggressively in WAIT or REJECT guidance.'
@@ -1220,11 +1250,7 @@ class SignalDeciderCalibrationService:
             )
         return {
             'kind': kind,
-            'title': (
-                f'Positive cluster: {cluster_label}'
-                if direction == 'positive'
-                else f'Negative cluster: {cluster_label}'
-            ),
+            'title': title,
             'action': action,
             'manual_review_only': True,
             'auto_apply': False,
@@ -1235,6 +1261,10 @@ class SignalDeciderCalibrationService:
                 'direction_rate': direction_rate,
                 'lift_vs_baseline': _to_float(cluster.get('lift_vs_baseline')),
                 'grade_label_counts': dict(cluster.get('grade_label_counts') or {}),
+                'buy_sample_count': int(cluster.get('buy_sample_count') or 0),
+                'bad_buy_count': bad_buy_count,
+                'wait_reject_sample_count': int(cluster.get('wait_reject_sample_count') or 0),
+                'missed_opportunity_count': missed_count,
                 'examples': list(cluster.get('examples') or []),
                 'cluster_key': cluster.get('cluster_key'),
             },

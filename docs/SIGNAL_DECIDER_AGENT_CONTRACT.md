@@ -112,6 +112,11 @@ Calibration emits the canonical predicate root
 `{"schema_version":"signal_decider_rule_predicate_v1","all":[...]}` (or the
 exclusive `any` branch). Negative candidates use `buy_veto` or
 `tighten_buy_gate`; missed-opportunity observations remain `prompt_warning`.
+Mixed negative rates include missed WAIT/REJECT opportunities and cannot by
+themselves tighten BUY risk. Overall and feature-bucket tightening require
+validated BUY-only action/grade support; the negative-return branch uses the
+BUY-only close mean. Unsupported mixed-only summaries remain neutral for extra
+tightening. See [outcome separation](./research/decider-learning-outcomes-2026-12-04.md).
 Generated candidates are manual-only, inactive, and deterministically
 ineligible by default. A candidate can affect the performance gate only when
 its canonical type and predicate validate and all four persisted approvals are

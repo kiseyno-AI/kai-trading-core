@@ -7,6 +7,14 @@ Only mature rows with `coverage.status_reason=computed` and `evaluation_status=g
 
 The route is read-only. It does not change prompts, policies, or scores in production. `review_boundary.manual_review_only=true` and every hint includes `auto_apply=false`.
 
+Mixed `negative_rate` includes missed WAIT/REJECT opportunities, so it is not a
+BUY loss rate. Group/cluster summaries preserve `decision_action_counts` and
+`grade_label_counts` and add `avg_buy_close_return_pct` for resolved BUYs only
+(`null` without that evidence). This legacy `*_pct` field uses a return ratio:
+`-0.02` means -2%. It is a replay judgment, not executed net trade P&L.
+Performance-gate consumers require supported BUY-only grades for tightening;
+missed-only negative clusters instead request opportunity/entry-condition review.
+
 The response also includes `rule_candidates`, a backward-compatible section of deterministic, replay-only policy-rule candidates derived from negative condition clusters. These candidates are not active policy; every item defaults to `activation_status="needs_replay"`, `manual_review_only=true`, `active_policy=false`, and `deterministic_gate_eligible=false`, and includes a canonical structured predicate plus replay configuration for later validation.
 
 `group_summaries.outcome_path_buckets` and `group_summaries.reward_risk_buckets` describe realized replay outcomes for operator review. They are reporting-only because they are known after the decision horizon matures, so they are excluded from `condition_clusters` and from every `rule_candidates[*].predicate.all|any` replay predicate.

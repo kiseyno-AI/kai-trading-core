@@ -4114,6 +4114,22 @@ class AgentFeedbackOrchestrator:
                     **refreshed_policy_context,
                     'monitor_learning': dispatched_policy['monitor_learning'],
                 }
+            dispatched_criteria = (
+                dispatched_policy.get('performance_criteria')
+                if isinstance(dispatched_policy, dict) else None
+            )
+            if (
+                decision_role == SHORT_TERM_DECIDER_AGENT_NAME
+                and isinstance(dispatched_criteria, dict)
+                and dispatched_criteria.get('source') == 'published_weekly_learning_artifact'
+                and isinstance(dispatched_criteria.get('usage_policy'), dict)
+                and dispatched_criteria['usage_policy'].get('deterministic_gate_eligible') is False
+            ):
+                # Removing mis-scoped advisory input must not revoke an in-flight request.
+                refreshed_policy_context = {
+                    **refreshed_policy_context,
+                    'performance_criteria': dispatched_criteria,
+                }
             if decision_role in policy_error_by_role:
                 reasons.append(
                     {
@@ -5518,17 +5534,9 @@ class AgentFeedbackOrchestrator:
                 ),
             )
         elif role == SHORT_TERM_DECIDER_AGENT_NAME:
-            criteria = self._load_published_weekly_performance_criteria(
-                market_date=resolved_policy_context_as_of_date,
-                expected_weekly_policy_binding=(
-                    expected_weekly_policy_binding
-                ),
-            )
-            policy_context = (
-                {'performance_criteria': criteria}
-                if isinstance(criteria, dict)
-                else {}
-            )
+            # Weekly calibration belongs to the signal cohort. Short-term has
+            # its own monitor_learning evidence attached at request construction.
+            policy_context = {}
         else:
             return {}
         return _with_decider_advisory_planning(policy_context)

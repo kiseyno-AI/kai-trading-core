@@ -169,7 +169,7 @@ def test_planning_cost_is_stable_and_bound_by_both_input_fingerprints(tmp_path, 
 def test_persisted_revalidation_binds_only_dispatched_planning_assumptions(monkeypatch, role, legacy):
     monkeypatch.setattr(settings, 'signal_decider_next_open_non_spread_round_trip_cost_bps', 50.0)
     criteria = {'schema_version': 'signal_decider_performance_criteria_v1', 'status': 'unavailable'}
-    policy = {'performance_criteria': criteria}
+    policy = {'performance_criteria': criteria} if role == 'signal-decider' else {}
     request = planning_request(role, policy=policy)
     if legacy:
         request['signal_decider_policy'].pop('advisory_planning')
@@ -256,10 +256,14 @@ def test_persisted_revalidation_binds_only_dispatched_planning_assumptions(monke
         assert changed['invalid_snapshot_ids'] == [1]
         assert {reason['code'] for reason in changed['validations'][0]['details']['reasons']} == {'policy_context_changed'}
 
+    monkeypatch.setattr(settings, 'signal_decider_next_open_non_spread_round_trip_cost_bps', 50.0)
     monkeypatch.setattr(
         orchestrator_module.signal_decider_weekly_learning_service, 'get_latest_performance_criteria',
         lambda **kwargs: {**criteria, 'status': 'changed'},
     )
     policy_changed = service.revalidate_persisted_decider_snapshots(market_date=MARKET_DATE, snapshots=[snapshot])
-    assert policy_changed['invalid_snapshot_ids'] == [1]
-    assert {reason['code'] for reason in policy_changed['validations'][0]['details']['reasons']} == {'policy_context_changed'}
+    if role == 'signal-decider':
+        assert policy_changed['invalid_snapshot_ids'] == [1]
+        assert {reason['code'] for reason in policy_changed['validations'][0]['details']['reasons']} == {'policy_context_changed'}
+    else:
+        assert policy_changed['valid_snapshot_ids'] == [1], policy_changed['validations']
