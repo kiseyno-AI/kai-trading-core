@@ -7,6 +7,9 @@ and Exec v4 `core_quantity_state` readback; never rerun the daily pipeline or
 deciders merely to refresh quantity, and never use quantity refresh to change
 accepted price levels or sell filled holdings.
 
+Role-specific numeric entry-pattern planning and its exact final-decider-only
+refresh procedure are documented in [ENTRY_PATTERN_PLANNING.md](docs/ENTRY_PATTERN_PLANNING.md).
+
 ## Goal
 Run `kai-trading-core` as a 24/7 local service.
 

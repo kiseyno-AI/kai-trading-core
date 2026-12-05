@@ -154,9 +154,14 @@ def test_missing_or_unreadable_learning_preserves_the_existing_policy(tmp_path, 
 @pytest.mark.parametrize('role', ROLES)
 def test_expired_report_is_not_a_decider_input(tmp_path, monkeypatch, role):
     save_report(tmp_path, monkeypatch)
-    assert decider_payload(
+    policy = decider_payload(
         role, market_date=date(2026, 12, 14), cutoff='2026-12-14T08:00:00+00:00',
-    )['signal_decider_policy'] == with_decider_advisory_planning(POLICY)
+    )['signal_decider_policy']
+    # The separately activated pattern input is neutral without source prices.
+    pattern = policy.pop('entry_pattern_policy')
+    assert pattern['status'] == 'unavailable'
+    assert pattern['execution_authority'] is False
+    assert policy == with_decider_advisory_planning(POLICY)
 
 
 @pytest.mark.parametrize('role', ROLES)

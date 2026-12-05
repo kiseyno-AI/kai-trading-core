@@ -40,6 +40,7 @@ from app.agent_context.eligibility import (
     resolve_agent_feedback_scope,
     split_requested_symbols_by_agent_feedback_eligibility_with_diagnostics,
 )
+from app.agent_context.entry_pattern_policy import build_entry_pattern_policy
 from app.agent_context.feedback_failure_service import agent_context_feedback_failure_service
 from app.agent_context.feedback_failure_taxonomy import (
     FeedbackFailureKind,
@@ -2482,6 +2483,14 @@ class OpenClawAgentClient:
             ]
         }
         signal_decider_batch_rules = _signal_decider_batch_rules(assigned_symbols)
+        entry_pattern_planning_rules = (
+            "Actively assess signal_decider_policy.entry_pattern_policy for your own lane when use=active_price_planning. "
+            "Use its signed source-candle facts and independently supported trigger-plan price condition to rank and construct the advisory plan. "
+            "Record source and price match or mismatch in existing reason/evidence fields; keep ordinary next_open plans under their existing contract. "
+            "Unavailable optional pattern facts are neutral. A non-match still requires your independent thesis and decision. "
+            "Use supported prices, calibrated confidence, and all supplied risk gates; historical pattern results grant no score bonus, gate override, or execution authority.\n"
+            if spec.role in DECISION_SUPPORT_AGENT_NAMES else ''
+        )
         base_message = (
             f"Request marker: {request_marker}\n"
             f"Role: {spec.role}\n"
@@ -2503,6 +2512,7 @@ class OpenClawAgentClient:
             "Use decider_data_quality_context.decision_priority for tier categories. decision_input_quality_context actual block effects override generic default_missing_effect labels: core_execution failures remain authoritative, and auxiliary absence is neutral unless the stated thesis depends on it.\n"
             "Interpret decision_input_quality_context.final_judgment and execution_feasibility as the source-attributed buy-quality guardrail; hard_blocks should prevent buy/watch upgrades unless directly contradicted by fresher supplied evidence.\n"
             "Interpret signal_decider_policy.performance_criteria as auditable replay context only when usage_policy.model_guidance_eligible=true. It may support conservative review or tighter buy thresholds; when manual_review_only=true it must never relax wait/reject into buy or authorize a buy. Deterministic execution may consume it only when usage_policy.deterministic_gate_eligible=true, and that eligibility never activates rule candidates or grants buy authority.\n"
+            f"{entry_pattern_planning_rules}"
             "Interpret market_regime_context as the authoritative market/sector regime guardrail: defensive/risk_off should default to wait/reject unless exceptional relative/sector leadership is evident; normal preserves existing sizing/entry rules; aggressive_open and trend_day may support faster or continuation-oriented entries only inside the supplied bounded window, while quantity_multiplier remains an exec-side capped hint and never bypasses stop-loss or account/symbol/notional safety gates.\n"
             "Empty recent news means no captured recent news and is neutral unless separate risk evidence exists.\n"
             "Do not forecast price reaction from news alone; use external news only as source-backed material/noise context, and do not treat headline-only, paywalled, or fetch-failed items as full-text summaries.\n"
@@ -2538,6 +2548,7 @@ class OpenClawAgentClient:
             "Use decider_data_quality_context.decision_priority for tier categories. decision_input_quality_context actual block effects override generic default_missing_effect labels: core_execution failures remain authoritative, and auxiliary absence is neutral unless the stated thesis depends on it.\n"
             "Interpret decision_input_quality_context.final_judgment and execution_feasibility as the source-attributed buy-quality guardrail; hard_blocks should prevent buy/watch upgrades unless directly contradicted by fresher supplied evidence.\n"
             "Interpret signal_decider_policy.performance_criteria as auditable replay context only when usage_policy.model_guidance_eligible=true. It may support conservative review or tighter buy thresholds; when manual_review_only=true it must never relax wait/reject into buy or authorize a buy. Deterministic execution may consume it only when usage_policy.deterministic_gate_eligible=true, and that eligibility never activates rule candidates or grants buy authority.\n"
+            f"{entry_pattern_planning_rules}"
             "Interpret market_regime_context as the authoritative market/sector regime guardrail: defensive/risk_off should default to wait/reject unless exceptional relative/sector leadership is evident; normal preserves existing sizing/entry rules; aggressive_open and trend_day may support faster or continuation-oriented entries only inside the supplied bounded window, while quantity_multiplier remains an exec-side capped hint and never bypasses stop-loss or account/symbol/notional safety gates.\n"
             "Empty recent news means no captured recent news and is neutral unless separate risk evidence exists.\n"
             "Do not forecast price reaction from news alone; use external news only as source-backed material/noise context, and do not treat headline-only, paywalled, or fetch-failed items as full-text summaries.\n"
@@ -3721,6 +3732,16 @@ class AgentFeedbackOrchestrator:
             market_date=market_date,
             source_knowledge_cutoff_at=source_knowledge_cutoff_at,
         )
+        entry_pattern_policy = build_entry_pattern_policy(
+            role=agent_name,
+            market_date=market_date,
+            price_context=item.get('price_context'),
+        )
+        if entry_pattern_policy is not None:
+            payload['signal_decider_policy'] = {
+                **payload['signal_decider_policy'],
+                'entry_pattern_policy': entry_pattern_policy,
+            }
         payload['orchestration']['required_upstream_roles'] = list(UPSTREAM_SUMMARY_ROLES)
         payload['decision_input_generation'] = _build_decider_input_generation(
             source_context=item,
@@ -4104,6 +4125,20 @@ class AgentFeedbackOrchestrator:
                     refreshed_item.pop('agent_feedback_eligibility', None)
             refreshed_policy_context = refreshed_policy_by_role.get(decision_role, {})
             dispatched_policy = source_item.get('signal_decider_policy')
+            refreshed_policy_context = dict(refreshed_policy_context)
+            refreshed_policy_context.pop('entry_pattern_policy', None)
+            if isinstance(dispatched_policy, dict) and 'entry_pattern_policy' in dispatched_policy:
+                # Bind new planning evidence without retroactively changing legacy requests.
+                entry_pattern_policy = build_entry_pattern_policy(
+                    role=decision_role,
+                    market_date=market_date,
+                    price_context=(
+                        refreshed_item.get('price_context')
+                        if isinstance(refreshed_item, dict) else None
+                    ),
+                )
+                if entry_pattern_policy is not None:
+                    refreshed_policy_context['entry_pattern_policy'] = entry_pattern_policy
             if isinstance(dispatched_policy, dict) and 'advisory_planning' not in dispatched_policy:
                 # A new optional planning input cannot retroactively revoke a stored decision.
                 refreshed_policy_context = dict(refreshed_policy_context)
