@@ -14,6 +14,7 @@ from app.market.live_sector_projection import live_sector_projection_service
 from app.market.session import (
     get_krx_exchange_calendar_day,
     latest_krx_exchange_calendar_trading_date,
+    next_krx_session_open_at,
 )
 from app.market.snapshot import (
     MarketSnapshotConfigurationError,
@@ -95,6 +96,7 @@ def _build_market_status_fallback(exc: Exception) -> MarketState:
         calendar_source=calendar_day.calendar_source,
         calendar_source_status=calendar_day.calendar_source_status,
         calendar_source_error=calendar_day.calendar_source_error,
+        next_session_open_at=_next_session_open_iso(now, closed_today=not calendar_day.is_open),
     )
 
 
@@ -143,3 +145,8 @@ async def get_business_lines(symbols: str | None = None) -> dict:
 
     requested = [code for code in (normalize_krx_short_code(item) for item in (symbols or '').split(',')) if code] or None
     return await asyncio.to_thread(business_line_summary, requested)
+
+
+def _next_session_open_iso(now: datetime, *, closed_today: bool) -> str | None:
+    next_open = next_krx_session_open_at(now, closed_today=closed_today)
+    return next_open.isoformat() if next_open is not None else None

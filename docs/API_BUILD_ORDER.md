@@ -579,7 +579,7 @@ agent-sized plans remain compatible. See [quantity planning](CORE_QUANTITY_SIZIN
 - The coverage report now preserves raw `not_applicable` counts for closed-market intraday or quote blocks while treating them as neutral in the rolled-up availability and gap-effect buckets, so weekend and holiday decider payloads do not inflate missing-data alarms.
 
 ## Market status notes
-- `GET /market/status` now distinguishes regular trading-day clock state from closed-market calendar semantics. Trading-day reads still return `PREOPEN`, `OPEN`, or `CLOSED`, while non-trading days now return `WEEKEND` or `HOLIDAY`.
+- `GET /market/status` now distinguishes regular trading-day clock state from closed-market calendar semantics. Trading-day reads still return `PREOPEN`, `OPEN`, or `CLOSED`, while non-trading days now return `WEEKEND` or `HOLIDAY`. It also returns `next_session_open_at`, the next exchange-calendar session open after the server time including special late opens; `GET /eod/pipeline/status` carries the same field in its `market` block.
 - The route now also exposes `current_calendar_date`, `latest_valid_trading_date`, and `market_session` so downstream consumers can render both the current exchange state and the latest completed trading session without guessing from timestamps alone.
 - KRX open-day truth now comes from KIS `chk-holiday` (`CTCA0903R`) `opnd_yn` with an in-process TTL cache. If KIS calendar data is unavailable, read-only market/session views may fall back to `exchange_calendars` and expose `calendar_source`, `calendar_source_status`, and `calendar_source_error` metadata.
 - `GET /agent-context/feedback/requests` reads the stored request/context payloads that were sent to the agents by symbol and date.

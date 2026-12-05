@@ -453,6 +453,33 @@ class MarketSessionTests(unittest.TestCase):
         self.assertEqual(result.calendar_source, CALENDAR_SOURCE_KIS_CHK_HOLIDAY)
         self.assertEqual(result.calendar_source_status, 'ok')
 
+    def test_market_state_names_the_next_session_open_including_special_late_opens(self):
+        set_krx_calendar_provider(
+            KisKrxTradingCalendarProvider(client=FakeCalendarClient(error=RuntimeError('kis down')))
+        )
+        weekend = get_market_state(datetime(2026, 12, 5, 12, 0, tzinfo=KST))
+        new_year = get_market_state(datetime(2026, 12, 31, 16, 0, tzinfo=KST))
+        preopen = get_market_state(datetime(2026, 12, 7, 8, 0, tzinfo=KST))
+        opened = get_market_state(datetime(2026, 12, 7, 10, 0, tzinfo=KST))
+
+        self.assertEqual(weekend.next_session_open_at, '2026-12-07T09:00:00+09:00')
+        self.assertEqual(new_year.next_session_open_at, '2027-01-04T10:00:00+09:00')
+        self.assertEqual(preopen.next_session_open_at, '2026-12-07T09:00:00+09:00')
+        self.assertEqual(opened.next_session_open_at, '2026-12-08T09:00:00+09:00')
+
+    def test_kis_closure_unknown_to_the_exchange_calendar_skips_today_open(self):
+        provider = KisKrxTradingCalendarProvider(
+            client=FakeCalendarClient(
+                {'output': [{'bass_dt': '20261208', 'opnd_yn': 'N'}, {'bass_dt': '20261207', 'opnd_yn': 'Y'}]}
+            )
+        )
+        set_krx_calendar_provider(provider)
+
+        result = get_market_state(datetime(2026, 12, 8, 8, 0, tzinfo=KST))
+
+        self.assertEqual(result.state, 'HOLIDAY')
+        self.assertEqual(result.next_session_open_at, '2026-12-09T09:00:00+09:00')
+
     def test_market_state_recomputes_preopen_to_open_with_hot_authoritative_day(self):
         async def scenario():
             client = FakeCalendarClient(

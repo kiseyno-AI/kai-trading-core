@@ -9,6 +9,7 @@ from app.market.session import (
     async_latest_krx_trading_date,
     get_krx_calendar_day,
     latest_krx_trading_date,
+    next_krx_session_open_at,
 )
 
 KST = ZoneInfo('Asia/Seoul')
@@ -30,6 +31,7 @@ class MarketState:
     calendar_source: str | None = None
     calendar_source_status: str | None = None
     calendar_source_error: str | None = None
+    next_session_open_at: str | None = None
 
 
 def get_market_state(now: datetime | None = None) -> MarketState:
@@ -47,6 +49,8 @@ async def async_get_market_state(now: datetime | None = None) -> MarketState:
 
 
 def _build_market_state(now: datetime, *, calendar_day, latest_valid_date) -> MarketState:
+    next_open = next_krx_session_open_at(now, closed_today=not calendar_day.is_open)
+    next_session_open_at = next_open.isoformat() if next_open is not None else None
     current_calendar_date = now.date().isoformat()
     weekday = now.weekday()
     session_open = now.replace(hour=9, minute=0, second=0, microsecond=0)
@@ -72,6 +76,7 @@ def _build_market_state(now: datetime, *, calendar_day, latest_valid_date) -> Ma
             calendar_source=calendar_day.calendar_source,
             calendar_source_status=calendar_day.calendar_source_status,
             calendar_source_error=calendar_day.calendar_source_error,
+            next_session_open_at=next_session_open_at,
         )
 
     if now < session_open:
@@ -101,4 +106,5 @@ def _build_market_state(now: datetime, *, calendar_day, latest_valid_date) -> Ma
         calendar_source=calendar_day.calendar_source,
         calendar_source_status=calendar_day.calendar_source_status,
         calendar_source_error=calendar_day.calendar_source_error,
+        next_session_open_at=next_session_open_at,
     )

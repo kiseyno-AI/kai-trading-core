@@ -26,7 +26,7 @@ The same payload also reports the default-selected filtering, factor/scoring, ex
 
 When `market_date` is omitted, the route selects the newest persisted market date, then its latest official daily run by start time and durable id. A later recovery of an older session cannot replace the newer session in the full pipeline view. It falls back to the current Seoul calendar date only when no official run exists. An explicit `market_date` always wins; the route does not guess a previous trading day from the exchange calendar.
 
-The response now also includes `market` and `market_session` blocks. `market` is the current exchange-clock state, and `market_session` describes the semantics of the requested `market_date`, including the latest valid trading date and whether live quote or intraday data is expected for that date.
+The response now also includes `market` and `market_session` blocks. `market` is the current exchange-clock state (including `next_session_open_at`, see [GET /market/status](market-status.md)), and `market_session` describes the semantics of the requested `market_date`, including the latest valid trading date and whether live quote or intraday data is expected for that date.
 
 The `pykrx_enrichment` stage is also the operator status source for the decider enrichment join. Completed storage coverage for `valuation_snapshot`, `investor_flow_symbol`, `investor_flow_market`, `short_selling`, `sector_classification`, and `market_breadth` means `GET /agent-context/symbol-day` can populate `pre_decider_enrichment_context.trading_value` and `flow_short_sector_context`. Decider gate readiness is reported separately through stage-level `gate_status` fields and the top-level `gate_summary`, so `pykrx_enrichment.status` can be `completed` while `gate_status` is `blocked` due below-threshold category coverage. Scheduled PyKRX daily runs publish live `pykrx_enrichment` stage progress before rows are fully visible, including downstream preflight status, category row counts, and failed categories. Live quote/orderbook snapshots are outside the EOD stage and appear in symbol-day context as available, unavailable, or `stale_eod` with a timestamp when the market is closed.
 
@@ -93,7 +93,8 @@ GET /eod/pipeline/status?market_date=2026-04-21&fs_div=CFS&include_diagnostics=t
     "server_time": "2026-04-21T14:12:00+09:00",
     "current_calendar_date": "2026-04-21",
     "latest_valid_trading_date": "2026-04-21",
-    "market_session": "open"
+    "market_session": "open",
+    "next_session_open_at": "2026-04-22T09:00:00+09:00"
   },
   "market_session": {
     "requested_date": "2026-04-21",
