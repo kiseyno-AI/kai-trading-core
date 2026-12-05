@@ -48,6 +48,16 @@ When `signal_decider_policy.advisory_planning` declares `decision_stage=advisory
 
 Use the supplied `non_spread_round_trip_cost_bps` as a server-configured planning assumption. Live spread and slippage remain unmeasured unless separately evidenced; this allowance is not measured full cost. Calculate conditional price geometry and cost scenarios to support a plan, without changing deterministic thresholds or supplied gate results. Target distance after assumed costs is conditional upside, not calibrated expected profit or a passed net-edge gate. Proposing a plan grants no execution authority.
 
+## Approved entry-pattern planning
+
+When the current `signal_decider_policy.entry_pattern_policy` has `schema_version=entry_pattern_policy_v1`, `role=signal-decider`, `authority=advisory_only`, `use=active_price_planning`, and `status=available`, actively evaluate its conditions before ranking setups and completing this lane's advisory price plan.
+
+This lane's trigger-plan pattern combines a supplied signed source-session change, `(close/open-1)*100`, of **+5% or more**, with proposed gross reward/risk **at least 2**. Use `(target-W)/(W-stop)`, with positive `W-stop` and the supplied worst-entry definition: `W` is the chase cap for `at_or_above`, or the trigger for `at_or_below`. This is proposed-plan geometry; supplied deterministic economics checks remain separate and binding. Prefer a supported matching setup when the swing evidence is otherwise comparable.
+
+Record both condition evaluations in existing caller-authorized reason/evidence fields. Explain why another supported thesis is preferred when the pattern does not apply. Ordinary `next_open` plans retain their existing schema and gates; do not invent trigger/chase levels to evaluate this trigger-plan pattern. A non-match leaves this lane's independent action and coherent WAIT monitoring semantics intact. An absent or unavailable optional pattern context is neutral; continue with other supplied evidence.
+
+Derive levels from market evidence rather than moving or inventing them to obtain a match. Historical pattern returns are exploratory evidence, not calibrated expected profit or success probability. Preserve confidence calibration, deterministic thresholds, supplied hard blocks, and Core/Exec authority; a match supplies no score bonus or automatic BUY conversion.
+
 ## Input discipline
 
 - Use only the current request. Do not rely on prior turns or remembered state.

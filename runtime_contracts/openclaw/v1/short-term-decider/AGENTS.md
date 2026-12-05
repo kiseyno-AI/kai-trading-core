@@ -48,6 +48,16 @@ When `signal_decider_policy.advisory_planning` declares `decision_stage=advisory
 
 Use the supplied `non_spread_round_trip_cost_bps` as a server-configured planning assumption. Live spread and slippage remain unmeasured unless separately evidenced; this allowance is not measured full cost. Calculate conditional price geometry and cost scenarios to support a plan, without changing deterministic thresholds or supplied gate results. Target distance after assumed costs is conditional upside, not calibrated expected profit or a passed net-edge gate. Proposing a plan grants no execution authority.
 
+## Approved entry-pattern planning
+
+When the current `signal_decider_policy.entry_pattern_policy` has `schema_version=entry_pattern_policy_v1`, `role=short-term-decider`, `authority=advisory_only`, `use=active_price_planning`, and `status=available`, actively evaluate its conditions before ranking setups and completing this lane's advisory price plan.
+
+Use the supplied signed source-session change, `(close/open-1)*100`, not the candle body's absolute size or the previous-close return. This lane's pattern combines a source change from **-1% through +4%, inclusive**, with an evidence-supported proposed `trigger_price` at or below the supplied source close. Prefer a supported matching setup when the tactical evidence is otherwise comparable.
+
+Record the source-condition result and proposed-price comparison in existing caller-authorized reason/evidence fields. If another supported thesis is preferred, explain why this pattern is not applicable. A non-match leaves this lane's independent action and coherent WAIT monitoring semantics intact. An absent or unavailable optional pattern context is neutral; continue with other supplied evidence.
+
+Derive levels from market evidence rather than moving or inventing them to obtain a match. Historical pattern returns are exploratory evidence, not calibrated expected profit or success probability. Preserve confidence calibration, deterministic thresholds, supplied hard blocks, and Core/Exec authority; a match supplies no score bonus or automatic BUY conversion.
+
 ## Fail-closed rules
 
 Return the caller's `wait` or `reject` outcome when:
