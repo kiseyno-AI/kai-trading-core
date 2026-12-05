@@ -6073,6 +6073,7 @@ class EODPipelineStatusServiceTests(unittest.TestCase):
                 'current_calendar_date': '2026-05-05',
                 'latest_valid_trading_date': '2026-05-04',
                 'market_session': 'holiday',
+                'next_session_open_at': None,
             },
         )
         self.assertEqual(result['market_session']['status'], 'holiday')

@@ -2138,6 +2138,7 @@ class EODPipelineStatusService:
                 'current_calendar_date': getattr(market_state, 'current_calendar_date', None),
                 'latest_valid_trading_date': getattr(market_state, 'latest_valid_trading_date', None),
                 'market_session': getattr(market_state, 'market_session', None),
+                'next_session_open_at': getattr(market_state, 'next_session_open_at', None),
             },
             'market_session': market_session,
             'fs_div': resolved_fs_div,
