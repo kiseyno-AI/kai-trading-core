@@ -652,6 +652,7 @@ class MarketSessionTests(unittest.TestCase):
             self.assertEqual(payload['current_calendar_date'], '2026-05-05')
             self.assertEqual(payload['latest_valid_trading_date'], '2026-05-04')
             self.assertEqual(payload['market_session'], 'holiday')
+            self.assertEqual(payload['next_session_open_at'], '2026-05-06T09:00:00+09:00')
             self.assertEqual(payload['calendar_source'], CALENDAR_SOURCE_EXCHANGE_CALENDARS)
             self.assertEqual(payload['calendar_source_status'], 'fallback')
             self.assertIn('state unavailable', payload['calendar_source_error'])

@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import inspect
+import logging
 from threading import Lock
 from typing import Any, Protocol
 
@@ -39,6 +40,7 @@ class _CoreXKRXExchangeCalendar(XKRXExchangeCalendar):
 
 
 KRX_EXCHANGE_CALENDAR = _CoreXKRXExchangeCalendar()
+logger = logging.getLogger(__name__)
 KRX_EXCHANGE_CALENDAR_SOURCE = 'exchange_calendars:XKRX+core_2026_closures_v1'
 DEFAULT_KRX_CALENDAR_CACHE_TTL = timedelta(hours=6)
 DEFAULT_KRX_CALENDAR_FALLBACK_CACHE_TTL = timedelta(seconds=60)
@@ -427,14 +429,15 @@ def get_krx_exchange_calendar_day(
 
 
 def next_krx_session_open_at(now: datetime, *, closed_today: bool = False) -> datetime | None:
-    """Next exchange-calendar session open after ``now``, including special late opens (e.g. 10:00)."""
+    """Next exchange-calendar session open after timezone-aware ``now``, including special late opens (e.g. 10:00)."""
     after = pd.Timestamp(now)
     if closed_today:
         # A KIS-confirmed closure the exchange calendar does not know must not yield today's open.
         after = max(after, pd.Timestamp(datetime.combine(now.date(), datetime.max.time(), tzinfo=now.tzinfo)))
     try:
         return KRX_EXCHANGE_CALENDAR.next_open(after).tz_convert(now.tzinfo or timezone.utc).to_pydatetime()
-    except Exception:
+    except Exception as exc:
+        logger.warning('KRX next session open unavailable after %s: %s', now.isoformat(), exc)
         return None
 
 
