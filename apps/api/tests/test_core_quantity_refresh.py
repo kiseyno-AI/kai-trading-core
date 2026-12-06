@@ -772,3 +772,37 @@ def test_source_replacement_cannot_discard_a_pending_remote_dispatch():
     assert result['failed_count'] == 1
     assert result['items'][0]['reason_code'] == 'quantity_source_binding_changed_after_dispatch'
     assert row.submission_payload['core_quantity_sizing'] == old_state
+
+
+def test_pattern_qualified_wait_gets_funded_quantity_from_same_selection_score(monkeypatch):
+    from unittest.mock import AsyncMock
+    now = datetime(2026, 12, 7, 0, 0, tzinfo=timezone.utc)
+    accounts = Accounts()
+    accounts.now = now
+    integration = Integration()
+    monkeypatch.setattr(integration.client, 'get_runtime_status', AsyncMock(return_value=runtime_snapshot(now)))
+    row = plan_row()
+    row.target_trade_date = date(2026, 12, 7)
+    row.source_market_date = date(2026, 12, 4)
+    row.symbol = '016090'
+    row.estimated_reference_price = 1620
+    source = snapshot()
+    source.symbol = '016090'
+    source.market_date = date(2026, 12, 4)
+    source.decision_action = source.next_day_open_action = 'wait'
+    source.entry_price_basis = 'trigger_limit'
+    source.confidence_score_10 = 4.6
+    source.expected_return_pct = None
+    source.target_price = 1750
+    source.stop_loss_price = 1576
+    source.response_payload = {'trigger_price': 1610, 'chase_limit_price': 1620}
+    source.request_payload = {'symbol_day_context': {'price_context': {
+        'trade_date': '2026-12-04', 'open_price': 1576, 'close_price': 1685,
+    }}}
+    service = CoreQuantityRefreshService(integration, account_service=accounts)
+    result = asyncio.run(service.prepare_initial([row], {1: source}, now=now, dry_run=True))
+    policy = row.submission_payload['core_quantity_sizing']['initial_policy']
+    assert result['prepared_count'] == 1
+    assert policy['target_quantity'] > 0
+    assert source.confidence_score_10 == 4.6
+    assert policy['sizing_inputs']['entry_selection']['entry_score_10'] == pytest.approx(7.024378913613376)

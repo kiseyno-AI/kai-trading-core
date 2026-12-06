@@ -104,7 +104,9 @@ from app.orders.next_open_execution import (
     _current_route_live_market_buy_authority,
     _is_canonical_closed_market_cost_absence,
     _load_live_market_snapshot_context,
+    _is_signal_trigger_entry_snapshot,
     _row_is_monitor_only_intraday_watch,
+    _trigger_entry_levels,
     _async_previous_trading_day,
     async_normalize_next_open_target_trade_date,
     signal_decider_next_open_execution_service,
@@ -890,12 +892,7 @@ def _snapshot_requests_signal_trigger_entry(
 ) -> bool:
     return bool(
         snapshot is not None
-        and _normalize_decision_agent_name(snapshot.agent_name)
-        == SIGNAL_DECIDER_AGENT_NAME
-        and _normalize_optional_text(snapshot.next_day_open_action, lowercase=True)
-        == 'buy'
-        and _normalize_optional_text(snapshot.entry_price_basis, lowercase=True)
-        == 'trigger_limit'
+        and _is_signal_trigger_entry_snapshot(snapshot)
     )
 
 
@@ -907,42 +904,17 @@ def _validated_signal_trigger_entry_levels(
         if isinstance(snapshot.response_payload, dict)
         else {}
     )
-    trigger_price = _positive_decimal(response_payload.get('trigger_price'))
-    chase_limit_price = _positive_decimal(
-        response_payload.get('chase_limit_price')
-    )
-    target_price = _positive_decimal(
-        snapshot.target_price
-        if snapshot.target_price is not None
-        else response_payload.get('target_price')
-    )
-    stop_loss_price = _positive_decimal(
-        snapshot.stop_loss_price
-        if snapshot.stop_loss_price is not None
-        else response_payload.get('stop_loss_price')
-    )
-    trigger_conditions = response_payload.get('trigger_conditions')
-    if (
-        trigger_price is None
-        or chase_limit_price is None
-        or target_price is None
-        or stop_loss_price is None
-        or not isinstance(trigger_conditions, list)
-        or not any(_normalize_optional_text(item) for item in trigger_conditions)
-        or not (
-            stop_loss_price
-            < trigger_price
-            <= chase_limit_price
-            < target_price
-        )
-    ):
+    levels = _trigger_entry_levels(snapshot)
+    if levels is None or any(value <= 0 for value in levels.values()):
         return None
+    trigger_conditions = response_payload.get('trigger_conditions')
     return {
-        'trigger_price': trigger_price,
-        'chase_limit_price': chase_limit_price,
-        'target_price': target_price,
-        'stop_loss_price': stop_loss_price,
-        'trigger_conditions': copy.deepcopy(trigger_conditions),
+        **levels,
+        'trigger_conditions': (
+            copy.deepcopy(trigger_conditions)
+            if isinstance(trigger_conditions, list)
+            else []
+        ),
     }
 
 
@@ -9795,6 +9767,20 @@ class SignalDeciderExecIntegrationService:
             signal_trigger_entry = _snapshot_requests_signal_trigger_entry(
                 snapshot
             )
+            if (
+                row_decision_agent_name == SIGNAL_DECIDER_AGENT_NAME
+                and (
+                    row.eligibility_status == ELIGIBILITY_MONITOR_CANDIDATE
+                    or _normalize_optional_text(
+                        traceability.get('handoff_intent'), lowercase=True,
+                    ) == EXEC_INTENT_INTRADAY_WATCH_BUY
+                )
+                and not signal_trigger_entry
+            ):
+                raise SignalDeciderExecPayloadContractError(
+                    f'{row_decision_agent_name}:{row.id}:'
+                    'invalid_signal_trigger_contract'
+                )
             signal_trigger_levels = (
                 _validated_signal_trigger_entry_levels(snapshot)
                 if signal_trigger_entry and snapshot is not None
@@ -10077,6 +10063,7 @@ class SignalDeciderExecIntegrationService:
                 essential_keys=(
                     'blocking_reasons',
                     'warnings',
+                    'entry_selection',
                     'short_term_entry_quality',
                     'performance_gate',
                     'pricing_note',
@@ -10197,6 +10184,26 @@ class SignalDeciderExecIntegrationService:
             }
             entry_common_risk_context = {
                 **common_risk_context,
+                **(
+                    {
+                        'trigger_direction': (
+                            'at_or_above'
+                            if is_short_term
+                            and _normalize_optional_text(
+                                traceability.get('tactical_action') or raw_action,
+                                lowercase=True,
+                            ) == 'watch_for_trigger'
+                            else 'at_or_below'
+                        ),
+                    }
+                    if uses_trigger_entry
+                    else {}
+                ),
+                **(
+                    {'entry_selection': validation['entry_selection']}
+                    if isinstance(validation.get('entry_selection'), dict)
+                    else {}
+                ),
                 'validation': validation_projection,
                 'traceability': traceability_projection,
                 'decider_handoff_context': decider_handoff_context,
@@ -10315,6 +10322,8 @@ class SignalDeciderExecIntegrationService:
                     'stop_loss_price',
                     'allocation_budget_krw',
                     'entry_execution_mode',
+                    'trigger_direction',
+                    'entry_selection',
                     'delegated_gate_codes',
                     'delegated_gate_confirmation_required',
                     'delegated_gates',
@@ -10343,6 +10352,7 @@ class SignalDeciderExecIntegrationService:
                     'execution_feasibility_context',
                 ),
                 preserve_bounded_keys=(
+                    'entry_selection',
                     'flow_short_sector_context',
                     'data_quality_warnings',
                 ),

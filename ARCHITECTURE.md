@@ -13,6 +13,7 @@
 
 - **`app/agent_context/wait_paper_ledger.py`** — independent observation-only WAIT lifecycles for both deciders, with frozen quantities/costs, target/stop exits and explicit recovery gaps; no broker submission. See [WAIT paper ledger](docs/WAIT_PAPER_LEDGER.md).
 - **`app/agent_context/entry_pattern_policy.py`** — role-specific, source-date-bound numeric price-planning context for the final deciders; preserved in prompts and input fingerprints without creating execution authority. See [entry-pattern planning](docs/ENTRY_PATTERN_PLANNING.md).
+- **`app/orders/entry_pattern_entry_score.py`** — deterministic postprocessing of original trigger-WAIT snapshots from the approved source-date cutoff. It requires the role's researched pattern, exposes a separate stressed closed-cash entry score and evidence, and preserves model confidence and immutable decisions. Planner, quantity and API consumers share the selection; account, risk and execution-time guards remain authoritative. See [selection policy and limits](docs/ENTRY_PATTERN_PLANNING.md).
 - **`app/main.py`** — FastAPI app, CORS, bearer middleware, router registration, lifespan (`background_runner`).
 - **`app/core/settings.py`** — Pydantic Settings / `.env` (KIS, BOK, Korea Exim, `UPSTREAM_BEARER_TOKEN`, etc.).
 - **`app/core/audit_logging.py`** — rotating JSONL audit logs for inbound API requests and outbound upstream calls with request-id propagation and redaction.

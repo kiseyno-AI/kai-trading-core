@@ -3,6 +3,16 @@
 ## Summary
 Searches immutable persisted `signal-decider` decision snapshots over one market date or a bounded date range. The route keeps the compact snapshot payload, exposes a normalized top-level `wait_reason` for wait decisions, adds a stable machine-readable `decision_delta` for repeated WAIT or transition analysis, adds a stable `explanation` block so operators can answer "why did this become buy/wait/reject?" without reading raw prompt text, and exposes `evaluation_summary` for verdict-aware list views.
 
+All decision list, detail, and diagnostics items preserve
+`decision.confidence_score_10` and expose its explicit
+`decision.model_confidence_score_10` alias. `decision.entry_score_10` and
+top-level `entry_selection` describe the separate deterministic entry policy.
+For covered trigger-WAITs from 2026-12-04, an unmatched/unavailable pattern has
+no entry score and cannot fall back to raw confidence. Ordinary BUY and older
+decisions use `applied=false`, `status=model_only`, and the existing model score.
+The frozen request/response payloads remain unchanged. See
+[entry selection and evidence](../../../../../docs/ENTRY_PATTERN_PLANNING.md).
+
 ## Example request
 ```http
 GET /agent-context/signal-decider/decisions?market_date_from=2026-04-20&market_date_to=2026-04-23&action=wait&policy_version=signal_decider_policy_v1&verdict=missed_opportunity_after_wait&has_missed_opportunity=true&horizons=5&evaluation_version=signal_decider_eval_v1&limit=20
@@ -50,7 +60,19 @@ GET /agent-context/signal-decider/decisions?market_date_from=2026-04-20&market_d
         "entry_price_basis": "next_open",
         "target_price": null,
         "expected_return_pct": 4.0,
-        "stop_loss_price": null
+        "stop_loss_price": null,
+        "confidence_score_10": 7,
+        "model_confidence_score_10": 7,
+        "entry_score_10": 7
+      },
+      "entry_selection": {
+        "schema_version": "entry_selection_v1",
+        "policy_version": "entry_pattern_selection_20261206_v1",
+        "applied": false,
+        "status": "model_only",
+        "score_basis": "model_confidence",
+        "model_confidence_score_10": 7,
+        "entry_score_10": 7
       },
       "wait_reason": {
         "code": "stale_quote_orderbook",
@@ -135,6 +157,21 @@ GET /agent-context/signal-decider/decisions/84?horizons=1&horizons=5&evaluation_
   "item": {
     "snapshot_id": 84,
     "symbol": "005930",
+    "decision": {
+      "action": "wait",
+      "confidence_score_10": 7,
+      "model_confidence_score_10": 7,
+      "entry_score_10": 7
+    },
+    "entry_selection": {
+      "schema_version": "entry_selection_v1",
+      "policy_version": "entry_pattern_selection_20261206_v1",
+      "applied": false,
+      "status": "model_only",
+      "score_basis": "model_confidence",
+      "model_confidence_score_10": 7,
+      "entry_score_10": 7
+    },
     "wait_reason": {
       "code": "stale_quote_orderbook",
       "label": "Stale quote/orderbook freshness",
@@ -294,6 +331,21 @@ GET /agent-context/signal-decider/diagnostics?market_date=2026-04-23&symbol=0059
     {
       "snapshot_id": 84,
       "symbol": "005930",
+      "decision": {
+        "action": "wait",
+        "confidence_score_10": 7,
+        "model_confidence_score_10": 7,
+        "entry_score_10": 7
+      },
+      "entry_selection": {
+        "schema_version": "entry_selection_v1",
+        "policy_version": "entry_pattern_selection_20261206_v1",
+        "applied": false,
+        "status": "model_only",
+        "score_basis": "model_confidence",
+        "model_confidence_score_10": 7,
+        "entry_score_10": 7
+      },
       "evaluation_summary": {
         "latest_graded": {
           "horizon_days": 5,

@@ -27,6 +27,9 @@ def test_overview_returns_small_plan_without_full_evidence_or_broker_reads():
                 execution_status='planned' if index < 20 else 'awaiting_trigger' if index < 40 else 'blocked',
                 traceability_payload={
                     'raw_action': 'wait' if index else None, 'tactical_action': 'watch_for_trigger',
+                    'entry_score_10': 7.024378913613376 if index == 0 else None,
+                    'model_confidence_score_10': 4.6 if index == 0 else None,
+                    'entry_selection': {'status': 'matched', 'score_basis': 'stressed_closed_cash_profit_share'} if index == 0 else None,
                     'trigger_price': 100, 'chase_limit_price': 105,
                     'target_price': 120, 'stop_loss_price': 90,
                     'response_summary': {'large_private_evidence': 'x' * 100_000},
@@ -73,7 +76,11 @@ def test_overview_returns_small_plan_without_full_evidence_or_broker_reads():
     assert set(item) == {
         'symbol', 'decision_agent_name', 'raw_action',
         'trigger_price', 'chase_limit_price', 'target_price', 'stop_loss_price',
+        'entry_score_10', 'model_confidence_score_10', 'entry_selection',
     }
+    assert item['entry_score_10'] == 7.024378913613376
+    assert item['model_confidence_score_10'] == 4.6
+    assert item['entry_selection']['status'] == 'matched'
     assert len(response.content) < 100_000
     assert 'private' not in response.text
     assert 'response_summary' not in response.text
