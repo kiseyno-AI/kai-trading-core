@@ -3091,6 +3091,7 @@ def _next_open_policy_fingerprint(account_targets: Sequence[NextOpenAccountTarge
         'next_open_execution_enabled': bool(settings.signal_decider_next_open_enabled),
         'execution_cost_evidence_policy_version': NEXT_OPEN_COST_EVIDENCE_POLICY_VERSION,
         'entry_selection_policy_fingerprint': ENTRY_SELECTION_POLICY_FINGERPRINT,
+        'trigger_contract_return_policy_version': 'pattern_wait_contract_return_v1',
         'non_spread_round_trip_cost_bps': _decimal_to_text(
             _to_decimal(settings.signal_decider_next_open_non_spread_round_trip_cost_bps)
         ),
@@ -9122,13 +9123,23 @@ class SignalDeciderNextOpenExecutionService:
                     execution_feasibility_context=execution_feasibility_context,
                 )
             )
+            uses_pattern_contract_economics = bool(
+                dispatches_to_exec and signal_trigger_levels is not None
+                and entry_selection.get('applied') is True
+                and entry_selection.get('status') == 'matched'
+            )
             performance_gate = evaluate_next_open_performance_gate(
                 request_payload=_snapshot_request_payload(snapshot),
                 decision_action=generic_action,
                 confidence_score_10=snapshot.confidence_score_10,
                 entry_score_10=entry_selection.get('entry_score_10'),
                 expected_return_pct=snapshot.expected_return_pct,
-                reference_price=estimated_reference_price,
+                allow_contract_derived_return=uses_pattern_contract_economics,
+                reference_price=(
+                    signal_trigger_levels['chase_limit_price']
+                    if uses_pattern_contract_economics
+                    else estimated_reference_price
+                ),
                 target_price=(
                     signal_trigger_levels['target_price']
                     if signal_trigger_levels is not None

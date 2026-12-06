@@ -1016,3 +1016,77 @@ def test_entry_selection_threshold_preserves_original_model_confidence_bucket():
     assert 'performance_adjusted_confidence_below_threshold' not in {
         row['code'] for row in result['blocking_reasons']
     }
+
+
+def _contract_return_gate(**overrides):
+    values = dict(
+        request_payload={}, decision_action='buy', confidence_score_10=4.6,
+        entry_score_10=7.024378913613376, expected_return_pct=None,
+        reference_price=1620, target_price=1750, stop_loss_price=1576,
+        expected_slippage_bps=None, expected_slippage_basis='unavailable',
+        allow_pending_live_cost_confirmation=True,
+        server_non_spread_round_trip_cost_bps=None,
+        defer_non_spread_round_trip_cost_to_exec=True,
+        allow_contract_derived_return=True,
+        base_min_confidence_score_10=6, base_min_expected_return_pct=0,
+        base_min_reward_risk_ratio='1.30',
+    )
+    values.update(overrides)
+    return evaluate_next_open_performance_gate(**values)
+
+
+def test_trigger_contract_upside_preserves_absent_forecast_and_requires_final_live_costs():
+    result = _contract_return_gate()
+    economics = result['expected_return_economics']
+    assert economics['status'] == 'pending_live_cost_confirmation'
+    assert economics['reported_expected_return_pct'] is None
+    assert economics['return_input_basis'] == 'trigger_contract_gross_upside'
+    assert economics['reference_price_basis'] == 'validated_trigger_chase_limit'
+    assert economics['reference_price'] == '1620'
+    assert economics['derived_gross_return_pct'] == '8.024691'
+    assert economics['effective_expected_return_pct'] == '8.024691'
+    assert economics['gross_reward_risk_ratio'] == '2.9545'
+    assert result['blocking_reasons'] == []
+    assert 'transaction_cost_evidence_pending_live_delegated_to_exec_watch' in {
+        warning['code'] for warning in result['warnings']
+    }
+
+
+def test_contract_derived_return_never_repairs_explicit_invalid_model_forecasts():
+    for value in (0, -1, float('nan'), float('inf')):
+        result = _contract_return_gate(expected_return_pct=value)
+        assert result['expected_return_economics']['status'] == 'unproven'
+        assert 'expected_return_economics_unproven' in {x['code'] for x in result['blocking_reasons']}
+    legacy = _contract_return_gate(allow_contract_derived_return=False)
+    assert legacy['expected_return_economics']['status'] == 'unproven'
+
+
+def test_contract_derived_return_keeps_malformed_cost_and_risk_geometry_closed():
+    for changes in (
+        {'expected_slippage_bps': 10},
+        {'expected_slippage_basis': 'quote_spread_bps'},
+        {'allow_pending_live_cost_confirmation': False},
+        {'target_price': 1620},
+        {'stop_loss_price': 1620},
+    ):
+        assert _contract_return_gate(**changes)['blocking_reasons']
+
+
+def test_contract_reference_preserves_and_caps_a_positive_model_forecast():
+    for forecast, expected in ((1, '1'), (20, '8.024691')):
+        economics = _contract_return_gate(expected_return_pct=forecast)['expected_return_economics']
+        assert economics['reported_expected_return_pct'] == str(forecast)
+        assert economics['effective_expected_return_pct'] == expected
+        assert economics['return_input_basis'] == 'reported_model_forecast'
+
+
+def test_contract_return_option_cannot_supply_a_direct_order_forecast():
+    result = _contract_return_gate(
+        defer_non_spread_round_trip_cost_to_exec=False,
+        server_non_spread_round_trip_cost_bps=100,
+        expected_slippage_bps=0,
+        expected_slippage_basis='quote_spread_bps',
+        allow_pending_live_cost_confirmation=False,
+    )
+    assert result['expected_return_economics']['status'] == 'unproven'
+    assert 'expected_return_pct' in result['expected_return_economics']['invalid_fields']

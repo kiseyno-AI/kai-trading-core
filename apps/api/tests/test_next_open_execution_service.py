@@ -52,6 +52,7 @@ from app.market.session import (
     set_krx_calendar_provider,
 )
 from app.orders.exec_integration import (
+    DELEGATED_GATE_LIVE_COST_CODE,
     EXECUTION_ACTIVATION_CAPABILITY,
     EXECUTION_ACTIVATION_SCHEMA_VERSION,
     EXEC_INTENT_INTRADAY_WATCH_BUY,
@@ -6101,7 +6102,9 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(by_agent['short-term-decider']['target_price'], 54000)
         self.assertEqual(by_agent['short-term-decider']['stop_loss_price'], 49000)
 
-    def test_pattern_entry_score_qualifies_low_model_score_wait_without_changing_its_prices(self) -> None:
+    async def test_pattern_entry_score_qualifies_low_model_score_wait_without_changing_its_prices(self) -> None:
+        from app.orders.core_quantity_refresh import CoreQuantityRefreshService
+
         settings.signal_decider_exec_integration_mode = 'dispatch'
         self.market_date = date(2026, 12, 4)
         self.target_trade_date = date(2026, 12, 7)
@@ -6133,8 +6136,77 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item['handoff_intent'], 'intraday_watch_buy')
         self.assertEqual(item['trigger_price'], 1610)
         self.assertEqual(item['chase_limit_price'], 1620)
+        economics = item['validation']['performance_gate']['expected_return_economics']
+        self.assertEqual(economics['status'], 'pending_live_cost_confirmation')
+        self.assertIsNone(economics['reported_expected_return_pct'])
+        self.assertEqual(economics['return_input_basis'], 'trigger_contract_gross_upside')
+        self.assertEqual(economics['reference_price_basis'], 'validated_trigger_chase_limit')
+        self.assertEqual(economics['reference_price'], '1620')
+        self.assertEqual(economics['derived_gross_return_pct'], '8.024691')
+        self.assertEqual(economics['effective_expected_return_pct'], '8.024691')
+        self.assertEqual(economics['gross_reward_risk_ratio'], '2.9545')
+        self.assertIn(DELEGATED_GATE_LIVE_COST_CODE, {warning['code'] for warning in item['validation']['warnings']})
+
+        now = datetime(2026, 12, 6, 23, 40, tzinfo=timezone.utc)
+        runtime = {'core_quantity_account': {
+            'as_of': now.isoformat(),
+            'account_submission_uncertain': False,
+            'account_local_unacknowledged_buy_notional_krw': '0',
+            'limits': {
+                'max_symbol_budget_krw': '3000000', 'max_total_budget_krw': '9000000',
+                'risk_fraction': '0.015', 'max_symbol_fraction': '0.30',
+            },
+        }}
+        integration = SignalDeciderExecIntegrationService(client=SimpleNamespace(
+            get_runtime_status=AsyncMock(return_value=runtime),
+        ))
+        rows = integration._load_next_open_rows(
+            target_trade_date=self.target_trade_date, account_reference=self.account_reference,
+        )
+        snapshots = integration._load_snapshots(rows)
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(integration._row_is_dispatchable(rows[0]))
+        account_base = {'account_reference': self.account_reference, 'as_of': now.isoformat()}
+        accounts = SimpleNamespace(
+            get_account_summary=AsyncMock(return_value={**account_base, 'valuation': {'total_asset_value': 1000000}}),
+            get_positions=AsyncMock(return_value={**account_base, 'completeness': {'status': 'complete'}, 'items': []}),
+            get_buying_power=AsyncMock(return_value={**account_base, 'buying_power': {'orderable_cash': 100000}}),
+        )
+        quantity_service = CoreQuantityRefreshService(integration, account_service=accounts)
+        with (
+            patch.object(settings, 'core_quantity_sizing_enabled', True),
+            patch.object(settings, 'signal_decider_next_open_non_spread_round_trip_cost_bps', 50.0),
+        ):
+            sized = await quantity_service.prepare_initial(rows, snapshots, now=now, dry_run=True)
+        self.assertEqual(sized['prepared_count'], 1)
+        quantity_policy = rows[0].submission_payload['core_quantity_sizing']['initial_policy']
+        self.assertGreater(quantity_policy['target_quantity'], 0)
+        self.assertEqual(quantity_policy['sizing_inputs']['sizing_price'], '1620')
+        self.assertEqual(quantity_policy['sizing_inputs']['round_trip_cost_bps'], '50.0')
+        with patch('app.orders.exec_integration._utcnow', return_value=now):
+            payload, _ = integration._build_exec_plan_payload(
+                rows=rows, snapshots=snapshots, trigger='test_missing_model_return_handoff',
+            )
+        entry, target, stop = payload['items']
+        self.assertEqual(entry['intent'], EXEC_INTENT_INTRADAY_WATCH_BUY)
+        self.assertEqual(entry['raw_action'], 'wait')
+        self.assertEqual((entry['trigger_price'], entry['limit_price']), (1610, 1620))
+        self.assertEqual((target['trigger_price'], stop['trigger_price']), (1750, 1576))
+        self.assertEqual(entry['quantity_policy']['type'], 'core_sized')
+        self.assertGreater(entry['quantity_policy']['target_quantity'], 0)
+        risk = entry['risk_context']
+        self.assertEqual(risk['trigger_direction'], 'at_or_below')
+        self.assertEqual(risk['confidence_score_10'], 4.6)
+        self.assertEqual(risk['entry_selection']['entry_score_10'], pytest.approx(7.024378913613376))
+        self.assertIsNone(risk['expected_return_pct'])
+        self.assertEqual(risk['delegated_gate_codes'], [DELEGATED_GATE_LIVE_COST_CODE])
+        self.assertTrue(risk['delegated_gate_confirmation_required'])
+        self.assertEqual(risk['delegated_gates'][0]['code'], DELEGATED_GATE_LIVE_COST_CODE)
+        self.assertEqual(risk['delegated_gates'][0]['recheck_source'], 'exec_trigger_time_quote_and_cost_model')
         with session_scope() as session:
-            self.assertEqual(session.get(SignalDeciderDecisionSnapshot, snapshot_id).confidence_score_10, Decimal('4.6'))
+            stored = session.get(SignalDeciderDecisionSnapshot, snapshot_id)
+            self.assertEqual(stored.confidence_score_10, Decimal('4.6'))
+            self.assertIsNone(stored.expected_return_pct)
 
     def test_complete_signal_wait_is_delegated_as_direct_exec_watch(self) -> None:
         settings.signal_decider_exec_integration_mode = 'dispatch'
