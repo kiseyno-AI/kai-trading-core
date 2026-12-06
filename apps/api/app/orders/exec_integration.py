@@ -908,6 +908,17 @@ def _validated_signal_trigger_entry_levels(
     if levels is None or any(value <= 0 for value in levels.values()):
         return None
     trigger_conditions = response_payload.get('trigger_conditions')
+    if (
+        _normalize_optional_text(
+            snapshot.next_day_open_action or snapshot.decision_action,
+            lowercase=True,
+        ) == 'buy'
+        and (
+            not isinstance(trigger_conditions, list)
+            or not any(_normalize_optional_text(item) for item in trigger_conditions)
+        )
+    ):
+        return None
     return {
         **levels,
         'trigger_conditions': (

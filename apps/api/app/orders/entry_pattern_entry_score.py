@@ -66,9 +66,6 @@ def resolve_snapshot_entry_selection(snapshot: Any) -> dict[str, Any]:
         return result
     if market_date < ENTRY_SELECTION_EFFECTIVE_SOURCE_DATE:
         return result
-    if not is_canonical_krx_short_code(getattr(snapshot, 'symbol', None)):
-        result.update(status='identity_not_eligible', entry_score_10=None)
-        return result
     action = str(getattr(snapshot, 'next_day_open_action', None)
                  or getattr(snapshot, 'decision_action', '') or '').strip().lower()
     if action != 'wait':
@@ -79,6 +76,9 @@ def resolve_snapshot_entry_selection(snapshot: Any) -> dict[str, Any]:
         result.update(status='action_not_eligible', entry_score_10=None)
         return result
     if str(getattr(snapshot, 'entry_price_basis', '') or '').strip().lower() not in {'trigger_limit', 'trigger'}:
+        return result
+    if not is_canonical_krx_short_code(getattr(snapshot, 'symbol', None)):
+        result.update(status='identity_not_eligible', entry_score_10=None)
         return result
 
     result.update(applied=True, status='unavailable', entry_score_10=None,

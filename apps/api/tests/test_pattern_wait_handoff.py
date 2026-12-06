@@ -253,20 +253,19 @@ def test_ordinary_buy_retains_next_open_handoff(monkeypatch):
     assert entry['quantity_policy']['target_quantity'] == 7
 
 
-def test_buy_handoff_accepts_empty_optional_trigger_prose(monkeypatch):
+@pytest.mark.parametrize('conditions', [None, [], [' '], 'touch'])
+def test_original_buy_retains_required_trigger_conditions(monkeypatch, conditions):
     monkeypatch.setattr(settings, 'signal_decider_exec_runtime_mode', 'mock')
     row, snapshot, _ = conditional_wait_plan()
-    snapshot.next_day_open_action = 'buy'
-    snapshot.response_payload = {**snapshot.response_payload, 'trigger_conditions': []}
+    snapshot.next_day_open_action = snapshot.decision_action = 'buy'
+    snapshot.response_payload = {**snapshot.response_payload, 'trigger_conditions': conditions}
     bind_core_quantity(row, snapshot)
     service = SignalDeciderExecIntegrationService(client=SimpleNamespace())
 
-    payload, _ = service._build_exec_plan_payload(
-        rows=[row], snapshots={1: snapshot}, trigger='test_optional_prose',
-    )
-
-    assert payload['items'][0]['intent'] == 'intraday_watch_buy'
-    assert payload['items'][0]['trigger_price'] == 50_500
+    with pytest.raises(SignalDeciderExecPayloadContractError, match='invalid_signal_trigger_geometry'):
+        service._build_exec_plan_payload(
+            rows=[row], snapshots={1: snapshot}, trigger='test_original_buy_conditions',
+        )
 
 
 @pytest.mark.parametrize('tactical_action,direction', [

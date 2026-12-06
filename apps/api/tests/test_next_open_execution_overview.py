@@ -2,6 +2,8 @@ from contextlib import contextmanager
 from datetime import date
 from unittest.mock import patch
 
+import pytest
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
@@ -78,7 +80,7 @@ def test_overview_returns_small_plan_without_full_evidence_or_broker_reads():
         'trigger_price', 'chase_limit_price', 'target_price', 'stop_loss_price',
         'entry_score_10', 'model_confidence_score_10', 'entry_selection',
     }
-    assert item['entry_score_10'] == 7.024378913613376
+    assert item['entry_score_10'] == pytest.approx(7.024378913613376, rel=0, abs=1e-12)
     assert item['model_confidence_score_10'] == 4.6
     assert item['entry_selection']['status'] == 'matched'
     assert len(response.content) < 100_000

@@ -135,3 +135,17 @@ def test_non_krx_identity_cannot_gain_entry_score():
     original.symbol = 'AAPL'
     result = resolve_snapshot_entry_selection(original)
     assert result['entry_score_10'] is None
+
+
+@pytest.mark.parametrize('role', ['signal-decider', 'short-term-decider'])
+@pytest.mark.parametrize('basis', ['next_open', 'trigger_limit'])
+def test_non_krx_buy_keeps_existing_model_score_path(role, basis):
+    original = snapshot(role=role, action='buy', model_score='7.2')
+    original.symbol = 'AAPL'
+    original.entry_price_basis = basis
+
+    result = resolve_snapshot_entry_selection(original)
+
+    assert result['status'] == 'model_only'
+    assert result['applied'] is False
+    assert result['entry_score_10'] == 7.2
