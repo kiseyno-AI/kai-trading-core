@@ -20,6 +20,7 @@ from app.market.session import KRX_EXCHANGE_CALENDAR
 from app.market.symbol_codes import is_canonical_krx_short_code
 from app.orders.account_inquiry_service import trading_account_inquiry_service
 from app.orders.core_quantity_sizing import _decimal, _whole, calculate_core_quantity_targets
+from app.orders.entry_pattern_entry_score import resolve_snapshot_entry_selection
 from app.orders.execution_handoff_contract import CoreQuantityPolicy, ExecutionQuantityRefreshPayload
 from app.orders.next_open_execution import _execution_plan_row_authority_fingerprint, _trigger_entry_price_values
 
@@ -90,10 +91,12 @@ class CoreQuantityRefreshService:
         request = _object(getattr(snapshot, 'request_payload', None))
         technical = _object(_object(request.get('symbol_day_context')).get('technical_snapshot'))
         execution = execution or {}
+        entry_selection = resolve_snapshot_entry_selection(snapshot)
         return {
             'core_plan_item_id': row.id, 'symbol': row.symbol, 'decision_agent_name': row.decision_agent_name,
             **values, 'price_contract_digest': digest,
-            'confidence_score_10': getattr(snapshot, 'confidence_score_10', None),
+            'confidence_score_10': entry_selection.get('entry_score_10'),
+            'entry_selection': entry_selection,
             'expected_return_pct': getattr(snapshot, 'expected_return_pct', None),
             'atr_pct_14': technical.get('atr_pct_14'),
             'max_safe_notional_krw': feasibility.get('max_safe_notional_krw'),
@@ -271,6 +274,7 @@ class CoreQuantityRefreshService:
         for item in sized:
             source = by_id[item['core_plan_item_id']]
             item['audit']['price_contract_digest'] = source['price_contract_digest']
+            item['audit']['entry_selection'] = source['entry_selection']
             item['audit']['operational_limits'] = {key: str(value) for key, value in operational_limits.items()}
             item['audit']['account_submission_uncertain'] = uncertain
             item['audit']['runtime_account_as_of'] = runtime_at.isoformat() if runtime_at is not None else None

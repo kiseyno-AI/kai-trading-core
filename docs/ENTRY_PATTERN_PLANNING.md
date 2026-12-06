@@ -1,14 +1,14 @@
-# Role-specific entry-pattern planning
+# Role-specific entry-pattern planning and selection
 
 Core includes `signal_decider_policy.entry_pattern_policy` in new final-decider
 requests for market dates from **2026-12-04**, following the operator's approval
 to use the researched conditions in the 2026-12-07 purchase plans.
 
-The context is active advisory price-planning guidance. Each independent decider
-assesses the source condition and its own supported proposed prices, recording
-the result in existing reason/evidence fields. It does not change confidence
-thresholds, quantities, supplied risk gates, WAIT monitoring, or order authority.
-An unavailable optional context is neutral to the existing planning process.
+The prompt context remains advisory price-planning guidance. Each independent
+decider assesses its source condition and independently supported prices. The
+separate deterministic postprocessor, `entry_pattern_selection_20261206_v1`,
+selects covered, complete original WAIT trigger plans using the frozen evidence
+below. It preserves the original model output, including its confidence score.
 
 | Role | Signed source candle, `(close/open-1)*100` | Supported trigger-plan price condition |
 |---|---|---|
@@ -16,10 +16,9 @@ An unavailable optional context is neutral to the existing planning process.
 | `signal-decider` | at least +5% | `(target-W)/(W-stop) >= 2`, with positive risk |
 
 For the signal pattern, `W` is the chase cap for an `at_or_above` plan and the
-trigger for `at_or_below`. These are proposed-plan calculations, separate from
-Core/Exec's deterministic economics. Ordinary `next_open` plans retain their
-existing schema; the pattern does not invent trigger or chase levels. Prices
-must be independently supported rather than moved to obtain a pattern match.
+trigger for `at_or_below`. The gross reward/risk test requires positive risk.
+Core/Exec still apply their separate net-cost and risk checks. The postprocessor
+never invents trigger/chase prices or moves prices to obtain a match.
 
 The pure builder accepts only finite positive open/close values for the exact
 source market date. It preserves the candle's sign and inclusive boundaries.
@@ -27,10 +26,113 @@ It reads no provider, database, account, or live quote. The schema carries the
 role, activation date, research cutoff, source facts, match status, and price
 condition. Both normal and compact prompts preserve the exact context.
 
-The conditions were discovered retrospectively among many tested rules using
-original WAIT price plans. Historical returns are neither calibrated expected
-returns nor success probabilities. A match creates no score bonus, BUY
-conversion, execution allowance, or cross-lane veto.
+## Deterministic entry score
+
+The selection applies only to either supported decider's original WAIT from a
+source market date on or after **2026-12-04**, with a complete `trigger_limit`
+contract. A short-term `watch_for_trigger` is the WAIT-compatible tactical
+contract. Both lanes remain independent. Ordinary BUY/next-open decisions,
+REJECT, AVOID_CHASE, and dates outside this policy retain their existing path.
+
+For a covered WAIT, the role's pattern is required. A missing source fact,
+invalid contract, or unmatched pattern cannot regain entry authority through
+the raw model score. There is no `model_score >= threshold OR pattern` union.
+The model's confidence is preserved as descriptive evidence.
+
+For a matched pattern, the entry score is the realized closed-cash profit share:
+
+`entry_score_10 = 10 * G / (G + L)`
+
+`G` is the sum of positive closed-trade cash results and `L` is the absolute
+sum of negative closed-trade cash results after a **200 bp round-trip cost
+stress**. Open positions do not contribute. This is a bounded transformation
+of realized profit factor `G/L`, following the realized-only convention in
+[TradingView's profit-factor definition](https://www.tradingview.com/support/solutions/43000681698-profit-factor/).
+The transformation is this policy's descriptive score; it is not an LLM
+rescore, predicted return, win rate, or calibrated future probability.
+
+| Role pattern | Closed trades | Stressed `G` | Stressed `L` | Entry score / 10 |
+|---|---:|---:|---:|---:|
+| Short-term candle and trigger | 18 | 3.85545463606267931 | 4.30203278161756955 | 4.726277 |
+| Signal candle and gross reward/risk | 10 | 5.5681551489070042 | 2.35874517549864095 | 7.024379 |
+
+The existing threshold of **6** compares against this entry score for covered
+WAITs. A signal pattern can therefore pass selection despite model confidence
+below 6; the current short-term pattern score remains below 6 despite a pattern
+match. Selection only determines whether a conditional watch may proceed to
+the remaining guards. It does not convert the stored WAIT into a BUY or grant
+permission to submit an order. Source/cohort authority, trigger/chase checks,
+account and portfolio limits, quantity sizing, kill switch, market risk-off,
+cost gates and execution-time rechecks remain mandatory.
+The score threshold 6 corresponds to a stressed realized profit factor of 1.5;
+it is not a 60% predicted win probability.
+
+The handoff validates each unsubmitted signal contract before sizing. A stale
+REJECT/AVOID_CHASE or invalid trigger contract receives an individual error
+without blocking valid candidates in its account/role group. Preview does not
+persist these errors, and concurrent accepted/pending plans stay visible to
+quantity reservation checks. The strict payload builder remains a final fence.
+Complete WAIT four-price contracts do not require descriptive
+`trigger_conditions` prose. Original BUYs retain their existing nonempty-list
+validation.
+
+## Evidence and limits
+
+The evidence cutoff is **2026-12-04**, from the frozen primary WAIT-plan CSV
+with SHA-256
+`73618d0c1c9a3c43de3e537e71757d56511ab52ab8a6cf64d0e2a8df58cea043`.
+The discovery search examined **4,153 primary post-hoc trials**. These small
+role samples were selected retrospectively; the score is explicitly
+`IN_SAMPLE`, with `calibrated_probability=false`. Multiple testing can select
+apparently strong historical strategies by chance; see
+[Bailey et al., The Probability of Backtest Overfitting](https://www.davidhbailey.com/dhbpapers/backtest-prob.pdf).
+
+The frozen comparison used the same 421 input plans and fixed research
+quantities. It does not establish performance for the new quantity allocation.
+
+| Selection | Return at 100 bp | Maximum drawdown at 100 bp |
+|---|---:|---:|
+| Existing raw score at least 6 | -11.4167% | — |
+| Existing raw score or pattern union | -6.2233% | — |
+| Pattern required | +4.3677% | -1.4148% |
+
+The pattern-required replay at 200 bp returned **+3.0070%**, with maximum
+drawdown **-1.5187%**. The negative union result is why selection must not
+fall back to raw confidence for unmatched covered WAITs.
+
+A second replay used the actual `calculate_core_quantity_targets` function on
+a synthetic KRW 100 million shared account, whole shares, original holding
+windows, stop-first daily-bar paths, five positions per role, and fee-reserved
+orderable cash. At 100 bp, raw-score admission returned **-18.7719%**, while
+pattern-required admission returned **+6.9363%** with **-1.9285%** drawdown. At
+200 bp the pattern returned **+4.8252%** with **-2.1143%** drawdown. Its twelve
+fills comprised ten closed trades and two marked-open positions.
+
+Historical reported expected returns, production liquidity limits, monetary
+caps and two-hour quantity refreshes were unavailable for that replay. The
+calculator's existing 1.5% stop/ATR-distance budget excludes fees and gaps;
+modeled stop losses including costs can exceed that price-distance fraction.
+These are retrospective synthetic experiments, not production account returns
+or forecasts. Live account, cost, sizing and execution checks remain required.
+
+## Public read contract
+
+Decision list/detail/diagnostics reads expose the original
+`decision.confidence_score_10`, its explicit
+`decision.model_confidence_score_10` alias, and the derived
+`decision.entry_score_10`. Their top-level `entry_selection` contains
+`schema_version=entry_selection_v1`, the selection policy version, applicability
+and match status, score basis, role pattern, frozen source/price facts, and
+research evidence. Persisted plan inspection and compact overview expose the
+same separate entry-score/selection fields. Outside this WAIT policy,
+`applied=false`, `status=model_only`, and `score_basis=model_confidence` retain
+the existing model-score path. For a covered WAIT, an absent entry score must
+not be replaced by model confidence; `not_matched` and `unavailable` remain
+explicit selection failures.
+
+The read projection does not rewrite immutable decision snapshots, their
+request/response payloads, or the model score. The selection policy version is
+separate from the decider policy and source-generation fingerprints.
 
 ## Persistence and scoped refresh
 
@@ -39,18 +141,18 @@ Persisted revalidation rebuilds dispatched pattern facts from the same source
 date. Legacy requests without the field retain that absence. Updating this
 context does not itself force redispatch of completed feedback.
 
-To deliberately apply a new approved planning contract to completed decisions,
-inspect the exact source summary run, cutoff, role/symbol scopes, and outstanding
-failure first. Request only `signal_decider` and `next_open_execution_plan` with
-`force=false`, `bypass_prerequisite_gate=false`, and
-`reuse_existing_feedback=false`. The stage binds the completed summary cohort;
-completed collection and summaries are not selected for rerun. Keep retry reuse
-of pairs completed in the new run. Never broaden this into an entire daily
-pipeline replay or use a prerequisite bypass.
+For the approved 2026-12-07 plan refresh, reuse the **357 completed summaries**
+and **160 immutable decisions** for the 2026-12-04 source cohort. Refresh only
+the `next_open_execution_plan` postprocessing from that completed authority.
+Do not rerun collection, summaries, or final deciders, and do not manufacture
+new model confidence or request payloads. Keep source-generation v1 unchanged;
+the separate selection-policy version accounts for this deterministic update.
+Preserve exact source run, cutoff, role/symbol scope, snapshot identity and
+prices. A missing source proof remains a blocker, never a prerequisite bypass.
 
-Deploy a reviewed remote commit, synchronize both versioned runtime contracts
-with `scripts/sync_openclaw_runtime_contract.py` (one `--agent` per invocation),
-restart Core, and verify health and the served process source. After the scoped
-run, verify new request snapshots contain this policy and that the target plan
-references the new authoritative decisions. Inspect plan materialization with
-`refresh=false`; the market-open dispatch endpoint is not an inspection tool.
+Deploy only a reviewed commit already on the remote, verify health and the
+served revision, then refresh the bounded persisted plan. Inspect with
+`refresh=false` and the compact overview; the market-open dispatch endpoint is
+not an inspection tool. No extra live order or execution call is needed for
+this score/plan refresh. Any future change to the actual prompt contract has
+its own explicitly scoped final-decider refresh; it is not required here.

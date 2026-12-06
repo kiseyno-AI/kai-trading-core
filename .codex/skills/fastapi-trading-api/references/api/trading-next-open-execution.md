@@ -7,6 +7,16 @@ Inspect or dispatch the persisted next-open plan derived from the latest previou
 
 Each decider owns its decision and prices. A `REJECT` or `AVOID_CHASE` creates no buy handoff for its lane. If both lanes qualify on the same account and symbol, Exec can submit two separately identified buys, each at its own price conditions and within the shared account and symbol exposure limits. Specialist disagreement remains in `validation.warnings`. The compatibility field `safety_rails.block_on_specialist_disagreement` always reports `false`.
 
+Plan items expose `model_confidence_score_10`, `entry_score_10`, and
+`entry_selection` (`entry_selection_v1`). For complete original trigger-WAITs
+sourced from 2026-12-04, selection requires the lane's pattern and compares its
+200-bp-stressed closed-cash score with the existing threshold. Unmatched or
+unavailable covered WAITs have no entry score; raw confidence cannot admit
+them. The model score, snapshot, prices and source-generation v1 remain
+unchanged, and every account/risk/cost/quantity/execution-time guard still
+applies. Outside this policy, `model_only` preserves the existing score path.
+See [entry-selection policy, evidence and refresh scope](../../../../../docs/ENTRY_PATTERN_PLANNING.md).
+
 The daily EOD pipeline refreshes this persisted plan immediately after the decision-support decider stage completes. PREOPEN refresh remains as an idempotent safety net, but operators no longer need to wait until the next morning for buy snapshots to become inspectable execution-plan rows.
 
 When PREOPEN validation finds that a candidate was generated against an older
@@ -124,6 +134,17 @@ Content-Type: application/json
       "agent_name": "signal-decider",
       "decision_agent_name": "signal-decider",
       "decision_snapshot_id": 144,
+      "model_confidence_score_10": 7,
+      "entry_score_10": 7,
+      "entry_selection": {
+        "schema_version": "entry_selection_v1",
+        "policy_version": "entry_pattern_selection_20261206_v1",
+        "applied": false,
+        "status": "model_only",
+        "score_basis": "model_confidence",
+        "model_confidence_score_10": 7,
+        "entry_score_10": 7
+      },
       "generic_action": "buy",
       "handoff_intent": "next_open_buy",
       "handoff_active": false,
@@ -156,6 +177,17 @@ Content-Type: application/json
       "agent_name": "short-term-decider",
       "decision_agent_name": "short-term-decider",
       "decision_snapshot_id": 145,
+      "model_confidence_score_10": 7,
+      "entry_score_10": 7,
+      "entry_selection": {
+        "schema_version": "entry_selection_v1",
+        "policy_version": "entry_pattern_selection_20261206_v1",
+        "applied": false,
+        "status": "model_only",
+        "score_basis": "model_confidence",
+        "model_confidence_score_10": 7,
+        "entry_score_10": 7
+      },
       "decision_run_id": "short-run-145",
       "source_feedback_id": 702,
       "raw_action": "watch_for_trigger",

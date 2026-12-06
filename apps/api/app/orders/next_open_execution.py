@@ -119,6 +119,9 @@ from app.market_data_store import (
     load_daily_pykrx_enrichment_rows,
 )
 from app.orders.account_scope import parse_kis_account_reference
+from app.orders.entry_pattern_entry_score import (
+    ENTRY_SELECTION_POLICY_FINGERPRINT, resolve_snapshot_entry_selection,
+)
 from app.orders.signal_decider_execution_outcomes import (
     EXECUTION_STATUS_WATCH_EXPIRED,
     signal_decider_execution_outcome_service,
@@ -3087,6 +3090,7 @@ def _next_open_policy_fingerprint(account_targets: Sequence[NextOpenAccountTarge
         'integration_mode': str(settings.signal_decider_exec_integration_mode or '').strip().lower(),
         'next_open_execution_enabled': bool(settings.signal_decider_next_open_enabled),
         'execution_cost_evidence_policy_version': NEXT_OPEN_COST_EVIDENCE_POLICY_VERSION,
+        'entry_selection_policy_fingerprint': ENTRY_SELECTION_POLICY_FINGERPRINT,
         'non_spread_round_trip_cost_bps': _decimal_to_text(
             _to_decimal(settings.signal_decider_next_open_non_spread_round_trip_cost_bps)
         ),
@@ -4348,8 +4352,9 @@ class SignalDeciderNextOpenExecutionService:
     ) -> dict[str, Any]:
         resolved_target_date = self._resolve_target_trade_date(target_trade_date)
         model = SignalDeciderExecutionPlanItem
-        price_fields = ('raw_action', 'trigger_price', 'chase_limit_price', 'target_price', 'stop_loss_price')
-        # Extract only display fields in SQL so evidence blobs never cross the DB boundary.
+        price_fields = ('raw_action', 'trigger_price', 'chase_limit_price', 'target_price', 'stop_loss_price',
+                        'entry_score_10', 'model_confidence_score_10', 'entry_selection')
+        # Project display fields and bounded selection evidence, never full decision blobs.
         stmt = select(
             model,
             *(model.traceability_payload[field].label(field) for field in price_fields),
@@ -8647,7 +8652,13 @@ class SignalDeciderNextOpenExecutionService:
                 )
             )
 
-        confidence_score = _to_decimal(snapshot.confidence_score_10)
+        entry_selection = resolve_snapshot_entry_selection(snapshot)
+        confidence_score = _to_decimal(entry_selection.get('entry_score_10'))
+        if entry_selection['applied'] and entry_selection['status'] != 'matched':
+            blocking_reasons.append(_reason(
+                entry_selection.get('reason') or 'entry_pattern_unavailable',
+                'The trigger-WAIT plan does not satisfy the activated entry pattern selection policy.',
+            ))
         if (
             confidence_score is None
             or min_confidence_threshold is None
@@ -8656,7 +8667,7 @@ class SignalDeciderNextOpenExecutionService:
             blocking_reasons.append(
                 _reason(
                     'confidence_below_threshold',
-                    'Confidence score is below the next-open automation threshold.',
+                    'Entry selection score is below the next-open automation threshold.',
                 )
             )
         data_quality_warnings = _normalize_text_list(snapshot.data_quality_warnings_payload)
@@ -9115,6 +9126,7 @@ class SignalDeciderNextOpenExecutionService:
                 request_payload=_snapshot_request_payload(snapshot),
                 decision_action=generic_action,
                 confidence_score_10=snapshot.confidence_score_10,
+                entry_score_10=entry_selection.get('entry_score_10'),
                 expected_return_pct=snapshot.expected_return_pct,
                 reference_price=estimated_reference_price,
                 target_price=(
@@ -9194,6 +9206,7 @@ class SignalDeciderNextOpenExecutionService:
             )
             existing_block_codes.add(code)
         validation_payload = {
+            'entry_selection': entry_selection,
             'blocking_reasons': blocking_reasons,
             'warnings': warnings,
             'decision_agent_name': decision_agent_name,
@@ -9424,7 +9437,11 @@ class SignalDeciderNextOpenExecutionService:
             decision_agent_name=decision_agent_name,
         )
         row.validation_payload = validation_payload
+        entry_selection = copy.deepcopy(validation_payload.get('entry_selection') or {})
         row.traceability_payload = {
+            'entry_selection': entry_selection,
+            'entry_score_10': entry_selection.get('entry_score_10'),
+            'model_confidence_score_10': entry_selection.get('model_confidence_score_10'),
             'agent_name': decision_agent_name,
             'decision_agent_name': decision_agent_name,
             'decision_snapshot_id': snapshot.id,
@@ -10864,6 +10881,9 @@ class SignalDeciderNextOpenExecutionService:
             'decision_snapshot_id': row.decision_snapshot_id,
             'decision_run_id': traceability.get('decision_run_id'),
             'source_feedback_id': traceability.get('source_feedback_id') or traceability.get('feedback_id'),
+            'entry_score_10': traceability.get('entry_score_10'),
+            'model_confidence_score_10': traceability.get('model_confidence_score_10', traceability.get('confidence_score_10')),
+            'entry_selection': traceability.get('entry_selection') or validation.get('entry_selection') or {},
             'raw_action': raw_action,
             'tactical_action': traceability.get('tactical_action'),
             'generic_action': generic_action,

@@ -49,6 +49,7 @@ from app.db_models import (
     SignalDeciderRealizedOutcome,
 )
 from app.market_data_store import load_daily_bars_for_symbol_range
+from app.orders.entry_pattern_entry_score import resolve_snapshot_entry_selection
 from app.orders.signal_decider_execution_outcomes import signal_decider_execution_outcome_service
 from app.core.numbers import finite_float as _to_float
 from app.market.symbol_codes import split_symbol_list as _normalize_symbols
@@ -5443,6 +5444,7 @@ class SignalDeciderLoopService:
                 'decision_delta': decision_delta,
             },
         }
+        entry_selection = resolve_snapshot_entry_selection(row)
         return {
             'snapshot_id': row.id,
             'feedback_id': row.feedback_id,
@@ -5465,11 +5467,14 @@ class SignalDeciderLoopService:
                 'stop_loss_price': _to_int(row.stop_loss_price),
                 'suggested_holding_period': row.suggested_holding_period,
                 'confidence_score_10': _to_float(row.confidence_score_10),
+                'model_confidence_score_10': _to_float(row.confidence_score_10),
+                'entry_score_10': entry_selection['entry_score_10'],
                 'conviction_score_10': _to_float(row.conviction_score_10),
             },
             'summary': thesis_summary,
             'wait_reason': wait_reason,
             'decision_delta': decision_delta,
+            'entry_selection': entry_selection,
             'supporting_evidence': _normalize_text_list(row.supporting_evidence_payload),
             'decision_risks': _normalize_text_list(row.decision_risks_payload),
             'invalidation_conditions': _normalize_text_list(row.invalidation_conditions_payload),

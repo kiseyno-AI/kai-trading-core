@@ -1001,3 +1001,18 @@ def test_next_open_does_not_use_model_only_factor_values_for_rule_matching() -> 
     assert 'performance_rule_candidate_blocked' not in {
         reason['code'] for reason in result['blocking_reasons']
     }
+
+
+def test_entry_selection_threshold_preserves_original_model_confidence_bucket():
+    result = evaluate_next_open_performance_gate(
+        request_payload={}, decision_action='buy', confidence_score_10=4.6,
+        entry_score_10=7.024378913613376, expected_return_pct=10,
+        reference_price=100, target_price=120, stop_loss_price=95,
+        expected_slippage_bps=5, expected_slippage_basis='quote_spread_bps',
+        server_non_spread_round_trip_cost_bps=50,
+        base_min_confidence_score_10=6, base_min_expected_return_pct=0,
+    )
+    assert result['feature_values']['decision.confidence_bucket'] == 'low'
+    assert 'performance_adjusted_confidence_below_threshold' not in {
+        row['code'] for row in result['blocking_reasons']
+    }

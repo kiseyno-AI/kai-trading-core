@@ -7533,12 +7533,12 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
             signal_decider_next_open_execution_service
             .inspect_dispatch_authority_generation
         )
-        inspect_call_count = 0
-
         def inspect_with_new_generation(**kwargs):
-            nonlocal inspect_call_count
-            inspect_call_count += 1
-            if inspect_call_count == 3:
+            if (
+                self.client.post_calls
+                and not self.client.activation_calls
+                and kwargs.get('_session') is None
+            ):
                 return {
                     'status': 'valid',
                     'generation_fingerprint': 'f' * 64,
@@ -7588,12 +7588,8 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
             signal_decider_next_open_execution_service
             .inspect_dispatch_authority_generation
         )
-        inspect_call_count = 0
-
         def inspect_with_new_generation_after_activation(**kwargs):
-            nonlocal inspect_call_count
-            inspect_call_count += 1
-            if inspect_call_count == 4:
+            if self.client.activation_calls:
                 return {
                     'status': 'valid',
                     'generation_fingerprint': 'e' * 64,
@@ -9413,6 +9409,282 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
             entry_item['risk_context']['original_watch_chase_limit_price'],
             51_500,
         )
+
+    def _seed_signal_monitor_for_isolation(self, *, symbol: str, action: str) -> int:
+        row_id = self._seed_signal_candidate(
+            symbol=symbol,
+            name_ko=f'Isolation {action}',
+            decision_run_id=f'isolation-{action}',
+            client_order_id=f'ISOLATE-{symbol}-{uuid4().hex[:8]}',
+        )
+        prices = {
+            'trigger_price': 50_500,
+            'chase_limit_price': 51_500,
+            'target_price': 54_000,
+            'stop_loss_price': 47_000,
+        }
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, row_id)
+            snapshot = session.get(SignalDeciderDecisionSnapshot, row.decision_snapshot_id)
+            snapshot.decision_action = snapshot.next_day_open_action = action
+            snapshot.entry_price_basis = 'trigger_limit'
+            snapshot.target_price = prices['target_price']
+            snapshot.stop_loss_price = prices['stop_loss_price']
+            snapshot.response_payload = {
+                'next_day_open_action': action,
+                'preferred_action': 'buy',
+                **prices,
+            }
+            row.planned_order_type = 'limit'
+            row.eligibility_status = 'monitor_candidate'
+            row.execution_status = 'awaiting_trigger'
+            row.traceability_payload = {
+                **row.traceability_payload,
+                'raw_action': 'wait',
+                'generic_action': 'monitor_candidate',
+                'handoff_intent': 'intraday_watch_buy',
+                'handoff_active': True,
+                'exec_monitoring_active': True,
+                'entry_execution_mode': 'pending_trigger_limit',
+                **prices,
+            }
+        return row_id
+
+    async def test_stale_signal_monitor_rows_do_not_reserve_quantity_or_block_valid_wait(self) -> None:
+        from app.orders.core_quantity_refresh import CoreQuantityRefreshService
+
+        actions = {'005930': 'wait', '000660': 'reject', '035420': 'avoid_chase'}
+        row_ids = {
+            symbol: self._seed_signal_monitor_for_isolation(symbol=symbol, action=action)
+            for symbol, action in actions.items()
+        }
+        sized_ids = []
+
+        async def prepare_initial(*, rows, snapshots, dry_run):
+            self.assertFalse(dry_run)
+            for row in rows:
+                sized_ids.append(row.id)
+                policy = {
+                    'type': 'core_sized', 'target_quantity': 7, 'revision': 1,
+                    'calculated_at': '2026-04-30T00:00:00+00:00',
+                    'valid_until': '2026-04-30T02:00:00+00:00',
+                    'sizing_inputs': {'price_contract_digest': CoreQuantityRefreshService._candidate(
+                        row, snapshots[row.decision_snapshot_id],
+                    )['price_contract_digest']},
+                }
+                row.submission_payload = {'core_quantity_sizing': {
+                    'initial_policy': policy, 'policy': policy,
+                    'source_binding': _row_dispatch_revision_fingerprint(row),
+                }}
+
+        self.service._core_quantity_refresh_service = SimpleNamespace(
+            prepare_initial=AsyncMock(side_effect=prepare_initial),
+        )
+        settings.core_quantity_sizing_enabled = True
+
+        result = await self.service.dispatch_next_open_plan(
+            target_trade_date=self.target_trade_date,
+            account_reference=self.account_reference,
+            refresh_plan=False,
+            dry_run=False,
+            force=True,
+            trigger='test_stale_monitor_isolation',
+        )
+
+        self.assertEqual(len(self.client.post_calls), 1, result['dispatch'])
+        entries = {
+            item['symbol']: item
+            for item in self.client.post_calls[0]['items']
+            if item['side'] == 'buy'
+        }
+        self.assertEqual(set(entries), {self.symbol, '005930'})
+        self.assertEqual(set(sized_ids), {self.plan_item_id, row_ids['005930']})
+        self.assertEqual(entries['005930']['intent'], EXEC_INTENT_INTRADAY_WATCH_BUY)
+        self.assertEqual(entries['005930']['trigger_price'], 50_500)
+        self.assertEqual(entries['005930']['limit_price'], 51_500)
+        self.assertEqual(entries['005930']['quantity_policy']['target_quantity'], 7)
+        self.assertEqual(entries[self.symbol]['intent'], 'next_open_buy')
+        errors = {
+            group['plan_item_id']: group
+            for group in result['dispatch']['groups']
+            if group['dispatch_status'] == 'contract_error'
+        }
+        self.assertEqual(set(errors), {row_ids['000660'], row_ids['035420']})
+        for error in errors.values():
+            self.assertEqual(error['reason'], 'invalid_signal_trigger_contract')
+            self.assertEqual(error['translated_item_count'], 0)
+        with session_scope() as session:
+            for symbol in ('000660', '035420'):
+                row = session.get(SignalDeciderExecutionPlanItem, row_ids[symbol])
+                snapshot = session.get(SignalDeciderDecisionSnapshot, row.decision_snapshot_id)
+                self.assertEqual(row.eligibility_status, 'blocked')
+                self.assertEqual(row.execution_status, 'contract_error')
+                self.assertNotIn('core_quantity_sizing', row.submission_payload or {})
+                self.assertEqual(snapshot.next_day_open_action, actions[symbol])
+
+    async def test_stale_signal_monitor_preview_reports_error_without_persisting_blocks(self) -> None:
+        self._seed_signal_monitor_for_isolation(symbol='005930', action='wait')
+        rejected_id = self._seed_signal_monitor_for_isolation(symbol='000660', action='reject')
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, rejected_id)
+            before = (row.eligibility_status, row.execution_status, copy.deepcopy(row.submission_payload))
+
+        result = await self.service.dispatch_next_open_plan(
+            target_trade_date=self.target_trade_date,
+            account_reference=self.account_reference,
+            refresh_plan=False,
+            dry_run=True,
+            force=True,
+            trigger='test_stale_monitor_preview',
+        )
+
+        self.assertEqual(self.client.post_calls, [])
+        self.assertEqual(result['summary']['preview_group_count'], 1)
+        preview = result['dispatch']['preview_plans'][0]['payload']
+        self.assertEqual({item['symbol'] for item in preview['items']}, {self.symbol, '005930'})
+        rejected = next(group for group in result['dispatch']['groups'] if group.get('plan_item_id') == rejected_id)
+        self.assertEqual(rejected['reason'], 'invalid_signal_trigger_contract')
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, rejected_id)
+            self.assertEqual((row.eligibility_status, row.execution_status, row.submission_payload), before)
+
+    async def test_blocked_buy_authority_still_isolates_stale_signal_monitor_from_valid_wait(self) -> None:
+        self.assertFalse(settings.core_quantity_sizing_enabled)
+        self._configure_signal_trigger_plan_contract()
+        with session_scope() as session:
+            snapshot = session.get(SignalDeciderDecisionSnapshot, self.snapshot_id)
+            snapshot.decision_action = snapshot.next_day_open_action = 'wait'
+            snapshot.response_payload = {**snapshot.response_payload, 'next_day_open_action': 'wait'}
+            row = session.get(SignalDeciderExecutionPlanItem, self.plan_item_id)
+            row.traceability_payload = {
+                **row.traceability_payload,
+                'raw_action': 'wait',
+                'generic_action': 'monitor_candidate',
+            }
+        rejected_id = self._seed_signal_monitor_for_isolation(symbol='000660', action='reject')
+        blocked_sync = {
+            'applies': True,
+            'accounts': {self.account_reference: {'dispatch_allowed': False}},
+            'errors': [],
+        }
+        with patch.object(
+            self.service, '_synchronize_open_buy_authority',
+            new=AsyncMock(return_value=blocked_sync),
+        ):
+            result = await self.service.dispatch_next_open_plan(
+                target_trade_date=self.target_trade_date,
+                account_reference=self.account_reference,
+                refresh_plan=False,
+                dry_run=False,
+                force=True,
+                trigger='test_blocked_authority_monitor_isolation',
+            )
+
+        self.assertEqual(len(self.client.post_calls), 1, result['dispatch'])
+        entries = [item for item in self.client.post_calls[0]['items'] if item['side'] == 'buy']
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]['symbol'], self.symbol)
+        self.assertEqual(entries[0]['intent'], EXEC_INTENT_INTRADAY_WATCH_BUY)
+        self.assertEqual(entries[0]['trigger_price'], 50_500)
+        self.assertEqual(entries[0]['limit_price'], 51_500)
+        error = next(group for group in result['dispatch']['groups'] if group.get('plan_item_id') == rejected_id)
+        self.assertEqual(error['reason'], 'invalid_signal_trigger_contract')
+        self.assertEqual(result['summary']['dispatched_group_count'], 1)
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, rejected_id)
+            self.assertEqual(row.eligibility_status, 'blocked')
+            self.assertEqual(row.execution_status, 'contract_error')
+
+    async def test_concurrent_remote_claim_remains_in_quantity_context_during_monitor_preflight(self) -> None:
+        rejected_id = self._seed_signal_monitor_for_isolation(symbol='000660', action='reject')
+        pending_submission = {'exec_dispatch': {
+            'dispatch_status': 'pending_remote_ack',
+            'plan_id': 'concurrently-claimed-plan',
+        }}
+        persist_contract_error = self.service._persist_exec_plan_contract_error
+
+        def claim_before_rejection(**kwargs):
+            with session_scope() as session:
+                row = session.get(SignalDeciderExecutionPlanItem, rejected_id)
+                row.execution_status = EXECUTION_STATUS_DISPATCH_PENDING_REMOTE_ACK
+                row.submission_payload = copy.deepcopy(pending_submission)
+            persist_contract_error(**kwargs)
+
+        contexts = {}
+
+        async def observe_quantity_context(*, rows, snapshots, dry_run):
+            contexts.update({row.id: copy.deepcopy(row.submission_payload) for row in rows})
+
+        self.service._core_quantity_refresh_service = SimpleNamespace(
+            prepare_initial=AsyncMock(side_effect=observe_quantity_context),
+        )
+        settings.core_quantity_sizing_enabled = True
+        with patch.object(self.service, '_persist_exec_plan_contract_error', side_effect=claim_before_rejection):
+            await self.service.dispatch_next_open_plan(
+                target_trade_date=self.target_trade_date,
+                account_reference=self.account_reference,
+                refresh_plan=False,
+                dry_run=False,
+                force=True,
+                trigger='test_monitor_preflight_remote_claim',
+            )
+
+        self.assertEqual(set(contexts), {self.plan_item_id, rejected_id})
+        self.assertEqual(contexts[rejected_id], pending_submission)
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, rejected_id)
+            self.assertEqual(row.eligibility_status, 'monitor_candidate')
+            self.assertEqual(row.execution_status, EXECUTION_STATUS_DISPATCH_PENDING_REMOTE_ACK)
+            self.assertEqual(row.submission_payload, pending_submission)
+
+    async def test_invalid_accepted_monitor_report_does_not_block_later_role_dispatch(self) -> None:
+        self.assertFalse(settings.core_quantity_sizing_enabled)
+        self._configure_signal_trigger_plan_contract()
+        await self.service.dispatch_next_open_plan(
+            target_trade_date=self.target_trade_date,
+            account_reference=self.account_reference,
+            refresh_plan=False,
+            dry_run=False,
+            force=True,
+            trigger='test_accept_monitor_before_report_drift',
+        )
+        self.assertEqual(len(self.client.post_calls), 1)
+        short_snapshot_id = self._seed_short_term_snapshot()
+        self._seed_short_term_plan_item(snapshot_id=short_snapshot_id)
+        with session_scope() as session:
+            snapshot = session.get(SignalDeciderDecisionSnapshot, self.snapshot_id)
+            snapshot.decision_action = snapshot.next_day_open_action = 'reject'
+            row = session.get(SignalDeciderExecutionPlanItem, self.plan_item_id)
+            before = (row.eligibility_status, row.execution_status, copy.deepcopy(row.submission_payload))
+
+        load_rows = self.service._load_next_open_rows
+
+        def signal_first(**kwargs):
+            return sorted(load_rows(**kwargs), key=lambda row: row.decision_agent_name != 'signal-decider')
+
+        with patch.object(self.service, '_load_next_open_rows', side_effect=signal_first):
+            result = await self.service.dispatch_next_open_plan(
+                target_trade_date=self.target_trade_date,
+                account_reference=self.account_reference,
+                refresh_plan=False,
+                dry_run=False,
+                force=True,
+                trigger='test_invalid_accepted_monitor_report',
+            )
+
+        groups = result['dispatch']['groups']
+        self.assertEqual(groups[0]['decision_agent_name'], 'signal-decider')
+        self.assertEqual(groups[0]['dispatch_status'], 'contract_error')
+        self.assertEqual(groups[0]['error']['code'], 'existing_plan_report_contract_invalid')
+        self.assertIn('invalid_signal_trigger_contract', groups[0]['error']['message'])
+        self.assertEqual(groups[0]['dispatch_candidate_count'], 0)
+        self.assertEqual(groups[1]['decision_agent_name'], 'short-term-decider')
+        self.assertEqual(groups[1]['dispatch_status'], 'accepted', groups[1])
+        self.assertEqual(len(self.client.post_calls), 2)
+        self.assertEqual({item['decision_agent_name'] for item in self.client.post_calls[-1]['items']}, {'short-term-decider'})
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, self.plan_item_id)
+            self.assertEqual((row.eligibility_status, row.execution_status, row.submission_payload), before)
 
     def test_signal_trigger_handoff_rejects_stale_planned_row_contract(self) -> None:
         self._configure_signal_trigger_plan_contract()

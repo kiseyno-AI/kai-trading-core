@@ -6101,6 +6101,41 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(by_agent['short-term-decider']['target_price'], 54000)
         self.assertEqual(by_agent['short-term-decider']['stop_loss_price'], 49000)
 
+    def test_pattern_entry_score_qualifies_low_model_score_wait_without_changing_its_prices(self) -> None:
+        settings.signal_decider_exec_integration_mode = 'dispatch'
+        self.market_date = date(2026, 12, 4)
+        self.target_trade_date = date(2026, 12, 7)
+        closed = json.loads(json.dumps(self._closed_market_pre_decider_context()).replace('2026-04-29', '2026-12-04'))
+        snapshot_id = self._seed_snapshot(
+            symbol='016090', next_day_open_action='wait', entry_price_basis='trigger_limit',
+            trigger_price=1610, chase_limit_price=1620, target_price=1750, stop_loss_price=1576,
+            expected_return_pct=None, trigger_conditions=[],
+            pre_decider_enrichment_context=closed,
+            feedback_received_at=datetime(2026, 12, 4, 13, 0, tzinfo=timezone.utc),
+        )
+        with session_scope() as session:
+            stored = session.get(SignalDeciderDecisionSnapshot, snapshot_id)
+            stored.confidence_score_10 = Decimal('4.6')
+            request = copy.deepcopy(stored.request_payload)
+            request['symbol_day_context']['price_context'] = {
+                'trade_date': '2026-12-04', 'open_price': 1576, 'close_price': 1685,
+            }
+            stored.request_payload = request
+        service = self._service(state='PREOPEN', server_time='2026-12-07T08:40:00+09:00')
+        with patch('app.orders.next_open_execution.load_daily_bars_for_symbol_range',
+                   return_value=[{'trade_date': '2026-12-04', 'close_price': 1685}]):
+            result = service.refresh_plan_items(target_trade_date=self.target_trade_date, trigger='test')
+        item = next(row for row in result['items'] if row['decision_snapshot_id'] == snapshot_id)
+        self.assertNotIn('confidence_below_threshold', {r['code'] for r in item['validation']['blocking_reasons']})
+        self.assertEqual(item['eligibility_status'], ELIGIBILITY_MONITOR_CANDIDATE)
+        self.assertEqual(item['entry_score_10'], pytest.approx(7.024378913613376))
+        self.assertEqual(item['model_confidence_score_10'], 4.6)
+        self.assertEqual(item['handoff_intent'], 'intraday_watch_buy')
+        self.assertEqual(item['trigger_price'], 1610)
+        self.assertEqual(item['chase_limit_price'], 1620)
+        with session_scope() as session:
+            self.assertEqual(session.get(SignalDeciderDecisionSnapshot, snapshot_id).confidence_score_10, Decimal('4.6'))
+
     def test_complete_signal_wait_is_delegated_as_direct_exec_watch(self) -> None:
         settings.signal_decider_exec_integration_mode = 'dispatch'
         snapshot_id = self._seed_snapshot(
