@@ -9548,6 +9548,53 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
             row = session.get(SignalDeciderExecutionPlanItem, rejected_id)
             self.assertEqual((row.eligibility_status, row.execution_status, row.submission_payload), before)
 
+    async def test_blocked_buy_authority_still_isolates_stale_signal_monitor_from_valid_wait(self) -> None:
+        self.assertFalse(settings.core_quantity_sizing_enabled)
+        self._configure_signal_trigger_plan_contract()
+        with session_scope() as session:
+            snapshot = session.get(SignalDeciderDecisionSnapshot, self.snapshot_id)
+            snapshot.decision_action = snapshot.next_day_open_action = 'wait'
+            snapshot.response_payload = {**snapshot.response_payload, 'next_day_open_action': 'wait'}
+            row = session.get(SignalDeciderExecutionPlanItem, self.plan_item_id)
+            row.traceability_payload = {
+                **row.traceability_payload,
+                'raw_action': 'wait',
+                'generic_action': 'monitor_candidate',
+            }
+        rejected_id = self._seed_signal_monitor_for_isolation(symbol='000660', action='reject')
+        blocked_sync = {
+            'applies': True,
+            'accounts': {self.account_reference: {'dispatch_allowed': False}},
+            'errors': [],
+        }
+        with patch.object(
+            self.service, '_synchronize_open_buy_authority',
+            new=AsyncMock(return_value=blocked_sync),
+        ):
+            result = await self.service.dispatch_next_open_plan(
+                target_trade_date=self.target_trade_date,
+                account_reference=self.account_reference,
+                refresh_plan=False,
+                dry_run=False,
+                force=True,
+                trigger='test_blocked_authority_monitor_isolation',
+            )
+
+        self.assertEqual(len(self.client.post_calls), 1, result['dispatch'])
+        entries = [item for item in self.client.post_calls[0]['items'] if item['side'] == 'buy']
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]['symbol'], self.symbol)
+        self.assertEqual(entries[0]['intent'], EXEC_INTENT_INTRADAY_WATCH_BUY)
+        self.assertEqual(entries[0]['trigger_price'], 50_500)
+        self.assertEqual(entries[0]['limit_price'], 51_500)
+        error = next(group for group in result['dispatch']['groups'] if group.get('plan_item_id') == rejected_id)
+        self.assertEqual(error['reason'], 'invalid_signal_trigger_contract')
+        self.assertEqual(result['summary']['dispatched_group_count'], 1)
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, rejected_id)
+            self.assertEqual(row.eligibility_status, 'blocked')
+            self.assertEqual(row.execution_status, 'contract_error')
+
     async def test_concurrent_remote_claim_remains_in_quantity_context_during_monitor_preflight(self) -> None:
         rejected_id = self._seed_signal_monitor_for_isolation(symbol='000660', action='reject')
         pending_submission = {'exec_dispatch': {

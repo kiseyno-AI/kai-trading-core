@@ -5367,6 +5367,7 @@ class SignalDeciderExecIntegrationService:
             if (
                 buy_authority_sync.get('applies') is True
                 and (buy_authority_sync.get('accounts', {}).get(row.account_reference) or {}).get('dispatch_allowed') is not True
+                and not _row_is_monitor_only_intraday_watch(row)
             ):
                 continue
             if not self._row_is_dispatchable(row):
