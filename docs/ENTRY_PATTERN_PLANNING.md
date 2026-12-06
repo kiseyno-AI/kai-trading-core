@@ -76,6 +76,23 @@ Complete WAIT four-price contracts do not require descriptive
 `trigger_conditions` prose. Original BUYs retain their existing nonempty-list
 validation.
 
+For a matched signal-WAIT on the new Exec path, an absent model
+`expected_return_pct` may use the original validated trigger contract's gross
+upside as the performance-gate return input. The conservative reference is the
+validated chase cap, independently of the pattern test's `W`. With trigger
+1610, chase 1620, target 1750 and stop 1576, this gives **8.024691%** gross
+upside and **2.9545** gross reward/risk. The model's reported return remains
+`None`; this is price geometry, not a new model estimate.
+
+`expected_return_economics` records
+`return_input_basis=trigger_contract_gross_upside` and
+`reference_price_basis=validated_trigger_chase_limit`. With canonical
+closed-market cost absence its status remains `pending_live_cost_confirmation`;
+Exec's existing broker-boundary final full-cost guard must pass before an
+order. Positive reported returns remain visible and capped by the validated
+economics. Explicit zero, negative or nonfinite reported returns remain
+blocking. Ordinary BUYs and pre-activation decisions keep their existing path.
+
 ## Evidence and limits
 
 The evidence cutoff is **2026-12-04**, from the frozen primary WAIT-plan CSV
@@ -142,8 +159,15 @@ date. Legacy requests without the field retain that absence. Updating this
 context does not itself force redispatch of completed feedback.
 
 For the approved 2026-12-07 plan refresh, reuse the **357 completed summaries**
-and **160 immutable decisions** for the 2026-12-04 source cohort. Refresh only
-the `next_open_execution_plan` postprocessing from that completed authority.
+and **160 immutable decisions** for the 2026-12-04 source cohort. Bind the
+actual latest completed feedback parent's native proof: in this recovery,
+`7000d8…` reuses the same 160 decisions, cutoff and summary cohort as
+`699c7…`; do not pin the earlier parent merely because its snapshots are reused.
+Before any plan write, validate native admission of all 160 decisions against
+that exact completed proof. Refresh only the `next_open_execution_plan`
+postprocessing from that authority. Completion status reads resolve a strong
+child plan proof to its exact historical parent; correcting that projection
+does not require editing durable lineage or rerunning a stage.
 Do not rerun collection, summaries, or final deciders, and do not manufacture
 new model confidence or request payloads. Keep source-generation v1 unchanged;
 the separate selection-policy version accounts for this deterministic update.

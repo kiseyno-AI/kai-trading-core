@@ -123,6 +123,7 @@ def _expected_return_economics(
     server_non_spread_round_trip_cost_bps: Any,
     defer_non_spread_round_trip_cost_to_exec: bool,
     allow_pending_live_cost_confirmation: bool,
+    allow_contract_derived_return: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     reported = _to_decimal(reported_expected_return_pct)
     reference = _to_decimal(reference_price)
@@ -138,6 +139,10 @@ def _expected_return_economics(
     )
     is_buy = decision_action.strip().lower() == 'buy'
     full_cost_deferred_to_exec = bool(defer_non_spread_round_trip_cost_to_exec)
+    uses_contract_return = bool(
+        allow_contract_derived_return and is_buy and full_cost_deferred_to_exec
+        and reported_expected_return_pct is None
+    )
     pending_live_cost_confirmation = (
         is_buy
         and allow_pending_live_cost_confirmation
@@ -176,6 +181,11 @@ def _expected_return_economics(
             else 'server_setting'
         ),
     }
+    if allow_contract_derived_return and full_cost_deferred_to_exec:
+        evidence['reference_price_basis'] = 'validated_trigger_chase_limit'
+        evidence['return_input_basis'] = (
+            'trigger_contract_gross_upside' if uses_contract_return else 'reported_model_forecast'
+        )
     numeric_range_invalid_fields: list[str] = []
     for field_name, parsed, rendered in (
         ('expected_return_pct', reported, reported_text),
@@ -192,7 +202,7 @@ def _expected_return_economics(
             numeric_range_invalid_fields.append(field_name)
 
     invalid_fields: list[str] = []
-    if reported is None or reported <= 0 or reported_text is None:
+    if not uses_contract_return and (reported is None or reported <= 0 or reported_text is None):
         invalid_fields.append('expected_return_pct')
     if reference is None or reference <= 0 or reference_text is None:
         invalid_fields.append('reference_price')
@@ -287,7 +297,9 @@ def _expected_return_economics(
         if full_cost_deferred_to_exec
         else derived_total_cost_adjusted_return
     )
-    effective_expected_return = min(reported, derived_return_for_gate)
+    effective_expected_return = (
+        derived_return_for_gate if uses_contract_return else min(reported, derived_return_for_gate)
+    )
     estimated_slippage_cost_text = _decimal_text(
         estimated_slippage_cost_amount,
         places=PERCENT_PLACES,
@@ -421,7 +433,7 @@ def _expected_return_economics(
                 ),
             }
         )
-    if reported > edge_return:
+    if reported is not None and reported > edge_return:
         warnings.append(
             {
                 'code': (
@@ -801,6 +813,7 @@ def evaluate_next_open_performance_gate(
     server_non_spread_round_trip_cost_bps: Any = 0,
     defer_non_spread_round_trip_cost_to_exec: bool = False,
     entry_score_10: Any = None,
+    allow_contract_derived_return: bool = False,
     base_min_confidence_score_10: Any,
     base_min_expected_return_pct: Any,
     base_min_reward_risk_ratio: Any = DEFAULT_MIN_REWARD_RISK_RATIO,
@@ -827,6 +840,7 @@ def evaluate_next_open_performance_gate(
     expected_return_economics, economics_blocks, economics_warnings = _expected_return_economics(
         decision_action=decision_action,
         reported_expected_return_pct=expected_return_pct,
+        allow_contract_derived_return=allow_contract_derived_return,
         reference_price=reference_price,
         target_price=target_price,
         stop_loss_price=stop_loss_price,

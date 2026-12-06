@@ -17,6 +17,40 @@ unchanged, and every account/risk/cost/quantity/execution-time guard still
 applies. Outside this policy, `model_only` preserves the existing score path.
 See [entry-selection policy, evidence and refresh scope](../../../../../docs/ENTRY_PATTERN_PLANNING.md).
 
+For a matched signal-WAIT on this Exec path, a missing model
+`expected_return_pct` can use the original validated chase-to-target gross
+upside as a performance-gate input. The reported model value stays null.
+Positive reported returns remain capped by validated price economics; explicit
+zero, negative and nonfinite values remain blocking. Ordinary BUYs and
+pre-activation decisions are unchanged. Canonical closed-market cost absence
+remains `pending_live_cost_confirmation`, subject to Exec's existing final
+full-cost check at the broker boundary. For trigger 1610, chase 1620, target
+1750 and stop 1576, the response includes this economics fragment:
+
+```json
+{
+  "validation": {
+    "performance_gate": {
+      "expected_return_economics": {
+        "status": "pending_live_cost_confirmation",
+        "return_input_basis": "trigger_contract_gross_upside",
+        "reference_price_basis": "validated_trigger_chase_limit",
+        "reported_expected_return_pct": null,
+        "reference_price": "1620",
+        "derived_gross_return_pct": "8.024691",
+        "effective_expected_return_pct": "8.024691",
+        "gross_reward_risk_ratio": "2.9545"
+      }
+    }
+  }
+}
+```
+
+The bounded 2026-12-07 refresh binds the actual latest completed feedback
+parent's native proof (`7000d8…`, reusing the `699c7…` cohort), verifies admission
+of all 160 immutable decisions before writing, and refreshes only plan
+postprocessing. It does not rerun models or edit durable source lineage.
+
 The daily EOD pipeline refreshes this persisted plan immediately after the decision-support decider stage completes. PREOPEN refresh remains as an idempotent safety net, but operators no longer need to wait until the next morning for buy snapshots to become inspectable execution-plan rows.
 
 When PREOPEN validation finds that a candidate was generated against an older

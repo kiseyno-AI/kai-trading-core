@@ -3243,6 +3243,15 @@ class EODPipelineStatusService:
                 stage_id=stage_id,
                 fallback_stage=fallback_stage,
                 official_stage=official_stage,
+            ) and not (
+                stage_id == 'signal_decider'
+                and self._plan_only_run_binds_decider_history(
+                    market_date=market_date,
+                    fallback_stage=fallback_stage,
+                    official_run=official_run,
+                    official_stage=official_stage,
+                    latest_run=latest_run,
+                )
             ):
                 continue
             overlaid[stage_id] = self._build_official_stage(
@@ -3257,6 +3266,76 @@ class EODPipelineStatusService:
             details['progress_source'] = 'official_stage_history'
             overlaid[stage_id]['details'] = details
         return overlaid
+
+    @staticmethod
+    def _plan_only_run_binds_decider_history(
+        *,
+        market_date: str,
+        fallback_stage: dict[str, Any],
+        official_run: dict[str, Any],
+        official_stage: dict[str, Any],
+        latest_run: dict[str, Any] | None,
+    ) -> bool:
+        latest_run = latest_run or {}
+        latest_stages = latest_run.get('stages') or {}
+        source_pipeline_run_id = dict(latest_run.get('run_metadata') or {}).get('source_pipeline_run_id')
+        fallback_details = dict(fallback_stage.get('details') or {})
+        if (
+            latest_run.get('status') != 'completed'
+            or set(latest_stages) != {'next_open_execution_plan'}
+            or official_run.get('status') != 'completed'
+            or (source_pipeline_run_id is not None and source_pipeline_run_id != official_run.get('id'))
+            or fallback_stage.get('status') != 'partial'
+            or fallback_details.get('mode') != 'eod_collection_run_stage_progress'
+            or 'completion_scope_proof' in fallback_details
+        ):
+            return False
+        plan_stage = latest_stages['next_open_execution_plan']
+        if not isinstance(plan_stage, dict) or any(record.get('market_date') != market_date for record in (
+            latest_run, plan_stage, official_run, official_stage, fallback_stage,
+        )) or not all(
+            EODPipelineStatusService._history_stage_has_authoritative_completion(
+                stage_id=stage_id, candidate=stage,
+            )
+            for stage_id, stage in (
+                ('signal_decider', official_stage),
+                ('next_open_execution_plan', plan_stage),
+            )
+        ):
+            return False
+        parent_proof = DailyPipelineStageService.validated_stage_completion_scope_proof(
+            'signal_decider', dict(official_stage.get('details') or {}).get('completion_scope_proof'),
+        )
+        plan_proof = DailyPipelineStageService.validated_stage_completion_scope_proof(
+            'next_open_execution_plan', dict(plan_stage.get('details') or {}).get('completion_scope_proof'),
+        )
+        if parent_proof is None or plan_proof is None:
+            return False
+        legacy_updated = _parse_iso_timestamp(_coerce_iso_timestamp(
+            fallback_stage.get('updated_at') or fallback_stage.get('completed_at'),
+        ) or '')
+        parent_updated = _parse_iso_timestamp(_coerce_iso_timestamp(
+            official_stage.get('updated_at') or official_stage.get('completed_at'),
+        ) or '')
+        if legacy_updated is None or parent_updated is None or parent_updated <= legacy_updated:
+            return False
+
+        def identity(item: dict[str, Any]) -> tuple[Any, ...]:
+            return (item['symbol'], item['decision_agent_name'],
+                    item['decision_snapshot_id'], item['decision_run_id'])
+
+        # The completed child proves the exact parent cohort; counts or a newer
+        # timestamp alone cannot replace an unproven legacy partial result.
+        return bool(
+            _coerce_int(fallback_stage.get('total')) == parent_proof['total_items']
+            and plan_proof['parent_run_id'] == parent_proof['source_run_id']
+            and plan_proof['parent_summary_run_id'] == parent_proof['source_summary_run_id']
+            and plan_proof['parent_admitted_symbols'] == parent_proof['admitted_symbols']
+            and plan_proof['parent_completed_symbols'] == parent_proof['completed_symbols']
+            and plan_proof['role_symbol_scopes'] == parent_proof['completed_symbols_by_role']
+            and {identity(item) for item in plan_proof['decision_partition']}
+            == {identity(item) for item in parent_proof['decision_identities']}
+        )
 
     @staticmethod
     def _should_preserve_stored_coverage_stage(

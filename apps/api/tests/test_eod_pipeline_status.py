@@ -9867,6 +9867,50 @@ class EODPipelineStatusServiceTests(unittest.TestCase):
                 )
                 self.assertNotEqual(built_stage['status'], 'completed')
 
+    def test_read_plan_only_completion_restores_its_exact_parent_over_legacy_partial(self):
+        market_date = '2026-10-07'
+        decider = _completed_signal_decider_history_stage(
+            run_id=700, market_date=market_date, symbol_count=80,
+            updated_at='2026-10-07T14:00:00+00:00',
+        )
+        plan = _completed_next_open_history_stage(
+            run_id=700, market_date=market_date, total=80,
+            updated_at='2026-10-07T14:01:00+00:00',
+        )
+        latest_run = {
+            **plan['run'], 'id': 702,
+            'run_metadata': {**plan['run']['run_metadata'], 'source_pipeline_run_id': 700},
+            'stages': {'next_open_execution_plan': plan['stage']},
+        }
+        legacy_run = _blocked_downstream_output_eod_run(
+            market_date=market_date, updated_at='2026-10-07T13:00:00+00:00',
+        )
+        legacy_run['run_metadata']['stage_progress']['signal_decider'] = {
+            'status': 'partial', 'processed': 160, 'total': 160,
+            'succeeded': 159, 'failed': 1, 'remaining': 0,
+            'updated_at': '2026-10-07T13:00:00+00:00',
+            'result_summary': {'status': 'partial', 'run_id': 'old-partial-parent'},
+        }
+        service = EODPipelineStatusService(
+            market_state_loader=lambda: _FakeMarketState(),
+            pykrx_run_loader=lambda **_: legacy_run,
+            pykrx_stage_counts_loader=lambda *_: {},
+            live_symbol_count_loader=lambda: 80,
+            fundamentals_refresh_loader=lambda **_: None,
+            official_run_loader=lambda **_: latest_run,
+            official_stage_history_loader=lambda **_: {'signal_decider': decider},
+        )
+
+        result = service.read(market_date=market_date)
+
+        restored = result['stages']['signal_decider']
+        self.assertEqual(restored['status'], 'completed')
+        self.assertEqual((restored['processed'], restored['succeeded'], restored['failed']),
+                         (160, 160, 0))
+        self.assertEqual(restored['details']['completion_scope_proof'],
+                         decider['stage']['details']['completion_scope_proof'])
+        self.assertEqual(result['stages']['next_open_execution_plan']['status'], 'completed')
+
     def test_read_restores_decider_proof_over_signal_only_count_for_plan_only_run(self):
         market_date = '2026-10-07'
         decider = _completed_signal_decider_history_stage(
@@ -9908,6 +9952,100 @@ class EODPipelineStatusServiceTests(unittest.TestCase):
                                  decider['stage']['details']['completion_scope_proof'])
                 self.assertEqual(result['stages']['next_open_execution_plan']['status'],
                                  'completed')
+
+    def test_read_plan_only_parent_recovery_rejects_mismatched_or_stale_authority(self):
+        for case in (
+            'parent', 'summary', 'scope', 'snapshot_identity', 'decision_run_identity',
+            'invalid_parent_proof', 'invalid_child_proof', 'source_pipeline_reference',
+            'newer_partial', 'older_child', 'newer_legacy_partial',
+        ):
+            with self.subTest(case=case):
+                market_date = '2026-10-07'
+                decider = _completed_signal_decider_history_stage(
+                    run_id=700, market_date=market_date, symbol_count=80,
+                    updated_at='2026-10-07T14:00:00+00:00',
+                )
+                plan = _completed_next_open_history_stage(
+                    run_id=700, market_date=market_date, total=80,
+                    updated_at='2026-10-07T14:01:00+00:00',
+                )
+                latest_run = {
+                    **plan['run'], 'id': 702,
+                    'run_metadata': {**plan['run']['run_metadata'], 'source_pipeline_run_id': 700},
+                    'stages': {'next_open_execution_plan': plan['stage']},
+                }
+                legacy_run = _blocked_downstream_output_eod_run(
+                    market_date=market_date, updated_at='2026-10-07T13:00:00+00:00',
+                )
+                legacy_run['run_metadata']['stage_progress']['signal_decider'] = {
+                    'status': 'partial', 'processed': 160, 'total': 160,
+                    'succeeded': 159, 'failed': 1, 'remaining': 0,
+                    'updated_at': '2026-10-07T13:00:00+00:00',
+                    'result_summary': {'status': 'partial', 'run_id': 'old-partial-parent'},
+                }
+                parent_proof = decider['stage']['details']['completion_scope_proof']
+                child_proof = plan['stage']['details']['completion_scope_proof']
+                changed_proof = parent_proof
+                if case in {'parent', 'summary'}:
+                    key = 'parent_run_id' if case == 'parent' else 'parent_summary_run_id'
+                    child_proof[key] = 'different-parent'
+                    source_key = 'parent_signal_decider_run_id' if case == 'parent' else 'source_summary_run_id'
+                    plan['stage']['source_run_ids'][source_key] = 'different-parent'
+                    changed_proof = child_proof
+                elif case == 'scope':
+                    for key in ('admitted_symbols', 'completed_symbols'):
+                        parent_proof[key][-1] = '999999'
+                    for symbols in parent_proof['completed_symbols_by_role'].values():
+                        symbols[-1] = '999999'
+                    for identity in parent_proof['decision_identities']:
+                        if identity['symbol'] == '000080':
+                            identity['symbol'] = '999999'
+                elif case == 'snapshot_identity':
+                    parent_proof['decision_identities'][0]['decision_snapshot_id'] += 1000
+                elif case == 'decision_run_identity':
+                    parent_proof['decision_identities'][0]['decision_run_id'] += '-different'
+                elif case == 'invalid_parent_proof':
+                    parent_proof['proof_digest'] = 'invalid'
+                elif case == 'invalid_child_proof':
+                    child_proof['proof_digest'] = 'invalid'
+                elif case == 'source_pipeline_reference':
+                    latest_run['run_metadata']['source_pipeline_run_id'] = 699
+                elif case in {'newer_partial', 'older_child'}:
+                    newer = _incomplete_official_stage(
+                        run_id=703, stage_id='signal_decider', market_date=market_date,
+                        status='partial', updated_at='2026-10-07T15:00:00+00:00',
+                        succeeded=159, failed=1,
+                    )
+                    if case == 'newer_partial':
+                        latest_run['stages']['signal_decider'] = newer['stage']
+                    else:
+                        latest_run = {**newer['run'], 'stages': {'signal_decider': newer['stage']}}
+                elif case == 'newer_legacy_partial':
+                    legacy_run['run_metadata']['stage_progress']['signal_decider'][
+                        'updated_at'
+                    ] = '2026-10-07T15:00:00+00:00'
+                if case in {'parent', 'summary', 'scope', 'snapshot_identity', 'decision_run_identity'}:
+                    changed_proof['proof_digest'] = DailyPipelineStageService._stage_completion_scope_proof_digest(changed_proof)
+                    self.assertIsNotNone(DailyPipelineStageService.validated_stage_completion_scope_proof(
+                        'next_open_execution_plan' if case in {'parent', 'summary'} else 'signal_decider',
+                        changed_proof,
+                    ))
+                service = EODPipelineStatusService(
+                    market_state_loader=lambda: _FakeMarketState(),
+                    pykrx_run_loader=lambda **_: legacy_run,
+                    pykrx_stage_counts_loader=lambda *_: {},
+                    live_symbol_count_loader=lambda: 80,
+                    fundamentals_refresh_loader=lambda **_: None,
+                    official_run_loader=lambda **_: latest_run,
+                    official_stage_history_loader=lambda **_: {
+                        'signal_decider': decider, 'next_open_execution_plan': plan,
+                    },
+                )
+
+                result = service.read(market_date=market_date)
+
+                self.assertEqual(result['stages']['signal_decider']['status'], 'partial')
+                self.assertEqual(result['stages']['next_open_execution_plan']['status'], 'blocked')
 
     def test_count_fallback_recovery_rejects_newer_or_different_decider_authority(self):
         service = EODPipelineStatusService()
