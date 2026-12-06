@@ -64,12 +64,17 @@ the remaining guards. It does not convert the stored WAIT into a BUY or grant
 permission to submit an order. Source/cohort authority, trigger/chase checks,
 account and portfolio limits, quantity sizing, kill switch, market risk-off,
 cost gates and execution-time rechecks remain mandatory.
+The score threshold 6 corresponds to a stressed realized profit factor of 1.5;
+it is not a 60% predicted win probability.
 
 The handoff validates each unsubmitted signal contract before sizing. A stale
 REJECT/AVOID_CHASE or invalid trigger contract receives an individual error
 without blocking valid candidates in its account/role group. Preview does not
 persist these errors, and concurrent accepted/pending plans stay visible to
 quantity reservation checks. The strict payload builder remains a final fence.
+Complete WAIT four-price contracts do not require descriptive
+`trigger_conditions` prose. Original BUYs retain their existing nonempty-list
+validation.
 
 ## Evidence and limits
 

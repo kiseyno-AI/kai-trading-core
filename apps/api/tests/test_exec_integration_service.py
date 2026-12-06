@@ -7533,12 +7533,12 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
             signal_decider_next_open_execution_service
             .inspect_dispatch_authority_generation
         )
-        inspect_call_count = 0
-
         def inspect_with_new_generation(**kwargs):
-            nonlocal inspect_call_count
-            inspect_call_count += 1
-            if inspect_call_count == 3:
+            if (
+                self.client.post_calls
+                and not self.client.activation_calls
+                and kwargs.get('_session') is None
+            ):
                 return {
                     'status': 'valid',
                     'generation_fingerprint': 'f' * 64,
@@ -7588,12 +7588,8 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
             signal_decider_next_open_execution_service
             .inspect_dispatch_authority_generation
         )
-        inspect_call_count = 0
-
         def inspect_with_new_generation_after_activation(**kwargs):
-            nonlocal inspect_call_count
-            inspect_call_count += 1
-            if inspect_call_count == 4:
+            if self.client.activation_calls:
                 return {
                     'status': 'valid',
                     'generation_fingerprint': 'e' * 64,
@@ -9593,6 +9589,55 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(row.eligibility_status, 'monitor_candidate')
             self.assertEqual(row.execution_status, EXECUTION_STATUS_DISPATCH_PENDING_REMOTE_ACK)
             self.assertEqual(row.submission_payload, pending_submission)
+
+    async def test_invalid_accepted_monitor_report_does_not_block_later_role_dispatch(self) -> None:
+        self.assertFalse(settings.core_quantity_sizing_enabled)
+        self._configure_signal_trigger_plan_contract()
+        await self.service.dispatch_next_open_plan(
+            target_trade_date=self.target_trade_date,
+            account_reference=self.account_reference,
+            refresh_plan=False,
+            dry_run=False,
+            force=True,
+            trigger='test_accept_monitor_before_report_drift',
+        )
+        self.assertEqual(len(self.client.post_calls), 1)
+        short_snapshot_id = self._seed_short_term_snapshot()
+        self._seed_short_term_plan_item(snapshot_id=short_snapshot_id)
+        with session_scope() as session:
+            snapshot = session.get(SignalDeciderDecisionSnapshot, self.snapshot_id)
+            snapshot.decision_action = snapshot.next_day_open_action = 'reject'
+            row = session.get(SignalDeciderExecutionPlanItem, self.plan_item_id)
+            before = (row.eligibility_status, row.execution_status, copy.deepcopy(row.submission_payload))
+
+        load_rows = self.service._load_next_open_rows
+
+        def signal_first(**kwargs):
+            return sorted(load_rows(**kwargs), key=lambda row: row.decision_agent_name != 'signal-decider')
+
+        with patch.object(self.service, '_load_next_open_rows', side_effect=signal_first):
+            result = await self.service.dispatch_next_open_plan(
+                target_trade_date=self.target_trade_date,
+                account_reference=self.account_reference,
+                refresh_plan=False,
+                dry_run=False,
+                force=True,
+                trigger='test_invalid_accepted_monitor_report',
+            )
+
+        groups = result['dispatch']['groups']
+        self.assertEqual(groups[0]['decision_agent_name'], 'signal-decider')
+        self.assertEqual(groups[0]['dispatch_status'], 'contract_error')
+        self.assertEqual(groups[0]['error']['code'], 'existing_plan_report_contract_invalid')
+        self.assertIn('invalid_signal_trigger_contract', groups[0]['error']['message'])
+        self.assertEqual(groups[0]['dispatch_candidate_count'], 0)
+        self.assertEqual(groups[1]['decision_agent_name'], 'short-term-decider')
+        self.assertEqual(groups[1]['dispatch_status'], 'accepted', groups[1])
+        self.assertEqual(len(self.client.post_calls), 2)
+        self.assertEqual({item['decision_agent_name'] for item in self.client.post_calls[-1]['items']}, {'short-term-decider'})
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, self.plan_item_id)
+            self.assertEqual((row.eligibility_status, row.execution_status, row.submission_payload), before)
 
     def test_signal_trigger_handoff_rejects_stale_planned_row_contract(self) -> None:
         self._configure_signal_trigger_plan_contract()

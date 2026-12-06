@@ -5364,6 +5364,11 @@ class SignalDeciderExecIntegrationService:
         contract_rejected = []
         _, unsubmitted_rows = _partition_exec_dispatch_rows(rows, force=False)
         for row in unsubmitted_rows:
+            if (
+                buy_authority_sync.get('applies') is True
+                and (buy_authority_sync.get('accounts', {}).get(row.account_reference) or {}).get('dispatch_allowed') is not True
+            ):
+                continue
             if not self._row_is_dispatchable(row):
                 continue
             contract_error = _signal_trigger_plan_contract_error(
@@ -5504,11 +5509,30 @@ class SignalDeciderExecIntegrationService:
                 force=force,
             )
             if not dispatch_rows:
-                plan_payload, _ = self._build_exec_plan_payload(
-                    rows=eligible_rows,
-                    snapshots=snapshots,
-                    trigger=trigger,
-                )
+                try:
+                    plan_payload, _ = self._build_exec_plan_payload(
+                        rows=eligible_rows,
+                        snapshots=snapshots,
+                        trigger=trigger,
+                    )
+                except SignalDeciderExecPayloadContractError as exc:
+                    failed_group_count += 1
+                    group_results.append(
+                        {
+                            'account_reference': account_key,
+                            'decision_agent_name': decision_agent_name,
+                            'dispatch_status': EXEC_DISPATCH_STATUS_CONTRACT_ERROR,
+                            'eligible_count': len(eligible_rows),
+                            'already_dispatched_count': len(already_dispatched_rows),
+                            'dispatch_candidate_count': 0,
+                            'translated_item_count': 0,
+                            'error': _serialize_error(
+                                code='existing_plan_report_contract_invalid',
+                                message=str(exc),
+                            ),
+                        }
+                    )
+                    continue
                 translated_item_count += len(plan_payload['items'])
                 skipped_group_count += 1
                 group_results.append(
