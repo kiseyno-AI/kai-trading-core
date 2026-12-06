@@ -976,6 +976,40 @@ def _signal_trigger_plan_contract_mismatch(
     return None
 
 
+def _signal_trigger_plan_contract_error(
+    *,
+    row: SignalDeciderExecutionPlanItem,
+    snapshot: SignalDeciderDecisionSnapshot | None,
+) -> str | None:
+    signal_trigger_entry = _snapshot_requests_signal_trigger_entry(snapshot)
+    traceability = (
+        row.traceability_payload
+        if isinstance(row.traceability_payload, dict)
+        else {}
+    )
+    if (
+        _normalize_decision_agent_name(row.decision_agent_name)
+        == SIGNAL_DECIDER_AGENT_NAME
+        and (
+            row.eligibility_status == ELIGIBILITY_MONITOR_CANDIDATE
+            or _normalize_optional_text(
+                traceability.get('handoff_intent'), lowercase=True,
+            ) == EXEC_INTENT_INTRADAY_WATCH_BUY
+        )
+        and not signal_trigger_entry
+    ):
+        return 'invalid_signal_trigger_contract'
+    if not signal_trigger_entry or snapshot is None:
+        return None
+    levels = _validated_signal_trigger_entry_levels(snapshot)
+    if levels is None:
+        return 'invalid_signal_trigger_geometry'
+    mismatch = _signal_trigger_plan_contract_mismatch(row=row, levels=levels)
+    if mismatch is not None:
+        return f'signal_trigger_plan_contract_mismatch:{mismatch}'
+    return None
+
+
 def _normalize_short_term_generic_action(*, raw_action: Any, generic_action: Any) -> Any:
     tactical_action = _normalize_optional_text(raw_action, lowercase=True)
     if tactical_action == 'watch_for_trigger':
@@ -5327,6 +5361,36 @@ class SignalDeciderExecIntegrationService:
                 account_reference=resolved_account_reference,
             )
         snapshots = self._load_snapshots(rows)
+        contract_rejected = []
+        _, unsubmitted_rows = _partition_exec_dispatch_rows(rows, force=False)
+        for row in unsubmitted_rows:
+            if not self._row_is_dispatchable(row):
+                continue
+            contract_error = _signal_trigger_plan_contract_error(
+                row=row, snapshot=snapshots.get(row.decision_snapshot_id),
+            )
+            if contract_error is not None:
+                if not resolved_dry_run:
+                    self._persist_exec_plan_contract_error(
+                        rows=[row], trigger=trigger, reason_code=contract_error,
+                    )
+                contract_rejected.append((row, contract_error))
+        if contract_rejected:
+            if not resolved_dry_run:
+                # Concurrent remote claims must remain visible to quantity reservations.
+                rows = self._load_next_open_rows(
+                    target_trade_date=resolved_target_date,
+                    account_reference=resolved_account_reference,
+                )
+                snapshots = self._load_snapshots(rows)
+                guarded_rows, _ = _partition_exec_dispatch_rows(rows, force=False)
+                guarded_ids = {row.id for row in guarded_rows}
+                contract_rejected = [
+                    (row, reason) for row, reason in contract_rejected
+                    if row.id not in guarded_ids
+                ]
+            rejected_ids = {row.id for row, _ in contract_rejected}
+            rows = [row for row in rows if row.id not in rejected_ids]
         quantity_unprepared = []
         if settings.core_quantity_sizing_enabled:
             quantity_rows = [
@@ -5356,6 +5420,22 @@ class SignalDeciderExecIntegrationService:
 
         group_results: list[dict[str, Any]] = [
             {
+                'account_reference': row.account_reference,
+                'decision_agent_name': row.decision_agent_name,
+                'plan_item_id': row.id,
+                'dispatch_status': EXEC_DISPATCH_STATUS_CONTRACT_ERROR,
+                'reason': reason,
+                'eligible_count': 1,
+                'dispatch_candidate_count': 1,
+                'translated_item_count': 0,
+                'error': _serialize_error(
+                    code=reason,
+                    message=f'{row.decision_agent_name}:{row.id}:{reason}',
+                ),
+            }
+            for row, reason in contract_rejected
+        ] + [
+            {
                 'account_reference': row.account_reference, 'decision_agent_name': row.decision_agent_name,
                 'plan_item_id': row.id, 'dispatch_status': EXEC_DISPATCH_STATUS_SKIPPED,
                 'reason': 'core_quantity_unprepared',
@@ -5365,7 +5445,7 @@ class SignalDeciderExecIntegrationService:
         ]
         translated_item_count = 0
         dispatched_group_count = 0
-        failed_group_count = 0
+        failed_group_count = len(contract_rejected)
         skipped_group_count = len(quantity_unprepared)
         preview_plans: list[dict[str, Any]] = []
 
@@ -5481,7 +5561,7 @@ class SignalDeciderExecIntegrationService:
                     else None
                 )
                 if unsupported_route_reason is not None:
-                    self._persist_unsupported_execution_route(
+                    self._persist_exec_plan_contract_error(
                         rows=dispatch_rows,
                         trigger=trigger,
                         reason_code=unsupported_route_reason,
@@ -9778,43 +9858,19 @@ class SignalDeciderExecIntegrationService:
             signal_trigger_entry = _snapshot_requests_signal_trigger_entry(
                 snapshot
             )
-            if (
-                row_decision_agent_name == SIGNAL_DECIDER_AGENT_NAME
-                and (
-                    row.eligibility_status == ELIGIBILITY_MONITOR_CANDIDATE
-                    or _normalize_optional_text(
-                        traceability.get('handoff_intent'), lowercase=True,
-                    ) == EXEC_INTENT_INTRADAY_WATCH_BUY
-                )
-                and not signal_trigger_entry
-            ):
+            trigger_contract_error = _signal_trigger_plan_contract_error(
+                row=row, snapshot=snapshot,
+            )
+            if trigger_contract_error is not None:
                 raise SignalDeciderExecPayloadContractError(
                     f'{row_decision_agent_name}:{row.id}:'
-                    'invalid_signal_trigger_contract'
+                    f'{trigger_contract_error}'
                 )
             signal_trigger_levels = (
                 _validated_signal_trigger_entry_levels(snapshot)
                 if signal_trigger_entry and snapshot is not None
                 else None
             )
-            if signal_trigger_entry and signal_trigger_levels is None:
-                raise SignalDeciderExecPayloadContractError(
-                    f'{row_decision_agent_name}:{row.id}:'
-                    'invalid_signal_trigger_geometry'
-                )
-            if signal_trigger_levels is not None:
-                trigger_contract_mismatch = (
-                    _signal_trigger_plan_contract_mismatch(
-                        row=row,
-                        levels=signal_trigger_levels,
-                    )
-                )
-                if trigger_contract_mismatch is not None:
-                    raise SignalDeciderExecPayloadContractError(
-                        f'{row_decision_agent_name}:{row.id}:'
-                        'signal_trigger_plan_contract_mismatch:'
-                        f'{trigger_contract_mismatch}'
-                    )
             uses_trigger_entry = is_short_term or signal_trigger_entry
             short_term_context = (
                 validation.get('short_term')
@@ -11059,7 +11115,7 @@ class SignalDeciderExecIntegrationService:
             session.flush()
 
     @staticmethod
-    def _persist_unsupported_execution_route(
+    def _persist_exec_plan_contract_error(
         *,
         rows: Sequence[SignalDeciderExecutionPlanItem],
         trigger: str,
@@ -11082,6 +11138,9 @@ class SignalDeciderExecIntegrationService:
                 }:
                     continue
                 if int(row.decision_snapshot_id) != int(submitted.decision_snapshot_id):
+                    continue
+                guarded, _ = _partition_exec_dispatch_rows([row], force=False)
+                if guarded or _row_dispatch_revision_fingerprint(row) != _row_dispatch_revision_fingerprint(submitted):
                     continue
                 existing_submission = (
                     copy.deepcopy(row.submission_payload)

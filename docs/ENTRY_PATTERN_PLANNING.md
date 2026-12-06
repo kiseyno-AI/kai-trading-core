@@ -65,6 +65,12 @@ permission to submit an order. Source/cohort authority, trigger/chase checks,
 account and portfolio limits, quantity sizing, kill switch, market risk-off,
 cost gates and execution-time rechecks remain mandatory.
 
+The handoff validates each unsubmitted signal contract before sizing. A stale
+REJECT/AVOID_CHASE or invalid trigger contract receives an individual error
+without blocking valid candidates in its account/role group. Preview does not
+persist these errors, and concurrent accepted/pending plans stay visible to
+quantity reservation checks. The strict payload builder remains a final fence.
+
 ## Evidence and limits
 
 The evidence cutoff is **2026-12-04**, from the frozen primary WAIT-plan CSV
