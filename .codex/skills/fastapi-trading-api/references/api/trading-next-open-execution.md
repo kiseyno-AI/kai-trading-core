@@ -1,6 +1,19 @@
 # GET /trading/orders/next-open-execution and POST /trading/orders/next-open-execution/run-if-due
 
 ## Summary
+Core-sized BUY policies now reserve one shared account-wide downside budget,
+including current net holdings, pending BUYs and all simultaneous conditional
+rights. The effective Core/Exec risk fraction is at most 1.5%; fee reserves and
+residual redistribution remain within all existing symbol/liquidity/absolute
+limits. Inspect `submission.core_quantity_sizing.policy.sizing_inputs` for
+`portfolio_risk_budget_krw`, `portfolio_held_risk_krw`,
+`portfolio_outside_commitment_risk_krw`, `available_portfolio_risk_krw` and
+`refresh_reason`. Missing Exec risk proof permits no new BUY authority and
+retries independently; it does not stop the daily pipeline or protective SELLs.
+Cached fill/cancel changes admit quantity refreshes after a 300-second debounce,
+without rerunning agents or adding per-tick provider calls. See
+[quantity planning](../../../../../docs/CORE_QUANTITY_SIZING.md).
+
 Inspect or dispatch the persisted next-open plan derived from the latest previous-trading-day decision snapshots. The planner includes classic `signal-decider` candidates plus `short-term-decider` tactical rows and stores their validation results with explicit decider identity. Core-local mode is compatibility/inspection only for these buys because it cannot re-price full execution cost at the broker boundary. When `SIGNAL_DECIDER_EXEC_INTEGRATION_MODE=dispatch`, the POST hook translates buy-eligible rows and monitor-only watcher rows into normalized v4 Exec items and delegates final sizing/execution authority to `kai-trading-exec`.
 
 `watch_for_trigger` rows are monitor-only, not immediate buy candidates. They return `generic_action="monitor_candidate"`, `eligibility_status="monitor_candidate"`, and `execution_status="awaiting_trigger"` while Exec watches their trigger/chase conditions. The summary separates these rows from buy eligibility: `buy_eligible_count` aliases `eligible_count`, `monitor_candidate_count` counts monitor-only rows, `awaiting_trigger_count` counts rows still waiting for their trigger, and `ready_count` is `eligible_count + monitor_candidate_count`. Consumers must not interpret `monitor_candidate_count` or `ready_count` as an immediately executable buy count.

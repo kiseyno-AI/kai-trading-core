@@ -18,8 +18,11 @@ The shared deterministic calculator allocates NET available cash by confidence
 and conservative net expected reward relative to stop/volatility risk. It caps
 whole shares by loss budget, account symbol concentration and available source
 liquidity ceilings. There is no fixed one-million-won allocation or minimum.
-The default maximum loss budget is 1.5% of account equity and the symbol cap is
-30%, matching the previous execution sizing limits. Core also reads Exec's
+The effective risk fraction (the tighter of Core and Exec, at most 1.5%) is now
+both the per-entry ceiling and a **shared account-wide downside budget**, rather
+than a separate 1.5% allowance for every entry. The symbol cap remains 30%.
+This is a conservative safety limit, not a calibrated optimal risk fraction.
+Core also reads Exec's
 active account reservation state and configured absolute cash/exposure caps
 before sizing, including when no current-session plan has been accepted.
 Non-spread round-trip cost
@@ -27,6 +30,40 @@ uses `SIGNAL_DECIDER_NEXT_OPEN_NON_SPREAD_ROUND_TRIP_COST_BPS` (default 50 bps).
 Missing optional volatility/liquidity information is audited; an explicit zero
 liquidity ceiling permits no new BUY. Missing account evidence or mandatory
 price geometry yields an observation-only quantity instead of inventing cash.
+
+## Portfolio risk and residual allocation
+
+Exec's private runtime account response adds `portfolio_risk` with schema
+`core_quantity_portfolio_risk_v1`. This DB-only evidence covers net remaining
+inventory by entry family, unique linked stop prices, and all live pending and
+conditional BUY commitments, including prior sessions. Core compares its account
+binding, freshness and exact symbol/family quantities with the complete, fresh
+broker positions it already reads. Lifetime BUY fills are never used as current
+holdings. Missing, ambiguous or mismatched evidence permits no new BUY allowance;
+the normal plan/monitoring handoff, daily pipeline and protective SELL flow remain
+independent. Failed account evidence is retried after the event debounce below.
+
+Existing holdings reserve `quantity * (max(current_mark - stop, 0) + current_mark
+* cost_rate)`. New and pending BUYs reserve `max(entry - stop, ATR_distance) +
+entry * cost_rate` per share. `cost_rate` is the configured full round-trip cost,
+used conservatively without guessing a buy/sell commission split. Additional
+cash reserves are `entry * (1 + cost_rate)` per share. The same costs cannot be
+spent again during residual allocation. Historical entry costs are not charged
+again to held inventory. These are modeled stop/ATR and cost reserves, not a
+guarantee against market gaps or a peak-to-trough drawdown bound.
+Broker-acknowledged pending principal is already absent from orderable cash;
+its modeled cost reserve is retained separately, including during projected
+cancellations. Both pending principal and future rights also consume the shared
+symbol limit, including entries from earlier sessions.
+
+All simultaneously executable conditional orders reserve capital and downside;
+estimated touch probabilities never discount obligations. Pending orders still
+consume both resources until cancellation is acknowledged. The calculator keeps
+the original relative weights, then makes one stable, bounded residual pass
+over candidates with remaining capacity. It cannot exceed account cash, shared
+risk, aggregate symbol/liquidity or configured absolute total limits, or sell
+filled shares. It leaves residual cash where no whole share fits. No probability
+or Kelly model, score threshold or price contract changes in this rollout.
 
 ## Shared lifecycle
 
@@ -37,7 +74,15 @@ shared handoff, not in a second independently implemented daily pipeline.
 Initial quantities are prepared for dispatch. Same-session preopen and opening
 refreshes finalize current account evidence; during the regular session the
 background runner checks the persisted last successful refresh and renews
-quantities every 7,200 seconds. Closed, holiday, disabled and dry-run execution
+quantities every 7,200 seconds. Confirmed fill, exit and order-state changes in
+the existing stored Exec readback also trigger a full-account refresh, coalesced
+by `CORE_QUANTITY_EVENT_REFRESH_SECONDS` (default 300; minimum 60). Change
+detection uses stored readback and a bounded DB-only Exec account probe, at most
+once per debounce interval, to notice prior-session inventory/pending changes.
+It makes no quote/provider call. A mere
+price tick, readback timestamp or own quantity revision cannot trigger a loop.
+Only an admitted recomputation performs the existing bounded account reads.
+Closed, holiday, disabled and dry-run execution
 states do not submit quantity revisions. EOD recovery admission and active
 recovery work do not gate quantity refresh or plan handoff. Existing per-plan
 source, account, session and buy-authority checks remain effective.
@@ -79,3 +124,13 @@ from a local quantity proposal or an accepted HTTP request. For Core-sized rows,
 `core_allocation_budget_krw`/`estimated_notional_krw` use that policy's entry
 ceiling. The stored route configuration's legacy `allocation_budget_krw` is not
 the quantity authority.
+
+New sizing evidence includes `available_portfolio_risk_krw`,
+`portfolio_risk_budget_krw`, `portfolio_held_risk_krw`,
+`portfolio_outside_commitment_risk_krw`, `portfolio_local_commitment_risk_krw`,
+`execution_event_fingerprint` and the admitted `refresh_reason`. These private
+diagnostics are not public account totals. Deploy the compatible Exec evidence
+reader first, verify its complete account evidence, then deploy Core. Refresh
+quantities through the existing lifecycle; never rerun summaries or deciders to
+apply a sizing change. Existing acknowledged prices and SELL protection remain
+the same.

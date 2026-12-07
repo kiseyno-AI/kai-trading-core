@@ -88,6 +88,12 @@ New dispatch BUY quantities use Core-owned `core_sized` cumulative whole-share
 allowances. Inspect `submission.core_quantity_sizing` for calculation inputs,
 immutable initial policy, last acknowledged policy and pending quantity-only
 delivery. The shared preopen/OPEN runner refreshes quantities every two hours
+and on cached execution-state changes with a 300-second debounce. A shared
+account-wide stop/ATR and cost budget includes proven held inventory, pending
+orders and simultaneous conditional entry rights; residual allocations preserve
+all cash, symbol, liquidity and absolute limits. Exec portfolio-risk evidence is
+required for new BUY authority. Neither this evidence nor its failure gates the
+daily pipeline or protective SELL flow. Quantities refresh
 without rerunning daily stages or agents. Filled holdings and price levels are
 unchanged; Exec retains order-state and execution-time checks. Accepted legacy
 agent-sized plans remain compatible. See [quantity planning](CORE_QUANTITY_SIZING.md).
