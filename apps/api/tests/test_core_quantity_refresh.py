@@ -528,9 +528,13 @@ def test_failed_optional_account_probe_is_debounced_without_revoking_valid_allow
     assert calls == 1
 
 
-def test_prior_session_cancel_triggers_reallocation_without_per_tick_broker_reads(persisted_runtime, monkeypatch):
+@pytest.mark.parametrize('reservation', ['open', 'unsubmitted'])
+@pytest.mark.parametrize(('before', 'after'), [(1, 0), (0, 1), (1, 2)])
+def test_outside_authority_changes_trigger_reallocation_without_per_tick_broker_reads(
+    persisted_runtime, monkeypatch, reservation, before, after,
+):
     integration, accounts, accept = persisted_runtime
-    cancelled = False
+    changed = False
     reads = []
     for name in ('get_account_summary', 'get_positions', 'get_buying_power'):
         original = getattr(accounts, name)
@@ -543,9 +547,11 @@ def test_prior_session_cancel_triggers_reallocation_without_per_tick_broker_read
 
     async def runtime():
         packet = runtime_snapshot(accounts.now)
-        if not cancelled:
+        quantity = after if changed else before
+        if quantity:
             packet['core_quantity_account']['portfolio_risk']['commitments'] = [
-                commitment(77, {'filled_quantity': 0, 'open_quantity': 1, 'target_quantity': 1}, '000660')
+                commitment(77, {'filled_quantity': 0, 'open_quantity': quantity if reservation == 'open' else 0,
+                                'target_quantity': quantity}, '000660')
             ]
         return packet
 
@@ -559,7 +565,7 @@ def test_prior_session_cancel_triggers_reallocation_without_per_tick_broker_read
         accounts.now = NOW + timedelta(seconds=seconds)
         assert asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))['skipped_count'] == 1
     assert len(reads) == 3
-    cancelled = True
+    changed = True
     accounts.now = NOW + timedelta(minutes=5)
     result = asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))
     assert result['updated_count'] == 1

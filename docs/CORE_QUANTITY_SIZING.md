@@ -78,7 +78,10 @@ quantities every 7,200 seconds. Confirmed fill, exit and order-state changes in
 the existing stored Exec readback also trigger a full-account refresh, coalesced
 by `CORE_QUANTITY_EVENT_REFRESH_SECONDS` (default 300; minimum 60). Change
 detection uses stored readback and a bounded DB-only Exec account probe, at most
-once per debounce interval, to notice prior-session inventory/pending changes.
+once per debounce interval, to notice prior-session inventory/pending changes
+and grants, withdrawals, quantity or risk-price changes in another cohort's
+conditional BUY authority. Those rights reserve cash and risk even before an
+order is submitted.
 It makes no quote/provider call. A mere
 price tick, readback timestamp or own quantity revision cannot trigger a loop.
 Only an admitted recomputation performs the existing bounded account reads.

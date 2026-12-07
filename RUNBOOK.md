@@ -14,7 +14,8 @@ Core's existing complete broker positions. The effective risk fraction (at most
 1.5%) is shared across account holdings, pending and conditional BUY allowances;
 it is not multiplied by candidate count. Missing evidence withdraws new BUY
 authority only and retries after the 300-second event debounce. Do not bypass
-the evidence check or rerun agents. Fill/cancel changes trigger bounded quantity
+the evidence check or rerun agents. Fill/cancel changes and changes to another
+cohort's conditional BUY allowance or risk prices trigger bounded quantity
 refreshes; price ticks and own ACK timestamps do not.
 Core and Exec evidence must use synchronized UTC clocks: future timestamps or
 evidence older than 300 seconds are rejected rather than treated as risk-free.
