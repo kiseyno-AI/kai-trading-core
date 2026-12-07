@@ -1,16 +1,21 @@
 import asyncio
 from contextlib import ExitStack
+from dataclasses import replace
 import unittest
 from unittest.mock import AsyncMock, patch
 
 from app.eod import runner as runner_module
 from app.eod.auto_pykrx import RecoveryOnlyScheduleDisposition
-from app.eod.runner import BACKGROUND_RUNNER_STEP_TIMEOUT_SECONDS, EODBackgroundRunner
+from app.eod.runner import (
+    BACKGROUND_RUNNER_STEP_TIMEOUT_SECONDS,
+    RECOVERY_INSPECTION_SINGLE_FLIGHT_KEY,
+    EODBackgroundRunner,
+)
 from app.market.clock import MarketState
 
 
 class RecoveryHandoffIsolationTests(unittest.IsolatedAsyncioTestCase):
-    async def _exercise(self, state, disposition=None, *, active=False, ticks=1, stalled=False):
+    async def _exercise(self, state, disposition=None, *, active=False, ticks=1, stalled=False, end_state=None):
         runner = EODBackgroundRunner(interval_seconds=0)
         original_sleep = asyncio.sleep
         tick_finished = asyncio.Event()
@@ -18,13 +23,19 @@ class RecoveryHandoffIsolationTests(unittest.IsolatedAsyncioTestCase):
         poll_release = asyncio.Event()
         events = []
         inspected_tasks = []
-        inspection_key = 'auto_pykrx_schedule_daily_pipeline_if_due'
+        inspection_key = RECOVERY_INSPECTION_SINGLE_FLIGHT_KEY
         market = MarketState(
             market='KRX', state=state, is_trading_day=True, is_open=state == 'OPEN',
             server_time=f'2026-12-07T{"08:00:00" if state == "PREOPEN" else "09:05:00"}+09:00',
             session_open_at='2026-12-07T09:00:00+09:00',
             session_close_at='2026-12-07T15:30:00+09:00',
         )
+        clock = AsyncMock(return_value=market)
+        if end_state is not None:
+            clock.side_effect = [market, market, replace(
+                market, state=end_state, is_open=False, is_trading_day=end_state == 'CLOSED',
+                server_time='2026-12-07T16:00:00+09:00',
+            )]
 
         async def inspect(**_kwargs):
             if stalled:
@@ -50,10 +61,13 @@ class RecoveryHandoffIsolationTests(unittest.IsolatedAsyncioTestCase):
 
         with ExitStack() as stack:
             stack.enter_context(patch.object(runner_module.settings, 'background_runner_enabled', True))
-            stack.enter_context(patch.object(runner_module, 'async_get_market_state', AsyncMock(return_value=market)))
+            stack.enter_context(patch.object(runner_module, 'async_get_market_state', clock))
             stack.enter_context(patch.object(runner_module.auto_pykrx_eod_scheduler.state, 'active_task', active))
             inspection = stack.enter_context(patch.object(
                 runner_module.auto_pykrx_eod_scheduler, 'schedule_recovery_if_due', AsyncMock(side_effect=inspect),
+            ))
+            daily_schedule = stack.enter_context(patch.object(
+                runner_module.auto_pykrx_eod_scheduler, 'schedule_daily_pipeline_if_due', AsyncMock(),
             ))
             stack.enter_context(patch.object(runner_module.auto_pykrx_eod_scheduler, 'stop', AsyncMock(side_effect=stop_scheduler)))
             stack.enter_context(patch.object(runner, '_run_pending_session_cleanup', AsyncMock()))
@@ -81,15 +95,16 @@ class RecoveryHandoffIsolationTests(unittest.IsolatedAsyncioTestCase):
                 await runner.start()
                 await asyncio.wait_for(tick_finished.wait(), timeout=1)
                 await original_sleep(0)
-                self.assertEqual(dispatch.await_count, ticks)
-                self.assertEqual(quantities.await_count, ticks)
+                handoff_ticks = ticks - (end_state is not None)
+                self.assertEqual(dispatch.await_count, handoff_ticks)
+                self.assertEqual(quantities.await_count, handoff_ticks)
                 expected_dispatch = {
                     'target_trade_date': '2026-12-07', 'refresh_plan': False,
                     'trigger': 'preopen_exec_dispatch' if state == 'PREOPEN' else 'market_open_exec_dispatch',
                 }
                 self.assertTrue(all(call.kwargs == expected_dispatch for call in dispatch.await_args_list))
                 self.assertTrue(all(call.kwargs == {'target_trade_date': '2026-12-07'} for call in quantities.await_args_list))
-                self.assertEqual(readback.call_count, ticks if state == 'OPEN' else 0)
+                self.assertEqual(readback.call_count, handoff_ticks if state == 'OPEN' else 0)
                 if state == 'OPEN':
                     readback.assert_called_with(
                         target_trade_date='2026-12-07', trigger='market_open_scheduler',
@@ -97,6 +112,10 @@ class RecoveryHandoffIsolationTests(unittest.IsolatedAsyncioTestCase):
                     )
                 local_buy.assert_not_awaited()
                 local_sell.assert_not_awaited()
+                if end_state is None:
+                    daily_schedule.assert_not_awaited()
+                else:
+                    daily_schedule.assert_awaited_once_with(expected_market_state=end_state)
                 self.assertEqual(inspection.await_count, 0 if active else 1)
                 if not active:
                     inspection.assert_awaited_once_with(expected_market_state=state)
@@ -133,3 +152,9 @@ class RecoveryHandoffIsolationTests(unittest.IsolatedAsyncioTestCase):
         for state in ('PREOPEN', 'OPEN'):
             with self.subTest(state=state):
                 await self._exercise(state, ticks=2, stalled=True)
+
+    async def test_stalled_live_inspection_cannot_starve_later_daily_scheduling(self):
+        for state in ('PREOPEN', 'OPEN'):
+            for end_state in ('CLOSED', 'WEEKEND', 'HOLIDAY'):
+                with self.subTest(state=state, end_state=end_state):
+                    await self._exercise(state, ticks=2, stalled=True, end_state=end_state)

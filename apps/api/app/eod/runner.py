@@ -33,7 +33,7 @@ MARKET_SNAPSHOT_OPEN_DRIVE_START_KST = time(8, 50)
 MARKET_SNAPSHOT_OPEN_DRIVE_END_EXCLUSIVE_KST = time(15, 31)
 NEXT_OPEN_PLAN_REFRESH_SINGLE_FLIGHT_KEY = 'signal_decider_next_open_execution_refresh_plan_if_due'
 OPEN_EXEC_DISPATCH_SINGLE_FLIGHT_KEY = 'signal_decider_exec_dispatch_open_plan'
-AUTO_PYKRX_SCHEDULE_SINGLE_FLIGHT_KEY = 'auto_pykrx_schedule_daily_pipeline_if_due'
+RECOVERY_INSPECTION_SINGLE_FLIGHT_KEY = 'auto_pykrx_schedule_recovery_if_due'
 BUY_AUTHORITY_REVOCATION_CONSECUTIVE_FAILURE_THRESHOLD = 3
 DAILY_COVERAGE_AUDIT_STEP = 'daily_coverage_audit'
 DAILY_COVERAGE_AUDIT_MIN_INTERVAL = timedelta(hours=1)
@@ -440,7 +440,7 @@ class EODBackgroundRunner:
             with suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
-        inspection = self._async_step_tasks.get(AUTO_PYKRX_SCHEDULE_SINGLE_FLIGHT_KEY)
+        inspection = self._async_step_tasks.get(RECOVERY_INSPECTION_SINGLE_FLIGHT_KEY)
         if inspection is not None and not inspection.done():
             inspection.cancel()
             with suppress(asyncio.CancelledError):
@@ -739,7 +739,7 @@ class EODBackgroundRunner:
 
     def _start_recovery_inspection(self, market: object) -> None:
         # Recovery is maintenance; its result or latency cannot gate trading.
-        name = AUTO_PYKRX_SCHEDULE_SINGLE_FLIGHT_KEY
+        name = RECOVERY_INSPECTION_SINGLE_FLIGHT_KEY
         running = self._async_step_tasks.get(name)
         if running is not None and not running.done():
             return
@@ -838,7 +838,7 @@ class EODBackgroundRunner:
                         )
                         market_snapshot_refreshed = True
                     await self._run_async_step(
-                        AUTO_PYKRX_SCHEDULE_SINGLE_FLIGHT_KEY,
+                        'auto_pykrx_schedule_daily_pipeline_if_due',
                         auto_pykrx_eod_scheduler.schedule_daily_pipeline_if_due(
                             expected_market_state=market.state
                         ),

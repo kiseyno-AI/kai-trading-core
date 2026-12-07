@@ -12,6 +12,7 @@ from app.eod.runner import (
     NEXT_OPEN_PLAN_REFRESH_TIMEOUT_SECONDS,
     NEXT_OPEN_PLAN_REFRESH_SINGLE_FLIGHT_KEY,
     OPEN_EXEC_DISPATCH_SINGLE_FLIGHT_KEY,
+    RECOVERY_INSPECTION_SINGLE_FLIGHT_KEY,
     is_preopen_exec_dispatch_due,
 )
 from app.market.clock import MarketState
@@ -2367,11 +2368,11 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(release_inspection.is_set())
             self.assertIn(
-                'auto_pykrx_schedule_daily_pipeline_if_due',
+                RECOVERY_INSPECTION_SINGLE_FLIGHT_KEY,
                 runner._async_step_tasks,
             )
             self.assertNotIn(
-                'auto_pykrx_schedule_daily_pipeline_if_due',
+                RECOVERY_INSPECTION_SINGLE_FLIGHT_KEY,
                 runner._step_timeout_cooldowns,
             )
             refresh_snapshot.assert_awaited_once_with(

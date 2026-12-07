@@ -313,6 +313,8 @@ remains blocking; no model or plan publication is invented for an empty chain.
 
 Recovery admission controls maintenance only. During PREOPEN and OPEN the runner
 starts at most one recovery inspection in the background without awaiting it.
+The inspection uses its own task key so a stalled live-session inspection cannot
+occupy the CLOSED, WEEKEND or HOLIDAY daily scheduling slot.
 Pending, active, blocked, failed, unknown or stalled recovery must never suppress
 current-session plan refresh, Exec handoff, quantity refresh, order readback or
 protective sells. Inspect recovery progress separately in `GET /eod/status`;
