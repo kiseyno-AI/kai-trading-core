@@ -80,11 +80,12 @@ def _portfolio_execution_events(runtime: dict, current_entries: set[tuple[str, s
             return None
         if (item.get('execution_plan_id'), item.get('core_item_key')) in current_entries:
             continue
-        if _whole(item.get('filled_quantity')) or _whole(item.get('open_quantity')):
+        if any(_whole(item.get(key)) for key in ('filled_quantity', 'open_quantity', 'unsubmitted_quantity')):
             events.append({key: item.get(key) for key in (
-                'commitment_key', 'symbol', 'filled_quantity', 'open_quantity',
+                'commitment_key', 'symbol', 'filled_quantity', 'open_quantity', 'unsubmitted_quantity',
+                'sizing_price', 'stop_loss_price', 'risk_distance',
             )})
-    # No marks, timestamps, target allowances or own revisions: only inventory/order events.
+    # Outside authority also reserves risk; own revisions and volatile timestamps remain excluded.
     material = [sorted(positions, key=lambda item: item.get('symbol', '')),
                 sorted(events, key=lambda item: item.get('commitment_key', ''))]
     return hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
