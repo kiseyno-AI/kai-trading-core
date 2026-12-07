@@ -117,6 +117,8 @@ def portfolio_risk_headroom(
                 raise ValueError('quantity_portfolio_commitment_duplicate')
             current_seen.add(identity)
             continue
+        if identity in known_entries and virtual != known_entries[identity]['expected_unsubmitted_quantity']:
+            raise ValueError('quantity_portfolio_virtual_commitment_changed')
         outside_risk += (pending + virtual) * risk
         if identity not in known_entries:
             price = _decimal(item['sizing_price'])

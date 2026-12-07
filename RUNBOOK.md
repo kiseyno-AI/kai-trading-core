@@ -16,6 +16,8 @@ it is not multiplied by candidate count. Missing evidence withdraws new BUY
 authority only and retries after the 300-second event debounce. Do not bypass
 the evidence check or rerun agents. Fill/cancel changes trigger bounded quantity
 refreshes; price ticks and own ACK timestamps do not.
+Core and Exec evidence must use synchronized UTC clocks: future timestamps or
+evidence older than 300 seconds are rejected rather than treated as risk-free.
 
 Role-specific numeric entry-pattern planning and its exact final-decider-only
 refresh procedure are documented in [ENTRY_PATTERN_PLANNING.md](docs/ENTRY_PATTERN_PLANNING.md).

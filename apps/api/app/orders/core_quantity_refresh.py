@@ -308,6 +308,16 @@ class CoreQuantityRefreshService:
                                for key, value in executions.items() if key in requested_ids and 'execution_plan_id' in value}
             known_entries = {(value['execution_plan_id'], value['core_item_key']): value
                              for value in executions.values() if 'execution_plan_id' in value}
+            for context in context_rows:
+                state = executions.get(context.id) or {}
+                identity = (state.get('execution_plan_id'), state.get('core_item_key'))
+                if identity not in known_entries:
+                    continue
+                expires = _datetime(_object(_state(context).get('policy')).get('valid_until'))
+                known_entries[identity]['expected_unsubmitted_quantity'] = (
+                    max(state['target_quantity'] - state['filled_quantity'] - state['open_quantity'], 0)
+                    if not state.get('entry_closed') and expires is not None and expires > checked_at else 0
+                )
             portfolio = portfolio_risk_headroom(
                 quantity_account.get('portfolio_risk'), account_reference=account,
                 positions=positions.get('items', []), current_entries=current_entries, known_entries=known_entries,
@@ -602,6 +612,7 @@ class CoreQuantityRefreshService:
                     last_probe = max(self._last_account_event_probe.get(account, last_ack), last_ack)
                     if last_probe is not None and now - last_probe >= timedelta(seconds=settings.core_quantity_event_refresh_seconds):
                         self._last_account_event_probe[account] = now
+                        # Failed probes are also debounced; periodic renewal remains independent.
                         try:
                             runtime_payload = await self.integration.client.get_runtime_status()
                             identities = set()

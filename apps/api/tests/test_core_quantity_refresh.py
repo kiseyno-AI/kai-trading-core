@@ -243,7 +243,8 @@ def test_prior_session_pending_buys_share_the_same_symbol_exposure_ceiling(monke
     assert row.submission_payload['core_quantity_sizing']['policy']['target_quantity'] == 1
 
 
-def test_outside_cancellation_between_readbacks_cannot_reuse_its_unsubmitted_cash():
+@pytest.mark.parametrize('changed', ['cancelled_pending', 'understated_virtual'])
+def test_outside_snapshot_changes_cannot_reuse_its_unsubmitted_cash(changed):
     old, new = plan_row(), plan_row(2)
     old.symbol = '000660'
 
@@ -252,7 +253,8 @@ def test_outside_cancellation_between_readbacks_cannot_reuse_its_unsubmitted_cas
             packet = runtime_snapshot()
             if old.submission_payload.get('exec_dispatch'):
                 packet['core_quantity_account']['portfolio_risk']['commitments'] = [
-                    commitment(1, {'target_quantity': 99, 'filled_quantity': 0, 'open_quantity': 0}, '000660')
+                    commitment(1, {'target_quantity': 0 if changed == 'understated_virtual' else 99,
+                                   'filled_quantity': 0, 'open_quantity': 0}, '000660')
                 ]
             return packet
 
@@ -260,7 +262,7 @@ def test_outside_cancellation_between_readbacks_cannot_reuse_its_unsubmitted_cas
             return {'items': [{'external_plan_id': external_plan_id, 'execution_plan_id': 'remote-1',
                                'item_states': [{'core_item_key': '1:entry', 'core_quantity_state': {
                                    'target_quantity': 99, 'revision': 1, 'filled_quantity': 0,
-                                   'open_quantity': 99, 'submission_uncertain': False,
+                                   'open_quantity': 0 if changed == 'understated_virtual' else 99, 'submission_uncertain': False,
                                }}]}]}
 
     class ScopedIntegration(Integration):
@@ -278,7 +280,10 @@ def test_outside_cancellation_between_readbacks_cannot_reuse_its_unsubmitted_cas
     asyncio.run(service.prepare_initial([old, new], {1: snapshot(), 2: snapshot(2)}, now=NOW, dry_run=True))
     policy = new.submission_payload['core_quantity_sizing']['policy']
     assert policy['target_quantity'] == 0
-    assert policy['sizing_inputs']['account_error'] == 'quantity_portfolio_execution_snapshot_changed'
+    assert policy['sizing_inputs']['account_error'] == (
+        'quantity_portfolio_virtual_commitment_changed' if changed == 'understated_virtual'
+        else 'quantity_portfolio_execution_snapshot_changed'
+    )
 
 
 def test_stale_account_snapshot_yields_observation_policy_without_inventing_cash():
@@ -484,6 +489,43 @@ def test_expired_allowance_renews_when_exec_omits_its_unexecutable_commitment(pe
     assert result['updated_count'] == 1
     assert integration.client.calls[0]['items'][0]['target_quantity'] == 99
     assert 'account_error' not in integration.client.calls[0]['items'][0]['sizing_inputs']
+
+
+def test_missing_ack_timestamps_renew_directly_without_entering_the_event_probe(persisted_runtime):
+    integration, accounts, accept = persisted_runtime
+    service = CoreQuantityRefreshService(integration, accounts)
+    asyncio.run(service.prepare_initial(integration._load_next_open_rows(target_trade_date=NOW.date()), {1: snapshot()}, now=NOW))
+    accept()
+    with core_quantity_refresh.session_scope() as session:
+        row = session.get(SignalDeciderExecutionPlanItem, 1)
+        payload = copy.deepcopy(row.submission_payload)
+        payload['core_quantity_sizing']['last_ack_at'] = None
+        payload['core_quantity_sizing']['policy']['calculated_at'] = None
+        row.submission_payload = payload
+    accounts.now = NOW + timedelta(minutes=1)
+    assert asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))['updated_count'] == 1
+
+
+def test_failed_optional_account_probe_is_debounced_without_revoking_valid_allowance(persisted_runtime, monkeypatch):
+    integration, accounts, accept = persisted_runtime
+    service = CoreQuantityRefreshService(integration, accounts)
+    asyncio.run(service.prepare_initial(integration._load_next_open_rows(target_trade_date=NOW.date()), {1: snapshot()}, now=NOW))
+    accept()
+    calls = 0
+
+    async def unavailable():
+        nonlocal calls
+        calls += 1
+        raise TimeoutError('optional account event probe unavailable')
+
+    monkeypatch.setattr(integration.client, 'get_runtime_status', unavailable)
+    accounts.now = NOW + timedelta(minutes=5)
+    result = asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))
+    assert result['skipped_count'] == 1
+    assert result['event_probe_error'] == 'TimeoutError'
+    assert integration.client.calls == []
+    assert asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now + timedelta(seconds=1)))['skipped_count'] == 1
+    assert calls == 1
 
 
 def test_prior_session_cancel_triggers_reallocation_without_per_tick_broker_reads(persisted_runtime, monkeypatch):
