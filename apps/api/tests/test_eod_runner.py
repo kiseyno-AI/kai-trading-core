@@ -12,6 +12,7 @@ from app.eod.runner import (
     NEXT_OPEN_PLAN_REFRESH_TIMEOUT_SECONDS,
     NEXT_OPEN_PLAN_REFRESH_SINGLE_FLIGHT_KEY,
     OPEN_EXEC_DISPATCH_SINGLE_FLIGHT_KEY,
+    RECOVERY_INSPECTION_SINGLE_FLIGHT_KEY,
     is_preopen_exec_dispatch_due,
 )
 from app.market.clock import MarketState
@@ -1802,7 +1803,7 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
         reconcile.assert_not_awaited()
         refresh_portfolio.assert_not_awaited()
 
-    async def test_open_loop_db_inspection_unknown_blocks_buy_but_keeps_monitoring(
+    async def test_open_loop_unknown_recovery_keeps_execution_and_monitoring(
         self,
     ) -> None:
         calls = await self._run_open_recovery_disposition_tick(
@@ -1816,7 +1817,9 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
         calls['refresh_master'].assert_called_once_with()
         calls['refresh_snapshot'].assert_awaited_once()
         calls['dispatch_plan'].assert_not_awaited()
-        calls['run_execution'].assert_not_awaited()
+        calls['run_execution'].assert_awaited_once_with(
+            trigger='market_open_scheduler'
+        )
         calls['run_auto_sell'].assert_awaited_once_with(
             trigger='market_open_scheduler'
         )
@@ -1825,7 +1828,7 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
             trigger='background_runner:open'
         )
 
-    async def test_open_loop_recovery_debt_blocks_buy_but_keeps_monitoring(
+    async def test_open_loop_recovery_debt_keeps_execution_and_monitoring(
         self,
     ) -> None:
         calls = await self._run_open_recovery_disposition_tick(
@@ -1838,7 +1841,9 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
         calls['refresh_master'].assert_called_once_with()
         calls['refresh_snapshot'].assert_awaited_once()
         calls['dispatch_plan'].assert_not_awaited()
-        calls['run_execution'].assert_not_awaited()
+        calls['run_execution'].assert_awaited_once_with(
+            trigger='market_open_scheduler'
+        )
         calls['run_auto_sell'].assert_awaited_once_with(
             trigger='market_open_scheduler'
         )
@@ -1847,7 +1852,7 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
             trigger='background_runner:open'
         )
 
-    async def test_open_loop_recovery_debt_keeps_delegated_exec_readback(
+    async def test_open_loop_recovery_debt_keeps_delegated_exec_dispatch(
         self,
     ) -> None:
         runner = EODBackgroundRunner(interval_seconds=0)
@@ -1892,6 +1897,7 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
                 'schedule_signal_decider_exec_readback_refresh',
                 return_value={'request': {}, 'refresh': {}},
             ) as schedule_readback,
+            patch.object(runner, '_start_core_quantity_refresh') as refresh_quantity,
             patch(
                 'app.eod.runner.trading_order_reconciliation_service.run_periodic_if_due',
                 new=AsyncMock(),
@@ -1905,30 +1911,36 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
             runner._running = True
             await runner._run_loop()
 
-        refresh_plan.assert_not_called()
-        dispatch_plan.assert_not_awaited()
+        refresh_plan.assert_called_once()
+        dispatch_plan.assert_awaited_once_with(
+            target_trade_date='2026-09-14',
+            refresh_plan=False,
+            trigger='market_open_exec_dispatch',
+        )
+        refresh_quantity.assert_called_once_with('2026-09-14')
         schedule_readback.assert_called_once_with(
             target_trade_date='2026-09-14',
-            trigger='market_open_recovery_debt_monitor',
+            trigger='market_open_scheduler',
             timeout_seconds=BACKGROUND_RUNNER_STEP_TIMEOUT_SECONDS,
         )
 
-    async def test_open_loop_legacy_due_started_still_blocks_buy_only(
+    async def test_open_loop_started_recovery_keeps_execution_and_monitoring(
         self,
     ) -> None:
         calls = await self._run_open_recovery_disposition_tick(
             RecoveryOnlyScheduleDisposition.DUE_STARTED,
         )
 
-        # Retain fail-closed compatibility if an older scheduler reports that
-        # it started recovery before the runner can observe active_task.
+        # Starting maintenance does not change the normal execution cycle.
         from app.eod.runner import auto_pykrx_eod_scheduler
 
         self.assertFalse(auto_pykrx_eod_scheduler.state.active_task)
         calls['refresh_master'].assert_called_once_with()
         calls['refresh_snapshot'].assert_awaited_once()
         calls['dispatch_plan'].assert_not_awaited()
-        calls['run_execution'].assert_not_awaited()
+        calls['run_execution'].assert_awaited_once_with(
+            trigger='market_open_scheduler'
+        )
         calls['run_auto_sell'].assert_awaited_once_with(
             trigger='market_open_scheduler'
         )
@@ -1986,7 +1998,7 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
         calls['reconcile'].assert_not_awaited()
         calls['refresh_portfolio'].assert_not_awaited()
 
-    async def test_preopen_loop_keeps_monitoring_but_blocks_new_plan_when_recovery_debt_is_pending(
+    async def test_preopen_loop_recovery_debt_keeps_plan_and_monitoring(
         self,
     ) -> None:
         runner = EODBackgroundRunner(interval_seconds=0)
@@ -2062,13 +2074,11 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
             force_index=False,
         )
         refresh_master.assert_called_once_with()
-        refresh_plan.assert_not_called()
-        dispatch_plan.assert_not_awaited()
-        schedule_readback.assert_called_once_with(
-            target_trade_date='2026-09-14',
-            trigger='preopen_recovery_debt_monitor',
-            timeout_seconds=BACKGROUND_RUNNER_STEP_TIMEOUT_SECONDS,
+        refresh_plan.assert_called_once_with(
+            _live_market_snapshot_loop=ANY,
         )
+        dispatch_plan.assert_not_awaited()
+        schedule_readback.assert_not_called()
         reconcile.assert_awaited_once_with()
         refresh_portfolio.assert_awaited_once_with(
             trigger='background_runner:preopen'
@@ -2197,7 +2207,7 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
             runner._running = True
             await runner._run_loop()
 
-        self.schedule_recovery_if_due.assert_awaited_once_with(
+        self.schedule_recovery_if_due.assert_called_once_with(
             expected_market_state='PREOPEN'
         )
         self.assertEqual(market_clock.await_count, 2)
@@ -2207,7 +2217,7 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
         reconcile.assert_not_awaited()
         refresh_portfolio.assert_not_awaited()
 
-    async def test_open_loop_active_recovery_blocks_buy_but_keeps_monitoring(
+    async def test_open_loop_active_recovery_keeps_execution_and_monitoring(
         self,
     ) -> None:
         runner = EODBackgroundRunner(interval_seconds=0)
@@ -2284,7 +2294,9 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
         refresh_snapshot.assert_awaited_once()
         refresh_plan.assert_not_called()
         dispatch_plan.assert_not_awaited()
-        run_execution.assert_not_awaited()
+        run_execution.assert_awaited_once_with(
+            trigger='market_open_scheduler'
+        )
         run_auto_sell.assert_awaited_once_with(
             trigger='market_open_scheduler'
         )
@@ -2293,7 +2305,7 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
             trigger='background_runner:open'
         )
 
-    async def test_preopen_recovery_inspection_timeout_blocks_plan_but_keeps_monitoring(
+    async def test_preopen_stalled_recovery_does_not_delay_plan_or_monitoring(
         self,
     ) -> None:
         runner = EODBackgroundRunner(interval_seconds=0)
@@ -2351,7 +2363,18 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
                 await runner._run_loop()
 
             refresh_master.assert_called_once_with()
-            refresh_plan.assert_not_called()
+            refresh_plan.assert_called_once_with(
+                _live_market_snapshot_loop=ANY,
+            )
+            self.assertFalse(release_inspection.is_set())
+            self.assertIn(
+                RECOVERY_INSPECTION_SINGLE_FLIGHT_KEY,
+                runner._async_step_tasks,
+            )
+            self.assertNotIn(
+                RECOVERY_INSPECTION_SINGLE_FLIGHT_KEY,
+                runner._step_timeout_cooldowns,
+            )
             refresh_snapshot.assert_awaited_once_with(
                 trigger='background_runner:preopen:daily_pipeline_preflight',
                 force_index=False,

@@ -29,6 +29,13 @@ It freezes the behavior currently shipped on `main` so future web work, core ref
 
 ## Shared market-session metadata
 
+EOD recovery status describes maintenance, not execution authority. Pending,
+running, blocked, failed, unknown or stalled recovery must not gate current
+PREOPEN/OPEN plan handoff, quantity refresh, order readback or protective sells.
+Recovery inspection runs independently in one background task. Per-plan source
+validity, target session, account, price, risk and execution controls still apply;
+neither a completed recovery nor a completed plan proves an Exec acknowledgement.
+
 - Both routes now include a top-level `market_session` block.
 - `market_session.requested_date` is the freshness or pipeline date being described. `market_session.current_calendar_date` is the current Seoul calendar date from the market clock.
 - `market_session.latest_valid_trading_date` is the latest exchange trading date on or before `requested_date`.

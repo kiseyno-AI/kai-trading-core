@@ -42,7 +42,7 @@ _RECOVERY_IN_PROGRESS_REASONS = frozenset(
 
 
 class RecoveryOnlyScheduleDisposition(StrEnum):
-    """OPEN recovery admission result; only NO_DEBT permits trading work."""
+    """Recovery scheduling outcome, independent of execution authority."""
 
     NO_DEBT = 'no_debt'
     DUE_STARTED = 'due_started'

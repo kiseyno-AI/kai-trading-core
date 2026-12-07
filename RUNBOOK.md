@@ -311,10 +311,17 @@ they do not represent model work. Explicit-run compacted requests must retain
 their omission count. Missing, altered, active, or extra authority evidence
 remains blocking; no model or plan publication is invented for an empty chain.
 
-The scheduler's admission result feeds the background runner's existing global
-plan-refresh/Exec-handoff/Core-buy gate. All per-plan model, risk, price, quote,
-session, kill-switch and order-authority checks remain required. CLOSED daily
-collection and explicit stage recovery continue to use the original rules.
+Recovery admission controls maintenance only. During PREOPEN and OPEN the runner
+starts at most one recovery inspection in the background without awaiting it.
+The inspection uses its own task key so a stalled live-session inspection cannot
+occupy the CLOSED, WEEKEND or HOLIDAY daily scheduling slot.
+Pending, active, blocked, failed, unknown or stalled recovery must never suppress
+current-session plan refresh, Exec handoff, quantity refresh, order readback or
+protective sells. Inspect recovery progress separately in `GET /eod/status`;
+its completion is not evidence that a plan reached Exec. All per-plan source,
+risk, price, quote, account, session, kill-switch and order-authority checks
+remain required. CLOSED daily collection and explicit stage recovery continue
+to use the original rules; no historical failure is erased or marked completed.
 
 - Core server should stay up 24/7.
 - The API startup path tries to prime the persisted `/market/snapshot` cache once. On a KRX trading day the background runner uses the half-open 08:50–15:31 KST open-drive window (through the 15:30 session row) to refresh both the KIS index and investor-flow legs every `MARKET_SNAPSHOT_OPEN_DRIVE_REFRESH_INTERVAL_SECONDS` (default 300s); FX stays on the normal configured cadence (`MARKET_SNAPSHOT_REFRESH_INTERVAL_SECONDS`, default 3600s). The 08:50 PREOPEN refresh may fetch and prepare evidence, but a prior-session flow row is not current-session proof and KRX BUY stays fail-closed until the first same-day regular-session KIS observation at or after 09:00. During OPEN, investor flow is live-authoritative only when its provider business date/session provenance matches the current KRX session and its observation age is within `MARKET_SNAPSHOT_OPEN_DRIVE_MAX_AGE_SECONDS` (default 360s). After close, an unavailable or unverified refresh cannot overwrite the last trusted same-date 15:30 flow: Core preserves it as `cached` with its original provider observation time for same-market-date EOD strategy context only; live execution remains blocked by the runtime freshness gate, and the next-day PREOPEN date mismatch cannot revive it. Process-local single-flight coalescing is backed by a durable database bucket claim so only one process starts a bucket refresh. Transaction advisory locking makes concurrent first insert safe; attempted time, each KOSPI/KOSDAQ provider observation, receipt time, and quality form a monotonic persistence fence, so a slow failure or one regressed market leg cannot overwrite newer successful evidence merely because the other leg advanced the top-level timestamp. An initial timeout stays fail-closed while the shielded single-flight task finishes; a later success clears the runner cooldown immediately, while failure/cancellation retains it. That refresh completes before open-session plan refresh or dispatch. The configured interval cannot exceed the open-drive maximum age.
