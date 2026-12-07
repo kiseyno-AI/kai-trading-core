@@ -10,10 +10,7 @@ from app.agent_context.session_cleanup_service import (
     agent_feedback_session_cleanup_service,
 )
 from app.core.settings import settings
-from app.eod.auto_pykrx import (
-    RecoveryOnlyScheduleDisposition,
-    auto_pykrx_eod_scheduler,
-)
+from app.eod.auto_pykrx import auto_pykrx_eod_scheduler
 from app.eod.data_gap_fill import run_if_due as data_gap_fill_run_if_due
 from app.eod.master import refresh_master_if_due
 from app.market.clock import async_get_market_state
@@ -36,6 +33,7 @@ MARKET_SNAPSHOT_OPEN_DRIVE_START_KST = time(8, 50)
 MARKET_SNAPSHOT_OPEN_DRIVE_END_EXCLUSIVE_KST = time(15, 31)
 NEXT_OPEN_PLAN_REFRESH_SINGLE_FLIGHT_KEY = 'signal_decider_next_open_execution_refresh_plan_if_due'
 OPEN_EXEC_DISPATCH_SINGLE_FLIGHT_KEY = 'signal_decider_exec_dispatch_open_plan'
+AUTO_PYKRX_SCHEDULE_SINGLE_FLIGHT_KEY = 'auto_pykrx_schedule_daily_pipeline_if_due'
 BUY_AUTHORITY_REVOCATION_CONSECUTIVE_FAILURE_THRESHOLD = 3
 DAILY_COVERAGE_AUDIT_STEP = 'daily_coverage_audit'
 DAILY_COVERAGE_AUDIT_MIN_INTERVAL = timedelta(hours=1)
@@ -434,7 +432,6 @@ class EODBackgroundRunner:
     async def stop(self) -> None:
         self._running = False
         self._stopped_at = datetime.now(timezone.utc)
-        await auto_pykrx_eod_scheduler.stop()
         # Cancelling an asyncio.to_thread wrapper cannot stop its worker thread.
         # Keep the task registered until its callback observes real completion so
         # a same-process restart cannot launch a duplicate critical refresh.
@@ -443,6 +440,12 @@ class EODBackgroundRunner:
             with suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
+        inspection = self._async_step_tasks.get(AUTO_PYKRX_SCHEDULE_SINGLE_FLIGHT_KEY)
+        if inspection is not None and not inspection.done():
+            inspection.cancel()
+            with suppress(asyncio.CancelledError):
+                await inspection
+        await auto_pykrx_eod_scheduler.stop()
 
     async def _run_blocking_step(
         self,
@@ -734,6 +737,21 @@ class EODBackgroundRunner:
         self._async_step_tasks[name] = task
         task.add_done_callback(lambda completed: self._finalize_async_step(name, completed))
 
+    def _start_recovery_inspection(self, market: object) -> None:
+        # Recovery is maintenance; its result or latency cannot gate trading.
+        name = AUTO_PYKRX_SCHEDULE_SINGLE_FLIGHT_KEY
+        running = self._async_step_tasks.get(name)
+        if running is not None and not running.done():
+            return
+        task = asyncio.create_task(
+            auto_pykrx_eod_scheduler.schedule_recovery_if_due(
+                expected_market_state=market.state,
+            ),
+            name=f'eod-background-async:{name}',
+        )
+        self._async_step_tasks[name] = task
+        task.add_done_callback(lambda completed: self._finalize_async_step(name, completed))
+
     def _start_overtime_ranking_capture_if_due(self, market: object) -> None:
         # Read-only after-hours ranking snapshot (17:45-18:30 KST), started in
         # the background so a slow or failing KIS call never delays or fails
@@ -773,30 +791,9 @@ class EODBackgroundRunner:
                     continue
                 runtime_background_enabled = settings.background_runner_enabled
                 market_snapshot_refreshed = False
-                recovery_blocks_new_buys = pipeline_active
                 if market.state in {'PREOPEN', 'OPEN'}:
                     if not pipeline_active:
-                        try:
-                            scheduler_disposition = await self._run_async_step(
-                                'auto_pykrx_schedule_daily_pipeline_if_due',
-                                auto_pykrx_eod_scheduler.schedule_recovery_if_due(
-                                    expected_market_state=market.state
-                                ),
-                                return_task_result=True,
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            logger.warning(
-                                'Background recovery inspection failed closed '
-                                'without stopping monitoring: %s',
-                                exc,
-                            )
-                            scheduler_disposition = (
-                                RecoveryOnlyScheduleDisposition.UNKNOWN
-                            )
-                        recovery_blocks_new_buys = (
-                            scheduler_disposition
-                            != RecoveryOnlyScheduleDisposition.NO_DEBT
-                        )
+                        self._start_recovery_inspection(market)
                     refreshed_market = await async_get_market_state()
                     if refreshed_market.state != market.state:
                         await asyncio.sleep(self.interval_seconds)
@@ -841,7 +838,7 @@ class EODBackgroundRunner:
                         )
                         market_snapshot_refreshed = True
                     await self._run_async_step(
-                        'auto_pykrx_schedule_daily_pipeline_if_due',
+                        AUTO_PYKRX_SCHEDULE_SINGLE_FLIGHT_KEY,
                         auto_pykrx_eod_scheduler.schedule_daily_pipeline_if_due(
                             expected_market_state=market.state
                         ),
@@ -884,19 +881,18 @@ class EODBackgroundRunner:
                             fail_closed=True,
                         ),
                     )
-                    if not recovery_blocks_new_buys:
-                        await self._run_buy_authority_critical_step(
-                            name='signal_decider_next_open_execution_refresh_plan_if_due',
-                            market=market,
-                            awaitable=self._run_blocking_step(
-                                NEXT_OPEN_PLAN_REFRESH_SINGLE_FLIGHT_KEY,
-                                lambda: signal_decider_next_open_execution_service.refresh_plan_if_due(
-                                    _live_market_snapshot_loop=live_market_snapshot_loop,
-                                ),
-                                fail_closed=True,
-                                timeout_seconds=NEXT_OPEN_PLAN_REFRESH_TIMEOUT_SECONDS,
+                    await self._run_buy_authority_critical_step(
+                        name='signal_decider_next_open_execution_refresh_plan_if_due',
+                        market=market,
+                        awaitable=self._run_blocking_step(
+                            NEXT_OPEN_PLAN_REFRESH_SINGLE_FLIGHT_KEY,
+                            lambda: signal_decider_next_open_execution_service.refresh_plan_if_due(
+                                _live_market_snapshot_loop=live_market_snapshot_loop,
                             ),
-                        )
+                            fail_closed=True,
+                            timeout_seconds=NEXT_OPEN_PLAN_REFRESH_TIMEOUT_SECONDS,
+                        ),
+                    )
                     delegate_execution = (
                         signal_decider_exec_integration_service.should_delegate_execution()
                     )
@@ -907,8 +903,7 @@ class EODBackgroundRunner:
                         )
                     )
                     if reconcile_delegated_authority or (
-                        not recovery_blocks_new_buys
-                        and delegate_execution
+                        delegate_execution
                         and is_preopen_exec_dispatch_due(market)
                     ):
                         await self._run_async_step(
@@ -919,31 +914,19 @@ class EODBackgroundRunner:
                                 trigger='preopen_exec_dispatch',
                             ),
                         )
-                        if delegate_execution and not recovery_blocks_new_buys:
+                        if delegate_execution:
                             self._start_core_quantity_refresh(market.server_time[:10])
-                    elif recovery_blocks_new_buys and delegate_execution:
-                        self._schedule_exec_readback_refresh(
-                            target_trade_date=market.server_time[:10],
-                            trigger='preopen_recovery_debt_monitor',
-                        )
                 elif runtime_background_enabled and market.state == 'OPEN':
                     if signal_decider_exec_integration_service.should_delegate_execution():
-                        if recovery_blocks_new_buys:
-                            self._schedule_exec_readback_refresh(
-                                target_trade_date=market.server_time[:10],
-                                trigger='market_open_recovery_debt_monitor',
-                            )
-                            open_dispatch_task = None
-                        else:
-                            open_dispatch_task = self._async_step_tasks.get(
-                                OPEN_EXEC_DISPATCH_SINGLE_FLIGHT_KEY
-                            )
+                        open_dispatch_task = self._async_step_tasks.get(
+                            OPEN_EXEC_DISPATCH_SINGLE_FLIGHT_KEY
+                        )
                         if open_dispatch_task is not None and not open_dispatch_task.done():
                             logger.info(
                                 'Background runner skipping OPEN exec cycle while prior '
                                 'dispatch is still in flight'
                             )
-                        elif not recovery_blocks_new_buys:
+                        else:
                             await self._run_buy_authority_critical_step(
                                 name='signal_decider_open_execution_refresh_plan_if_due',
                                 market=market,
@@ -983,13 +966,12 @@ class EODBackgroundRunner:
                             ),
                         )
                     else:
-                        if not recovery_blocks_new_buys:
-                            await self._run_async_step(
-                                'signal_decider_next_open_execution_run_if_due',
-                                signal_decider_next_open_execution_service.run_market_open_execution_if_due(
-                                    trigger='market_open_scheduler'
-                                ),
-                            )
+                        await self._run_async_step(
+                            'signal_decider_next_open_execution_run_if_due',
+                            signal_decider_next_open_execution_service.run_market_open_execution_if_due(
+                                trigger='market_open_scheduler'
+                            ),
+                        )
                         await self._run_async_step(
                             'signal_decider_intraday_auto_sell_run_if_due',
                             signal_decider_intraday_auto_sell_service.run_intraday_auto_sell_if_due(

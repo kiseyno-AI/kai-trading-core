@@ -38,8 +38,9 @@ Initial quantities are prepared for dispatch. Same-session preopen and opening
 refreshes finalize current account evidence; during the regular session the
 background runner checks the persisted last successful refresh and renews
 quantities every 7,200 seconds. Closed, holiday, disabled and dry-run execution
-states do not submit quantity revisions. Existing recovery/buy-authority gates
-remain effective.
+states do not submit quantity revisions. EOD recovery admission and active
+recovery work do not gate quantity refresh or plan handoff. Existing per-plan
+source, account, session and buy-authority checks remain effective.
 
 Dynamic sizing state lives in
 `SignalDeciderExecutionPlanItem.submission_payload.core_quantity_sizing`.
