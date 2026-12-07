@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import copy
 from contextlib import contextmanager
+from decimal import Decimal
 
 import pytest
 from sqlalchemy import create_engine, select
@@ -22,9 +23,25 @@ def runtime_snapshot(now=NOW):
     return {'core_quantity_account': {
         'as_of': now.isoformat(), 'account_submission_uncertain': False,
         'account_local_unacknowledged_buy_notional_krw': '0',
+        'portfolio_risk': {
+            'schema_version': 'core_quantity_portfolio_risk_v1', 'status': 'complete',
+            'as_of': now.isoformat(), 'account_reference': 'KIS:test-00',
+            'positions': [], 'commitments': [],
+        },
         'limits': {'max_symbol_budget_krw': '3000000', 'max_total_budget_krw': '9000000',
                    'risk_fraction': '0.015', 'max_symbol_fraction': '0.30'},
     }}
+
+
+def commitment(key, state, symbol='005930', remote=None):
+    remote = remote or f'remote-{key}'
+    return {
+        'commitment_key': f'{remote}:{key}:entry', 'execution_plan_id': remote,
+        'external_plan_id': f'external-{key}', 'core_item_key': f'{key}:entry', 'symbol': symbol,
+        'sizing_price': '100', 'stop_loss_price': '95', 'risk_distance': '5',
+        'filled_quantity': state['filled_quantity'], 'open_quantity': state['open_quantity'],
+        'unsubmitted_quantity': 0 if state.get('entry_closed') else max(0, state['target_quantity'] - state['filled_quantity'] - state['open_quantity']),
+    }
 
 
 class RuntimeClient:
@@ -86,12 +103,121 @@ def test_initial_preview_sizes_from_real_account_inputs_without_mutating_price_c
     policy = row.submission_payload['core_quantity_sizing']['initial_policy']
     assert result['prepared_count'] == 1
     assert policy['type'] == 'core_sized'
-    assert policy['target_quantity'] == 100
+    assert policy['target_quantity'] == 99
     assert policy['revision'] == 1
     assert datetime.fromisoformat(policy['valid_until'].replace('Z', '+00:00')) == NOW + timedelta(hours=2)
     assert len(policy['sizing_inputs']['price_contract_digest']) == 64
     assert row.validation_payload == {}
     assert row.traceability_payload == {}
+
+
+def test_independent_roles_share_one_fee_inclusive_account_downside_budget(monkeypatch):
+    class CashAccount(Accounts):
+        async def get_buying_power(self, **kwargs):
+            payload = await super().get_buying_power(**kwargs)
+            payload['buying_power']['orderable_cash'] = 100000
+            return payload
+
+    first, second = plan_row(), plan_row(2)
+    second.symbol = '000660'
+    second.decision_agent_name = 'short-term-decider'
+    service = CoreQuantityRefreshService(Integration(), CashAccount())
+    result = asyncio.run(service.prepare_initial([first, second], {1: snapshot(), 2: snapshot(2)}, now=NOW, dry_run=True))
+    policies = [row.submission_payload['core_quantity_sizing']['policy'] for row in (first, second)]
+    # A simultaneous stop costs at least 5 + 0.5 won per share. One account has 1,500 won of risk.
+    assert result['prepared_count'] == 2
+    assert all(policy['target_quantity'] > 0 for policy in policies)
+    assert sum(policy['target_quantity'] * 5.5 for policy in policies) <= 1500
+
+
+def test_prior_session_holdings_consume_current_mark_to_stop_risk(monkeypatch):
+    class HeldAccount(Accounts):
+        async def get_positions(self, **kwargs):
+            payload = await super().get_positions(**kwargs)
+            payload['items'] = [{'symbol': '000660', 'quantity': 20, 'last_price': 100, 'market_value': 2000}]
+            return payload
+
+    integration = Integration()
+
+    async def runtime():
+        packet = runtime_snapshot()
+        packet['core_quantity_account']['portfolio_risk']['positions'] = [{
+            'symbol': '000660', 'quantity': 20,
+            'families': [{'entry_family_key': 'old-entry', 'held_quantity': 20, 'stop_loss_price': '90'}],
+        }]
+        return packet
+
+    monkeypatch.setattr(integration.client, 'get_runtime_status', runtime)
+    row = plan_row()
+    asyncio.run(CoreQuantityRefreshService(integration, HeldAccount()).prepare_initial([row], {1: snapshot()}, now=NOW, dry_run=True))
+    audit = row.submission_payload['core_quantity_sizing']['policy']['sizing_inputs']
+    assert audit['portfolio_held_risk_krw'] == '210.000'
+    assert audit['available_portfolio_risk_krw'] == '1290.000'
+
+
+@pytest.mark.parametrize('invalid', ['missing', 'wrong_account', 'stale', 'position_mismatch'])
+def test_unproven_portfolio_risk_never_becomes_zero_risk_buy_authority(monkeypatch, invalid):
+    integration = Integration()
+
+    async def runtime():
+        packet = runtime_snapshot()
+        evidence = packet['core_quantity_account']['portfolio_risk']
+        if invalid == 'missing':
+            del packet['core_quantity_account']['portfolio_risk']
+        elif invalid == 'wrong_account':
+            evidence['account_reference'] = 'KIS:other-00'
+        elif invalid == 'stale':
+            evidence['as_of'] = (NOW - timedelta(seconds=301)).isoformat()
+        else:
+            evidence['positions'] = [{'symbol': '000660', 'quantity': 1, 'families': []}]
+        return packet
+
+    monkeypatch.setattr(integration.client, 'get_runtime_status', runtime)
+    row = plan_row()
+    asyncio.run(CoreQuantityRefreshService(integration, Accounts()).prepare_initial([row], {1: snapshot()}, now=NOW, dry_run=True))
+    policy = row.submission_payload['core_quantity_sizing']['policy']
+    assert policy['target_quantity'] == 0
+    assert policy['sizing_inputs']['account_error'].startswith('quantity_portfolio_')
+
+
+def test_other_session_pending_and_conditional_buys_reserve_risk_and_cash_once(monkeypatch):
+    integration = Integration()
+
+    async def runtime():
+        packet = runtime_snapshot()
+        # A previous entry has already sold its lifetime fills, but retains 10 pending + 10 conditional shares.
+        packet['core_quantity_account']['portfolio_risk']['commitments'] = [commitment(77, {
+            'filled_quantity': 100, 'open_quantity': 10, 'target_quantity': 120,
+        }, '000660')]
+        return packet
+
+    monkeypatch.setattr(integration.client, 'get_runtime_status', runtime)
+    row = plan_row()
+    asyncio.run(CoreQuantityRefreshService(integration, Accounts()).prepare_initial([row], {1: snapshot()}, now=NOW, dry_run=True))
+    policy = row.submission_payload['core_quantity_sizing']['policy']
+    audit = policy['sizing_inputs']
+    assert policy['target_quantity'] == 89
+    assert Decimal(audit['portfolio_held_risk_krw']) == 0
+    assert Decimal(audit['portfolio_outside_commitment_risk_krw']) == 110
+    assert Decimal(audit['available_portfolio_risk_krw']) == 1390
+    assert Decimal(audit['outside_cohort_unsubmitted_notional_krw']) == 1000
+
+
+def test_duplicate_outside_liabilities_are_rejected_instead_of_releasing_risk(monkeypatch):
+    integration = Integration()
+
+    async def runtime():
+        packet = runtime_snapshot()
+        entry = commitment(77, {'filled_quantity': 0, 'open_quantity': 10, 'target_quantity': 20}, '000660')
+        packet['core_quantity_account']['portfolio_risk']['commitments'] = [entry, copy.deepcopy(entry)]
+        return packet
+
+    monkeypatch.setattr(integration.client, 'get_runtime_status', runtime)
+    row = plan_row()
+    asyncio.run(CoreQuantityRefreshService(integration, Accounts()).prepare_initial([row], {1: snapshot()}, now=NOW, dry_run=True))
+    policy = row.submission_payload['core_quantity_sizing']['policy']
+    assert policy['target_quantity'] == 0
+    assert policy['sizing_inputs']['account_error'] == 'quantity_portfolio_commitment_unproven'
 
 
 def test_stale_account_snapshot_yields_observation_policy_without_inventing_cash():
@@ -116,7 +242,7 @@ def test_current_preopen_quantity_remains_valid_when_the_market_opens(monkeypatc
     service = CoreQuantityRefreshService(integration, account_service=accounts)
     asyncio.run(service.prepare_initial([row], {1: snapshot()}, now=accounts.now, dry_run=True))
     policy = row.submission_payload['core_quantity_sizing']['initial_policy']
-    assert policy['target_quantity'] == 100
+    assert policy['target_quantity'] == 99
     assert datetime.fromisoformat(policy['valid_until'].replace('Z', '+00:00')) > NOW
 
 
@@ -162,7 +288,19 @@ def persisted_runtime(monkeypatch):
                      'open_quantity': 10, 'remaining_quantity': 70, 'submission_uncertain': False}
 
         async def get_runtime_status(self):
-            return runtime_snapshot(accounts.now)
+            packet = runtime_snapshot(accounts.now)
+            with local_session() as session:
+                if not (session.get(SignalDeciderExecutionPlanItem, 1).submission_payload or {}).get('exec_dispatch'):
+                    return packet
+            state = self.execution
+            packet['core_quantity_account']['portfolio_risk']['commitments'] = [{
+                'commitment_key': 'remote-1:1:entry', 'execution_plan_id': 'remote-1',
+                'external_plan_id': 'external-1', 'core_item_key': '1:entry', 'symbol': '005930',
+                'sizing_price': '100', 'stop_loss_price': '95', 'risk_distance': '5',
+                'filled_quantity': state['filled_quantity'], 'open_quantity': state['open_quantity'],
+                'unsubmitted_quantity': max(0, state['target_quantity'] - state['filled_quantity'] - state['open_quantity']),
+            }]
+            return packet
 
         async def list_execution_plans(self, *, external_plan_id):
             return {'items': [{'external_plan_id': external_plan_id, 'execution_plan_id': 'remote-1',
@@ -229,7 +367,7 @@ def test_two_hour_refresh_survives_restart_and_changes_only_quantity(persisted_r
     result = asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))
     assert result['updated_count'] == 1
     request = integration.client.calls[0]['items'][0]
-    assert request['target_quantity'] == 130
+    assert request['target_quantity'] == 129
     assert request['expected_revision'] == 1
     assert request['revision'] == 2
     assert not {'trigger_price', 'chase_limit_price', 'target_price', 'stop_loss_price'} & request.keys()
@@ -237,6 +375,36 @@ def test_two_hour_refresh_survives_restart_and_changes_only_quantity(persisted_r
     assert stored.submission_payload['core_quantity_sizing']['initial_policy'] == initial
     restarted = CoreQuantityRefreshService(integration, accounts)
     assert asyncio.run(restarted.refresh_if_due(NOW.date(), now=accounts.now + timedelta(minutes=5)))['skipped_count'] == 1
+
+
+def test_fill_event_refreshes_before_two_hours_and_own_ack_never_retriggers(persisted_runtime):
+    integration, accounts, accept = persisted_runtime
+    service = CoreQuantityRefreshService(integration, accounts)
+    asyncio.run(service.prepare_initial(integration._load_next_open_rows(target_trade_date=NOW.date()), {1: snapshot()}, now=NOW))
+    accept()
+    accounts.now = NOW + timedelta(minutes=5)
+    with core_quantity_refresh.session_scope() as session:
+        row = session.get(SignalDeciderExecutionPlanItem, 1)
+        row.submission_payload = {**row.submission_payload, 'exec_dispatch': {
+            **row.submission_payload['exec_dispatch'],
+            'readback': {'last_synced_at': accounts.now.isoformat(), 'derived_state': {
+                'entry_filled_quantity': '20', 'exit_filled_quantity': None,
+                'open_quantity': '20', 'order_status_counts': {'partially_filled': 1},
+            }},
+        }}
+    result = asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))
+    assert result['updated_count'] == 1
+    assert integration.client.calls[0]['items'][0]['sizing_inputs']['refresh_reason'] == 'execution_event'
+    # Restart and a newer readback timestamp alone cannot create another broker read/revision.
+    with core_quantity_refresh.session_scope() as session:
+        row = session.get(SignalDeciderExecutionPlanItem, 1)
+        payload = copy.deepcopy(row.submission_payload)
+        payload['exec_dispatch']['readback']['last_synced_at'] = (accounts.now + timedelta(minutes=6)).isoformat()
+        row.submission_payload = payload
+    restarted = CoreQuantityRefreshService(integration, accounts)
+    result = asyncio.run(restarted.refresh_if_due(NOW.date(), now=accounts.now + timedelta(minutes=6)))
+    assert result['skipped_count'] == 1
+    assert len(integration.client.calls) == 1
 
 
 def test_lost_ack_retries_identical_write_ahead_request_after_restart(persisted_runtime):
@@ -343,7 +511,7 @@ def test_stored_server_technical_snapshot_supplies_volatility_to_quantity_sizing
     snap.request_payload = {'symbol_day_context': {'technical_snapshot': {'atr_pct_14': 20}}}
     service = CoreQuantityRefreshService(Integration(), Accounts())
     asyncio.run(service.prepare_initial([row], {1: snap}, now=NOW, dry_run=True))
-    assert row.submission_payload['core_quantity_sizing']['policy']['target_quantity'] == 75
+    assert row.submission_payload['core_quantity_sizing']['policy']['target_quantity'] == 73
 
 
 def test_account_responses_timestamped_after_async_collection_started_are_fresh():
@@ -365,7 +533,7 @@ def test_account_responses_timestamped_after_async_collection_started_are_fresh(
     row = plan_row()
     service = CoreQuantityRefreshService(Integration(), DelayedAccounts())
     asyncio.run(service.prepare_initial([row], {1: snapshot()}, now=NOW, dry_run=True))
-    assert row.submission_payload['core_quantity_sizing']['policy']['target_quantity'] == 100
+    assert row.submission_payload['core_quantity_sizing']['policy']['target_quantity'] == 99
 
 
 def test_collection_elapsed_time_does_not_admit_an_unbounded_future_account_snapshot():
@@ -430,6 +598,13 @@ def test_one_due_lane_refreshes_the_whole_account_cohort_to_preserve_cash_alloca
                            'local_unacknowledged_buy_notional_krw': '0', 'account_submission_uncertain': False,
                            'item_states': [{'core_item_key': f'{key}:entry', 'core_quantity_state': states[key]}]}]}
 
+    async def runtime():
+        packet = runtime_snapshot(accounts.now)
+        packet['core_quantity_account']['portfolio_risk']['commitments'] = [
+            commitment(key, state, '005930' if key == 1 else '000660') for key, state in states.items()
+        ]
+        return packet
+
     lose_reduction = lost_reduction_ack
 
     async def post_quantities(payload):
@@ -446,6 +621,7 @@ def test_one_due_lane_refreshes_the_whole_account_cohort_to_preserve_cash_alloca
                            'revision': request['revision'], 'target_quantity': request['target_quantity']}]}
 
     monkeypatch.setattr(integration.client, 'list_execution_plans', list_plans)
+    monkeypatch.setattr(integration.client, 'get_runtime_status', runtime)
     monkeypatch.setattr(integration.client, 'post_execution_plan_quantities', post_quantities)
     cash = 6000
     accounts.now = NOW + timedelta(hours=2)
@@ -461,12 +637,12 @@ def test_one_due_lane_refreshes_the_whole_account_cohort_to_preserve_cash_alloca
         assert integration.client.calls[0] == integration.client.calls[1]
         refreshed = asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now + timedelta(seconds=2)))
         assert refreshed['updated_count'] == 2
-        assert [states[key]['target_quantity'] for key in (1, 2)] == [60, 30]
+        assert [states[key]['target_quantity'] for key in (1, 2)] == [60, 29]
         return
     assert result['updated_count'] == 2
     assert {request['items'][0]['core_item_key'] for request in integration.client.calls} == {'1:entry', '2:entry'}
-    assert [states[key]['target_quantity'] for key in (1, 2)] == [30, 30]
-    assert sum(state['target_quantity'] * 100 for state in states.values()) == cash
+    assert [states[key]['target_quantity'] for key in (1, 2)] == [30, 29]
+    assert sum(state['target_quantity'] * 100.5 for state in states.values()) <= cash
     assert result['skipped_count'] == 0
 
     # A lost ACK from one cohort must settle before any newer cohort is allocated.
@@ -560,11 +736,12 @@ def test_account_local_reservation_is_subtracted_once_and_not_summed_again_from_
     accounts.now = NOW + timedelta(hours=2)
     runtime_calls = 0
     original_list = integration.client.list_execution_plans
+    original_runtime = integration.client.get_runtime_status
 
     async def runtime():
         nonlocal runtime_calls
         runtime_calls += 1
-        packet = runtime_snapshot(accounts.now)
+        packet = await original_runtime()
         packet['core_quantity_account']['account_local_unacknowledged_buy_notional_krw'] = '1000'
         return packet
 
@@ -578,10 +755,10 @@ def test_account_local_reservation_is_subtracted_once_and_not_summed_again_from_
     result = asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))
     assert result['updated_count'] == 1
     assert runtime_calls == 1
-    assert integration.client.calls[0]['items'][0]['target_quantity'] == 120
+    assert integration.client.calls[0]['items'][0]['target_quantity'] == 119
 
 
-@pytest.mark.parametrize(('limit', 'value', 'quantity'), [('risk_fraction', '0.001', 20), ('max_symbol_fraction', '0.01', 10)])
+@pytest.mark.parametrize(('limit', 'value', 'quantity'), [('risk_fraction', '0.001', 18), ('max_symbol_fraction', '0.01', 10)])
 def test_active_exec_fraction_limits_can_only_tighten_core_sizing(monkeypatch, limit, value, quantity):
     integration = Integration()
 
@@ -646,6 +823,17 @@ def test_late_admission_reserves_existing_core_targets_before_authorizing_a_new_
             return payload
 
     class Client(RuntimeClient):
+        async def get_runtime_status(self):
+            packet = runtime_snapshot()
+            packet['core_quantity_account']['portfolio_risk']['commitments'] = [
+                commitment(row.id, {
+                    'target_quantity': row.submission_payload['core_quantity_sizing']['policy']['target_quantity'],
+                    'filled_quantity': 20 if constraint == 'cash_with_pending' else 0,
+                    'open_quantity': 10 if constraint == 'cash_with_pending' else 0,
+                }, row.symbol, remote='remote-1') for row in old if row.submission_payload.get('exec_dispatch')
+            ]
+            return packet
+
         async def list_execution_plans(self, *, external_plan_id):
             return {'items': [{'external_plan_id': external_plan_id, 'execution_plan_id': 'remote-1',
                                'item_states': [{'core_item_key': f'{row.id}:entry', 'core_quantity_state': {
@@ -725,7 +913,7 @@ def test_unsent_source_replacement_retires_old_sizing_and_prepares_revision_one_
     assert result['prepared_count'] == 1
     state = row.submission_payload['core_quantity_sizing']
     assert state['initial_policy']['revision'] == 1
-    assert state['initial_policy']['target_quantity'] == 50
+    assert state['initial_policy']['target_quantity'] == 49
     assert state['initial_policy']['sizing_inputs']['price_contract_digest'] != old_policy['sizing_inputs']['price_contract_digest']
     assert service.policy_matches_source(row, replaced) is True
     assert len(state['retired_initial_policies']) == 1

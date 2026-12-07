@@ -7,6 +7,16 @@ and Exec v4 `core_quantity_state` readback; never rerun the daily pipeline or
 deciders merely to refresh quantity, and never use quantity refresh to change
 accepted price levels or sell filled holdings.
 
+The portfolio-budget rollout requires Exec's fresh, complete
+`core_quantity_account.portfolio_risk` (`core_quantity_portfolio_risk_v1`) before
+deploying Core. Verify its canonical account and net inventory coverage against
+Core's existing complete broker positions. The effective risk fraction (at most
+1.5%) is shared across account holdings, pending and conditional BUY allowances;
+it is not multiplied by candidate count. Missing evidence withdraws new BUY
+authority only and retries after the 300-second event debounce. Do not bypass
+the evidence check or rerun agents. Fill/cancel changes trigger bounded quantity
+refreshes; price ticks and own ACK timestamps do not.
+
 Role-specific numeric entry-pattern planning and its exact final-decider-only
 refresh procedure are documented in [ENTRY_PATTERN_PLANNING.md](docs/ENTRY_PATTERN_PLANNING.md).
 

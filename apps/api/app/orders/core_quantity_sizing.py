@@ -35,6 +35,7 @@ def calculate_core_quantity_targets(
     round_trip_cost_bps: Decimal = Decimal('50'),
     max_symbol_notional_krw: Any = None,
     max_total_buy_notional_krw: Any = None,
+    available_portfolio_risk_krw: Any = None,
 ) -> list[dict[str, Any]]:
     """Size cumulative entry quantities independently by role, sharing account limits.
 
@@ -48,18 +49,26 @@ def calculate_core_quantity_targets(
     The immutable chase limit is the worst entry used for cash and risk sizing.
     An optional total budget counts cumulative entry fills plus still-open BUY
     reservations, including entries that are now observation-only.
+
+    Portfolio headroom is net of actual held risk and outside-cohort commitments,
+    before this cohort's pending BUY risk. Supplying it enables fee-inclusive
+    additional cash/risk and one residual pass using the existing weights.
+    Pending reductions never refund cash or risk during this calculation.
+    Omitting it preserves legacy allocation behavior.
     """
     risk_fraction = _decimal(risk_fraction)
     max_symbol_fraction = _decimal(max_symbol_fraction)
     round_trip_cost_bps = _decimal(round_trip_cost_bps)
     absolute_symbol_cap = _decimal(max_symbol_notional_krw)
     total_buy_cap = _decimal(max_total_buy_notional_krw)
+    portfolio_risk = _decimal(available_portfolio_risk_krw)
     if (
         risk_fraction is None or not 0 < risk_fraction <= Decimal('0.015')
         or max_symbol_fraction is None or not 0 < max_symbol_fraction <= 1
         or round_trip_cost_bps is None or round_trip_cost_bps < 0
         or max_symbol_notional_krw is not None and (absolute_symbol_cap is None or absolute_symbol_cap <= 0)
         or max_total_buy_notional_krw is not None and (total_buy_cap is None or total_buy_cap < 0)
+        or available_portfolio_risk_krw is not None and (portfolio_risk is None or portfolio_risk < 0)
     ):
         raise ValueError('Invalid Core quantity sizing limits')
     equity = _decimal(account_equity_krw)
@@ -73,6 +82,10 @@ def calculate_core_quantity_targets(
     liquidity_limits = {}
     committed_notional = Decimal(0)
     total_commitment_known = True
+    pending_risk = Decimal(0)
+    risk_commitment_known = True
+    all_pending_notionals = defaultdict(Decimal)
+    all_filled_notionals = defaultdict(Decimal)
     for row in candidates:
         reasons = []
         warnings = []
@@ -85,11 +98,24 @@ def calculate_core_quantity_targets(
         confidence = _decimal(row.get('confidence_score_10'))
         if filled is None or pending is None or not row.get('core_plan_item_id') or counts[str(row.get('core_plan_item_id'))] != 1:
             total_commitment_known = False
+            risk_commitment_known = False
         elif filled or pending:
             if entry is None or entry <= 0:
                 total_commitment_known = False
+                risk_commitment_known = False
             else:
                 committed_notional += (filled + pending) * entry
+                all_pending_notionals[str(row.get('symbol'))] += pending * entry
+                all_filled_notionals[str(row.get('symbol'))] += filled * entry
+        if portfolio_risk is not None and pending:
+            if entry is None or stop is None or not 0 < stop < entry:
+                risk_commitment_known = False
+            else:
+                pending_distance = entry - stop
+                volatility = _decimal(row.get('atr_pct_14'))
+                if volatility is not None and volatility > 0:
+                    pending_distance = max(pending_distance, entry * volatility / 100)
+                pending_risk += pending * (pending_distance + entry * round_trip_cost_bps / 10000)
         if filled is None or pending is None:
             reasons.append('invalid_execution_quantities')
         filled, pending = filled or 0, pending or 0
@@ -101,6 +127,8 @@ def calculate_core_quantity_targets(
             or row.get('symbol') != str(row.get('symbol')).strip().upper()
         ):
             reasons.append('invalid_candidate_identity')
+            if pending:
+                risk_commitment_known = False
         if any(value is None or value <= 0 for value in prices) or not stop < trigger <= entry < target:
             reasons.append('invalid_price_contract')
         if confidence is None or not 0 <= confidence <= 10:
@@ -147,13 +175,15 @@ def calculate_core_quantity_targets(
 
     total_weight = sum(weights.values(), Decimal(0))
     total_remaining = max(total_buy_cap - committed_notional, Decimal(0)) if total_buy_cap is not None else None
+    portfolio_remaining = max(portfolio_risk - pending_risk, Decimal(0)) if portfolio_risk is not None else None
+    total_filled = sum(all_filled_notionals.values(), Decimal(0))
     result = []
     for item in prepared:
         row, reasons = item['row'], item['reasons']
         filled, pending = item['filled'], item['pending']
         quantity = filled
         audit = {
-            'schema_version': 'core_quantity_sizing_v1',
+            'schema_version': 'core_quantity_sizing_v2' if portfolio_risk is not None else 'core_quantity_sizing_v1',
             'risk_fraction': str(risk_fraction), 'max_symbol_fraction': str(max_symbol_fraction),
             'round_trip_cost_bps': str(round_trip_cost_bps),
             'max_symbol_notional_krw': str(absolute_symbol_cap) if absolute_symbol_cap is not None else None,
@@ -162,6 +192,14 @@ def calculate_core_quantity_targets(
         }
         if total_buy_cap is not None and not total_commitment_known:
             reasons.append('total_buy_commitments_unproven')
+        if portfolio_risk is not None:
+            audit.update({
+                'available_portfolio_risk_krw': str(portfolio_risk),
+                'pending_portfolio_risk_krw': str(pending_risk),
+                'portfolio_risk_headroom_krw': str(portfolio_remaining),
+            })
+            if not risk_commitment_known:
+                reasons.append('portfolio_risk_commitments_unproven')
         if not reasons:
             symbol = row['symbol']
             exposure = _decimal((symbol_exposure_krw or {}).get(symbol, 0))
@@ -170,6 +208,7 @@ def calculate_core_quantity_targets(
                 reasons.append('invalid_symbol_exposure')
             else:
                 entry, weight = item['entry'], item['weight']
+                cash_price = entry * (1 + round_trip_cost_bps / 10000) if portfolio_risk is not None else entry
                 risk_budget = equity * risk_fraction
                 unrelated_reserved = max(reserved - own_reservations[symbol], Decimal(0))
                 symbol_cap = equity * max_symbol_fraction
@@ -180,21 +219,58 @@ def calculate_core_quantity_targets(
                 symbol_share = symbol_remaining * weight / weights[symbol]
                 existing_quantity = filled + pending
                 limits = {
-                    'cash_quantity': existing_quantity + int((cash_share / entry).to_integral_value(rounding=ROUND_DOWN)),
+                    'cash_quantity': existing_quantity + int((cash_share / cash_price).to_integral_value(rounding=ROUND_DOWN)),
                     'symbol_quantity': filled + int((symbol_share / entry).to_integral_value(rounding=ROUND_DOWN)),
                     'risk_quantity': int((risk_budget / item['risk_distance']).to_integral_value(rounding=ROUND_DOWN)),
                 }
+                if portfolio_risk is not None:
+                    loss_per_share = item['risk_distance'] + entry * round_trip_cost_bps / 10000
+                    limits['portfolio_risk_quantity'] = filled + int((
+                        portfolio_risk * weight / total_weight / loss_per_share
+                    ).to_integral_value(rounding=ROUND_DOWN))
+                    limits['portfolio_new_risk_quantity'] = existing_quantity + int((
+                        portfolio_remaining * weight / total_weight / loss_per_share
+                    ).to_integral_value(rounding=ROUND_DOWN))
+                    limits['fee_inclusive_risk_quantity'] = filled + int((
+                        max(risk_budget - filled * item['risk_distance'], Decimal(0)) / loss_per_share
+                    ).to_integral_value(rounding=ROUND_DOWN))
+                    symbol_headroom = max(
+                        symbol_cap - exposure - max(reserved, all_pending_notionals[symbol]), Decimal(0),
+                    )
+                    limits['symbol_new_quantity'] = existing_quantity + int((
+                        symbol_headroom * weight / weights[symbol] / entry
+                    ).to_integral_value(rounding=ROUND_DOWN))
+                    audit.update({
+                        'cash_cost_per_additional_share_krw': str(cash_price),
+                        'portfolio_risk_per_additional_share_krw': str(loss_per_share),
+                    })
+                    item.update(cash_price=cash_price, loss_per_share=loss_per_share)
                 if total_remaining is not None:
                     limits['total_budget_quantity'] = existing_quantity + int((
                         total_remaining * weight / total_weight / entry
                     ).to_integral_value(rounding=ROUND_DOWN))
+                    if portfolio_risk is not None:
+                        limits['total_target_quantity'] = filled + int((
+                            max(total_buy_cap - total_filled, Decimal(0))
+                            * weight / total_weight / entry
+                        ).to_integral_value(rounding=ROUND_DOWN))
                 if symbol in liquidity_limits:
                     liquidity_remaining = max(
-                        liquidity_limits[symbol] - filled_notionals[symbol] - unrelated_reserved, Decimal(0),
+                        liquidity_limits[symbol]
+                        - (all_filled_notionals[symbol] if portfolio_risk is not None else filled_notionals[symbol])
+                        - unrelated_reserved, Decimal(0),
                     )
                     limits['liquidity_quantity'] = filled + int((
                         liquidity_remaining * weight / weights[symbol] / entry
                     ).to_integral_value(rounding=ROUND_DOWN))
+                    if portfolio_risk is not None:
+                        liquidity_headroom = max(
+                            liquidity_limits[symbol] - all_filled_notionals[symbol]
+                            - max(reserved, all_pending_notionals[symbol]), Decimal(0),
+                        )
+                        limits['liquidity_new_quantity'] = existing_quantity + int((
+                            liquidity_headroom * weight / weights[symbol] / entry
+                        ).to_integral_value(rounding=ROUND_DOWN))
                 quantity = max(filled, min(limits.values()))
                 audit.update({
                     'sizing_price': str(entry), 'net_expected_return_pct': str(item['net_return']),
@@ -213,4 +289,89 @@ def calculate_core_quantity_targets(
             'pending_buy_quantity_to_reduce': max(pending - remaining, 0),
             'audit': audit,
         })
+    if portfolio_risk is not None:
+        eligible = [(item, row) for item, row in zip(prepared, result) if not row['audit']['reasons']]
+        target_notionals = defaultdict(Decimal)
+        additional_notionals = defaultdict(Decimal)
+        cash_used = new_risk_used = target_risk_used = Decimal(0)
+        for item, row in eligible:
+            symbol = row['symbol']
+            target_notionals[symbol] += row['remaining_buy_quantity'] * item['entry']
+            additional_notionals[symbol] += row['additional_buy_quantity'] * item['entry']
+            cash_used += row['additional_buy_quantity'] * item['cash_price']
+            new_risk_used += row['additional_buy_quantity'] * item['loss_per_share']
+            target_risk_used += row['remaining_buy_quantity'] * item['loss_per_share']
+        target_notional = sum(target_notionals.values(), Decimal(0))
+        additional_notional = sum(additional_notionals.values(), Decimal(0))
+
+        def capacity(amount: Decimal, per_share: Decimal) -> int:
+            return int((max(amount, Decimal(0)) / per_share).to_integral_value(rounding=ROUND_DOWN))
+
+        # Only existing configured weights order residuals; no per-share search or projected cancellation refunds.
+        for item, row in sorted(eligible, key=lambda pair: (-pair[0]['weight'], str(pair[1]['core_plan_item_id']))):
+            entry, symbol = item['entry'], row['symbol']
+            quantity = row['target_quantity']
+            restorable = max(item['filled'] + item['pending'] - quantity, 0)
+            exposure = _decimal((symbol_exposure_krw or {}).get(symbol, 0))
+            reserved = _decimal((reserved_buy_notional_by_symbol or {}).get(symbol, 0))
+            unrelated_reserved = max(reserved - own_reservations[symbol], Decimal(0))
+            symbol_cap = equity * max_symbol_fraction
+            if absolute_symbol_cap is not None:
+                symbol_cap = min(symbol_cap, absolute_symbol_cap)
+            limits = [
+                capacity(equity * risk_fraction, item['risk_distance']) - quantity,
+                row['audit']['quantity_limits']['fee_inclusive_risk_quantity'] - quantity,
+                capacity(portfolio_risk - target_risk_used, item['loss_per_share']),
+                restorable + capacity(portfolio_remaining - new_risk_used, item['loss_per_share']),
+                restorable + capacity(cash - cash_used, item['cash_price']),
+                capacity(symbol_cap - exposure - unrelated_reserved - target_notionals[symbol], entry),
+                restorable + capacity(
+                    symbol_cap - exposure - max(reserved, all_pending_notionals[symbol])
+                    - additional_notionals[symbol], entry,
+                ),
+            ]
+            if total_buy_cap is not None:
+                limits.extend([
+                    capacity(total_buy_cap - total_filled - target_notional, entry),
+                    restorable + capacity(total_buy_cap - committed_notional - additional_notional, entry),
+                ])
+            if symbol in liquidity_limits:
+                limits.extend([
+                    capacity(liquidity_limits[symbol] - all_filled_notionals[symbol]
+                             - unrelated_reserved - target_notionals[symbol], entry),
+                    restorable + capacity(liquidity_limits[symbol] - all_filled_notionals[symbol]
+                                         - max(reserved, all_pending_notionals[symbol])
+                                         - additional_notionals[symbol], entry),
+                ])
+            extra = max(min(limits), 0)
+            new_extra = max(extra - restorable, 0)
+            row['target_quantity'] += extra
+            row['remaining_buy_quantity'] += extra
+            row['additional_buy_quantity'] += new_extra
+            row['pending_buy_quantity_to_reduce'] = max(item['pending'] - row['remaining_buy_quantity'], 0)
+            row['status'] = 'ready' if row['remaining_buy_quantity'] else 'observation_only'
+            target_notionals[symbol] += extra * entry
+            additional_notionals[symbol] += new_extra * entry
+            target_notional += extra * entry
+            additional_notional += new_extra * entry
+            cash_used += new_extra * item['cash_price']
+            new_risk_used += new_extra * item['loss_per_share']
+            target_risk_used += extra * item['loss_per_share']
+            row['audit'].update({
+                'initial_target_quantity': quantity,
+                'redistributed_target_quantity': extra,
+                'redistributed_additional_quantity': new_extra,
+                'quantity_limits_basis': 'initial_weighted_allocation',
+                'additional_cash_committed_krw': str(row['additional_buy_quantity'] * item['cash_price']),
+                'additional_portfolio_risk_krw': str(row['additional_buy_quantity'] * item['loss_per_share']),
+            })
+        for row in result:
+            row['audit'].update({
+                'portfolio_risk_commitments_known': risk_commitment_known,
+                'portfolio_target_risk_committed_krw': str(target_risk_used),
+                'portfolio_additional_risk_committed_krw': str(new_risk_used),
+                'portfolio_additional_cash_committed_krw': str(cash_used),
+                'pending_risk_over_budget_krw': str(max(pending_risk - portfolio_risk, Decimal(0))),
+                'redistribution_method': 'one_pass_weight_then_plan_item_id',
+            })
     return result

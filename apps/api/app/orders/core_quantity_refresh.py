@@ -20,6 +20,7 @@ from app.market.session import KRX_EXCHANGE_CALENDAR
 from app.market.symbol_codes import is_canonical_krx_short_code
 from app.orders.account_inquiry_service import trading_account_inquiry_service
 from app.orders.core_quantity_sizing import _decimal, _whole, calculate_core_quantity_targets
+from app.orders.core_portfolio_risk import entry_risk_per_share, portfolio_risk_headroom
 from app.orders.entry_pattern_entry_score import resolve_snapshot_entry_selection
 from app.orders.execution_handoff_contract import CoreQuantityPolicy, ExecutionQuantityRefreshPayload
 from app.orders.next_open_execution import _execution_plan_row_authority_fingerprint, _trigger_entry_price_values
@@ -51,6 +52,18 @@ def _elapsed_now(now: datetime, started: float) -> datetime:
 
 def _authority(row: Any) -> str:
     return _execution_plan_row_authority_fingerprint(row)
+
+
+def _execution_event_fingerprint(rows: list) -> str:
+    events = []
+    for row in sorted(rows, key=lambda item: item.id):
+        readback = _object(_object(_object(row.submission_payload).get('exec_dispatch')).get('readback'))
+        derived = _object(readback.get('derived_state'))
+        events.append([row.id, {key: derived.get(key) for key in (
+            'entry_filled_quantity', 'exit_filled_quantity', 'open_quantity', 'order_status_counts',
+        )}])
+    # Own quantity revisions and readback timestamps must not trigger a refresh loop.
+    return hashlib.sha256(json.dumps(events, sort_keys=True).encode()).hexdigest()
 
 
 def _session_window(day: date, now: datetime) -> tuple[str, datetime]:
@@ -166,6 +179,10 @@ class CoreQuantityRefreshService:
         runtime_at, local_reserved = None, None
         outside_virtual = defaultdict(Decimal)
         outside_target_notional = Decimal(0)
+        outside_local_risk = Decimal(0)
+        portfolio_risk, portfolio_audit = Decimal(0), {}
+        cost_bps = Decimal(str(settings.signal_decider_next_open_non_spread_round_trip_cost_bps))
+        cost_rate = cost_bps / 10000
         try:
             runtime = await self.integration.client.get_runtime_status()
             quantity_account = _object(runtime.get('core_quantity_account'))
@@ -212,6 +229,16 @@ class CoreQuantityRefreshService:
                     raise ValueError('quantity_existing_target_price_unproven')
                 outside_target_notional += committed * ceiling
                 outside_virtual[context.symbol] += max(target - filled - opened, 0) * ceiling
+                if not accepted:
+                    source = snapshots.get(context.decision_snapshot_id)
+                    if source is None:
+                        raise ValueError('quantity_portfolio_local_source_unproven')
+                    candidate = self._candidate(context, source)
+                    stop = _decimal(candidate['stop_loss_price'])
+                    distance = _decimal(_object(initial.get('sizing_inputs')).get('risk_distance'))
+                    outside_local_risk += max(target - filled, opened) * entry_risk_per_share(
+                        ceiling, stop, distance if distance is not None else ceiling - (stop or 0), cost_rate,
+                    )
             usable = next(item for item in candidates if _decimal(item['chase_limit_price']) is not None
                           and _decimal(item['chase_limit_price']) > 0)
             account = rows[0].account_reference
@@ -241,9 +268,30 @@ class CoreQuantityRefreshService:
                 exposure[position['symbol']] = exposure.get(position['symbol'], Decimal(0)) + amount
             equity = summary.get('valuation', {}).get('total_asset_value')
             orderable = _decimal(buying_power.get('buying_power', {}).get('orderable_cash'))
-            cash = max(orderable - local_reserved - sum(outside_virtual.values(), Decimal(0)), Decimal(0)) if orderable is not None else None
+            current_entries = {(value['execution_plan_id'], value['core_item_key']): value
+                               for key, value in executions.items() if key in requested_ids and 'execution_plan_id' in value}
+            known_entries = {(value['execution_plan_id'], value['core_item_key']) for value in executions.values()
+                             if 'execution_plan_id' in value and (
+                                 value['open_quantity'] or not value.get('entry_closed')
+                                 and value['target_quantity'] > value['filled_quantity']
+                             )}
+            portfolio = portfolio_risk_headroom(
+                quantity_account.get('portfolio_risk'), account_reference=account,
+                positions=positions.get('items', []), current_entries=current_entries, known_entries=known_entries,
+                equity=equity, risk_fraction=min(Decimal(str(settings.core_quantity_risk_fraction)), parsed_limits['risk_fraction']),
+                cost_rate=cost_rate, now=checked_at,
+            )
+            portfolio_risk = max(portfolio['available_risk_krw'] - outside_local_risk, Decimal(0))
+            portfolio_audit = portfolio['audit']
+            portfolio_audit['portfolio_local_commitment_risk_krw'] = str(outside_local_risk)
+            for symbol, amount in portfolio['extra_virtual_by_symbol'].items():
+                outside_virtual[symbol] += amount
+            outside_target_notional += portfolio['extra_target_notional_krw']
+            cash = max(orderable - (local_reserved + sum(outside_virtual.values(), Decimal(0))) * (1 + cost_rate), Decimal(0)) if orderable is not None else None
         except Exception as exc:
             account_error = _error_code(exc)
+            # Incomplete portfolio evidence cannot fall through as a zero-risk account.
+            cash, portfolio_risk = None, Decimal(0)
         reserved_by_symbol = defaultdict(Decimal)
         for context in context_rows:
             execution = executions.get(context.id)
@@ -266,9 +314,10 @@ class CoreQuantityRefreshService:
                               operational_limits.get('risk_fraction', Decimal(str(settings.core_quantity_risk_fraction)))),
             max_symbol_fraction=min(Decimal(str(settings.core_quantity_max_symbol_fraction)),
                                     operational_limits.get('max_symbol_fraction', Decimal(str(settings.core_quantity_max_symbol_fraction)))),
-            round_trip_cost_bps=Decimal(str(settings.signal_decider_next_open_non_spread_round_trip_cost_bps)),
+            round_trip_cost_bps=cost_bps,
             max_symbol_notional_krw=operational_limits.get('max_symbol_budget_krw'),
             max_total_buy_notional_krw=remaining_total_cap,
+            available_portfolio_risk_krw=portfolio_risk,
         )
         by_id = {item['core_plan_item_id']: item for item in candidates}
         for item in sized:
@@ -281,6 +330,8 @@ class CoreQuantityRefreshService:
             item['audit']['account_local_unacknowledged_buy_notional_krw'] = str(local_reserved) if local_reserved is not None else None
             item['audit']['outside_cohort_target_notional_krw'] = str(outside_target_notional)
             item['audit']['outside_cohort_unsubmitted_notional_krw'] = str(sum(outside_virtual.values(), Decimal(0)))
+            item['audit'].update(portfolio_audit)
+            item['audit']['execution_event_fingerprint'] = _execution_event_fingerprint(rows)
             ceiling = _decimal(source['chase_limit_price'])
             if ceiling is not None and ceiling > 0:
                 item['audit']['sizing_price'] = str(ceiling)
@@ -485,9 +536,17 @@ class CoreQuantityRefreshService:
                     policy = state.get('policy') or {}
                     last_ack = _datetime(state.get('last_ack_at')) or _datetime(policy.get('calculated_at'))
                     expires = _datetime(policy.get('valid_until'))
+                    inputs = _object(policy.get('sizing_inputs'))
+                    event_due = bool(
+                        last_ack is not None
+                        and now - last_ack >= timedelta(seconds=settings.core_quantity_event_refresh_seconds)
+                        and (inputs.get('account_error') or inputs.get('execution_event_fingerprint')
+                             != _execution_event_fingerprint(account_rows))
+                    )
                     if (
                         state.get('calculated_phase') != phase or last_ack is None or expires is None
                         or expires <= now or now - last_ack >= timedelta(seconds=settings.core_quantity_refresh_seconds)
+                        or event_due
                     ):
                         due.append(row)
                 # Finish exact ACK replay before publishing another account-wide allocation.
@@ -499,6 +558,13 @@ class CoreQuantityRefreshService:
                     context_rows = [row for row in rows if row.account_reference == account_rows[0].account_reference]
                     sized, executions, uncertain = await self._calculate(account_rows, snapshots, _elapsed_now(now, started), context_rows)
                     targets = {item['core_plan_item_id']: item for item in sized}
+                    for item in targets.values():
+                        item['audit']['refresh_reason'] = (
+                            'execution_event' if any(
+                                _object(_object(_state(row).get('policy')).get('sizing_inputs')).get('execution_event_fingerprint')
+                                != item['audit']['execution_event_fingerprint'] for row in account_rows
+                            ) else 'scheduled_or_account_retry'
+                        )
                 except Exception as exc:
                     result['failed_count'] += len(due)
                     result['items'].append({'status': 'blocked', 'reason_code': _error_code(exc)})

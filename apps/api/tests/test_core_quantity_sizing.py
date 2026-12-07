@@ -192,3 +192,178 @@ def test_closed_entry_family_keeps_lifetime_fills_in_total_budget_and_never_reen
     assert [row['target_quantity'] for row in result] == [90000, 0]
     assert sum(row['additional_buy_quantity'] for row in result) == 0
     assert 'entry_family_closed' in result[0]['audit']['reasons']
+
+
+def test_portfolio_budget_reserves_configured_cost_for_each_additional_share():
+    result = calculate_core_quantity_targets(
+        [candidate(1, '005930')], account_equity_krw='100000', available_cash_krw='10000',
+        available_portfolio_risk_krw='10000',
+    )[0]
+
+    assert result['target_quantity'] == 99
+    assert result['additional_buy_quantity'] == 99
+    assert Decimal(result['audit']['additional_cash_committed_krw']) == Decimal('9949.5')
+    assert Decimal(result['audit']['additional_portfolio_risk_krw']) == Decimal('544.5')
+
+
+def test_portfolio_headroom_reserves_pending_risk_without_charging_held_fills_twice():
+    result = calculate_core_quantity_targets(
+        [candidate(1, '005930', filled_quantity=10, pending_buy_quantity=20)],
+        account_equity_krw='100000', available_cash_krw='10000',
+        symbol_exposure_krw={'005930': '1000'},
+        reserved_buy_notional_by_symbol={'005930': '2000'},
+        available_portfolio_risk_krw='132',
+    )[0]
+
+    assert result['target_quantity'] == 34
+    assert result['additional_buy_quantity'] == 4
+    assert Decimal(result['audit']['pending_portfolio_risk_krw']) == Decimal('110')
+    assert Decimal(result['audit']['portfolio_risk_headroom_krw']) == Decimal('22')
+
+
+def test_capped_candidate_releases_unused_allocation_to_an_eligible_candidate():
+    result = calculate_core_quantity_targets(
+        [candidate(1, '005930', max_safe_notional_krw='1000'), candidate(2, '000660')],
+        account_equity_krw='100000', available_cash_krw='10000',
+        available_portfolio_risk_krw='10000',
+    )
+
+    assert [row['target_quantity'] for row in result] == [10, 89]
+    assert result[1]['audit']['redistributed_additional_quantity'] == 40
+    assert sum(Decimal(row['audit']['additional_cash_committed_krw']) for row in result) == Decimal('9949.5')
+
+
+def test_portfolio_mode_keeps_fee_inclusive_plan_risk_below_existing_ceiling():
+    result = calculate_core_quantity_targets(
+        [candidate(1, '005930')], account_equity_krw='100000', available_cash_krw='100000',
+        available_portfolio_risk_krw='10000',
+    )[0]
+
+    assert result['target_quantity'] == 272
+    assert Decimal(result['audit']['additional_portfolio_risk_krw']) == Decimal('1496')
+
+
+@pytest.mark.parametrize('changes', [
+    {'stop_loss_price': None}, {'pending_buy_quantity': 'unknown'},
+    {'symbol': '005930 '}, {'symbol': ['005930']}, {'core_plan_item_id': 2},
+])
+def test_unproven_pending_commitment_blocks_new_buys_for_the_whole_cohort(changes):
+    source = candidate(1, '005930', filled_quantity=10, pending_buy_quantity=2)
+    source.update(changes)
+    result = calculate_core_quantity_targets(
+        [source, candidate(2, '000660')], account_equity_krw='100000', available_cash_krw='10000',
+        available_portfolio_risk_krw='1000',
+    )
+
+    assert [row['target_quantity'] for row in result] == [10, 0]
+    assert all('portfolio_risk_commitments_unproven' in row['audit']['reasons'] for row in result)
+
+
+@pytest.mark.parametrize('headroom,target,reduction', [('0', 10, 40), ('55', 20, 30)])
+def test_pending_overage_reduces_targets_without_spending_projected_cancellation_refunds(headroom, target, reduction):
+    result = calculate_core_quantity_targets(
+        [candidate(1, '005930', filled_quantity=10, pending_buy_quantity=40), candidate(2, '000660')],
+        account_equity_krw='100000', available_cash_krw='100000',
+        symbol_exposure_krw={'005930': '1000'},
+        reserved_buy_notional_by_symbol={'005930': '4000'},
+        available_portfolio_risk_krw=headroom,
+    )
+
+    assert [row['target_quantity'] for row in result] == [target, 0]
+    assert result[0]['pending_buy_quantity_to_reduce'] == reduction
+    assert sum(row['additional_buy_quantity'] for row in result) == 0
+    assert Decimal(result[0]['audit']['pending_risk_over_budget_krw']) == Decimal('220') - Decimal(headroom)
+    assert Decimal(result[0]['audit']['portfolio_target_risk_committed_krw']) == Decimal(headroom)
+
+
+@pytest.mark.parametrize('changes', [
+    {'confidence_score_10': '5.9'}, {'entry_closed': True}, {'target_price': None},
+])
+def test_observation_only_pending_risk_is_reserved_before_other_candidates_are_sized(changes):
+    result = calculate_core_quantity_targets(
+        [candidate(1, '005930', filled_quantity=10, pending_buy_quantity=20, **changes), candidate(2, '000660')],
+        account_equity_krw='100000', available_cash_krw='10000',
+        available_portfolio_risk_krw='132',
+    )
+
+    assert [row['target_quantity'] for row in result] == [10, 4]
+    assert result[0]['pending_buy_quantity_to_reduce'] == 20
+    assert Decimal(result[1]['audit']['pending_portfolio_risk_krw']) == Decimal('110')
+    assert Decimal(result[1]['audit']['additional_portfolio_risk_krw']) == Decimal('22')
+
+
+def test_residuals_share_symbol_headroom_between_independent_roles_without_pending_refunds():
+    result = calculate_core_quantity_targets(
+        [candidate(1, '005930', stop_loss_price='98', pending_buy_quantity=250),
+         candidate(2, '005930', stop_loss_price='98', decision_agent_name='short-term-decider')],
+        account_equity_krw='100000', available_cash_krw='100000',
+        reserved_buy_notional_by_symbol={'005930': '25000'},
+        available_portfolio_risk_krw='1500',
+    )
+
+    assert [row['target_quantity'] for row in result] == [275, 25]
+    assert [row['additional_buy_quantity'] for row in result] == [25, 25]
+    assert [row['decision_agent_name'] for row in result] == ['signal-decider', 'short-term-decider']
+    assert sum(row['target_quantity'] * 100 for row in result) == 30000
+    assert Decimal(result[0]['audit']['portfolio_target_risk_committed_krw']) == Decimal('750')
+
+
+def test_portfolio_residuals_preserve_lifetime_fills_and_one_shared_total_budget():
+    result = calculate_core_quantity_targets(
+        [candidate(1, '005930', filled_quantity=10, pending_buy_quantity=5),
+         candidate(2, '000660', filled_quantity=5)],
+        account_equity_krw='100000', available_cash_krw='100000',
+        max_total_buy_notional_krw='4500', available_portfolio_risk_krw='1500',
+    )
+
+    assert sum(row['target_quantity'] * 100 for row in result) == 4500
+    assert sum(row['additional_buy_quantity'] for row in result) == 25
+    assert Decimal(result[0]['audit']['portfolio_additional_cash_committed_krw']) == Decimal('2512.5')
+    assert result[0]['target_quantity'] >= 10
+    assert result[1]['target_quantity'] >= 5
+
+
+def test_portfolio_liquidity_limit_counts_both_roles_fills_and_pending_orders():
+    result = calculate_core_quantity_targets(
+        [candidate(1, '005930', filled_quantity=4, pending_buy_quantity=2, max_safe_notional_krw='1000'),
+         candidate(2, '005930', filled_quantity=1, max_safe_notional_krw='2000',
+                   decision_agent_name='short-term-decider')],
+        account_equity_krw='100000', available_cash_krw='100000',
+        reserved_buy_notional_by_symbol={'005930': '200'},
+        available_portfolio_risk_krw='1500',
+    )
+
+    assert [row['target_quantity'] for row in result] == [8, 2]
+    assert sum(row['additional_buy_quantity'] for row in result) == 3
+
+
+def test_whole_share_residuals_are_independent_of_input_order_and_preserve_sources():
+    source = [candidate(1, '005930'), candidate(2, '000660')]
+    before = [dict(row) for row in source]
+    kwargs = dict(account_equity_krw='100000', available_cash_krw='350', available_portfolio_risk_krw='1500')
+    forward = calculate_core_quantity_targets(source, **kwargs)
+    reverse = calculate_core_quantity_targets(list(reversed(source)), **kwargs)
+
+    assert {row['core_plan_item_id']: row['target_quantity'] for row in forward} == {1: 2, 2: 1}
+    assert {row['core_plan_item_id']: row['target_quantity'] for row in reverse} == {1: 2, 2: 1}
+    assert source == before
+
+
+def test_large_cash_amount_is_floored_with_decimal_cost_without_a_per_share_loop():
+    result = calculate_core_quantity_targets(
+        [candidate(1, '005930')], account_equity_krw='1000000000000000',
+        available_cash_krw='1000000000000', available_portfolio_risk_krw='1000000000000',
+    )[0]
+
+    assert result['target_quantity'] == 9950248756
+    assert Decimal(result['audit']['additional_cash_committed_krw']) == Decimal('999999999978')
+    assert result['audit']['redistribution_method'] == 'one_pass_weight_then_plan_item_id'
+
+
+@pytest.mark.parametrize('headroom', [-1, 'NaN', True, 'bad', 'Infinity'])
+def test_portfolio_headroom_must_be_a_known_nonnegative_money_amount(headroom):
+    with pytest.raises(ValueError, match='Invalid Core quantity sizing limits'):
+        calculate_core_quantity_targets(
+            [candidate(1, '005930')], account_equity_krw='100000', available_cash_krw='10000',
+            available_portfolio_risk_krw=headroom,
+        )
