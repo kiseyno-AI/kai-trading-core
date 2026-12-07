@@ -529,9 +529,12 @@ def test_failed_optional_account_probe_is_debounced_without_revoking_valid_allow
 
 
 @pytest.mark.parametrize('reservation', ['open', 'unsubmitted'])
-@pytest.mark.parametrize(('before', 'after'), [(1, 0), (0, 1), (1, 2)])
+@pytest.mark.parametrize(('before', 'after', 'risk_field'), [
+    (1, 0, None), (0, 1, None), (1, 2, None),
+    (1, 1, 'sizing_price'), (1, 1, 'stop_loss_price'), (1, 1, 'risk_distance'),
+])
 def test_outside_authority_changes_trigger_reallocation_without_per_tick_broker_reads(
-    persisted_runtime, monkeypatch, reservation, before, after,
+    persisted_runtime, monkeypatch, reservation, before, after, risk_field,
 ):
     integration, accounts, accept = persisted_runtime
     changed = False
@@ -549,10 +552,11 @@ def test_outside_authority_changes_trigger_reallocation_without_per_tick_broker_
         packet = runtime_snapshot(accounts.now)
         quantity = after if changed else before
         if quantity:
-            packet['core_quantity_account']['portfolio_risk']['commitments'] = [
-                commitment(77, {'filled_quantity': 0, 'open_quantity': quantity if reservation == 'open' else 0,
-                                'target_quantity': quantity}, '000660')
-            ]
+            entry = commitment(77, {'filled_quantity': 0, 'open_quantity': quantity if reservation == 'open' else 0,
+                                    'target_quantity': quantity}, '000660')
+            if changed and risk_field:
+                entry[risk_field] = {'sizing_price': '101', 'stop_loss_price': '94', 'risk_distance': '6'}[risk_field]
+            packet['core_quantity_account']['portfolio_risk']['commitments'] = [entry]
         return packet
 
     monkeypatch.setattr(integration.client, 'get_runtime_status', runtime)
