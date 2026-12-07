@@ -15,6 +15,51 @@ from app.market.clock import MarketState
 
 
 class RecoveryHandoffIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stop_cancels_daily_admission_before_stopping_scheduler(self):
+        runner = EODBackgroundRunner(interval_seconds=0)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        events = []
+        market = MarketState(
+            market='KRX', state='CLOSED', is_trading_day=True, is_open=False,
+            server_time='2026-12-07T20:00:00+09:00',
+            session_open_at='2026-12-07T09:00:00+09:00',
+            session_close_at='2026-12-07T15:30:00+09:00',
+        )
+
+        async def admit(**_kwargs):
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                events.append('admission_cancelled')
+                raise
+
+        async def stop_scheduler():
+            events.append('scheduler_stopped')
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(runner_module.settings, 'background_runner_enabled', False))
+            stack.enter_context(patch.object(runner_module.settings, 'eod_auto_pykrx_enabled', True))
+            stack.enter_context(patch.object(runner_module, 'async_get_market_state', AsyncMock(return_value=market)))
+            stack.enter_context(patch.object(runner_module.auto_pykrx_eod_scheduler.state, 'active_task', False))
+            stack.enter_context(patch.object(runner_module.auto_pykrx_eod_scheduler, 'schedule_daily_pipeline_if_due', AsyncMock(side_effect=admit)))
+            stack.enter_context(patch.object(runner_module.auto_pykrx_eod_scheduler, 'stop', AsyncMock(side_effect=stop_scheduler)))
+            stack.enter_context(patch.object(runner, '_run_pending_session_cleanup', AsyncMock()))
+            for name in ('_start_monitor_learning_if_due', '_start_market_news_collect_if_due', '_start_overtime_ranking_capture_if_due'):
+                stack.enter_context(patch.object(runner, name))
+            try:
+                await runner.start()
+                await asyncio.wait_for(started.wait(), timeout=1)
+                admission = runner._async_step_tasks['auto_pykrx_schedule_daily_pipeline_if_due']
+                await runner.stop()
+                self.assertTrue(admission.cancelled())
+                self.assertEqual(events, ['admission_cancelled', 'scheduler_stopped'])
+            finally:
+                release.set()
+                await runner.stop()
+                await asyncio.gather(*runner._async_step_tasks.values(), return_exceptions=True)
+
     async def _exercise(self, state, disposition=None, *, active=False, ticks=1, stalled=False, end_state=None):
         runner = EODBackgroundRunner(interval_seconds=0)
         original_sleep = asyncio.sleep

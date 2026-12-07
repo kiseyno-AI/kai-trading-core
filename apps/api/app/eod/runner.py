@@ -34,6 +34,7 @@ MARKET_SNAPSHOT_OPEN_DRIVE_END_EXCLUSIVE_KST = time(15, 31)
 NEXT_OPEN_PLAN_REFRESH_SINGLE_FLIGHT_KEY = 'signal_decider_next_open_execution_refresh_plan_if_due'
 OPEN_EXEC_DISPATCH_SINGLE_FLIGHT_KEY = 'signal_decider_exec_dispatch_open_plan'
 RECOVERY_INSPECTION_SINGLE_FLIGHT_KEY = 'auto_pykrx_schedule_recovery_if_due'
+DAILY_PIPELINE_SCHEDULE_SINGLE_FLIGHT_KEY = 'auto_pykrx_schedule_daily_pipeline_if_due'
 BUY_AUTHORITY_REVOCATION_CONSECUTIVE_FAILURE_THRESHOLD = 3
 DAILY_COVERAGE_AUDIT_STEP = 'daily_coverage_audit'
 DAILY_COVERAGE_AUDIT_MIN_INTERVAL = timedelta(hours=1)
@@ -440,11 +441,15 @@ class EODBackgroundRunner:
             with suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
-        inspection = self._async_step_tasks.get(RECOVERY_INSPECTION_SINGLE_FLIGHT_KEY)
-        if inspection is not None and not inspection.done():
-            inspection.cancel()
-            with suppress(asyncio.CancelledError):
-                await inspection
+        for name in (
+            RECOVERY_INSPECTION_SINGLE_FLIGHT_KEY,
+            DAILY_PIPELINE_SCHEDULE_SINGLE_FLIGHT_KEY,
+        ):
+            admission = self._async_step_tasks.get(name)
+            if admission is not None and not admission.done():
+                admission.cancel()
+                with suppress(asyncio.CancelledError):
+                    await admission
         await auto_pykrx_eod_scheduler.stop()
 
     async def _run_blocking_step(
@@ -838,7 +843,7 @@ class EODBackgroundRunner:
                         )
                         market_snapshot_refreshed = True
                     await self._run_async_step(
-                        'auto_pykrx_schedule_daily_pipeline_if_due',
+                        DAILY_PIPELINE_SCHEDULE_SINGLE_FLIGHT_KEY,
                         auto_pykrx_eod_scheduler.schedule_daily_pipeline_if_due(
                             expected_market_state=market.state
                         ),
