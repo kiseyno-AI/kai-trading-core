@@ -7269,9 +7269,41 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(self.client.revocation_calls, [])
 
+    async def test_activation_material_ack_mismatch_after_busy_fence_remains_fail_closed(
+        self,
+    ) -> None:
+        original_inspect = (
+            signal_decider_next_open_execution_service
+            .inspect_dispatch_authority_generation
+        )
+        contended = False
+
+        def contend_once_before_activation(**kwargs):
+            nonlocal contended
+            if (
+                self.client.post_calls
+                and not self.client.activation_calls
+                and kwargs.get('_session') is None
+                and not contended
+            ):
+                contended = True
+                raise _PlanRefreshRevisionConflict('transient activation contention')
+            return original_inspect(**kwargs)
+
+        with patch.object(
+            signal_decider_next_open_execution_service,
+            'inspect_dispatch_authority_generation',
+            side_effect=contend_once_before_activation,
+        ):
+            await self._assert_activation_material_ack_mismatch_rejected()
+        self.assertTrue(contended)
+
     async def test_activation_material_ack_mismatch_remains_fail_closed(
         self,
     ) -> None:
+        await self._assert_activation_material_ack_mismatch_rejected()
+
+    async def _assert_activation_material_ack_mismatch_rejected(self) -> None:
         original_activation = self.client.post_execution_plan_activation
 
         async def mismatched_material_ack(payload: dict) -> dict:
@@ -7284,18 +7316,41 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
             'post_execution_plan_activation',
             side_effect=mismatched_material_ack,
         ):
-            result = await self.service.dispatch_next_open_plan(
-                target_trade_date=self.target_trade_date,
-                account_reference=self.account_reference,
-                refresh_plan=False,
-                dry_run=False,
-                force=False,
-                trigger='test_activation_material_ack_mismatch',
-            )
+            dispatch_kwargs = {
+                'target_trade_date': self.target_trade_date,
+                'account_reference': self.account_reference,
+                'refresh_plan': False,
+                'dry_run': False,
+                'force': False,
+                'trigger': 'test_activation_material_ack_mismatch',
+            }
+            result = await self.service.dispatch_next_open_plan(**dispatch_kwargs)
+            group = result['dispatch']['groups'][0]
+            if not self.client.activation_calls:
+                self.assertEqual(group['dispatch_status'], 'accepted')
+                self.assertEqual(group['activation_status'], 'pending')
+                self.assertEqual(
+                    group['activation_error']['code'],
+                    'execution_activation_fence_busy',
+                )
+                self.assertEqual(self.client.revocation_calls, [])
+                with session_scope() as session:
+                    row = session.get(SignalDeciderExecutionPlanItem, self.plan_item_id)
+                    self.assertEqual(
+                        row.submission_payload['exec_dispatch']['contract_proof'][
+                            'core_activation'
+                        ]['status'],
+                        'pending',
+                    )
+                # A busy source fence has not exercised the malformed ACK yet.
+                await asyncio.sleep(0.05)
+                await self.service.dispatch_next_open_plan(**dispatch_kwargs)
+            else:
+                self.assertEqual(group['dispatch_status'], 'revocation_pending')
+                self.assertEqual(group['activation_status'], 'failed_closed')
 
-        group = result['dispatch']['groups'][0]
-        self.assertEqual(group['dispatch_status'], 'revocation_pending')
-        self.assertEqual(group['activation_status'], 'failed_closed')
+        self.assertEqual(len(self.client.post_calls), 1)
+        self.assertEqual(len(self.client.activation_calls), 1)
         self.assertEqual(len(self.client.revocation_calls), 1)
         with session_scope() as session:
             row = session.get(SignalDeciderExecutionPlanItem, self.plan_item_id)
