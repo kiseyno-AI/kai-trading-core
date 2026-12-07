@@ -106,6 +106,9 @@ def portfolio_risk_headroom(
             if identity in known_seen:
                 raise ValueError('quantity_portfolio_commitment_duplicate')
             known_seen.add(identity)
+            execution = known_entries[identity]
+            if pending != execution['open_quantity'] or filled != execution['filled_quantity']:
+                raise ValueError('quantity_portfolio_execution_snapshot_changed')
         if identity in current_entries:
             execution = current_entries[identity]
             if pending != execution['open_quantity'] or filled != execution['filled_quantity']:

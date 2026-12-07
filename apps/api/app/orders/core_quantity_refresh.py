@@ -599,7 +599,7 @@ class CoreQuantityRefreshService:
                     last_ack = max((_datetime(_state(row).get('last_ack_at'))
                                     or _datetime(_object(_state(row).get('policy')).get('calculated_at')))
                                    for row in account_rows)
-                    last_probe = self._last_account_event_probe.get(account, last_ack)
+                    last_probe = max(self._last_account_event_probe.get(account, last_ack), last_ack)
                     if last_probe is not None and now - last_probe >= timedelta(seconds=settings.core_quantity_event_refresh_seconds):
                         self._last_account_event_probe[account] = now
                         try:
@@ -617,9 +617,10 @@ class CoreQuantityRefreshService:
                             )
                             if account_event_due:
                                 due = settled_rows
-                        except Exception:
+                        except Exception as exc:
                             # This cheap DB-only event probe cannot gate the regular renewal.
                             runtime_payload = None
+                            result['event_probe_error'] = _error_code(exc)
                 if replayed_pending or not due:
                     result['skipped_count'] += len(settled_rows)
                     continue

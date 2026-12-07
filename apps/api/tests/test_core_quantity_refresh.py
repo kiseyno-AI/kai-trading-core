@@ -243,6 +243,44 @@ def test_prior_session_pending_buys_share_the_same_symbol_exposure_ceiling(monke
     assert row.submission_payload['core_quantity_sizing']['policy']['target_quantity'] == 1
 
 
+def test_outside_cancellation_between_readbacks_cannot_reuse_its_unsubmitted_cash():
+    old, new = plan_row(), plan_row(2)
+    old.symbol = '000660'
+
+    class Client(RuntimeClient):
+        async def get_runtime_status(self):
+            packet = runtime_snapshot()
+            if old.submission_payload.get('exec_dispatch'):
+                packet['core_quantity_account']['portfolio_risk']['commitments'] = [
+                    commitment(1, {'target_quantity': 99, 'filled_quantity': 0, 'open_quantity': 0}, '000660')
+                ]
+            return packet
+
+        async def list_execution_plans(self, *, external_plan_id):
+            return {'items': [{'external_plan_id': external_plan_id, 'execution_plan_id': 'remote-1',
+                               'item_states': [{'core_item_key': '1:entry', 'core_quantity_state': {
+                                   'target_quantity': 99, 'revision': 1, 'filled_quantity': 0,
+                                   'open_quantity': 99, 'submission_uncertain': False,
+                               }}]}]}
+
+    class ScopedIntegration(Integration):
+        client = Client()
+
+        def _accepted_execution_plan_id_for_rows(self, rows):
+            return 'remote-1' if rows[0].submission_payload.get('exec_dispatch') else None
+
+    service = CoreQuantityRefreshService(ScopedIntegration(), Accounts())
+    asyncio.run(service.prepare_initial([old], {1: snapshot()}, now=NOW, dry_run=True))
+    old.submission_payload['exec_dispatch'] = {
+        'plan_id': 'external-1', 'dispatch_status': 'accepted',
+        'item_links': [{'side': 'buy', 'core_item_key': '1:entry'}],
+    }
+    asyncio.run(service.prepare_initial([old, new], {1: snapshot(), 2: snapshot(2)}, now=NOW, dry_run=True))
+    policy = new.submission_payload['core_quantity_sizing']['policy']
+    assert policy['target_quantity'] == 0
+    assert policy['sizing_inputs']['account_error'] == 'quantity_portfolio_execution_snapshot_changed'
+
+
 def test_stale_account_snapshot_yields_observation_policy_without_inventing_cash():
     row = plan_row()
     service = CoreQuantityRefreshService(Integration(), account_service=Accounts())
