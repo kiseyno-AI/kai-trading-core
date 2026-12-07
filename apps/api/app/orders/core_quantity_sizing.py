@@ -39,7 +39,7 @@ def calculate_core_quantity_targets(
 ) -> list[dict[str, Any]]:
     """Size cumulative entry quantities independently by role, sharing account limits.
 
-    Cash MUST already be net of every pending-buy reservation. Symbol exposure is
+    Cash MUST already be net of every pending-buy principal reservation. Symbol exposure is
     current held notional; reserved notional is separate and is not subtracted
     from cash again. Filled quantity is lifetime BUY fills for the entry family,
     not current holdings. A smaller target never requests a SELL.
@@ -53,6 +53,7 @@ def calculate_core_quantity_targets(
     Portfolio headroom is net of actual held risk and outside-cohort commitments,
     before this cohort's pending BUY risk. Supplying it enables fee-inclusive
     additional cash/risk and one residual pass using the existing weights.
+    This calculator reserves own pending costs; the caller reserves outside costs.
     Pending reductions never refund cash or risk during this calculation.
     Omitting it preserves legacy allocation behavior.
     """
@@ -177,6 +178,11 @@ def calculate_core_quantity_targets(
     total_remaining = max(total_buy_cap - committed_notional, Decimal(0)) if total_buy_cap is not None else None
     portfolio_remaining = max(portfolio_risk - pending_risk, Decimal(0)) if portfolio_risk is not None else None
     total_filled = sum(all_filled_notionals.values(), Decimal(0))
+    pending_cost_reserve = (
+        sum(all_pending_notionals.values(), Decimal(0)) * round_trip_cost_bps / 10000
+        if portfolio_risk is not None else Decimal(0)
+    )
+    allocation_cash = max(cash - pending_cost_reserve, Decimal(0)) if cash is not None else None
     result = []
     for item in prepared:
         row, reasons = item['row'], item['reasons']
@@ -197,6 +203,9 @@ def calculate_core_quantity_targets(
                 'available_portfolio_risk_krw': str(portfolio_risk),
                 'pending_portfolio_risk_krw': str(pending_risk),
                 'portfolio_risk_headroom_krw': str(portfolio_remaining),
+                'available_cash_before_pending_cost_reserve_krw': str(cash) if cash is not None else None,
+                'pending_buy_cost_reserve_krw': str(pending_cost_reserve),
+                'allocation_cash_krw': str(allocation_cash) if allocation_cash is not None else None,
             })
             if not risk_commitment_known:
                 reasons.append('portfolio_risk_commitments_unproven')
@@ -215,7 +224,7 @@ def calculate_core_quantity_targets(
                 if absolute_symbol_cap is not None:
                     symbol_cap = min(symbol_cap, absolute_symbol_cap)
                 symbol_remaining = max(symbol_cap - exposure - unrelated_reserved, Decimal(0))
-                cash_share = cash * weight / total_weight
+                cash_share = allocation_cash * weight / total_weight
                 symbol_share = symbol_remaining * weight / weights[symbol]
                 existing_quantity = filled + pending
                 limits = {
@@ -323,7 +332,7 @@ def calculate_core_quantity_targets(
                 row['audit']['quantity_limits']['fee_inclusive_risk_quantity'] - quantity,
                 capacity(portfolio_risk - target_risk_used, item['loss_per_share']),
                 restorable + capacity(portfolio_remaining - new_risk_used, item['loss_per_share']),
-                restorable + capacity(cash - cash_used, item['cash_price']),
+                restorable + capacity(allocation_cash - cash_used, item['cash_price']),
                 capacity(symbol_cap - exposure - unrelated_reserved - target_notionals[symbol], entry),
                 restorable + capacity(
                     symbol_cap - exposure - max(reserved, all_pending_notionals[symbol])

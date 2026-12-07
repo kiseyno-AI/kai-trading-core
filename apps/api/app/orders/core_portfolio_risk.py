@@ -18,7 +18,7 @@ def entry_risk_per_share(entry: Any, stop: Any, distance: Any, cost_rate: Decima
 
 def portfolio_risk_headroom(
     evidence: Any, *, account_reference: str, positions: list[dict],
-    current_entries: dict[tuple[str, str], dict], known_entries: set[tuple[str, str]],
+    current_entries: dict[tuple[str, str], dict], known_entries: dict[tuple[str, str], dict],
     equity: Any, risk_fraction: Decimal, cost_rate: Decimal, now: datetime,
 ) -> dict:
     """Return net downside headroom and liabilities outside the known Core cohort.
@@ -87,6 +87,7 @@ def portfolio_risk_headroom(
 
     outside_risk = Decimal(0)
     extra_virtual = {}
+    extra_pending = {}
     extra_target = Decimal(0)
     seen, current_seen, known_seen = set(), set(), set()
     for item in commitments:
@@ -117,11 +118,12 @@ def portfolio_risk_headroom(
         if identity not in known_entries:
             price = _decimal(item['sizing_price'])
             extra_virtual[symbol] = extra_virtual.get(symbol, Decimal(0)) + virtual * price
+            extra_pending[symbol] = extra_pending.get(symbol, Decimal(0)) + pending * price
             extra_target += (filled + pending + virtual) * price
     if any(state['open_quantity'] and identity not in current_seen for identity, state in current_entries.items()):
         raise ValueError('quantity_portfolio_pending_coverage_unproven')
-    if known_seen != known_entries:
-        raise ValueError('quantity_portfolio_commitment_coverage_unproven')
+    if any(state['open_quantity'] and identity not in known_seen for identity, state in known_entries.items()):
+        raise ValueError('quantity_portfolio_pending_coverage_unproven')
     equity = _decimal(equity)
     if equity is None or equity <= 0:
         raise ValueError('quantity_portfolio_equity_unproven')
@@ -129,6 +131,7 @@ def portfolio_risk_headroom(
     return {
         'available_risk_krw': max(budget - held_risk - outside_risk, Decimal(0)),
         'extra_virtual_by_symbol': extra_virtual, 'extra_target_notional_krw': extra_target,
+        'extra_pending_by_symbol': extra_pending,
         'audit': {
             'portfolio_risk_budget_krw': str(budget), 'portfolio_held_risk_krw': str(held_risk),
             'portfolio_outside_commitment_risk_krw': str(outside_risk),

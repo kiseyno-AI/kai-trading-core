@@ -220,6 +220,29 @@ def test_duplicate_outside_liabilities_are_rejected_instead_of_releasing_risk(mo
     assert policy['sizing_inputs']['account_error'] == 'quantity_portfolio_commitment_unproven'
 
 
+def test_prior_session_pending_buys_share_the_same_symbol_exposure_ceiling(monkeypatch):
+    class CashAccount(Accounts):
+        async def get_buying_power(self, **kwargs):
+            payload = await super().get_buying_power(**kwargs)
+            payload['buying_power']['orderable_cash'] = 100000
+            return payload
+
+    integration = Integration()
+
+    async def runtime():
+        packet = runtime_snapshot()
+        packet['core_quantity_account']['limits']['max_symbol_fraction'] = '0.01'
+        packet['core_quantity_account']['portfolio_risk']['commitments'] = [commitment(77, {
+            'filled_quantity': 0, 'open_quantity': 9, 'target_quantity': 9,
+        })]
+        return packet
+
+    monkeypatch.setattr(integration.client, 'get_runtime_status', runtime)
+    row = plan_row()
+    asyncio.run(CoreQuantityRefreshService(integration, CashAccount()).prepare_initial([row], {1: snapshot()}, now=NOW, dry_run=True))
+    assert row.submission_payload['core_quantity_sizing']['policy']['target_quantity'] == 1
+
+
 def test_stale_account_snapshot_yields_observation_policy_without_inventing_cash():
     row = plan_row()
     service = CoreQuantityRefreshService(Integration(), account_service=Accounts())
@@ -405,6 +428,67 @@ def test_fill_event_refreshes_before_two_hours_and_own_ack_never_retriggers(pers
     result = asyncio.run(restarted.refresh_if_due(NOW.date(), now=accounts.now + timedelta(minutes=6)))
     assert result['skipped_count'] == 1
     assert len(integration.client.calls) == 1
+
+
+def test_expired_allowance_renews_when_exec_omits_its_unexecutable_commitment(persisted_runtime, monkeypatch):
+    integration, accounts, accept = persisted_runtime
+    service = CoreQuantityRefreshService(integration, accounts)
+    asyncio.run(service.prepare_initial(integration._load_next_open_rows(target_trade_date=NOW.date()), {1: snapshot()}, now=NOW))
+    accept()
+    integration.client.execution.update(target_quantity=99, filled_quantity=0, open_quantity=0)
+    accounts.now = NOW + timedelta(hours=2)
+
+    async def runtime():
+        return runtime_snapshot(accounts.now)
+
+    monkeypatch.setattr(integration.client, 'get_runtime_status', runtime)
+    result = asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))
+    assert result['updated_count'] == 1
+    assert integration.client.calls[0]['items'][0]['target_quantity'] == 99
+    assert 'account_error' not in integration.client.calls[0]['items'][0]['sizing_inputs']
+
+
+def test_prior_session_cancel_triggers_reallocation_without_per_tick_broker_reads(persisted_runtime, monkeypatch):
+    integration, accounts, accept = persisted_runtime
+    cancelled = False
+    reads = []
+    for name in ('get_account_summary', 'get_positions', 'get_buying_power'):
+        original = getattr(accounts, name)
+
+        async def counted(_name=name, _original=original, **kwargs):
+            reads.append(_name)
+            return await _original(**kwargs)
+
+        monkeypatch.setattr(accounts, name, counted)
+
+    async def runtime():
+        packet = runtime_snapshot(accounts.now)
+        if not cancelled:
+            packet['core_quantity_account']['portfolio_risk']['commitments'] = [
+                commitment(77, {'filled_quantity': 0, 'open_quantity': 1, 'target_quantity': 1}, '000660')
+            ]
+        return packet
+
+    monkeypatch.setattr(integration.client, 'get_runtime_status', runtime)
+    service = CoreQuantityRefreshService(integration, accounts)
+    asyncio.run(service.prepare_initial(integration._load_next_open_rows(target_trade_date=NOW.date()), {1: snapshot()}, now=NOW))
+    accept()
+    integration.client.execution.update(target_quantity=99, filled_quantity=0, open_quantity=0)
+    assert len(reads) == 3
+    for seconds in (1, 2, 30, 60, 299):
+        accounts.now = NOW + timedelta(seconds=seconds)
+        assert asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))['skipped_count'] == 1
+    assert len(reads) == 3
+    cancelled = True
+    accounts.now = NOW + timedelta(minutes=5)
+    result = asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))
+    assert result['updated_count'] == 1
+    assert integration.client.calls[0]['items'][0]['sizing_inputs']['refresh_reason'] == 'portfolio_execution_event'
+    assert len(reads) == 6
+    restarted = CoreQuantityRefreshService(integration, accounts)
+    accounts.now += timedelta(minutes=5)
+    assert asyncio.run(restarted.refresh_if_due(NOW.date(), now=accounts.now))['skipped_count'] == 1
+    assert len(reads) == 6
 
 
 def test_lost_ack_retries_identical_write_ahead_request_after_restart(persisted_runtime):

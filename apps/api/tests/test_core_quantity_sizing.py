@@ -367,3 +367,70 @@ def test_portfolio_headroom_must_be_a_known_nonnegative_money_amount(headroom):
             [candidate(1, '005930')], account_equity_krw='100000', available_cash_krw='10000',
             available_portfolio_risk_krw=headroom,
         )
+
+
+def test_pending_cost_reserve_cannot_be_regranted_as_additional_cash():
+    result = calculate_core_quantity_targets(
+        [candidate(1, '005930', pending_buy_quantity=995)],
+        account_equity_krw='10000000', available_cash_krw='500',
+        available_portfolio_risk_krw='10000',
+    )[0]
+
+    assert result['target_quantity'] == 995
+    assert result['additional_buy_quantity'] == 0
+    assert Decimal(result['audit']['available_cash_before_pending_cost_reserve_krw']) == Decimal('500')
+    assert Decimal(result['audit']['pending_buy_cost_reserve_krw']) == Decimal('497.5')
+    assert Decimal(result['audit']['allocation_cash_krw']) == Decimal('2.5')
+
+
+def test_partial_pending_cost_reserve_leaves_only_fee_inclusive_cash_for_new_shares():
+    result = calculate_core_quantity_targets(
+        [candidate(1, '005930', pending_buy_quantity=990)],
+        account_equity_krw='10000000', available_cash_krw='1000',
+        available_portfolio_risk_krw='10000',
+    )[0]
+
+    assert result['target_quantity'] == 995
+    assert result['additional_buy_quantity'] == 5
+    assert Decimal(result['audit']['pending_buy_cost_reserve_krw']) == Decimal('495')
+    assert Decimal(result['audit']['allocation_cash_krw']) == Decimal('505')
+    assert Decimal(result['audit']['additional_cash_committed_krw']) == Decimal('502.5')
+
+
+@pytest.mark.parametrize('changes', [
+    {'confidence_score_10': '5.9'}, {'entry_closed': True}, {'target_price': None},
+])
+def test_observation_only_pending_orders_keep_their_cost_reserve(changes):
+    result = calculate_core_quantity_targets(
+        [candidate(1, '005930', pending_buy_quantity=990, **changes), candidate(2, '000660')],
+        account_equity_krw='10000000', available_cash_krw='1000',
+        available_portfolio_risk_krw='10000',
+    )
+
+    assert [row['target_quantity'] for row in result] == [0, 5]
+    assert result[0]['pending_buy_quantity_to_reduce'] == 990
+    assert Decimal(result[1]['audit']['pending_buy_cost_reserve_krw']) == Decimal('495')
+
+
+def test_projected_pending_cancellation_does_not_release_its_cost_reserve():
+    result = calculate_core_quantity_targets(
+        [candidate(1, '005930', pending_buy_quantity=995, max_safe_notional_krw='0'),
+         candidate(2, '000660')],
+        account_equity_krw='10000000', available_cash_krw='500',
+        available_portfolio_risk_krw='10000',
+    )
+
+    assert [row['target_quantity'] for row in result] == [0, 0]
+    assert result[0]['pending_buy_quantity_to_reduce'] == 995
+    assert Decimal(result[1]['audit']['allocation_cash_krw']) == Decimal('2.5')
+
+
+def test_legacy_mode_does_not_add_pending_cost_reservations():
+    result = calculate_core_quantity_targets(
+        [candidate(1, '005930', pending_buy_quantity=995)],
+        account_equity_krw='10000000', available_cash_krw='500',
+    )[0]
+
+    assert result['target_quantity'] == 1000
+    assert result['additional_buy_quantity'] == 5
+    assert result['audit']['schema_version'] == 'core_quantity_sizing_v1'

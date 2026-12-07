@@ -6152,6 +6152,11 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
             'as_of': now.isoformat(),
             'account_submission_uncertain': False,
             'account_local_unacknowledged_buy_notional_krw': '0',
+            'portfolio_risk': {
+                'schema_version': 'core_quantity_portfolio_risk_v1', 'status': 'complete',
+                'as_of': now.isoformat(), 'account_reference': self.account_reference,
+                'positions': [], 'commitments': [],
+            },
             'limits': {
                 'max_symbol_budget_krw': '3000000', 'max_total_budget_krw': '9000000',
                 'risk_fraction': '0.015', 'max_symbol_fraction': '0.30',

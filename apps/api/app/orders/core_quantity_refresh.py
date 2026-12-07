@@ -66,6 +66,30 @@ def _execution_event_fingerprint(rows: list) -> str:
     return hashlib.sha256(json.dumps(events, sort_keys=True).encode()).hexdigest()
 
 
+def _portfolio_execution_events(runtime: dict, current_entries: set[tuple[str, str]]) -> str | None:
+    evidence = _object(_object(runtime.get('core_quantity_account')).get('portfolio_risk'))
+    if evidence.get('status') != 'complete':
+        return None
+    positions = evidence.get('positions')
+    commitments = evidence.get('commitments')
+    if not isinstance(positions, list) or not isinstance(commitments, list):
+        return None
+    events = []
+    for item in commitments:
+        if not isinstance(item, dict):
+            return None
+        if (item.get('execution_plan_id'), item.get('core_item_key')) in current_entries:
+            continue
+        if _whole(item.get('filled_quantity')) or _whole(item.get('open_quantity')):
+            events.append({key: item.get(key) for key in (
+                'commitment_key', 'symbol', 'filled_quantity', 'open_quantity',
+            )})
+    # No marks, timestamps, target allowances or own revisions: only inventory/order events.
+    material = [sorted(positions, key=lambda item: item.get('symbol', '')),
+                sorted(events, key=lambda item: item.get('commitment_key', ''))]
+    return hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
+
+
 def _session_window(day: date, now: datetime) -> tuple[str, datetime]:
     opened = KRX_EXCHANGE_CALENDAR.session_open(day.isoformat()).to_pydatetime()
     closed = KRX_EXCHANGE_CALENDAR.session_close(day.isoformat()).to_pydatetime()
@@ -82,6 +106,7 @@ class CoreQuantityRefreshService:
         self.integration = integration
         self.account_service = account_service or trading_account_inquiry_service
         self._lock = asyncio.Lock()
+        self._last_account_event_probe: dict[str, datetime] = {}
 
     @staticmethod
     def _candidate(row: Any, snapshot: Any, execution: dict | None = None) -> dict:
@@ -167,7 +192,8 @@ class CoreQuantityRefreshService:
                               'external_plan_id': external_id, 'execution_plan_id': remote_id}
         return states, uncertain
 
-    async def _calculate(self, rows: list, snapshots: dict, now: datetime, context_rows: list | None = None) -> tuple[list, dict[int, dict], bool]:
+    async def _calculate(self, rows: list, snapshots: dict, now: datetime, context_rows: list | None = None,
+                         runtime_payload: dict | None = None) -> tuple[list, dict[int, dict], bool]:
         started = monotonic()
         context_rows = context_rows or rows
         executions, per_plan_uncertain = await self._remote(context_rows)
@@ -180,11 +206,13 @@ class CoreQuantityRefreshService:
         outside_virtual = defaultdict(Decimal)
         outside_target_notional = Decimal(0)
         outside_local_risk = Decimal(0)
+        extra_pending = {}
+        outside_pending_notional = Decimal(0)
         portfolio_risk, portfolio_audit = Decimal(0), {}
         cost_bps = Decimal(str(settings.signal_decider_next_open_non_spread_round_trip_cost_bps))
         cost_rate = cost_bps / 10000
         try:
-            runtime = await self.integration.client.get_runtime_status()
+            runtime = runtime_payload if runtime_payload is not None else await self.integration.client.get_runtime_status()
             quantity_account = _object(runtime.get('core_quantity_account'))
             runtime_at = _datetime(quantity_account.get('as_of'))
             local_reserved = _decimal(quantity_account.get('account_local_unacknowledged_buy_notional_krw'))
@@ -204,6 +232,9 @@ class CoreQuantityRefreshService:
                 raise ValueError('quantity_exec_limits_unproven')
             operational_limits = parsed_limits
             uncertain = per_plan_uncertain or quantity_account['account_submission_uncertain']
+            risk_evidence = _object(quantity_account.get('portfolio_risk'))
+            evidence_entries = {(item.get('execution_plan_id'), item.get('core_item_key'))
+                                for item in risk_evidence.get('commitments', []) if isinstance(item, dict)}
             requested_ids = {row.id for row in rows}
             for context in context_rows:
                 if context.id in requested_ids:
@@ -221,6 +252,9 @@ class CoreQuantityRefreshService:
                 opened = _whole(execution.get('open_quantity', 0))
                 if target is None or filled is None or opened is None:
                     raise ValueError('quantity_existing_target_unproven')
+                expires = _datetime(_object(_state(context).get('policy')).get('valid_until'))
+                if execution.get('entry_closed') or accepted and expires is not None and expires <= now:
+                    target = filled + opened
                 committed = max(target, filled + opened)
                 if not committed:
                     continue
@@ -229,7 +263,9 @@ class CoreQuantityRefreshService:
                     raise ValueError('quantity_existing_target_price_unproven')
                 outside_target_notional += committed * ceiling
                 outside_virtual[context.symbol] += max(target - filled - opened, 0) * ceiling
-                if not accepted:
+                outside_pending_notional += opened * ceiling
+                identity = (execution.get('execution_plan_id'), execution.get('core_item_key'))
+                if not accepted or identity not in evidence_entries:
                     source = snapshots.get(context.decision_snapshot_id)
                     if source is None:
                         raise ValueError('quantity_portfolio_local_source_unproven')
@@ -270,11 +306,8 @@ class CoreQuantityRefreshService:
             orderable = _decimal(buying_power.get('buying_power', {}).get('orderable_cash'))
             current_entries = {(value['execution_plan_id'], value['core_item_key']): value
                                for key, value in executions.items() if key in requested_ids and 'execution_plan_id' in value}
-            known_entries = {(value['execution_plan_id'], value['core_item_key']) for value in executions.values()
-                             if 'execution_plan_id' in value and (
-                                 value['open_quantity'] or not value.get('entry_closed')
-                                 and value['target_quantity'] > value['filled_quantity']
-                             )}
+            known_entries = {(value['execution_plan_id'], value['core_item_key']): value
+                             for value in executions.values() if 'execution_plan_id' in value}
             portfolio = portfolio_risk_headroom(
                 quantity_account.get('portfolio_risk'), account_reference=account,
                 positions=positions.get('items', []), current_entries=current_entries, known_entries=known_entries,
@@ -284,10 +317,16 @@ class CoreQuantityRefreshService:
             portfolio_risk = max(portfolio['available_risk_krw'] - outside_local_risk, Decimal(0))
             portfolio_audit = portfolio['audit']
             portfolio_audit['portfolio_local_commitment_risk_krw'] = str(outside_local_risk)
+            portfolio_audit['portfolio_committed_risk_over_budget'] |= outside_local_risk > portfolio['available_risk_krw']
             for symbol, amount in portfolio['extra_virtual_by_symbol'].items():
                 outside_virtual[symbol] += amount
             outside_target_notional += portfolio['extra_target_notional_krw']
-            cash = max(orderable - (local_reserved + sum(outside_virtual.values(), Decimal(0))) * (1 + cost_rate), Decimal(0)) if orderable is not None else None
+            extra_pending = portfolio['extra_pending_by_symbol']
+            outside_pending_notional += sum(extra_pending.values(), Decimal(0))
+            cash = max(orderable - (local_reserved + sum(outside_virtual.values(), Decimal(0))) * (1 + cost_rate)
+                       - outside_pending_notional * cost_rate, Decimal(0)) if orderable is not None else None
+            portfolio_audit['outside_cohort_pending_cost_reserve_krw'] = str(outside_pending_notional * cost_rate)
+            portfolio_audit['portfolio_execution_event_fingerprint'] = _portfolio_execution_events(runtime, set(current_entries))
         except Exception as exc:
             account_error = _error_code(exc)
             # Incomplete portfolio evidence cannot fall through as a zero-risk account.
@@ -296,13 +335,15 @@ class CoreQuantityRefreshService:
         for context in context_rows:
             execution = executions.get(context.id)
             snap = snapshots.get(context.decision_snapshot_id)
-            if execution is None or snap is None or execution.get('legacy_quantity_reservations_unproven'):
+            if execution is None or execution.get('legacy_quantity_reservations_unproven'):
                 continue
-            item = self._candidate(context, snap, execution)
-            price = _decimal(item['chase_limit_price'])
+            price = (_decimal(self._candidate(context, snap, execution)['chase_limit_price']) if snap is not None
+                     else _decimal(_object(_object(_state(context).get('initial_policy')).get('sizing_inputs')).get('sizing_price')))
             if price is not None:
-                reserved_by_symbol[item['symbol']] += price * item['pending_buy_quantity']
+                reserved_by_symbol[context.symbol] += price * execution['open_quantity']
         for symbol, amount in outside_virtual.items():
+            reserved_by_symbol[symbol] += amount
+        for symbol, amount in extra_pending.items():
             reserved_by_symbol[symbol] += amount
         remaining_total_cap = operational_limits.get('max_total_budget_krw')
         if remaining_total_cap is not None:
@@ -520,6 +561,9 @@ class CoreQuantityRefreshService:
                 due = []
                 settled_rows = []
                 replayed_pending = False
+                runtime_payload = None
+                account_event_due = False
+                event_fingerprint = _execution_event_fingerprint(account_rows)
                 phase, valid_until = _session_window(day, now)
                 for row in account_rows:
                     state = _state(row)
@@ -541,7 +585,7 @@ class CoreQuantityRefreshService:
                         last_ack is not None
                         and now - last_ack >= timedelta(seconds=settings.core_quantity_event_refresh_seconds)
                         and (inputs.get('account_error') or inputs.get('execution_event_fingerprint')
-                             != _execution_event_fingerprint(account_rows))
+                             != event_fingerprint)
                     )
                     if (
                         state.get('calculated_phase') != phase or last_ack is None or expires is None
@@ -550,17 +594,44 @@ class CoreQuantityRefreshService:
                     ):
                         due.append(row)
                 # Finish exact ACK replay before publishing another account-wide allocation.
+                if not replayed_pending and not due:
+                    account = account_rows[0].account_reference
+                    last_ack = max((_datetime(_state(row).get('last_ack_at'))
+                                    or _datetime(_object(_state(row).get('policy')).get('calculated_at')))
+                                   for row in account_rows)
+                    last_probe = self._last_account_event_probe.get(account, last_ack)
+                    if last_probe is not None and now - last_probe >= timedelta(seconds=settings.core_quantity_event_refresh_seconds):
+                        self._last_account_event_probe[account] = now
+                        try:
+                            runtime_payload = await self.integration.client.get_runtime_status()
+                            identities = set()
+                            for row in account_rows:
+                                dispatch = _object(_object(row.submission_payload).get('exec_dispatch'))
+                                remote = self.integration._accepted_execution_plan_id_for_rows([row])
+                                identities.update((remote, link.get('core_item_key'))
+                                                  for link in dispatch.get('item_links', []) if link.get('side') == 'buy')
+                            signature = _portfolio_execution_events(runtime_payload, identities)
+                            account_event_due = signature is not None and any(
+                                _object(_object(_state(row).get('policy')).get('sizing_inputs')).get('portfolio_execution_event_fingerprint') != signature
+                                for row in account_rows
+                            )
+                            if account_event_due:
+                                due = settled_rows
+                        except Exception:
+                            # This cheap DB-only event probe cannot gate the regular renewal.
+                            runtime_payload = None
                 if replayed_pending or not due:
                     result['skipped_count'] += len(settled_rows)
                     continue
                 due = settled_rows
                 try:
                     context_rows = [row for row in rows if row.account_reference == account_rows[0].account_reference]
-                    sized, executions, uncertain = await self._calculate(account_rows, snapshots, _elapsed_now(now, started), context_rows)
+                    sized, executions, uncertain = await self._calculate(account_rows, snapshots, _elapsed_now(now, started), context_rows,
+                                                                        runtime_payload=runtime_payload)
                     targets = {item['core_plan_item_id']: item for item in sized}
                     for item in targets.values():
                         item['audit']['refresh_reason'] = (
-                            'execution_event' if any(
+                            'portfolio_execution_event' if account_event_due else 'execution_event' if any(
                                 _object(_object(_state(row).get('policy')).get('sizing_inputs')).get('execution_event_fingerprint')
                                 != item['audit']['execution_event_fingerprint'] for row in account_rows
                             ) else 'scheduled_or_account_retry'

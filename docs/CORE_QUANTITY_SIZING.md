@@ -51,6 +51,10 @@ cash reserves are `entry * (1 + cost_rate)` per share. The same costs cannot be
 spent again during residual allocation. Historical entry costs are not charged
 again to held inventory. These are modeled stop/ATR and cost reserves, not a
 guarantee against market gaps or a peak-to-trough drawdown bound.
+Broker-acknowledged pending principal is already absent from orderable cash;
+its modeled cost reserve is retained separately, including during projected
+cancellations. Both pending principal and future rights also consume the shared
+symbol limit, including entries from earlier sessions.
 
 All simultaneously executable conditional orders reserve capital and downside;
 estimated touch probabilities never discount obligations. Pending orders still
@@ -73,7 +77,9 @@ background runner checks the persisted last successful refresh and renews
 quantities every 7,200 seconds. Confirmed fill, exit and order-state changes in
 the existing stored Exec readback also trigger a full-account refresh, coalesced
 by `CORE_QUANTITY_EVENT_REFRESH_SECONDS` (default 300; minimum 60). Change
-detection uses cached evidence only and makes no quote/provider call. A mere
+detection uses stored readback and a bounded DB-only Exec account probe, at most
+once per debounce interval, to notice prior-session inventory/pending changes.
+It makes no quote/provider call. A mere
 price tick, readback timestamp or own quantity revision cannot trigger a loop.
 Only an admitted recomputation performs the existing bounded account reads.
 Closed, holiday, disabled and dry-run execution
