@@ -14,6 +14,8 @@ still control orders. Missing Core quantity evidence blocks that candidate's
 handoff instead of silently selecting `exec_agent_sized`. An already accepted
 legacy sizing contract cannot be converted through the quantity-revision API;
 retire it through the official revocation/ACK path before issuing a new plan.
+Historical write-ahead reconstruction preserves its original quantity policy
+so enabling Core sizing does not prevent exact remote acceptance reconciliation.
 
 The portfolio-budget rollout requires Exec's fresh, complete
 `core_quantity_account.portfolio_risk` (`core_quantity_portfolio_risk_v1`) before

@@ -10824,16 +10824,45 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(watch_id, {item['plan_item_id'] for item in result['dispatch']['groups']
                                 if item.get('reason') == 'core_quantity_unprepared'})
 
-    def test_core_quantity_watch_payload_cannot_fall_back_to_exec_agent_sizing(self) -> None:
+    async def test_core_quantity_enable_preserves_legacy_watch_write_ahead_recovery(self) -> None:
         watch_id = self._seed_signal_monitor_for_isolation(symbol='005930', action='wait')
+        with session_scope() as session:
+            ordinary_buy = session.get(SignalDeciderExecutionPlanItem, self.plan_item_id)
+            ordinary_buy.eligibility_status, ordinary_buy.execution_status = 'blocked', 'blocked'
+        original_post = self.client.post_execution_plan
+
+        async def accept_and_publish_readback(payload):
+            response = await original_post(payload)
+            entry = next(item for item in payload['items'] if item['side'] == 'buy')
+            self.assertEqual(entry['quantity_policy']['type'], 'exec_agent_sized')
+            self.client.plan_response = {'items': [{
+                **copy.deepcopy(response), 'external_plan_id': payload['plan_id'], 'status': 'accepted',
+            }]}
+            return response
+
+        with (
+            patch.object(self.client, 'post_execution_plan', side_effect=accept_and_publish_readback),
+            patch.object(self.service, '_persist_dispatch_success',
+                         side_effect=SystemExit('legacy watch crash after remote ACK')),
+        ):
+            with self.assertRaisesRegex(SystemExit, 'after remote ACK'):
+                await self.service.dispatch_next_open_plan(
+                    target_trade_date=self.target_trade_date, refresh_plan=False,
+                    trigger='legacy_watch_before_core_quantity',
+                )
         settings.core_quantity_sizing_enabled = True
-        rows = self.service._load_next_open_rows(target_trade_date=self.target_trade_date)
-        snapshots = self.service._load_snapshots(rows)
-        with self.assertRaisesRegex(SignalDeciderExecPayloadContractError, 'core_quantity_unprepared'):
-            self.service._build_exec_plan_payload(
-                rows=[row for row in rows if row.id == watch_id], snapshots=snapshots,
-                trigger='missing_core_quantity_contract',
-            )
+        restarted = SignalDeciderExecIntegrationService(client=self.client)
+        result = await restarted.dispatch_next_open_plan(
+            target_trade_date=self.target_trade_date, refresh_plan=False,
+            trigger='core_quantity_enabled_restart',
+        )
+        self.assertEqual(len(self.client.post_calls), 1)
+        self.assertGreaterEqual(len(self.client.plan_calls), 1, result['dispatch'])
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, watch_id)
+            self.assertTrue(_row_has_accepted_exec_dispatch(row))
+            self.assertNotIn('core_quantity_sizing', row.submission_payload)
+            self.assertNotEqual(row.execution_status, 'revocation_manual_review')
 
     async def test_restart_never_retries_non_buy_write_ahead_as_buy(self) -> None:
         with session_scope() as session:

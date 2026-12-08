@@ -3527,9 +3527,6 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
             )['items'][0]
 
     async def _compacted_quarantine_terminal_readback_fixture(self, *, short_term=False):
-        legacy_sizing = patch.object(settings, 'core_quantity_sizing_enabled', False)
-        legacy_sizing.start()
-        self.addCleanup(legacy_sizing.stop)
         settings.signal_decider_exec_integration_mode = 'dispatch'
         if short_term:
             self._seed_short_term_snapshot(symbol='005930', tactical_action='watch_for_trigger')
@@ -12772,7 +12769,7 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
             ]['retirement_reason'],
             'exec_contract_quarantine_recovered',
         )
-        with session_scope() as session, patch.object(settings, 'core_quantity_sizing_enabled', False):
+        with session_scope() as session:
             row = session.get(SignalDeciderExecutionPlanItem, row_id)
             snapshot = session.get(
                 SignalDeciderDecisionSnapshot,
