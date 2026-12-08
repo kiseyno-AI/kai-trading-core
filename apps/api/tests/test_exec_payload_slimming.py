@@ -370,6 +370,34 @@ def test_submission_slimming_preserves_pending_revocation_identity_and_histories
     assert json_size_bytes(result.payload) <= SIGNAL_DECIDER_EXEC_SUBMISSION_MAX_BYTES
 
 
+def test_compacted_retirement_keeps_its_reconstructed_provenance() -> None:
+    provenance = {
+        'reconstructed_at': '2026-04-30T00:10:30+00:00',
+        'evidence_basis': 'verified_terminal_readback_and_frozen_revocation',
+        'frozen_prior_row_authority_fingerprint': 'a' * 64,
+        'frozen_revoked_row_authority_fingerprint': 'b' * 64,
+    }
+    retirement = {
+        'retired_at': provenance['reconstructed_at'],
+        'retirement_reason': 'exec_contract_quarantine_recovered',
+        'recovery_generation': 'c' * 64,
+    }
+    result = slim_signal_decider_exec_submission_payload({
+        'exec_dispatch': {'plan_id': 'new-plan', 'dispatch_status': 'accepted', 'item_links': []},
+        'revision_history': [{
+            'decision_snapshot_id': '41', 'symbol': '005930', **provenance,
+            'dispatch_evidence': {'plan_id': 'old-plan', 'dispatch_status': 'accepted', **retirement},
+            'optional_diagnostics': 'x' * 100_000,
+        }],
+    })
+
+    record = result.payload['revision_history'][0]
+    assert 'optional_diagnostics' not in record
+    assert 'archived_at' not in record
+    assert {key: record.get(key) for key in provenance} == provenance
+    assert {key: record['dispatch_evidence'].get(key) for key in retirement} == retirement
+
+
 def test_submission_slimming_preserves_write_ahead_and_destination_binding() -> None:
     destination_binding = {
         'schema_version': 'core_exec_destination_binding_v1',
