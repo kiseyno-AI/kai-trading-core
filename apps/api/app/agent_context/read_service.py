@@ -2801,6 +2801,7 @@ def _build_market_open_drive_context(
     decision_time: datetime | str | None,
     snapshot_context: dict[str, Any] | None,
     prior_market_turnover_baseline: dict[str, Any] | None,
+    regular_session_breadth: bool = False,
 ) -> dict[str, Any]:
     normalized_market = str(market or '').strip().upper()
     market_metadata = MARKET_OPEN_DRIVE_MARKET_METADATA.get(normalized_market)
@@ -2841,6 +2842,9 @@ def _build_market_open_drive_context(
         phase = 'opening'
     elif time(9, 20) < local_time <= time(14, 30):
         phase = 'trend'
+    elif regular_session_breadth and time(14, 30) < local_time <= time(15, 30):
+        # Fresh ordinary BUY evidence must not inherit the strategy sizing cutoff.
+        phase = 'regular_session'
     else:
         return unavailable('outside_supported_open_drive_window', 'decision_time')
 

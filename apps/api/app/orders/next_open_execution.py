@@ -1338,6 +1338,7 @@ def _current_live_market_buy_authority(
         decision_time=getattr(market_state, 'server_time', None),
         snapshot_context=snapshot_context,
         prior_market_turnover_baseline=None,
+        regular_session_breadth=True,
     )
     breadth = (
         open_drive.get('market_breadth_context')
