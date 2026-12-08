@@ -122,7 +122,13 @@ from app.orders.account_scope import parse_kis_account_reference
 from app.orders.entry_pattern_entry_score import (
     ENTRY_SELECTION_POLICY_FINGERPRINT, resolve_snapshot_entry_selection,
 )
-from app.orders.execution_handoff_contract import validate_execution_revocation_ack
+from app.orders.execution_handoff_contract import (
+    EXECUTION_HANDOFF_CONTRACT_VERSION,
+    EXECUTION_REVOCATION_CAPABILITY,
+    EXECUTION_REVOCATION_SCHEMA_VERSION,
+    serialize_execution_revocation_payload,
+    validate_execution_revocation_ack,
+)
 from app.orders.signal_decider_execution_outcomes import (
     EXECUTION_STATUS_WATCH_EXPIRED,
     signal_decider_execution_outcome_service,
@@ -10629,10 +10635,57 @@ class SignalDeciderNextOpenExecutionService:
             if row.execution_status == EXECUTION_STATUS_REVOCATION_MANUAL_REVIEW:
                 prior_ack = revocation_history[-1] if revocation_history else {}
                 prior_response = prior_ack.get('response')
+                exec_dispatch = submission.get('exec_dispatch') or {}
+                if not isinstance(exec_dispatch, dict):
+                    raise ValueError('repaired-contract revocation requires the original dispatch')
+                staged_links = revocation.get('item_links') or []
+                accepted_links = exec_dispatch.get('item_links') or []
+                binding_fields = ('core_item_key', 'exec_plan_id', 'exec_plan_item_id', 'side', 'intent')
+                if (
+                    not isinstance(staged_links, list)
+                    or not staged_links
+                    or not isinstance(accepted_links, list)
+                    or not all(
+                        isinstance(link, dict)
+                        and all(isinstance(link.get(key), str) and link[key].strip() for key in binding_fields)
+                        for link in [*staged_links, *accepted_links]
+                    )
+                ):
+                    raise ValueError('repaired-contract revocation requires the original item bindings')
+                staged_bindings = {tuple(link.get(key) for key in binding_fields) for link in staged_links}
+                accepted_bindings = {tuple(link.get(key) for key in binding_fields) for link in accepted_links}
+                original_request = serialize_execution_revocation_payload({
+                    'schema_version': EXECUTION_REVOCATION_SCHEMA_VERSION,
+                    'contract_version': EXECUTION_HANDOFF_CONTRACT_VERSION,
+                    'required_capability': EXECUTION_REVOCATION_CAPABILITY,
+                    'plan_id': revocation.get('plan_id'),
+                    'requested_at': revocation.get('requested_at'),
+                    'reason_code': revocation.get('reason_code'),
+                    'replacement_action': revocation.get('replacement_action'),
+                    'replacement_decision_snapshot_id': revocation.get('replacement_decision_snapshot_id'),
+                    'items': [
+                        {'core_item_key': link.get('core_item_key'),
+                         'execution_plan_item_id': link.get('exec_plan_item_id'),
+                         'decision_snapshot_id': revocation.get('prior_decision_snapshot_id')}
+                        for link in staged_links
+                    ],
+                })
+                buy_links = [link for link in staged_links if link.get('side') == 'buy']
+                quarantine_proven = bool(buy_links) and all(
+                    isinstance(link.get('current_state'), dict)
+                    and link['current_state'].get('status') == 'contract_quarantined'
+                    and isinstance(link['current_state'].get('decision'), dict)
+                    and link['current_state']['decision'].get('reason_code') == 'persisted_v4_contract_not_proven'
+                    for link in buy_links
+                )
+                traceability = row.traceability_payload if isinstance(row.traceability_payload, dict) else {}
                 if not (
                     ack_status == 'revoked'
+                    and str(traceability.get('raw_action') or '').strip().lower() in {'wait', 'watch_for_trigger'}
+                    and row.planned_side == 'buy'
                     and revocation.get('reason_code') == 'exec_contract_quarantined'
                     and revocation.get('status') == 'manual_review_required'
+                    and revocation.get('ack_status') == 'manual_review_required'
                     and revocation.get('replacement_action') == 'reject'
                     and revocation.get('replacement_actionable') is False
                     and str(revocation.get('replacement_decision_snapshot_id') or '').startswith(
@@ -10642,11 +10695,24 @@ class SignalDeciderNextOpenExecutionService:
                     == str(row.decision_snapshot_id)
                     and revocation.get('revoked_row_authority_fingerprint')
                     == _execution_plan_row_authority_fingerprint(row)
-                    and prior_ack.get('request') == request_payload
-                    and isinstance(prior_response, dict)
-                    and prior_response.get('reason_code') == 'persisted_v4_contract_not_proven'
-                    and request_payload.get('reason_code') == 'exec_contract_quarantined'
-                    and request_payload.get('replacement_action') == 'reject'
+                    and exec_dispatch.get('dispatch_status') == 'accepted'
+                    and exec_dispatch.get('plan_id') == revocation.get('plan_id')
+                    and isinstance(revocation.get('destination_binding'), dict)
+                    and bool(revocation['destination_binding'])
+                    and revocation['destination_binding'] == exec_dispatch.get('destination_binding')
+                    and len(staged_bindings) == len(staged_links) == len(accepted_links)
+                    and staged_bindings == accepted_bindings
+                    and _parse_aware_datetime(revocation.get('quarantine_observed_at')) is not None
+                    and quarantine_proven
+                    and original_request == request_payload
+                    and (
+                        not revocation_history
+                        or (
+                            prior_ack.get('request') == request_payload
+                            and isinstance(prior_response, dict)
+                            and prior_response.get('reason_code') == 'persisted_v4_contract_not_proven'
+                        )
+                    )
                 ):
                     raise ValueError('row is not awaiting an exact repaired-contract revocation ACK')
                 verified_status, verified_items = validate_execution_revocation_ack(
