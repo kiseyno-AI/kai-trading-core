@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, StrictFloat, StrictInt
 
 
 class QuoteRequest(BaseModel):
@@ -24,6 +24,59 @@ class MacroSeriesResponse(BaseModel):
     items: list[dict]
 
 
+class MarketSnapshotLegStatus(BaseModel):
+    status: str | None = None
+
+
+class MarketSnapshotLegs(BaseModel):
+    index: MarketSnapshotLegStatus | None = None
+    flow: MarketSnapshotLegStatus | None = None
+    fx: MarketSnapshotLegStatus | None = None
+
+
+class MarketSnapshotIndexLeg(BaseModel):
+    status: str | None = None
+    observation_source: str | None = None
+    collected_at: str | None = None
+    current_before_collected_at: str | None = None
+    current_after_collected_at: str | None = None
+    provider_observed_at: str | None = None
+    observation_age_seconds: StrictFloat | None = None
+    observation_payload_match: StrictBool | None = None
+    error: str | None = None
+
+
+class MarketSnapshotBreadthBuckets(BaseModel):
+    upper_limit_count: StrictInt | None = None
+    advancers: StrictInt | None = None
+    unchanged: StrictInt | None = None
+    decliners: StrictInt | None = None
+    lower_limit_count: StrictInt | None = None
+
+
+class MarketSnapshotBreadthUniverse(BaseModel):
+    provider: str | None = None
+    market_date: str | None = None
+    completed_at: str | None = None
+    symbol_count: StrictInt | None = None
+    relation_to_observed_count: str | None = None
+    membership_sha256: str | None = None
+
+
+class MarketSnapshotBreadthCompleteness(BaseModel):
+    status: str | None = None
+    reason: str | None = None
+    expected_symbol_count: StrictInt | None = None
+    observed_symbol_count: StrictInt | None = None
+    unobserved_symbol_count: StrictInt | None = None
+    coverage_ratio: StrictFloat | None = None
+    risk_count_basis: str | None = None
+    limit_bucket_semantics: str | None = None
+    verification_basis: str | None = None
+    master_count_relation: str | None = None
+    expected_universe: MarketSnapshotBreadthUniverse | None = None
+
+
 class MarketSnapshotMarket(BaseModel):
     label: str
     index_code: str
@@ -42,9 +95,17 @@ class MarketSnapshotMarket(BaseModel):
         default='million_krw',
         description='Unit for `trading_value`.',
     )
-    advancers: int | None = None
-    unchanged: int | None = None
-    decliners: int | None = None
+    advancers: StrictInt | None = None
+    unchanged: StrictInt | None = None
+    decliners: StrictInt | None = None
+    upper_limit_count: StrictInt | None = None
+    lower_limit_count: StrictInt | None = None
+    breadth_raw_buckets: MarketSnapshotBreadthBuckets | None = None
+    breadth_completeness: MarketSnapshotBreadthCompleteness | None = None
+    provider_observed_at: str | None = None
+    provider_business_date: str | None = None
+    provider_session_time: str | None = None
+    index_leg: MarketSnapshotIndexLeg | None = None
     foreign_net_quantity: int | None = None
     foreign_net_value: int | None = Field(
         default=None,
@@ -92,6 +153,7 @@ class MarketSnapshotResponse(BaseModel):
     status: Literal['ready', 'partial', 'stale'] = 'ready'
     missing_fields: list[str] = Field(default_factory=list)
     stale_reason: str | None = None
+    legs: MarketSnapshotLegs | None = None
     markets: dict[str, MarketSnapshotMarket]
     usd_krw: MarketSnapshotFX
     freshness: MarketSnapshotFreshness

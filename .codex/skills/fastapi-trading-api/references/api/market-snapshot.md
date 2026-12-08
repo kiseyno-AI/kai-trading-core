@@ -7,6 +7,12 @@ Returns a compact market-condition payload for the dashboard card from Core’s 
 - USD/KRW from the existing Korea Exim service
 - explicit degradation metadata when the USD/KRW leg is stale or unavailable
 - explicit cache freshness metadata for the current persisted read model
+- explicit HTTP proof fields: `legs`, per-market limit counts, `breadth_raw_buckets`, `breadth_completeness` with master evidence, provider date/time, and `index_leg`
+
+These fields are whitelisted by optional typed response models. Missing legacy
+proof remains null, numeric/boolean proof is not coerced from other types, and
+unknown internal fields are excluded. Serving proof does not grant live BUY
+authority: consumers still validate its status, counts, date and freshness.
 
 Runtime requirements:
 - KIS reads resolve to the real domain by default through `MARKET_SNAPSHOT_KIS_USE_REAL=true`, because the selected KIS index and investor-flow APIs are real-domain only
@@ -54,6 +60,8 @@ members. Risk evaluation uses 985 advances, 93 unchanged and 760 declines out of
   "advancers": 985,
   "unchanged": 93,
   "decliners": 668,
+  "upper_limit_count": 5,
+  "lower_limit_count": 1,
   "breadth_raw_buckets": {
     "upper_limit_count": 5,
     "advancers": 985,
@@ -94,6 +102,11 @@ GET /market/snapshot
   "status": "stale",
   "missing_fields": [],
   "stale_reason": "koreaexim_quota_exhausted",
+  "legs": {
+    "index": {"status": "ready"},
+    "flow": {"status": "ready"},
+    "fx": {"status": "cached"}
+  },
   "markets": {
     "kospi": {
       "label": "KOSPI",
