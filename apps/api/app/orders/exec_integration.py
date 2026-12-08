@@ -103,7 +103,6 @@ from app.orders.next_open_execution import (
     UNSPECIFIED_ROUTE_ACCOUNT_REFERENCE,
     _PlanRefreshRevisionConflict,
     _execution_plan_row_authority_fingerprint,
-    _validated_terminal_authority_preimage_fingerprint,
     _current_route_live_market_buy_authority,
     _is_canonical_closed_market_cost_absence,
     _load_live_market_snapshot_context,
@@ -12945,14 +12944,18 @@ class SignalDeciderExecIntegrationService:
                 isinstance(saved_preimage, dict)
                 and prior_sync == trace_before.get('exec_terminal_state_sync')
                 and saved_preimage.get('schema_version') == TERMINAL_READBACK_PREIMAGE_SCHEMA_VERSION
+                and isinstance(saved_preimage.get('source'), str)
+                and saved_preimage['source'] in {'exec_readback', 'canonical_core_ack'}
+                and type(saved_preimage.get('row_id')) is int
                 and saved_preimage.get('row_id') == row.id
                 and saved_preimage.get('plan_id') == revocation.get('plan_id')
                 and saved_preimage.get('replacement_decision_snapshot_id')
                 == revocation.get('replacement_decision_snapshot_id')
+                and isinstance(frozen_fingerprint, str) and len(frozen_fingerprint) == 64
                 and saved_preimage.get('authority_fingerprint') == frozen_fingerprint
-                and _validated_terminal_authority_preimage_fingerprint(row, saved_preimage, now=now)
-                == frozen_fingerprint
             ):
+                # Retain the first bound evidence during clock/material drift;
+                # the planner independently validates its full hash and time.
                 authority_preimage = copy.deepcopy(saved_preimage)
         audit = {
             'schema_version': 'exec_terminal_state_sync_v1',
