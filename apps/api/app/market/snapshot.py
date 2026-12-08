@@ -803,71 +803,114 @@ class MarketSnapshotService:
             index_code=target.index_code
         )
         index_before_received_at = self._now()
-        try:
-            index_time_result: Mapping[str, Any] | BaseException = (
-                await kis_api_client.fetch_market_index_time_series(
-                    index_code=target.index_code
-                )
-            )
-        except Exception as exc:  # noqa: BLE001 - preserve optional proof failure
-            index_time_result = exc
-        index_payload = await kis_api_client.fetch_market_index_price(
-            index_code=target.index_code
-        )
-        index_received_at = self._now()
         index_output_before = _require_mapping(
             index_payload_before.get('output'),
             field_name='output',
         )
-        index_output = _require_mapping(index_payload.get('output'), field_name='output')
-        provider_observation_error: str | None = None
-        provider_observed_at: datetime | None = None
-        observation_payload_match: bool | None = None
-        if isinstance(index_time_result, BaseException):
-            provider_observation_error = str(index_time_result)
-        else:
+        for attempt in range(2):
             try:
-                provider_observed_at = self._extract_provider_index_observed_at(index_time_result)
-                observation_payload_match = self._provider_observation_matches_index_payload(
-                    index_output_before=index_output_before,
-                    index_output_after=index_output,
-                    observation_payload=index_time_result,
-                    provider_observed_at=provider_observed_at,
-                    index_before_received_at=index_before_received_at,
-                    index_after_received_at=index_received_at,
-                )
-                if not observation_payload_match:
-                    provider_observation_error = (
-                        'KIS index time-series observation does not fit the current-read turnover bracket'
+                index_time_result: Mapping[str, Any] | BaseException = (
+                    await kis_api_client.fetch_market_index_time_series(
+                        index_code=target.index_code
                     )
-            except MarketSnapshotUpstreamError as exc:
-                provider_observation_error = str(exc)
-        provider_observation_age_seconds = (
-            (index_received_at - provider_observed_at).total_seconds()
-            if provider_observed_at is not None
-            else None
-        )
-        provider_observation_current_session = bool(
-            provider_observed_at is not None
-            and provider_observed_at.astimezone(SEOUL_TZ).date()
-            == index_received_at.astimezone(SEOUL_TZ).date()
-            and time(9, 0)
-            <= provider_observed_at.astimezone(SEOUL_TZ).time().replace(tzinfo=None)
-            <= time(15, 30)
-            and provider_observation_age_seconds is not None
-            and 0
-            <= provider_observation_age_seconds
-            <= settings.market_snapshot_open_drive_max_age_seconds
-            and observation_payload_match is True
-        )
-        if (
-            provider_observed_at is not None
-            and not provider_observation_current_session
-            and provider_observation_error is None
-        ):
-            provider_observation_error = (
-                'KIS index observation is not a fresh current regular-session observation'
+                )
+            except Exception as exc:  # noqa: BLE001 - preserve optional proof failure
+                index_time_result = exc
+            index_payload = await kis_api_client.fetch_market_index_price(
+                index_code=target.index_code
             )
+            index_received_at = self._now()
+            index_output = _require_mapping(index_payload.get('output'), field_name='output')
+            provider_observation_error: str | None = None
+            provider_observed_at: datetime | None = None
+            observation_payload_match: bool | None = None
+            if isinstance(index_time_result, BaseException):
+                provider_observation_error = str(index_time_result)
+            else:
+                try:
+                    provider_observed_at = self._extract_provider_index_observed_at(index_time_result)
+                    observation_payload_match = self._provider_observation_matches_index_payload(
+                        index_output_before=index_output_before,
+                        index_output_after=index_output,
+                        observation_payload=index_time_result,
+                        provider_observed_at=provider_observed_at,
+                        index_before_received_at=index_before_received_at,
+                        index_after_received_at=index_received_at,
+                    )
+                    if not observation_payload_match:
+                        provider_observation_error = (
+                            'KIS index time-series observation does not fit the current-read turnover bracket'
+                        )
+                except MarketSnapshotUpstreamError as exc:
+                    provider_observation_error = str(exc)
+            provider_observation_age_seconds = (
+                (index_received_at - provider_observed_at).total_seconds()
+                if provider_observed_at is not None
+                else None
+            )
+            provider_observation_fresh = bool(
+                provider_observed_at is not None
+                and provider_observed_at.astimezone(SEOUL_TZ).date()
+                == index_received_at.astimezone(SEOUL_TZ).date()
+                and time(9, 0)
+                <= provider_observed_at.astimezone(SEOUL_TZ).time().replace(tzinfo=None)
+                <= time(15, 30)
+                and provider_observation_age_seconds is not None
+                and 0
+                <= provider_observation_age_seconds
+                <= settings.market_snapshot_open_drive_max_age_seconds
+            )
+            provider_observation_current_session = bool(
+                provider_observation_fresh and observation_payload_match is True
+            )
+            if (
+                provider_observed_at is not None
+                and not provider_observation_current_session
+                and provider_observation_error is None
+            ):
+                provider_observation_error = (
+                    'KIS index observation is not a fresh current regular-session observation'
+                )
+            if attempt or observation_payload_match is not False or not provider_observation_fresh:
+                break
+            assert provider_observed_at is not None
+            assert isinstance(index_time_result, Mapping)
+            if (
+                index_before_received_at > index_received_at
+                or index_before_received_at.astimezone(SEOUL_TZ).date()
+                != provider_observed_at.astimezone(SEOUL_TZ).date()
+            ):
+                break
+            observed_row = next(
+                (
+                    row for row in index_time_result['output2']
+                    if isinstance(row, Mapping)
+                    and str(row.get('stck_bsop_date') or '').strip() == provider_observed_at.strftime('%Y%m%d')
+                    and str(row.get('stck_cntg_hour') or '').strip() == provider_observed_at.strftime('%H%M%S')
+                ),
+                None,
+            )
+            if observed_row is None:
+                break
+            proof_rows = (index_output_before, index_output, observed_row)
+            prices = [
+                _parse_float(row.get('bstp_nmix_prpr'), field_name='bstp_nmix_prpr')
+                for row in proof_rows
+            ]
+            turnovers = [
+                _parse_int(row.get('acml_tr_pbmn'), field_name='acml_tr_pbmn')
+                for row in proof_rows
+            ]
+            if (
+                not all(value is not None and value > 0 for value in prices)
+                or not all(value is not None and value >= 0 for value in turnovers)
+                or turnovers[0] > turnovers[1]
+            ):
+                break
+            # Recheck only transient non-correlation; the same client still paces both reads.
+            await asyncio.sleep(0.2)
+            index_output_before = index_output
+            index_before_received_at = index_received_at
         flow_error: str | None = None
         flow_collected_at: datetime | None = None
         flow_provider_observed_at: datetime | None = None

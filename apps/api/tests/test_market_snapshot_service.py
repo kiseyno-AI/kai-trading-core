@@ -251,6 +251,42 @@ class BracketedIndexKISClient(FakeKISClient):
         return payload
 
 
+class RecheckedIndexKISClient(FakeKISClient):
+    def __init__(self, *, clock: dict[str, datetime]) -> None:
+        super().__init__()
+        self.clock = clock
+        self.current_rows: list[dict | Exception] = [
+            {'acml_tr_pbmn': '4736153'},
+            {'acml_tr_pbmn': '4736170'},
+            {'acml_tr_pbmn': '4736190', 'bstp_nmix_prpr': '2644.10', 'ascn_issu_cnt': '514'},
+        ]
+        self.observation_rows: list[dict | Exception] = [
+            {'stck_cntg_hour': '100510', 'acml_tr_pbmn': '4736175'},
+            {'stck_cntg_hour': '100520', 'acml_tr_pbmn': '4736180'},
+        ]
+
+    async def fetch_market_index_price(self, *, index_code: str) -> dict:
+        payload = await super().fetch_market_index_price(index_code=index_code)
+        attempt = self.index_calls.count(index_code) - 1
+        row = self.current_rows[attempt]
+        if isinstance(row, Exception):
+            raise row
+        payload['output'].update(row)
+        self.clock['now'] = datetime.fromisoformat(
+            f'2026-04-29T10:05:{5 + attempt * 10:02d}+09:00'
+        )
+        return payload
+
+    async def fetch_market_index_time_series(self, *, index_code: str) -> dict:
+        payload = await super().fetch_market_index_time_series(index_code=index_code)
+        attempt = self.index_time_calls.count(index_code) - 1
+        row = self.observation_rows[attempt]
+        if isinstance(row, Exception):
+            raise row
+        payload['output2'][0].update(row)
+        return payload
+
+
 class KISMarketIndexObservationContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_fetch_market_index_time_series_uses_official_intraday_index_contract(self) -> None:
         client = RecordingKISClient()
@@ -998,6 +1034,199 @@ class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
             result['index_leg']['collected_at'],
             '2026-04-29T10:05:15+09:00',
         )
+
+    async def test_transient_index_mismatch_rechecks_once_and_uses_final_coherent_row(self) -> None:
+        clock = {'now': datetime.fromisoformat('2026-04-29T10:05:00+09:00')}
+        client = RecheckedIndexKISClient(clock=clock)
+        service = MarketSnapshotService(
+            kis_api_client=client,
+            koreaexim_service=FakeFXService(),
+            cache_store=InMemoryCacheStore(),
+            fx_snapshot_store_instance=self.fx_snapshot_store,
+        )
+        service._now = lambda: clock['now']
+
+        result = await service._fetch_market_row(
+            client,
+            MARKET_SNAPSHOT_TARGETS[0],
+            include_optional_legs=False,
+            cached_market_row=None,
+        )
+
+        self.assertEqual(result['index_leg']['status'], 'ready')
+        self.assertEqual(client.index_calls, ['0001', '0001', '0001'])
+        self.assertEqual(client.index_time_calls, ['0001', '0001'])
+        self.assertEqual(result['value'], 2644.10)
+        self.assertEqual(result['trading_value'], 4_736_190)
+        self.assertEqual(result['advancers'], 514)
+        self.assertEqual(result['breadth_raw_buckets']['advancers'], 514)
+        self.assertEqual(result['provider_observed_at'], '2026-04-29T10:05:20+09:00')
+        self.assertEqual(result['provider_session_time'], '10:05:20')
+        self.assertEqual(result['index_leg']['provider_observed_at'], result['provider_observed_at'])
+        self.assertEqual(result['index_leg']['current_before_collected_at'], '2026-04-29T10:05:15+09:00')
+        self.assertEqual(result['index_leg']['collected_at'], '2026-04-29T10:05:25+09:00')
+        self.assertEqual(result['index_leg']['current_after_collected_at'], '2026-04-29T10:05:25+09:00')
+        self.assertEqual(result['index_leg']['observation_age_seconds'], 5.0)
+        self.assertIsNone(result['index_leg']['error'])
+
+    async def test_refresh_persists_only_the_final_coherent_index_attempt(self) -> None:
+        settings.kis_use_mock = False
+        settings.market_snapshot_kis_use_real = True
+        clock = {'now': datetime.fromisoformat('2026-04-29T10:05:00+09:00')}
+        client = RecheckedIndexKISClient(clock=clock)
+        cache_store = InMemoryCacheStore()
+        service = MarketSnapshotService(
+            kis_api_client=client,
+            koreaexim_service=FakeFXService(),
+            cache_store=cache_store,
+            fx_snapshot_store_instance=self.fx_snapshot_store,
+        )
+        service._now = lambda: clock['now']
+
+        result = await service.refresh_market_snapshot_if_due(trigger='coherent_index_recheck', force=True)
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(result['status'], 'ready')
+        self.assertEqual(result['as_of'], '2026-04-29T10:05:20+09:00')
+        for market in ('kospi', 'kosdaq'):
+            row = result['markets'][market]
+            self.assertEqual(row['value'], 2644.10)
+            self.assertEqual(row['advancers'], 514)
+            self.assertEqual(row['provider_observed_at'], result['as_of'])
+            self.assertEqual(row['index_leg']['collected_at'], '2026-04-29T10:05:25+09:00')
+            self.assertEqual(row['index_leg']['current_before_collected_at'], '2026-04-29T10:05:15+09:00')
+            self.assertEqual(row['flow_leg']['provider_observed_at'], result['as_of'])
+        assert cache_store.record is not None
+        self.assertEqual(cache_store.record.as_of.isoformat(), result['as_of'])
+        self.assertEqual(cache_store.record.payload['markets'], result['markets'])
+        self.assertEqual(client.index_calls.count('0001'), 3)
+        self.assertEqual(client.index_calls.count('1001'), 3)
+        self.assertEqual(client.index_time_calls.count('0001'), 2)
+        self.assertEqual(client.index_time_calls.count('1001'), 2)
+
+    async def test_persistent_index_mismatch_stops_after_one_recheck(self) -> None:
+        clock = {'now': datetime.fromisoformat('2026-04-29T10:05:00+09:00')}
+        client = RecheckedIndexKISClient(clock=clock)
+        client.observation_rows[1]['acml_tr_pbmn'] = '4736200'
+        service = MarketSnapshotService(
+            kis_api_client=client,
+            koreaexim_service=FakeFXService(),
+            cache_store=InMemoryCacheStore(),
+            fx_snapshot_store_instance=self.fx_snapshot_store,
+        )
+        service._now = lambda: clock['now']
+
+        result = await service._fetch_market_row(
+            client, MARKET_SNAPSHOT_TARGETS[0],
+            include_optional_legs=False, cached_market_row=None,
+        )
+
+        self.assertEqual(result['index_leg']['status'], 'unverified')
+        self.assertFalse(result['index_leg']['observation_payload_match'])
+        self.assertEqual(len(client.index_calls), 3)
+        self.assertEqual(len(client.index_time_calls), 2)
+
+    async def test_unsafe_first_index_attempt_is_not_hidden_by_a_good_recheck(self) -> None:
+        for fault in (
+            'missing_before_price', 'missing_bar_turnover', 'nan_bar_turnover',
+            'decreasing_turnover', 'cross_session', 'expired', 'future',
+            'invalid_date', 'chart_http_error',
+        ):
+            with self.subTest(fault=fault):
+                clock = {'now': datetime.fromisoformat('2026-04-29T10:05:00+09:00')}
+                client = RecheckedIndexKISClient(clock=clock)
+                if fault == 'missing_before_price':
+                    client.current_rows[0]['bstp_nmix_prpr'] = None
+                elif fault == 'missing_bar_turnover':
+                    client.observation_rows[0]['acml_tr_pbmn'] = None
+                elif fault == 'nan_bar_turnover':
+                    client.observation_rows[0]['acml_tr_pbmn'] = 'NaN'
+                elif fault == 'decreasing_turnover':
+                    client.current_rows[1]['acml_tr_pbmn'] = '4736150'
+                elif fault == 'cross_session':
+                    client.observation_rows[0]['stck_bsop_date'] = '20260428'
+                elif fault == 'expired':
+                    client.observation_rows[0]['stck_cntg_hour'] = '095800'
+                elif fault == 'future':
+                    client.observation_rows[0]['stck_cntg_hour'] = '100516'
+                elif fault == 'invalid_date':
+                    client.observation_rows[0]['stck_bsop_date'] = '20260230'
+                else:
+                    client.observation_rows[0] = KISClientError('chart unavailable')
+                service = MarketSnapshotService(
+                    kis_api_client=client,
+                    koreaexim_service=FakeFXService(),
+                    cache_store=InMemoryCacheStore(),
+                    fx_snapshot_store_instance=self.fx_snapshot_store,
+                )
+                service._now = lambda: clock['now']
+
+                result = await service._fetch_market_row(
+                    client, MARKET_SNAPSHOT_TARGETS[0],
+                    include_optional_legs=False, cached_market_row=None,
+                )
+
+                self.assertEqual(result['index_leg']['status'], 'unverified')
+                self.assertIsNotNone(result['index_leg']['error'])
+                self.assertEqual(len(client.index_calls), 2)
+                self.assertEqual(len(client.index_time_calls), 1)
+
+    async def test_index_recheck_still_rejects_unsafe_or_unavailable_final_proof(self) -> None:
+        for fault in (
+            'missing_price', 'missing_turnover', 'nan_turnover', 'decreasing_turnover',
+            'cross_session', 'expired', 'invalid_date', 'chart_http_error', 'current_http_error',
+        ):
+            with self.subTest(fault=fault):
+                clock = {'now': datetime.fromisoformat('2026-04-29T10:05:00+09:00')}
+                client = RecheckedIndexKISClient(clock=clock)
+                if fault == 'missing_price':
+                    client.current_rows[2]['bstp_nmix_prpr'] = None
+                elif fault == 'missing_turnover':
+                    client.observation_rows[1]['acml_tr_pbmn'] = None
+                elif fault == 'nan_turnover':
+                    client.observation_rows[1]['acml_tr_pbmn'] = 'NaN'
+                elif fault == 'decreasing_turnover':
+                    client.current_rows[2]['acml_tr_pbmn'] = '4736160'
+                elif fault == 'cross_session':
+                    client.observation_rows[1]['stck_bsop_date'] = '20260428'
+                elif fault == 'expired':
+                    client.observation_rows[1].update(stck_cntg_hour='095800', acml_tr_pbmn='4736160')
+                elif fault == 'invalid_date':
+                    client.observation_rows[1]['stck_bsop_date'] = '20260230'
+                elif fault == 'chart_http_error':
+                    client.observation_rows[1] = KISClientError('recheck chart unavailable')
+                else:
+                    client.current_rows[2] = KISClientError('recheck current unavailable')
+                service = MarketSnapshotService(
+                    kis_api_client=client,
+                    koreaexim_service=FakeFXService(),
+                    cache_store=InMemoryCacheStore(),
+                    fx_snapshot_store_instance=self.fx_snapshot_store,
+                )
+                service._now = lambda: clock['now']
+
+                if fault == 'current_http_error':
+                    with self.assertRaises(KISClientError):
+                        await service._fetch_market_row(
+                            client, MARKET_SNAPSHOT_TARGETS[0],
+                            include_optional_legs=False, cached_market_row=None,
+                        )
+                else:
+                    result = await service._fetch_market_row(
+                        client, MARKET_SNAPSHOT_TARGETS[0],
+                        include_optional_legs=False, cached_market_row=None,
+                    )
+                    self.assertEqual(result['index_leg']['status'], 'unverified')
+                    self.assertIsNotNone(result['index_leg']['error'])
+                    if fault == 'chart_http_error':
+                        self.assertIsNone(result['provider_observed_at'])
+                        self.assertIsNone(result['index_leg']['observation_payload_match'])
+                    if fault == 'expired':
+                        self.assertTrue(result['index_leg']['observation_payload_match'])
+                        self.assertEqual(result['provider_observed_at'], '2026-04-29T09:58:00+09:00')
+                self.assertEqual(len(client.index_calls), 3)
+                self.assertEqual(len(client.index_time_calls), 2)
 
     async def test_decreasing_current_turnover_fails_provider_bracket(self) -> None:
         clock = {
