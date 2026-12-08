@@ -3729,6 +3729,41 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_compacted_short_term_quarantine_readback_rearms_public_planner(self):
         await self._assert_compacted_quarantine_public_planner_recovery(short_term=True)
 
+    async def test_terminal_preimage_survives_clock_rollback_until_public_planner_recovery(self):
+        _service, row_id, original_payload, integration = await self._compacted_quarantine_terminal_readback_fixture()
+        with session_scope() as session:
+            before = copy.deepcopy(session.get(SignalDeciderExecutionPlanItem, row_id).validation_payload[
+                'exec_terminal_state_sync']['authority_preimage'])
+        for second in (4, 8):
+            with patch('app.orders.exec_integration._utcnow',
+                       return_value=datetime(2026, 4, 30, 0, 10, second, tzinfo=timezone.utc)):
+                await integration.list_signal_decider_exec_overview(
+                    target_trade_date=self.target_trade_date, account_reference=self.account_reference,
+                    refresh=True, trigger='clock_rollback' if second == 4 else 'clock_recovered',
+                )
+            with session_scope() as session:
+                row = session.get(SignalDeciderExecutionPlanItem, row_id)
+                for value in (row.validation_payload, row.traceability_payload):
+                    self.assertEqual(value['exec_terminal_state_sync'].get('authority_preimage'), before)
+                oversized = copy.deepcopy(row.submission_payload)
+                oversized['exec_dispatch']['last_request_payload'] = {'optional_diagnostics': 'x' * 100_000}
+                slimmed = slim_signal_decider_exec_submission_payload(oversized)
+                self.assertTrue(slimmed.changed)
+                self.assertEqual(slimmed.payload['exec_dispatch']['terminal_state_sync']['authority_preimage'], before)
+        live = self._live_market_snapshot_context(
+            observed_at=datetime(2026, 4, 30, 9, 10, 10, tzinfo=timezone(timedelta(hours=9))),
+            advancers=650, unchanged=50, decliners=250,
+        )
+        with patch('app.orders.next_open_execution._utcnow',
+                   return_value=datetime(2026, 4, 30, 0, 10, 30, tzinfo=timezone.utc)):
+            result = self._refresh_with_live_snapshot(
+                service=self._service(state='OPEN', server_time='2026-04-30T09:10:30+09:00'),
+                snapshot_context=live, trigger='clock_recovered_planner',
+            )
+        self.assertEqual(result['eligibility_status'], ELIGIBILITY_MONITOR_CANDIDATE)
+        self.assertEqual(result['execution_status'], EXECUTION_STATUS_AWAITING_TRIGGER)
+        self.assertEqual(result['decision_snapshot_id'], int(original_payload['items'][0]['decision_snapshot_id']))
+
     async def test_repeated_terminal_readback_does_not_invent_a_missing_preimage(self):
         _service, row_id, _payload, integration = await self._compacted_quarantine_terminal_readback_fixture()
         with session_scope() as session:
@@ -3771,7 +3806,7 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
             'semantic_validation', 'foreign_link', 'extra_link_material', 'destination',
             'accepted_proof', 'malformed_material_fingerprint', 'partial_ack', 'preserved_exit', 'missing_ack', 'trailing_invalid_ack',
             'missing_witness', 'forged_preimage', 'foreign_preimage_path', 'mismatched_audit',
-            'list_preimage_source', 'dict_preimage_source',
+            'list_preimage_source', 'dict_preimage_source', 'future_preimage',
             'wrong_terminal_identity', 'contradictory_archive', 'operator_revocation',
             'stale_market', 'market_not_after_quarantine', 'historical_target',
         ):
@@ -3829,6 +3864,9 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
                         validation['exec_terminal_state_sync']['authority_preimage']['source'] = (
                             [] if invalid == 'list_preimage_source' else {}
                         )
+                        trace['exec_terminal_state_sync'] = copy.deepcopy(validation['exec_terminal_state_sync'])
+                    elif invalid == 'future_preimage':
+                        validation['exec_terminal_state_sync']['authority_preimage']['captured_at'] = '2026-04-30T09:10:31+09:00'
                         trace['exec_terminal_state_sync'] = copy.deepcopy(validation['exec_terminal_state_sync'])
                     elif invalid == 'mismatched_audit':
                         trace['exec_terminal_state_sync']['trigger'] = 'unverified'
