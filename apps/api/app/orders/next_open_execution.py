@@ -122,6 +122,7 @@ from app.orders.account_scope import parse_kis_account_reference
 from app.orders.entry_pattern_entry_score import (
     ENTRY_SELECTION_POLICY_FINGERPRINT, resolve_snapshot_entry_selection,
 )
+from app.orders.execution_handoff_contract import validate_execution_revocation_ack
 from app.orders.signal_decider_execution_outcomes import (
     EXECUTION_STATUS_WATCH_EXPIRED,
     signal_decider_execution_outcome_service,
@@ -10620,7 +10621,49 @@ class SignalDeciderNextOpenExecutionService:
                 if isinstance(submission.get('revocation'), dict)
                 else {}
             )
-            if row.execution_status != EXECUTION_STATUS_REVOCATION_PENDING:
+            revocation_history = [
+                copy.deepcopy(item)
+                for item in (submission.get('revocation_history') or [])
+                if isinstance(item, dict)
+            ]
+            if row.execution_status == EXECUTION_STATUS_REVOCATION_MANUAL_REVIEW:
+                prior_ack = revocation_history[-1] if revocation_history else {}
+                prior_response = prior_ack.get('response')
+                if not (
+                    ack_status == 'revoked'
+                    and revocation.get('reason_code') == 'exec_contract_quarantined'
+                    and revocation.get('status') == 'manual_review_required'
+                    and revocation.get('replacement_action') == 'reject'
+                    and revocation.get('replacement_actionable') is False
+                    and str(revocation.get('replacement_decision_snapshot_id') or '').startswith(
+                        'observation:exec_contract_quarantined:'
+                    )
+                    and str(revocation.get('prior_decision_snapshot_id') or '')
+                    == str(row.decision_snapshot_id)
+                    and revocation.get('revoked_row_authority_fingerprint')
+                    == _execution_plan_row_authority_fingerprint(row)
+                    and prior_ack.get('request') == request_payload
+                    and isinstance(prior_response, dict)
+                    and prior_response.get('reason_code') == 'persisted_v4_contract_not_proven'
+                    and request_payload.get('reason_code') == 'exec_contract_quarantined'
+                    and request_payload.get('replacement_action') == 'reject'
+                ):
+                    raise ValueError('row is not awaiting an exact repaired-contract revocation ACK')
+                verified_status, verified_items = validate_execution_revocation_ack(
+                    response_payload,
+                    plan_id=str(revocation.get('plan_id') or ''),
+                    submitted_core_item_keys=[
+                        str(item.get('core_item_key') or '')
+                        for item in request_payload.get('items') or []
+                    ],
+                    expected_reason_code='exec_contract_quarantined',
+                    submitted_items=revocation.get('item_links') or [],
+                )
+                if verified_status != 'revoked' or any(
+                    item['status'] != 'revoked' for item in verified_items.values()
+                ):
+                    raise ValueError('repaired-contract revocation requires every item revoked')
+            elif row.execution_status != EXECUTION_STATUS_REVOCATION_PENDING:
                 raise ValueError('row is not awaiting an Exec revocation ACK')
             if (
                 request_payload.get('plan_id') != revocation.get('plan_id')
@@ -10654,11 +10697,6 @@ class SignalDeciderNextOpenExecutionService:
                 'request': copy.deepcopy(request_payload),
                 'response': copy.deepcopy(response_payload),
             }
-            revocation_history = [
-                copy.deepcopy(item)
-                for item in (submission.get('revocation_history') or [])
-                if isinstance(item, dict)
-            ]
             revocation_history.append(revocation_record)
             submission['revocation_history'] = revocation_history[-EXECUTION_REVISION_HISTORY_LIMIT:]
             submission['revocation'] = {
