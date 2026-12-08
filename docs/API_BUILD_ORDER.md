@@ -110,6 +110,7 @@ agent-sized plans remain compatible. See [quantity planning](CORE_QUANTITY_SIZIN
 - `GET /trading/accounts/{account_reference}/buying-power?symbol=005930&price=57000&order_type=market`
 - `GET /market/status`
 - `GET /market/snapshot`
+- KIS market rows preserve actual five-bucket breadth counts. A completed same-session master proves an upper bound: `breadth_completeness.status` is `bounded` for partial counts, `verified` for an exact count, and `unverified` for invalid or missing proof. Live BUY consumers independently validate that proof and assign every `unobserved_symbol_count` to declines (`risk_count_basis="unobserved_as_decliners"`) before applying unchanged market-risk thresholds; neither a 95% coverage cutoff nor exact 100% equality is required.
 - `GET /market/live-sector-projection?symbol=005930&source_market_date=YYYY-MM-DD`
 - `GET /quotes/tracked`
 - `GET /quotes/realtime/monitored?refresh_symbols=false`

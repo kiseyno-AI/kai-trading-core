@@ -1,5 +1,7 @@
 # GET /agent-context/symbol-day
 
+During OPEN, proven partial KIS breadth uses conservative effective counts: `market_symbol_count` is the full-master upper bound and `down_count` includes every potentially unobserved member. `raw_buckets` preserves the actual provider counts; `unobserved_symbol_count` and `risk_count_basis="unobserved_as_decliners"` identify the assumption. A valid bounded proof can supply live breadth below 95% coverage; missing, inconsistent or stale proof remains unavailable. Existing market-risk thresholds are unchanged.
+
 ## Summary
 Returns compact symbol/day analysis context for downstream agents. The payload combines quote, price, factor, and PyKRX enrichment blocks with stored DART fundamentals and recent disclosure events. The DART section now includes `fundamentals.latest_snapshot.fundamental_context` for canonical BS/IS/CF facts plus profitability, leverage/liquidity, and cash-flow quality metrics, and `fundamentals.disclosure_context` for recent corrections and ownership or large-holder disclosure signals.
 

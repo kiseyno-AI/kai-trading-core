@@ -133,7 +133,6 @@ KIS_BREADTH_VERIFICATION_BASIS = (
 )
 KIS_BREADTH_MASTER_COUNT_RELATION = 'upper_bound'
 KIS_BREADTH_LIMIT_BUCKET_SEMANTICS = 'included_in_direction_counts'
-KIS_BREADTH_MIN_MASTER_COVERAGE_RATIO = 0.95
 MARKET_OPEN_DRIVE_MARKET_METADATA: dict[str, dict[str, str]] = {
     'KOSPI': {'snapshot_key': 'kospi', 'label': 'KOSPI', 'index_code': '0001'},
     'KOSDAQ': {'snapshot_key': 'kosdaq', 'label': 'KOSDAQ', 'index_code': '1001'},
@@ -3130,15 +3129,44 @@ def _build_market_open_drive_context(
         and expected_symbol_count > 0
         else None
     )
-    raw_calculated_coverage_ratio = (
-        observed_symbol_count / expected_symbol_count
-        if observed_symbol_count is not None
-        and expected_symbol_count is not None
-        and expected_symbol_count > 0
+    completeness_status = str(completeness.get('status') or '').strip().lower()
+    unobserved_symbol_count = (
+        expected_symbol_count - observed_symbol_count
+        if expected_symbol_count is not None and observed_symbol_count is not None
         else None
     )
-    breadth_complete = bool(
-        str(completeness.get('status') or '').strip().lower() == 'verified'
+    unobserved_proof = completeness.get('unobserved_symbol_count')
+    risk_count_basis = completeness.get('risk_count_basis')
+    bounded_metadata_valid = bool(
+        (
+            completeness_status != 'bounded'
+            or (
+                unobserved_symbol_count is not None
+                and unobserved_symbol_count > 0
+                and unobserved_proof is not None
+                and risk_count_basis is not None
+            )
+        )
+        and (
+            unobserved_proof is None
+            or (type(unobserved_proof) is int and unobserved_proof == unobserved_symbol_count)
+        )
+        and (risk_count_basis is None or risk_count_basis == 'unobserved_as_decliners')
+    )
+    breadth_proven = bool(
+        completeness_status in {'verified', 'bounded'}
+        and bounded_metadata_valid
+        and all(
+            type(value) is int
+            for value in (
+                completeness.get('expected_symbol_count'),
+                completeness.get('observed_symbol_count'),
+                expected_universe.get('symbol_count'),
+                *(market_row.get(name) for name in raw_breadth_buckets),
+                *(raw_breadth_payload.get(name) for name in raw_breadth_buckets),
+            )
+        )
+        and type(completeness.get('coverage_ratio')) in (int, float)
         and all_breadth_buckets_valid
         and raw_buckets_match
         and expected_symbol_count is not None
@@ -3147,8 +3175,6 @@ def _build_market_open_drive_context(
         and observed_symbol_count >= MARKET_REGIME_MIN_SYMBOL_COUNT
         and observed_symbol_count <= expected_symbol_count
         and coverage_ratio is not None
-        and raw_calculated_coverage_ratio is not None
-        and raw_calculated_coverage_ratio >= KIS_BREADTH_MIN_MASTER_COVERAGE_RATIO
         and calculated_coverage_ratio is not None
         and abs(coverage_ratio - calculated_coverage_ratio) <= 0.000001
         and directional_count == observed_symbol_count
@@ -3158,25 +3184,31 @@ def _build_market_open_drive_context(
         and master_count_relation == KIS_BREADTH_MASTER_COUNT_RELATION
         and master_upper_bound_proof_valid
     )
-    if breadth_complete:
+    if breadth_proven:
         assert advancers is not None
         assert unchanged is not None
         assert decliners is not None
+        assert unobserved_symbol_count is not None
+        # The full master is an upper bound; unknown members must not improve BUY evidence.
+        conservative_decliners = decliners + unobserved_symbol_count
         market_breadth_context = {
             'status': 'available',
             'market': normalized_market,
-            'market_symbol_count': observed_symbol_count,
+            'market_symbol_count': expected_symbol_count,
             'up_count': advancers,
-            'down_count': decliners,
+            'down_count': conservative_decliners,
             'flat_count': unchanged,
             'advance_decline_ratio': (
-                round(advancers / decliners, 4)
-                if decliners > 0
+                advancers / conservative_decliners
+                if conservative_decliners > 0
                 else float(advancers)
             ),
             'raw_buckets': raw_breadth_buckets,
             'expected_symbol_count': expected_symbol_count,
             'observed_symbol_count': observed_symbol_count,
+            'unobserved_symbol_count': unobserved_symbol_count,
+            'risk_count_basis': 'unobserved_as_decliners',
+            'completeness_status': 'bounded' if unobserved_symbol_count else 'verified',
             'coverage_ratio': coverage_ratio,
             'limit_bucket_semantics': limit_bucket_semantics,
             'verification_basis': verification_basis,
@@ -3281,7 +3313,7 @@ def _build_market_open_drive_context(
             'baseline_market_date': baseline_date.isoformat() if baseline_date is not None else None,
             'baseline_coverage_ratio': baseline_coverage_ratio,
             'breadth_completeness': {
-                'status': 'verified' if breadth_complete else 'unverified',
+                'status': ('bounded' if unobserved_symbol_count else 'verified') if breadth_proven else 'unverified',
                 'expected_symbol_count': expected_symbol_count,
                 'observed_symbol_count': observed_symbol_count,
                 'limit_bucket_semantics': limit_bucket_semantics or 'unknown',
@@ -3474,8 +3506,8 @@ def _build_market_regime_context(
         if up_count is not None and down_count is not None
         else market_symbol_count
     )
-    up_ratio = _ratio(up_count or 0, counted_symbol_count or 0) if counted_symbol_count else None
-    down_ratio = _ratio(down_count or 0, counted_symbol_count or 0) if counted_symbol_count else None
+    up_ratio = (up_count or 0) / counted_symbol_count if counted_symbol_count else None
+    down_ratio = (down_count or 0) / counted_symbol_count if counted_symbol_count else None
     advance_decline_ratio = _to_float(market_breadth_payload.get('advance_decline_ratio'))
     if advance_decline_ratio is None and up_count is not None and down_count is not None and down_count > 0:
         advance_decline_ratio = round(up_count / down_count, 4)
@@ -3832,11 +3864,14 @@ def _build_market_regime_context(
             'source_status': market_breadth_payload.get('status'),
             'market_symbol_count': market_symbol_count,
             'counted_symbol_count': counted_symbol_count,
+            'unobserved_symbol_count': market_breadth_payload.get('unobserved_symbol_count'),
+            'risk_count_basis': market_breadth_payload.get('risk_count_basis'),
+            'raw_buckets': market_breadth_payload.get('raw_buckets'),
             'up_count': up_count,
             'down_count': down_count,
             'flat_count': flat_count,
-            'up_ratio': up_ratio,
-            'down_ratio': down_ratio,
+            'up_ratio': round(up_ratio, 4) if up_ratio is not None else None,
+            'down_ratio': round(down_ratio, 4) if down_ratio is not None else None,
             'advance_decline_ratio': advance_decline_ratio,
             'basis': market_breadth_payload.get('basis') or 'close_vs_previous_close',
             'source': market_breadth_payload.get('source') or market_breadth_freshness.get('source_provider') or 'pykrx_derived',

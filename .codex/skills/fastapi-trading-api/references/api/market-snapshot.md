@@ -36,6 +36,53 @@ Degradation behavior:
 - `foreign_net_value` and `institution_net_value` are normalized from KIS `*_tr_pbmn` fields into raw KRW and are paired with `investor_flow_value_unit: "krw"`
 
 ## Example request
+
+Breadth uses a completed same-date KIS master as an upper bound, not an exact
+provider population. `bounded` retains valid partial counts and their proof;
+`verified` means the observed count equals that upper bound. Missing or invalid
+proof remains `unverified`. Live consumers independently validate the proof and
+assign all potentially unobserved members to declines before evaluating the
+existing risk thresholds. No coverage-percentage cutoff replaces that risk check.
+The original scalar counts and `breadth_raw_buckets` always remain actual data.
+
+For example, this market-row fragment has 1,746 observed members and 92 unknown
+members. Risk evaluation uses 985 advances, 93 unchanged and 760 declines out of
+1,838, while the provider's actual decline count remains 668:
+
+```json
+{
+  "advancers": 985,
+  "unchanged": 93,
+  "decliners": 668,
+  "breadth_raw_buckets": {
+    "upper_limit_count": 5,
+    "advancers": 985,
+    "unchanged": 93,
+    "decliners": 668,
+    "lower_limit_count": 1
+  },
+  "breadth_completeness": {
+    "status": "bounded",
+    "expected_symbol_count": 1838,
+    "observed_symbol_count": 1746,
+    "unobserved_symbol_count": 92,
+    "coverage_ratio": 0.949946,
+    "risk_count_basis": "unobserved_as_decliners",
+    "limit_bucket_semantics": "included_in_direction_counts",
+    "verification_basis": "kis_directional_buckets_with_same_date_completed_master_upper_bound",
+    "master_count_relation": "upper_bound",
+    "expected_universe": {
+      "provider": "kis_master",
+      "market_date": "2026-12-08",
+      "completed_at": "2026-12-08T08:00:00+09:00",
+      "symbol_count": 1838,
+      "relation_to_observed_count": "upper_bound",
+      "membership_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  }
+}
+```
+
 ```http
 GET /market/snapshot
 ```
