@@ -10754,6 +10754,87 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(entry['intent'], 'intraday_watch_buy')
 
+    async def test_fenced_watches_prepare_core_quantity_for_both_roles_before_handoff(self) -> None:
+        from app.orders.core_quantity_refresh import CoreQuantityRefreshService
+
+        signal_id = self._seed_signal_monitor_for_isolation(symbol='005930', action='wait')
+        short_id = self._seed_short_term_plan_item(snapshot_id=self._seed_short_term_snapshot())
+        with session_scope() as session:
+            ordinary_buy = session.get(SignalDeciderExecutionPlanItem, self.plan_item_id)
+            ordinary_buy.eligibility_status, ordinary_buy.execution_status = 'blocked', 'blocked'
+            row = session.get(SignalDeciderExecutionPlanItem, short_id)
+            row.eligibility_status, row.execution_status = 'monitor_candidate', 'awaiting_trigger'
+        prepared = []
+
+        async def prepare_initial(*, rows, snapshots, dry_run):
+            self.assertFalse(dry_run)
+            for row in rows:
+                prepared.append(row.id)
+                policy = {
+                    'type': 'core_sized', 'target_quantity': 0 if row.id == signal_id else 3, 'revision': 1,
+                    'calculated_at': '2026-04-30T00:00:00+00:00', 'valid_until': '2026-04-30T02:00:00+00:00',
+                    'sizing_inputs': {'price_contract_digest': CoreQuantityRefreshService._candidate(
+                        row, snapshots[row.decision_snapshot_id],
+                    )['price_contract_digest']},
+                }
+                row.submission_payload = {'core_quantity_sizing': {
+                    'initial_policy': policy, 'policy': policy,
+                    'source_binding': _row_dispatch_revision_fingerprint(row),
+                }}
+
+        settings.core_quantity_sizing_enabled = True
+        self.service._core_quantity_refresh_service = SimpleNamespace(
+            prepare_initial=AsyncMock(side_effect=prepare_initial),
+        )
+        with patch.object(self.service, '_synchronize_open_buy_authority', new=AsyncMock(return_value={
+            'applies': True, 'accounts': {self.account_reference: {
+                'dispatch_allowed': False, 'fence_active': True, 'errors': [],
+            }}, 'errors': [],
+        })):
+            result = await self.service.dispatch_next_open_plan(
+                target_trade_date=self.target_trade_date, account_reference=self.account_reference,
+                refresh_plan=False, dry_run=False, trigger='fenced_core_sized_watches',
+            )
+        self.assertEqual(set(prepared), {signal_id, short_id})
+        self.assertNotIn(self.plan_item_id, prepared)
+        self.assertEqual(result['summary']['dispatched_group_count'], 2, result['dispatch'])
+        entries = [item for payload in self.client.post_calls for item in payload['items'] if item['side'] == 'buy']
+        self.assertEqual(len(entries), 2)
+        for entry in entries:
+            self.assertEqual(entry['intent'], EXEC_INTENT_INTRADAY_WATCH_BUY)
+            self.assertEqual(entry['quantity_policy']['type'], 'core_sized')
+            self.assertEqual(entry['quantity_policy']['target_quantity'], 0 if entry['risk_context']['core_plan_item_id'] == signal_id else 3)
+
+    async def test_fenced_watch_never_hands_off_without_core_quantity(self) -> None:
+        watch_id = self._seed_signal_monitor_for_isolation(symbol='005930', action='wait')
+        settings.core_quantity_sizing_enabled = True
+        self.service._core_quantity_refresh_service = SimpleNamespace(prepare_initial=AsyncMock(return_value={
+            'prepared_count': 0, 'failed_count': 1,
+        }))
+        with patch.object(self.service, '_synchronize_open_buy_authority', new=AsyncMock(return_value={
+            'applies': True, 'accounts': {self.account_reference: {
+                'dispatch_allowed': False, 'fence_active': True, 'errors': [],
+            }}, 'errors': [],
+        })):
+            result = await self.service.dispatch_next_open_plan(
+                target_trade_date=self.target_trade_date, account_reference=self.account_reference,
+                refresh_plan=False, dry_run=False, trigger='fenced_quantity_unavailable',
+            )
+        self.assertEqual(self.client.post_calls, [])
+        self.assertIn(watch_id, {item['plan_item_id'] for item in result['dispatch']['groups']
+                                if item.get('reason') == 'core_quantity_unprepared'})
+
+    def test_core_quantity_watch_payload_cannot_fall_back_to_exec_agent_sizing(self) -> None:
+        watch_id = self._seed_signal_monitor_for_isolation(symbol='005930', action='wait')
+        settings.core_quantity_sizing_enabled = True
+        rows = self.service._load_next_open_rows(target_trade_date=self.target_trade_date)
+        snapshots = self.service._load_snapshots(rows)
+        with self.assertRaisesRegex(SignalDeciderExecPayloadContractError, 'core_quantity_unprepared'):
+            self.service._build_exec_plan_payload(
+                rows=[row for row in rows if row.id == watch_id], snapshots=snapshots,
+                trigger='missing_core_quantity_contract',
+            )
+
     async def test_restart_never_retries_non_buy_write_ahead_as_buy(self) -> None:
         with session_scope() as session:
             row = session.get(SignalDeciderExecutionPlanItem, self.plan_item_id)

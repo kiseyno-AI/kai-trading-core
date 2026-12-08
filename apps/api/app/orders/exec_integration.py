@@ -5406,6 +5406,7 @@ class SignalDeciderExecIntegrationService:
                 row for row in rows
                 if buy_authority_sync.get('applies') is not True
                 or (buy_authority_sync.get('accounts', {}).get(row.account_reference) or {}).get('dispatch_allowed') is True
+                or _row_is_monitor_only_intraday_watch(row)
             ]
             await self._core_quantity_service().prepare_initial(
                 rows=quantity_rows, snapshots=snapshots, dry_run=resolved_dry_run,
@@ -10369,6 +10370,13 @@ class SignalDeciderExecIntegrationService:
                 quantity_policy = CoreQuantityPolicy.model_validate(
                     quantity_state['initial_policy'],
                 ).model_dump(mode='json')
+            elif (
+                settings.core_quantity_sizing_enabled
+                and row.broker_name == 'kis'
+                and is_canonical_krx_short_code(row.symbol)
+                and _row_is_monitor_only_intraday_watch(row)
+            ):
+                raise SignalDeciderExecPayloadContractError('core_quantity_unprepared')
             entry_risk_context = _bounded_dispatch_object(
                 {
                     **entry_common_risk_context,

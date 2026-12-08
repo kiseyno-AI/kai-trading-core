@@ -7,6 +7,14 @@ and Exec v4 `core_quantity_state` readback; never rerun the daily pipeline or
 deciders merely to refresh quantity, and never use quantity refresh to change
 accepted price levels or sell filled holdings.
 
+When Core quantity sizing is enabled, an account BUY fence still permits Core
+to prepare an initial quantity policy for monitor-only WAIT/watch candidates.
+The policy may validly have zero quantity; the fence and execution-time checks
+still control orders. Missing Core quantity evidence blocks that candidate's
+handoff instead of silently selecting `exec_agent_sized`. An already accepted
+legacy sizing contract cannot be converted through the quantity-revision API;
+retire it through the official revocation/ACK path before issuing a new plan.
+
 The portfolio-budget rollout requires Exec's fresh, complete
 `core_quantity_account.portfolio_risk` (`core_quantity_portfolio_risk_v1`) before
 deploying Core. Verify its canonical account and net inventory coverage against
