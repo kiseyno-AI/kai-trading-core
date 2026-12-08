@@ -95,9 +95,9 @@ class MarketSnapshotMarket(BaseModel):
         default='million_krw',
         description='Unit for `trading_value`.',
     )
-    advancers: int | None = None
-    unchanged: int | None = None
-    decliners: int | None = None
+    advancers: StrictInt | None = None
+    unchanged: StrictInt | None = None
+    decliners: StrictInt | None = None
     upper_limit_count: StrictInt | None = None
     lower_limit_count: StrictInt | None = None
     breadth_raw_buckets: MarketSnapshotBreadthBuckets | None = None

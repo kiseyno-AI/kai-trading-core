@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -14,7 +14,11 @@ MARKET_DATE = date(2026, 12, 8)
 OBSERVED_AT = '2026-12-08T11:50:00+09:00'
 
 
-def _snapshot_context(*, kosdaq_counts: tuple[int, int, int]) -> dict[str, Any]:
+def _snapshot_context(
+    *,
+    kosdaq_counts: tuple[int, int, int],
+    observed_at: str = OBSERVED_AT,
+) -> dict[str, Any]:
     markets = {}
     for key, expected, counts in (
         ('kospi', 935, (639, 34, 235)),
@@ -62,12 +66,12 @@ def _snapshot_context(*, kosdaq_counts: tuple[int, int, int]) -> dict[str, Any]:
                 },
             },
             'provider_business_date': MARKET_DATE.isoformat(),
-            'provider_session_time': '11:50:00',
-            'provider_observed_at': OBSERVED_AT,
+            'provider_session_time': datetime.fromisoformat(observed_at).strftime('%H:%M:%S'),
+            'provider_observed_at': observed_at,
             'index_leg': {
                 'status': 'ready',
                 'observation_source': 'kis_index_intraday_bar',
-                'provider_observed_at': OBSERVED_AT,
+                'provider_observed_at': observed_at,
             },
         }
     return {
@@ -75,19 +79,23 @@ def _snapshot_context(*, kosdaq_counts: tuple[int, int, int]) -> dict[str, Any]:
         'source_table': 'current_market_snapshot_cache',
         'snapshot_status': 'ready',
         'last_refresh_status': 'success',
-        'as_of': OBSERVED_AT,
-        'payload': {'status': 'ready', 'as_of': OBSERVED_AT, 'markets': markets},
+        'as_of': observed_at,
+        'payload': {'status': 'ready', 'as_of': observed_at, 'markets': markets},
     }
 
 
-def _observation(snapshot: dict[str, Any]):
+def _observation(
+    snapshot: dict[str, Any] | None,
+    *,
+    server_time: str = '2026-12-08T11:50:20+09:00',
+):
     route = _current_route_live_market_buy_authority(
         target_trade_date=MARKET_DATE,
         market_state=SimpleNamespace(
             market='KRX',
             state='OPEN',
             is_trading_day=True,
-            server_time='2026-12-08T11:50:20+09:00',
+            server_time=server_time,
         ),
         snapshot_context=snapshot,
     )
@@ -96,6 +104,23 @@ def _observation(snapshot: dict[str, Any]):
         runtime_mode='live',
         account_reference='KIS:12345678-01',
     )
+
+
+@pytest.mark.parametrize('session_time', ['14:31:00', '15:00:00', '15:30:00'])
+def test_regular_session_normal_breadth_delivers_allow_after_strategy_window(
+    session_time: str,
+) -> None:
+    observed_at = f'2026-12-08T{session_time}+09:00'
+    observation = _observation(
+        _snapshot_context(kosdaq_counts=(985, 93, 668), observed_at=observed_at),
+        server_time=observed_at,
+    )
+
+    assert observation.action == 'allow'
+    assert observation.authoritative is True
+    assert observation.source_observed_at == datetime.fromisoformat(observed_at)
+    assert all(item.authoritative for item in observation.market_evidence)
+    assert all(item.reason_code == 'market_regime_normal' for item in observation.market_evidence)
 
 
 @pytest.mark.parametrize('decliners', [668, 669, 670])
@@ -113,10 +138,17 @@ def test_bounded_normal_markets_deliver_allow_across_former_95_percent_cliff(
     assert len(observation.material_fingerprint) == 64
 
 
-def test_unknown_members_that_can_make_breadth_severe_deliver_explicit_block() -> None:
+@pytest.mark.parametrize('session_time', ['11:50:00', '15:00:00'])
+def test_unknown_members_that_can_make_breadth_severe_deliver_explicit_block(
+    session_time: str,
+) -> None:
     # The observed sample advances 60%; assigning its 838 unknown members to
     # declines exceeds the unchanged 60% severe decline threshold.
-    observation = _observation(_snapshot_context(kosdaq_counts=(600, 93, 307)))
+    observed_at = f'2026-12-08T{session_time}+09:00'
+    observation = _observation(
+        _snapshot_context(kosdaq_counts=(600, 93, 307), observed_at=observed_at),
+        server_time=observed_at,
+    )
 
     assert observation.action == 'block_new_buy'
     assert observation.source_status == 'available'
@@ -133,10 +165,19 @@ def test_unknown_members_that_can_make_breadth_severe_deliver_explicit_block() -
         'wrong_provider_day', 'wrong_unobserved_count', 'wrong_risk_basis',
         'legacy_wrong_unobserved_count', 'legacy_wrong_risk_basis',
         'noninteger_directional_count', 'noninteger_master_count',
+        'invalid_source', 'invalid_source_table', 'wrong_index',
+        'cross_session_quote', 'future_quote', 'missing_index_proof',
     ],
 )
-def test_bounded_market_evidence_failures_still_deliver_block(invalid_proof: str) -> None:
-    snapshot = _snapshot_context(kosdaq_counts=(985, 93, 668))
+@pytest.mark.parametrize('session_time', ['11:50:00', '15:00:00'])
+def test_bounded_market_evidence_failures_still_deliver_block(
+    invalid_proof: str,
+    session_time: str,
+) -> None:
+    observed_at = datetime.fromisoformat(f'2026-12-08T{session_time}+09:00')
+    snapshot = _snapshot_context(
+        kosdaq_counts=(985, 93, 668), observed_at=observed_at.isoformat(),
+    )
     row = snapshot['payload']['markets']['kosdaq']
     master = row['breadth_completeness']['expected_universe']
     if invalid_proof == 'missing_digest':
@@ -144,10 +185,17 @@ def test_bounded_market_evidence_failures_still_deliver_block(invalid_proof: str
     elif invalid_proof == 'wrong_master_day':
         master['market_date'] = '2026-12-07'
     elif invalid_proof == 'future_master':
-        master['completed_at'] = '2026-12-08T12:00:00+09:00'
-    elif invalid_proof == 'stale_quote':
-        row['provider_observed_at'] = '2026-12-08T11:40:00+09:00'
-        row['provider_session_time'] = '11:40:00'
+        master['completed_at'] = (observed_at + timedelta(minutes=10)).isoformat()
+    elif invalid_proof in {'stale_quote', 'cross_session_quote', 'future_quote'}:
+        offset = {
+            'stale_quote': -timedelta(minutes=10),
+            'cross_session_quote': -timedelta(days=1),
+            'future_quote': timedelta(seconds=1),
+        }[invalid_proof]
+        invalid_at = observed_at + offset
+        row['provider_observed_at'] = invalid_at.isoformat()
+        row['provider_business_date'] = invalid_at.date().isoformat()
+        row['provider_session_time'] = invalid_at.strftime('%H:%M:%S')
         row['index_leg']['provider_observed_at'] = row['provider_observed_at']
     elif invalid_proof == 'wrong_provider_day':
         row['provider_business_date'] = '2026-12-07'
@@ -155,6 +203,14 @@ def test_bounded_market_evidence_failures_still_deliver_block(invalid_proof: str
         row['advancers'] = row['breadth_raw_buckets']['advancers'] = 985.0
     elif invalid_proof == 'noninteger_master_count':
         row['breadth_completeness']['expected_symbol_count'] = 1838.0
+    elif invalid_proof == 'invalid_source':
+        snapshot['source'] = 'pykrx'
+    elif invalid_proof == 'invalid_source_table':
+        snapshot['source_table'] = 'daily_price_bars'
+    elif invalid_proof == 'wrong_index':
+        row['index_code'] = '0001'
+    elif invalid_proof == 'missing_index_proof':
+        row['index_leg'].pop('provider_observed_at')
     else:
         proof = row['breadth_completeness']
         if invalid_proof.startswith('legacy_'):
@@ -164,7 +220,7 @@ def test_bounded_market_evidence_failures_still_deliver_block(invalid_proof: str
         else:
             proof['risk_count_basis'] = 'unobserved_as_advancers'
 
-    observation = _observation(snapshot)
+    observation = _observation(snapshot, server_time=observed_at.isoformat())
 
     assert observation.action == 'block_new_buy'
     assert observation.authoritative is False
@@ -173,3 +229,45 @@ def test_bounded_market_evidence_failures_still_deliver_block(invalid_proof: str
     assert kosdaq.action == 'block_new_buy'
     assert kosdaq.authoritative is False
     assert kosdaq.observed_at is None
+
+
+def test_regular_session_missing_snapshot_delivers_block() -> None:
+    observation = _observation(None, server_time='2026-12-08T15:00:00+09:00')
+
+    assert observation.action == 'block_new_buy'
+    assert observation.authoritative is False
+
+
+@pytest.mark.parametrize('session_time', ['08:59:59', '15:30:01'])
+def test_open_clock_cannot_authorize_breadth_outside_regular_session(
+    session_time: str,
+) -> None:
+    observed_at = f'2026-12-08T{session_time}+09:00'
+    observation = _observation(
+        _snapshot_context(kosdaq_counts=(985, 93, 668), observed_at=observed_at),
+        server_time=observed_at,
+    )
+
+    assert observation.action == 'block_new_buy'
+    assert observation.authoritative is False
+
+
+@pytest.mark.parametrize(('state', 'trading_day'), [('CLOSED', True), ('OPEN', False)])
+def test_regular_breadth_cannot_override_closed_or_invalid_calendar(
+    state: str,
+    trading_day: bool,
+) -> None:
+    route = _current_route_live_market_buy_authority(
+        target_trade_date=MARKET_DATE,
+        market_state=SimpleNamespace(
+            market='KRX', state=state, is_trading_day=trading_day,
+            server_time='2026-12-08T15:00:00+09:00',
+        ),
+        snapshot_context=_snapshot_context(
+            kosdaq_counts=(985, 93, 668), observed_at='2026-12-08T15:00:00+09:00',
+        ),
+    )
+
+    assert route['applies'] is False
+    assert route['action'] == 'block_new_buy'
+    assert route['authoritative'] is False

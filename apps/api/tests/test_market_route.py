@@ -185,7 +185,7 @@ class MarketRouteTests(unittest.TestCase):
         self.assertIsNone(payload['markets']['kospi']['breadth_raw_buckets'])
         self.assertIsNone(payload['markets']['kospi']['index_leg'])
 
-    def test_market_snapshot_http_preserves_consumer_breadth_proof_and_hides_internal_fields(self) -> None:
+    def _snapshot_with_consumer_proof(self) -> dict:
         cached = asyncio.run(FakeMarketSnapshotService().get_market_snapshot())
         observed_at = '2026-04-29T10:05:00+09:00'
         cached['as_of'] = observed_at
@@ -225,6 +225,10 @@ class MarketRouteTests(unittest.TestCase):
                 'observation_payload_match': True, 'error': None,
             }
             row['internal_provider_payload'] = {'credential': 'must-not-be-served'}
+        return cached
+
+    def test_market_snapshot_http_preserves_consumer_breadth_proof_and_hides_internal_fields(self) -> None:
+        cached = self._snapshot_with_consumer_proof()
         expected_payload = deepcopy(cached)
         for row in cached['markets'].values():
             row['index_leg']['internal_provider_payload'] = 'must-not-be-served'
@@ -247,6 +251,29 @@ class MarketRouteTests(unittest.TestCase):
         self.assertNotIn('internal_cache_metadata', wire)
         self.assertEqual(cached, untouched)
         service.get_market_snapshot.assert_awaited_once_with()
+
+    def test_market_snapshot_http_does_not_coerce_malformed_directional_counts(self) -> None:
+        for field in ('advancers', 'unchanged', 'decliners'):
+            for malformed in (False, '230', 230.0):
+                with self.subTest(field=field, malformed=malformed):
+                    cached = self._snapshot_with_consumer_proof()
+                    row = cached['markets']['kospi']
+                    row[field] = malformed
+                    row['breadth_raw_buckets'][field] = int(malformed)
+                    observed = sum(row['breadth_raw_buckets'][name] for name in (
+                        'advancers', 'unchanged', 'decliners',
+                    ))
+                    proof = row['breadth_completeness']
+                    proof['observed_symbol_count'] = observed
+                    proof['unobserved_symbol_count'] = proof['expected_symbol_count'] - observed
+                    proof['coverage_ratio'] = round(observed / proof['expected_symbol_count'], 6)
+                    routes_market.market_snapshot_service = SimpleNamespace(
+                        get_market_snapshot=AsyncMock(return_value=cached),
+                    )
+
+                    response = TestClient(self.app, raise_server_exceptions=False).get('/market/snapshot')
+
+                    self.assertEqual(response.status_code, 500)
 
     def test_market_snapshot_route_returns_partial_payload_when_fx_is_missing(self) -> None:
         routes_market.market_snapshot_service = PartialMarketSnapshotService()
