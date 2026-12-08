@@ -4453,6 +4453,8 @@ class SignalDeciderNextOpenExecutionService:
                 items.append({
                     'symbol': row.symbol,
                     'decision_agent_name': row.decision_agent_name,
+                    'eligibility_status': row.eligibility_status,
+                    'execution_status': row.execution_status,
                     **display,
                 })
         return {

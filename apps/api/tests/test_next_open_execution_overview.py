@@ -31,7 +31,7 @@ def test_overview_returns_small_plan_without_full_evidence_or_broker_reads():
                     'raw_action': 'wait' if index else None, 'tactical_action': 'watch_for_trigger',
                     'entry_score_10': 7.024378913613376 if index == 0 else None,
                     'model_confidence_score_10': 4.6 if index == 0 else None,
-                    'entry_selection': {'status': 'matched', 'score_basis': 'stressed_closed_cash_profit_share'} if index == 0 else None,
+                    'entry_selection': {'status': 'matched', 'score_basis': 'stressed_closed_cash_profit_share'} if index in (0, 40) else None,
                     'trigger_price': 100, 'chase_limit_price': 105,
                     'target_price': 120, 'stop_loss_price': 90,
                     'response_summary': {'large_private_evidence': 'x' * 100_000},
@@ -76,13 +76,21 @@ def test_overview_returns_small_plan_without_full_evidence_or_broker_reads():
     assert item['stop_loss_price'] == 90
     assert item['raw_action'] == 'watch_for_trigger'
     assert set(item) == {
-        'symbol', 'decision_agent_name', 'raw_action',
+        'symbol', 'decision_agent_name', 'raw_action', 'eligibility_status', 'execution_status',
         'trigger_price', 'chase_limit_price', 'target_price', 'stop_loss_price',
         'entry_score_10', 'model_confidence_score_10', 'entry_selection',
     }
     assert item['entry_score_10'] == pytest.approx(7.024378913613376, rel=0, abs=1e-12)
     assert item['model_confidence_score_10'] == 4.6
     assert item['entry_selection']['status'] == 'matched'
+    assert (item['eligibility_status'], item['execution_status']) == ('eligible', 'planned')
+    candidates = [row for row in body['items']
+                  if row['eligibility_status'] == 'monitor_candidate' and row['execution_status'] == 'awaiting_trigger']
+    assert [row['symbol'] for row in candidates] == [f'{index:06d}' for index in range(20, 40)]
+    assert len(candidates) == body['summary']['awaiting_trigger_count']
+    assert all(row['eligibility_status'] == 'blocked' and row['execution_status'] == 'blocked'
+               for row in body['items'] if int(row['symbol']) >= 40)
+    assert next(row for row in body['items'] if row['symbol'] == '000040')['entry_selection']['status'] == 'matched'
     assert len(response.content) < 100_000
     assert 'private' not in response.text
     assert 'response_summary' not in response.text

@@ -5,6 +5,8 @@ Read the compact persisted next-open plan for web cards and monitoring price lev
 
 The response excludes internal traceability, validation, submission, account identifiers, and linked orders. Prices and raw action are extracted as JSON scalar fields in the database; the full evidence blobs are not loaded. Missing stored prices remain null. `planned_count` counts eligible rows with status `planned`; `awaiting_trigger_count` counts all rows with that execution status. The result has one item per persisted account/strategy plan, so a symbol can appear more than once.
 
+Each item includes its stored `eligibility_status` and `execution_status` without an additional query. Conditional-monitor candidates have `monitor_candidate` and `awaiting_trigger`; `entry_selection.status=matched` alone is insufficient because other checks can still block the row. Consumers must preserve the action/decider distinction, including short-term `watch_for_trigger`, and must not treat `reject` or `avoid_chase` as WAIT. The status fields describe persisted plans and grant no execution authority.
+
 Items separately expose `model_confidence_score_10`, `entry_score_10`, and the
 persisted `entry_selection` projection. Covered original trigger-WAITs sourced
 from 2026-12-04 use the required role pattern and its stressed closed-cash score;
@@ -35,6 +37,8 @@ Authorization: Bearer <token>
   "items": [{
     "symbol": "016090",
     "decision_agent_name": "signal-decider",
+    "eligibility_status": "monitor_candidate",
+    "execution_status": "awaiting_trigger",
     "raw_action": "wait",
     "trigger_price": 1610,
     "chase_limit_price": 1620,
