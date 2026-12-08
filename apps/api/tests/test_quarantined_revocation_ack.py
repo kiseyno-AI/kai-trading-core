@@ -15,10 +15,14 @@ from app.orders.execution_handoff_contract import (
     EXECUTION_REVOCATION_SCHEMA_VERSION,
     serialize_execution_revocation_payload,
 )
+from app.orders.exec_payload_slimming import (
+    json_size_bytes,
+    slim_signal_decider_exec_submission_payload,
+)
 
 
 @pytest.fixture
-def quarantined_revocation(monkeypatch):
+def quarantined_revocation(monkeypatch, request):
     engine = create_engine('sqlite://', poolclass=StaticPool)
     SignalDeciderExecutionPlanItem.__table__.create(engine)
     sessions = sessionmaker(engine, expire_on_commit=False)
@@ -36,7 +40,7 @@ def quarantined_revocation(monkeypatch):
             decision_snapshot_id=7, target_trade_date=date(2026, 12, 8),
             source_market_date=date(2026, 12, 7), account_reference='KIS:12345678-01',
             symbol='140430', policy_version='test-policy', allocation_budget_krw=100000,
-            traceability_payload={'raw_action': 'watch_for_trigger'},
+            traceability_payload={'raw_action': getattr(request, 'param', 'wait')},
             validation_payload={}, execution_status=next_open_execution.EXECUTION_STATUS_SUBMITTED,
         )
         session.add(row)
@@ -51,8 +55,19 @@ def quarantined_revocation(monkeypatch):
             }
             for intent in ('intraday_watch_buy', 'target_sell', 'stop_sell')
         ]
+        links[0].update(
+            remote_status='contract_quarantined',
+            current_state={
+                'status': 'contract_quarantined',
+                'decision': {'reason_code': 'persisted_v4_contract_not_proven'},
+            },
+        )
         row.submission_payload = {
-            'exec_dispatch': {'plan_id': 'original-plan', 'dispatch_status': 'accepted', 'item_links': links},
+            'exec_dispatch': {
+                'plan_id': 'original-plan', 'dispatch_status': 'accepted', 'item_links': links,
+                'destination_binding': {'base_url': 'http://exec.invalid', 'runtime_mode': 'live',
+                                        'account_reference': row.account_reference},
+            },
         }
         service.stage_exec_contract_quarantine_retirement(
             row=row, item_links=links[:1], quarantine_observed_at=now.isoformat(),
@@ -122,9 +137,104 @@ def test_exact_repaired_quarantine_ack_retires_authority_and_preserves_prior_fai
         assert session.get(SignalDeciderExecutionPlanItem, row_id).execution_status == 'revoked'
 
 
+def _slim_away_manual_history(sessions, row_id):
+    with sessions.begin() as session:
+        row = session.get(SignalDeciderExecutionPlanItem, row_id)
+        original = deepcopy(row.submission_payload)
+        without_history = deepcopy(original)
+        without_history.pop('revocation_history')
+        budget = json_size_bytes(slim_signal_decider_exec_submission_payload(without_history).payload)
+        slimmed = slim_signal_decider_exec_submission_payload(original, max_bytes=budget).payload
+        assert not slimmed.get('revocation_history')
+        assert slimmed['revocation']['status'] == 'manual_review_required'
+        row.submission_payload = slimmed
+        return deepcopy(slimmed)
+
+
+@pytest.mark.parametrize('quarantined_revocation', ['wait', 'watch_for_trigger'], indirect=True)
+def test_actual_compaction_can_drop_manual_history_without_preventing_exact_withdrawal(quarantined_revocation):
+    service, row_id, request, response, sessions = quarantined_revocation
+    compacted = _slim_away_manual_history(sessions, row_id)
+
+    result = service.apply_exec_revocation_ack(
+        row_id=row_id, request_payload=request, response_payload=response, ack_status='revoked',
+    )
+
+    assert result['execution_status'] == 'revoked'
+    assert result['eligibility_status'] == 'blocked'
+    assert result['submission']['exec_dispatch'] == compacted['exec_dispatch']
+    retained = slim_signal_decider_exec_submission_payload(result['submission']).payload
+    assert retained['revocation']['ack_status'] == 'revoked'
+    assert retained['revocation_history'][-1]['request'] == request
+    assert retained['revocation_history'][-1]['response'] == response
+
+
+@pytest.mark.parametrize('quarantined_revocation', ['buy', 'scalp_buy_candidate'], indirect=True)
+def test_original_non_wait_source_cannot_use_late_quarantine_ack(quarantined_revocation):
+    service, row_id, request, response, sessions = quarantined_revocation
+    with pytest.raises(ValueError):
+        service.apply_exec_revocation_ack(
+            row_id=row_id, request_payload=request, response_payload=response, ack_status='revoked',
+        )
+    with sessions() as session:
+        assert session.get(SignalDeciderExecutionPlanItem, row_id).execution_status == 'revocation_manual_review'
+
+
+@pytest.mark.parametrize('invalid', [
+    'foreign_item', 'foreign_destination', 'unaccepted_dispatch', 'different_plan',
+    'different_stage_time', 'missing_quarantine_proof', 'wrong_quarantine_reason',
+    'wrong_quarantine_status', 'missing_quarantine_time', 'missing_item_identity',
+    'duplicate_binding', 'noncanonical_request', 'foreign_request_snapshot',
+])
+def test_compacted_history_requires_complete_original_quarantine_proof(quarantined_revocation, invalid):
+    service, row_id, original_request, response, sessions = quarantined_revocation
+    _slim_away_manual_history(sessions, row_id)
+    request = deepcopy(original_request)
+    with sessions.begin() as session:
+        row = session.get(SignalDeciderExecutionPlanItem, row_id)
+        submission = deepcopy(row.submission_payload)
+        revocation = submission['revocation']
+        if invalid == 'foreign_item':
+            revocation['item_links'][0]['exec_plan_item_id'] = 'foreign-item'
+        elif invalid == 'foreign_destination':
+            revocation['destination_binding']['base_url'] = 'http://other.invalid'
+        elif invalid == 'unaccepted_dispatch':
+            submission['exec_dispatch']['dispatch_status'] = 'rejected'
+        elif invalid == 'different_plan':
+            revocation['plan_id'] = 'different-plan'
+        elif invalid == 'different_stage_time':
+            revocation['requested_at'] = '2026-12-08T03:02:00+00:00'
+        elif invalid == 'missing_quarantine_proof':
+            revocation['item_links'][0].pop('current_state')
+        elif invalid == 'wrong_quarantine_reason':
+            revocation['item_links'][0]['current_state']['decision']['reason_code'] = 'broker_commit_or_exposure_possible'
+        elif invalid == 'wrong_quarantine_status':
+            revocation['item_links'][0]['current_state']['status'] = 'watch_buy_triggered_blocked'
+        elif invalid == 'missing_quarantine_time':
+            revocation.pop('quarantine_observed_at')
+        elif invalid == 'missing_item_identity':
+            revocation['item_links'][0].pop('exec_plan_id')
+        elif invalid == 'duplicate_binding':
+            revocation['item_links'].append(deepcopy(revocation['item_links'][0]))
+        elif invalid == 'noncanonical_request':
+            request['replacement_observation_id'] = request['replacement_decision_snapshot_id']
+        else:
+            request['items'][0]['decision_snapshot_id'] = '8'
+        row.submission_payload = submission
+
+    with pytest.raises(ValueError):
+        service.apply_exec_revocation_ack(
+            row_id=row_id, request_payload=request, response_payload=response, ack_status='revoked',
+        )
+    with sessions() as session:
+        row = session.get(SignalDeciderExecutionPlanItem, row_id)
+        assert row.execution_status == 'revocation_manual_review'
+        assert row.submission_payload == submission
+
+
 @pytest.mark.parametrize('invalid', [
     'other_revocation_reason', 'changed_snapshot', 'changed_authority', 'changed_request',
-    'missing_history', 'possible_exposure', 'partial_ack', 'wrong_ack_reason',
+    'missing_history_and_proof', 'possible_exposure', 'partial_ack', 'wrong_ack_reason',
     'wrong_ack_plan', 'wrong_ack_item', 'duplicate_ack', 'forged_ack_status',
     'protected_exit', 'actionable_replacement', 'other_observation', 'nonterminal_status',
 ])
@@ -143,8 +253,9 @@ def test_manual_review_cannot_be_cleared_by_unproven_or_unrelated_ack(quarantine
             row.planned_quantity = 1
         elif invalid == 'changed_request':
             request['requested_at'] = '2026-12-08T03:02:00+00:00'
-        elif invalid == 'missing_history':
+        elif invalid == 'missing_history_and_proof':
             submission['revocation_history'] = []
+            submission['revocation']['item_links'][0].pop('current_state')
         elif invalid == 'possible_exposure':
             submission['revocation_history'][-1]['response']['reason_code'] = 'broker_commit_or_exposure_possible'
         elif invalid == 'partial_ack':
