@@ -11906,6 +11906,47 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
+    def test_regular_session_refresh_keeps_fresh_normal_authority_after_strategy_window(self) -> None:
+        self._seed_snapshot(symbol='005930')
+        preopen_service = self._service(
+            state='PREOPEN', server_time='2026-04-30T08:40:00+09:00',
+        )
+        with patch(
+            'app.orders.next_open_execution.load_daily_bars_for_symbol_range',
+            return_value=[{'trade_date': '2026-04-29', 'close_price': 50000}],
+        ):
+            preopen_service.refresh_plan_items(target_trade_date=self.target_trade_date)
+        self._mark_row_as_handed_off()
+
+        for session_time in ('14:31:00', '15:00:00'):
+            with self.subTest(session_time=session_time):
+                server_time = f'2026-04-30T{session_time}+09:00'
+                live_snapshot = self._live_market_snapshot_context(
+                    observed_at=datetime.fromisoformat(server_time),
+                    advancers=650, unchanged=50, decliners=250,
+                )
+                service = self._service(state='OPEN', server_time=server_time)
+                with (
+                    patch(
+                        'app.orders.next_open_execution.load_current_market_snapshot_context',
+                        return_value=live_snapshot,
+                    ),
+                    patch(
+                        'app.orders.next_open_execution.load_daily_bars_for_symbol_range',
+                        return_value=[{'trade_date': '2026-04-29', 'close_price': 50000}],
+                    ),
+                ):
+                    item = service.refresh_plan_items(
+                        target_trade_date=self.target_trade_date,
+                    )['items'][0]
+
+                authority = item['validation']['current_live_market_authority']
+                self.assertEqual(authority['action'], 'allow')
+                self.assertEqual(authority['market_regime'], 'normal')
+                self.assertTrue(authority['authoritative'])
+                self.assertEqual(item['execution_status'], EXECUTION_STATUS_SUBMITTED)
+                self.assertNotIn('revocation', item['submission'])
+
     def test_open_refresh_revokes_preopen_authority_on_fresh_severe_live_breadth(self) -> None:
         snapshot_id = self._seed_snapshot(symbol='005930')
         preopen_service = self._service(

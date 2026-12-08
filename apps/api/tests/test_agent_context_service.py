@@ -482,6 +482,59 @@ def _make_intraday_execution_row(
 
 
 class MarketRegimeContextTests(unittest.TestCase):
+    def test_specialized_open_drive_window_still_ends_at_1430(self) -> None:
+        for session_time in ('14:30:00', '14:30:01', '15:00:00'):
+            with self.subTest(session_time=session_time):
+                observed_at = f'2026-04-29T{session_time}+09:00'
+                context = _build_market_open_drive_context(
+                    requested_market_date=date(2026, 4, 29),
+                    market='KOSPI',
+                    decision_time=observed_at,
+                    snapshot_context=_stored_market_snapshot_context(as_of=observed_at),
+                    prior_market_turnover_baseline=_prior_market_turnover_baseline(),
+                )
+
+                if session_time == '14:30:00':
+                    self.assertEqual(context['status'], 'available')
+                    self.assertEqual(context['phase'], 'trend')
+                else:
+                    self.assertEqual(context['status'], 'unavailable')
+                    self.assertEqual(context['reason'], 'outside_supported_open_drive_window')
+
+    def test_late_regular_breadth_cannot_confirm_specialized_sizing(self) -> None:
+        for session_time in ('14:31:00', '15:00:00'):
+            with self.subTest(session_time=session_time):
+                observed_at = f'2026-04-29T{session_time}+09:00'
+                snapshot = _stored_market_snapshot_context(as_of=observed_at)
+                snapshot['payload']['markets']['kospi']['trading_value'] = 30_000_000
+                context = _build_market_open_drive_context(
+                    requested_market_date=date(2026, 4, 29),
+                    market='KOSPI',
+                    decision_time=observed_at,
+                    snapshot_context=snapshot,
+                    prior_market_turnover_baseline=_prior_market_turnover_baseline(),
+                    regular_session_breadth=True,
+                )
+                self.assertEqual(context['status'], 'available')
+                self.assertGreater(context['trading_value_expansion_ratio'], 2.0)
+                regime = _build_market_regime_context(
+                    requested_market_date=date(2026, 4, 29),
+                    market='KOSPI',
+                    market_breadth_context=context['market_breadth_context'],
+                    market_breadth_provenance=context['market_breadth_provenance'],
+                    sector_peer_context=_sector_context(sector_avg=1.4),
+                    sector_peer_provenance=_fresh_provenance(),
+                    market_relative_context=_relative_context(return_percentile=0.84, volume_percentile=0.78),
+                    market_relative_provenance=_fresh_provenance(),
+                    open_drive_context=context,
+                )
+
+                self.assertEqual(regime['market_regime'], 'normal')
+                self.assertIsNone(regime['sizing_window'])
+                self.assertIsNone(regime['shadow_quantity_multiplier'])
+                self.assertFalse(regime['entry_priority_boost'])
+                self.assertFalse(regime['exec_guardrails']['exec_must_enforce_window'])
+
     def test_open_drive_prefers_same_provider_prior_turnover_and_provider_observation(self) -> None:
         snapshot = _stored_market_snapshot_context(
             as_of='2026-04-29T09:10:20+09:00'
