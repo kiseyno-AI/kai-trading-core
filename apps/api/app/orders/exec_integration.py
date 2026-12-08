@@ -98,9 +98,12 @@ from app.orders.next_open_execution import (
     NEXT_OPEN_COST_EVIDENCE_POLICY_VERSION,
     SHORT_TERM_MIN_RAW_TRADING_VALUE_KRW,
     SHORT_TERM_MIN_REWARD_RISK_RATIO,
+    TERMINAL_READBACK_PREIMAGE_SCHEMA_VERSION,
+    TERMINAL_READBACK_TRACE_FIELDS,
     UNSPECIFIED_ROUTE_ACCOUNT_REFERENCE,
     _PlanRefreshRevisionConflict,
     _execution_plan_row_authority_fingerprint,
+    _validated_terminal_authority_preimage_fingerprint,
     _current_route_live_market_buy_authority,
     _is_canonical_closed_market_cost_absence,
     _load_live_market_snapshot_context,
@@ -12915,6 +12918,42 @@ class SignalDeciderExecIntegrationService:
             'eligibility_status': row.eligibility_status,
             'execution_status': row.execution_status,
         }
+        authority_preimage = None
+        if acknowledged_revocation is not None and reason_code == 'exec_contract_quarantined':
+            submission = row.submission_payload if isinstance(row.submission_payload, dict) else {}
+            revocation = submission.get('revocation') or {}
+            frozen_fingerprint = revocation.get('revoked_row_authority_fingerprint')
+            validation_before = row.validation_payload if isinstance(row.validation_payload, dict) else {}
+            trace_before = row.traceability_payload if isinstance(row.traceability_payload, dict) else {}
+            prior_sync = validation_before.get('exec_terminal_state_sync') or {}
+            saved_preimage = prior_sync.get('authority_preimage') if isinstance(prior_sync, dict) else None
+            if frozen_fingerprint and _row_dispatch_revision_fingerprint(row) == frozen_fingerprint:
+                authority_preimage = {
+                    'schema_version': TERMINAL_READBACK_PREIMAGE_SCHEMA_VERSION,
+                    'source': 'exec_readback', 'captured_at': now.isoformat(),
+                    'row_id': row.id, 'plan_id': revocation.get('plan_id'),
+                    'replacement_decision_snapshot_id': revocation.get('replacement_decision_snapshot_id'),
+                    'authority_fingerprint': frozen_fingerprint,
+                    'validation': {'exec_terminal_state_sync': {
+                        'present': 'exec_terminal_state_sync' in validation_before,
+                        'value': copy.deepcopy(validation_before.get('exec_terminal_state_sync')),
+                    }},
+                    'traceability': {key: {'present': key in trace_before, 'value': copy.deepcopy(trace_before.get(key))}
+                                     for key in TERMINAL_READBACK_TRACE_FIELDS},
+                }
+            elif (
+                isinstance(saved_preimage, dict)
+                and prior_sync == trace_before.get('exec_terminal_state_sync')
+                and saved_preimage.get('schema_version') == TERMINAL_READBACK_PREIMAGE_SCHEMA_VERSION
+                and saved_preimage.get('row_id') == row.id
+                and saved_preimage.get('plan_id') == revocation.get('plan_id')
+                and saved_preimage.get('replacement_decision_snapshot_id')
+                == revocation.get('replacement_decision_snapshot_id')
+                and saved_preimage.get('authority_fingerprint') == frozen_fingerprint
+                and _validated_terminal_authority_preimage_fingerprint(row, saved_preimage, now=now)
+                == frozen_fingerprint
+            ):
+                authority_preimage = copy.deepcopy(saved_preimage)
         audit = {
             'schema_version': 'exec_terminal_state_sync_v1',
             'observed_at': now.isoformat(),
@@ -12927,6 +12966,7 @@ class SignalDeciderExecIntegrationService:
                 'eligibility_status': ELIGIBILITY_BLOCKED,
                 'execution_status': target_execution_status,
             },
+            **({'authority_preimage': authority_preimage} if authority_preimage is not None else {}),
             **(
                 {
                     'acknowledged_revocation_stable': True,

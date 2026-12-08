@@ -166,6 +166,11 @@ DECISION_INPUT_QUALITY_BUILDER = (
     'app.agent_context.decision_input_quality.build_decision_input_quality_envelope'
 )
 EXECUTION_REVISION_HISTORY_LIMIT = 5
+TERMINAL_READBACK_PREIMAGE_SCHEMA_VERSION = 'exec_terminal_authority_preimage_v1'
+TERMINAL_READBACK_TRACE_FIELDS = (
+    'exec_terminal_state_sync', 'handoff_active', 'exec_monitoring_active',
+    'exec_agent_approved', 'approval_state', 'exec_agent_reason_code',
+)
 PLAN_REFRESH_REVISION_RETRY_ATTEMPTS = 6
 PLAN_REFRESH_REVISION_RETRY_DELAY_SECONDS = 0.025
 PLAN_REFRESH_IDLE_TRANSACTION_TIMEOUT_MIN_MS = 360_000
@@ -1020,6 +1025,7 @@ def _execution_plan_row_authority_fingerprint_for_validation(
     validation_payload: dict[str, Any] | None,
     *,
     stabilize_monitor_live_authority: bool,
+    traceability_payload: dict[str, Any] | None = None,
 ) -> str:
     normalized_validation = copy.deepcopy(
         validation_payload if isinstance(validation_payload, dict) else {}
@@ -1048,7 +1054,7 @@ def _execution_plan_row_authority_fingerprint_for_validation(
             'estimated_notional_krw': row.estimated_notional_krw,
             'client_order_id': row.client_order_id,
             'validation_payload': normalized_validation,
-            'traceability_payload': row.traceability_payload,
+            'traceability_payload': row.traceability_payload if traceability_payload is None else traceability_payload,
         }
     )
     encoded = json.dumps(
@@ -1083,6 +1089,58 @@ def _legacy_execution_plan_row_authority_fingerprint(
         validation_payload,
         stabilize_monitor_live_authority=False,
     )
+
+
+def _validated_terminal_authority_preimage_fingerprint(
+    row: SignalDeciderExecutionPlanItem,
+    preimage: Any,
+    *,
+    now: datetime,
+) -> str | None:
+    """Verify the complete frozen material after reversing only owned telemetry paths."""
+    submission = row.submission_payload if isinstance(row.submission_payload, dict) else {}
+    revocation = submission.get('revocation') or {}
+    if not isinstance(revocation, dict) or not isinstance(preimage, dict):
+        return None
+    captured_at = _parse_aware_datetime(preimage.get('captured_at'))
+    fingerprint = revocation.get('revoked_row_authority_fingerprint')
+    if not (
+        preimage.get('schema_version') == TERMINAL_READBACK_PREIMAGE_SCHEMA_VERSION
+        and isinstance(preimage.get('source'), str)
+        and preimage.get('source') in {'exec_readback', 'canonical_core_ack'}
+        and type(preimage.get('row_id')) is int and preimage['row_id'] == row.id
+        and preimage.get('plan_id') == revocation.get('plan_id')
+        and preimage.get('replacement_decision_snapshot_id') == revocation.get('replacement_decision_snapshot_id')
+        and isinstance(fingerprint, str) and len(fingerprint) == 64
+        and preimage.get('authority_fingerprint') == fingerprint
+        and captured_at is not None and captured_at <= now
+    ):
+        return None
+    validation = copy.deepcopy(_row_validation_payload(row))
+    traceability = copy.deepcopy(row.traceability_payload) if isinstance(row.traceability_payload, dict) else {}
+    for block, target, expected_keys in (
+        ('validation', validation, {'exec_terminal_state_sync'}),
+        ('traceability', traceability, set(TERMINAL_READBACK_TRACE_FIELDS)),
+    ):
+        before = preimage.get(block)
+        if not isinstance(before, dict) or set(before) != expected_keys:
+            return None
+        for key, evidence in before.items():
+            if (
+                not isinstance(evidence, dict) or set(evidence) != {'present', 'value'}
+                or type(evidence.get('present')) is not bool
+                or (evidence['present'] is False and evidence.get('value') is not None)
+            ):
+                return None
+            if evidence['present']:
+                target[key] = copy.deepcopy(evidence['value'])
+            else:
+                target.pop(key, None)
+    actual = _execution_plan_row_authority_fingerprint_for_validation(
+        row, validation, stabilize_monitor_live_authority=True,
+        traceability_payload=traceability,
+    )
+    return actual if actual == fingerprint else None
 
 
 def _to_int(value: Any) -> int | None:
@@ -10136,6 +10194,126 @@ class SignalDeciderNextOpenExecutionService:
             and synced_core_state.get('execution_status') == 'revoked'
             and synced_core_state.get('eligibility_status') == 'blocked'
         )
+        compacted_quarantine_readback = False
+        preimage = terminal_state_sync.get('authority_preimage')
+        terminal_observed_at = _parse_aware_datetime(terminal_state_sync.get('observed_at'))
+        traceability = row.traceability_payload if isinstance(row.traceability_payload, dict) else {}
+        raw_ack_history = submission.get('revocation_history')
+        if (
+            contract_quarantine_recovered
+            and _is_bounded_intraday_watch_snapshot(snapshot)
+            and _snapshot_agent_name(snapshot) == _normalize_agent_name(row.decision_agent_name)
+            and now.astimezone(KST).date() == row.target_trade_date
+            and terminal_observed_at is not None and terminal_observed_at <= now
+            and terminal_observed_at.astimezone(KST).date() == row.target_trade_date
+            and terminal_state_sync == traceability.get('exec_terminal_state_sync')
+            and terminal_state_sync.get('schema_version') == 'exec_terminal_state_sync_v1'
+            and terminal_state_sync.get('acknowledged_revocation_stable') is True
+            and terminal_state_sync.get('derived_status') == 'cancelled'
+            and terminal_state_sync.get('terminal_status') == 'revoked'
+            and acknowledged_revocation == {
+                'plan_id': revocation.get('plan_id'), 'reason_code': reason_code,
+                'item_count': len(expected_links or []),
+            }
+            and synced_core_state == {'execution_status': 'revoked', 'eligibility_status': 'blocked'}
+            and traceability.get('handoff_active') is False
+            and traceability.get('exec_monitoring_active') is False
+            and traceability.get('exec_agent_approved') is False
+            and traceability.get('approval_state') == 'rejected'
+            and traceability.get('exec_agent_reason_code') == reason_code
+            and _validated_terminal_authority_preimage_fingerprint(row, preimage, now=now)
+            == revoked_row_authority_fingerprint
+            and revoked_row_authority_fingerprint is not None
+            and _revoked_dispatch_links_match_staged_links(dispatch_links, expected_links)
+            and isinstance(raw_ack_history, list) and raw_ack_history
+            and isinstance(raw_ack_history[-1], dict)
+            and raw_ack_history[-1] == acknowledged_record
+            and acknowledged_record.get('acknowledged_at') == revocation.get('acknowledged_at')
+        ):
+            from app.orders.exec_integration import _row_has_accepted_exec_dispatch
+
+            proof = exec_dispatch.get('contract_proof') if isinstance(exec_dispatch.get('contract_proof'), dict) else {}
+            mutable_link_fields = {'remote_status', 'remote_status_source', 'current_state'}
+            fixed_link_material_matches = {
+                str(link['core_item_key']): {key: value for key, value in link.items() if key not in mutable_link_fields}
+                for link in dispatch_links
+            } == {
+                str(link['core_item_key']): {key: value for key, value in link.items() if key not in mutable_link_fields}
+                for link in expected_links
+            }
+            terminal_links_bound = all(
+                link.get('remote_status_source') == 'exec_item_state'
+                and isinstance(link.get('current_state'), dict)
+                and link['current_state'].get('status') == 'revoked'
+                and link['current_state'].get('terminal') is True
+                and link['current_state'].get('core_item_key') == link.get('core_item_key')
+                and link['current_state'].get('execution_plan_id') == link.get('exec_plan_id')
+                and link['current_state'].get('execution_plan_item_id') == link.get('exec_plan_item_id')
+                for link in dispatch_links
+            )
+            try:
+                canonical_request = serialize_execution_revocation_payload({
+                    'schema_version': EXECUTION_REVOCATION_SCHEMA_VERSION,
+                    'contract_version': EXECUTION_HANDOFF_CONTRACT_VERSION,
+                    'required_capability': EXECUTION_REVOCATION_CAPABILITY,
+                    'plan_id': revocation.get('plan_id'), 'requested_at': revocation.get('requested_at'),
+                    'reason_code': reason_code, 'replacement_action': revocation.get('replacement_action'),
+                    'replacement_decision_snapshot_id': replacement_revision_id,
+                    'items': [{'core_item_key': link.get('core_item_key'),
+                               'execution_plan_item_id': link.get('exec_plan_item_id'),
+                               'decision_snapshot_id': revocation.get('prior_decision_snapshot_id')}
+                              for link in expected_links],
+                })
+                full_status, full_items = validate_execution_revocation_ack(
+                    acknowledged_response, plan_id=str(revocation.get('plan_id') or ''),
+                    submitted_core_item_keys=list(expected_item_bindings), expected_reason_code=reason_code,
+                    submitted_items=expected_links,
+                )
+            except ValueError:
+                canonical_request, full_status, full_items = None, None, {}
+            contradictory_archive = any(
+                isinstance(item.get('dispatch_evidence'), dict)
+                and item['dispatch_evidence'].get('plan_id') == revocation.get('plan_id')
+                and (
+                    str(item.get('decision_snapshot_id') or '') != str(row.decision_snapshot_id)
+                    or item.get('row_authority_fingerprint') not in (None, prior_row_authority_fingerprint)
+                    or item['dispatch_evidence'].get('destination_binding') != revocation.get('destination_binding')
+                )
+                for item in revision_history
+            )
+            compacted_quarantine_readback = bool(
+                _row_has_accepted_exec_dispatch(row)
+                and proof.get('destination_binding') == revocation.get('destination_binding')
+                == exec_dispatch.get('destination_binding')
+                and (
+                    exec_dispatch.get('dispatch_material_fingerprint') is None
+                    or exec_dispatch.get('dispatch_material_fingerprint') == proof.get('dispatch_material_fingerprint')
+                )
+                and fixed_link_material_matches and terminal_links_bound
+                and canonical_request == acknowledged_request
+                and full_status == 'revoked' and full_items
+                and all(item['status'] == 'revoked' for item in full_items.values())
+                and not contradictory_archive
+            )
+            if compacted_quarantine_readback and archived_revision is None:
+                archived_revision = {
+                    'decision_snapshot_id': str(row.decision_snapshot_id),
+                    'decision_agent_name': row.decision_agent_name, 'symbol': row.symbol,
+                    'reconstructed_at': now.isoformat(),
+                    'evidence_basis': 'verified_terminal_readback_and_frozen_revocation',
+                    'frozen_prior_row_authority_fingerprint': prior_row_authority_fingerprint,
+                    'frozen_revoked_row_authority_fingerprint': revoked_row_authority_fingerprint,
+                    'authority_preimage': copy.deepcopy(preimage),
+                    'dispatch_evidence': {
+                        'plan_id': revocation.get('plan_id'), 'dispatch_status': 'accepted',
+                        'dispatch_revision_fingerprint': exec_dispatch.get('dispatch_revision_fingerprint'),
+                        'destination_binding': copy.deepcopy(revocation.get('destination_binding')),
+                        'item_links': copy.deepcopy(expected_links),
+                        'contract_proof': copy.deepcopy(proof),
+                    },
+                    'acknowledged_revocation': copy.deepcopy(acknowledged_record),
+                }
+                revision_history.append(archived_revision)
         prior_dispatch_revision_fingerprint = _normalize_optional_text(
             revocation.get('prior_dispatch_revision_fingerprint')
         )
@@ -10254,6 +10432,7 @@ class SignalDeciderNextOpenExecutionService:
                 )
             )
             or compacted_preopen_revoked_readback
+            or compacted_quarantine_readback
         )
 
         if (
@@ -10300,6 +10479,7 @@ class SignalDeciderNextOpenExecutionService:
                         _execution_plan_row_authority_fingerprint(row)
                         != revoked_row_authority_fingerprint
                         and not compacted_preopen_revoked_readback
+                        and not compacted_quarantine_readback
                     )
                     or not prior_row_authority_fingerprint
                 )

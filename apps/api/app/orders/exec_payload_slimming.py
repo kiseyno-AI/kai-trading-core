@@ -842,6 +842,10 @@ def _compact_revision_record(value: Any) -> dict[str, Any] | None:
             'execution_status',
             'eligibility_status',
             'archived_at',
+            'reconstructed_at',
+            'evidence_basis',
+            'frozen_prior_row_authority_fingerprint',
+            'frozen_revoked_row_authority_fingerprint',
             'reason_code',
         ),
     )
@@ -857,6 +861,9 @@ def _compact_revision_record(value: Any) -> dict[str, Any] | None:
                 'dispatch_status',
                 'destination_binding',
                 'contract_proof',
+                'retired_at',
+                'retirement_reason',
+                'recovery_generation',
             ),
         )
         if isinstance(dispatch.get('item_links'), list):
