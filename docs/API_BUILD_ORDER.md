@@ -111,6 +111,7 @@ agent-sized plans remain compatible. See [quantity planning](CORE_QUANTITY_SIZIN
 - `GET /market/status`
 - `GET /market/snapshot`
 - KIS market rows preserve actual five-bucket breadth counts. A completed same-session master proves an upper bound: `breadth_completeness.status` is `bounded` for partial counts, `verified` for an exact count, and `unverified` for invalid or missing proof. Live BUY consumers independently validate that proof and assign every `unobserved_symbol_count` to declines (`risk_count_basis="unobserved_as_decliners"`) before applying unchanged market-risk thresholds; neither a 95% coverage cutoff nor exact 100% equality is required.
+- The HTTP response explicitly retains `legs`, per-market limit counts, `breadth_raw_buckets`, `breadth_completeness` and its master evidence, provider date/time, and `index_leg`. These proof fields are optional for legacy payloads and are not synthesized; unknown internal fields stay excluded. Request-time reads retain the existing cache-only behavior and authentication.
 - `GET /market/live-sector-projection?symbol=005930&source_market_date=YYYY-MM-DD`
 - `GET /quotes/tracked`
 - `GET /quotes/realtime/monitored?refresh_symbols=false`

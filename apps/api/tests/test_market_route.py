@@ -1,4 +1,8 @@
+import asyncio
+from copy import deepcopy
 import unittest
+from unittest.mock import AsyncMock
+from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -176,6 +180,73 @@ class MarketRouteTests(unittest.TestCase):
         self.assertEqual(payload['status'], 'ready')
         self.assertEqual(payload['usd_krw']['pair'], 'USD/KRW')
         self.assertTrue(payload['freshness']['served_from_cache'])
+        self.assertIsNone(payload['legs'])
+        self.assertIsNone(payload['markets']['kospi']['breadth_completeness'])
+        self.assertIsNone(payload['markets']['kospi']['breadth_raw_buckets'])
+        self.assertIsNone(payload['markets']['kospi']['index_leg'])
+
+    def test_market_snapshot_http_preserves_consumer_breadth_proof_and_hides_internal_fields(self) -> None:
+        cached = asyncio.run(FakeMarketSnapshotService().get_market_snapshot())
+        observed_at = '2026-04-29T10:05:00+09:00'
+        cached['as_of'] = observed_at
+        cached['legs'] = {name: {'status': 'ready'} for name in ('index', 'flow', 'fx')}
+        cached['internal_cache_metadata'] = {'credential': 'must-not-be-served'}
+        for key, row in cached['markets'].items():
+            counts = (650, 25, 230, 935) if key == 'kospi' else (1000, 46, 700, 1838)
+            up, flat, down, expected = counts
+            row.update(advancers=up, unchanged=flat, decliners=down,
+                       upper_limit_count=0, lower_limit_count=0,
+                       provider_observed_at=observed_at, provider_business_date='2026-04-29',
+                       provider_session_time='10:05:00')
+            row['breadth_raw_buckets'] = {name: row[name] for name in (
+                'upper_limit_count', 'advancers', 'unchanged', 'decliners', 'lower_limit_count',
+            )}
+            row['breadth_completeness'] = {
+                'status': 'bounded', 'reason': None, 'expected_symbol_count': expected,
+                'observed_symbol_count': up + flat + down,
+                'unobserved_symbol_count': expected - up - flat - down,
+                'coverage_ratio': round((up + flat + down) / expected, 6),
+                'risk_count_basis': 'unobserved_as_decliners',
+                'limit_bucket_semantics': 'included_in_direction_counts',
+                'verification_basis': 'kis_directional_buckets_with_same_date_completed_master_upper_bound',
+                'master_count_relation': 'upper_bound',
+                'expected_universe': {
+                    'provider': 'kis_master', 'market_date': '2026-04-29',
+                    'completed_at': '2026-04-29T08:00:00+09:00', 'symbol_count': expected,
+                    'relation_to_observed_count': 'upper_bound', 'membership_sha256': 'a' * 64,
+                },
+            }
+            row['index_leg'] = {
+                'status': 'ready', 'observation_source': 'kis_index_intraday_bar',
+                'collected_at': '2026-04-29T10:05:12+09:00',
+                'current_before_collected_at': '2026-04-29T10:05:11+09:00',
+                'current_after_collected_at': '2026-04-29T10:05:12+09:00',
+                'provider_observed_at': observed_at, 'observation_age_seconds': 12.0,
+                'observation_payload_match': True, 'error': None,
+            }
+            row['internal_provider_payload'] = {'credential': 'must-not-be-served'}
+        expected_payload = deepcopy(cached)
+        for row in cached['markets'].values():
+            row['index_leg']['internal_provider_payload'] = 'must-not-be-served'
+            row['breadth_completeness']['expected_universe']['internal_membership'] = ['000001']
+        untouched = deepcopy(cached)
+        service = SimpleNamespace(get_market_snapshot=AsyncMock(return_value=cached))
+        routes_market.market_snapshot_service = service
+
+        response = TestClient(self.app).get('/market/snapshot')
+
+        self.assertEqual(response.status_code, 200)
+        wire = response.json()
+        self.assertEqual(wire['legs'], expected_payload['legs'])
+        for key, row in expected_payload['markets'].items():
+            for field in ('upper_limit_count', 'lower_limit_count', 'breadth_raw_buckets',
+                          'breadth_completeness', 'provider_observed_at', 'provider_business_date',
+                          'provider_session_time', 'index_leg'):
+                self.assertEqual(wire['markets'][key][field], row[field], (key, field))
+            self.assertNotIn('internal_provider_payload', wire['markets'][key])
+        self.assertNotIn('internal_cache_metadata', wire)
+        self.assertEqual(cached, untouched)
+        service.get_market_snapshot.assert_awaited_once_with()
 
     def test_market_snapshot_route_returns_partial_payload_when_fx_is_missing(self) -> None:
         routes_market.market_snapshot_service = PartialMarketSnapshotService()
