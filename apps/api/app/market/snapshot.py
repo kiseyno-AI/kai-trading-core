@@ -60,7 +60,6 @@ KIS_BREADTH_VERIFICATION_BASIS = (
 )
 KIS_BREADTH_MASTER_COUNT_RELATION = 'upper_bound'
 KIS_BREADTH_LIMIT_BUCKET_SEMANTICS = 'included_in_direction_counts'
-KIS_BREADTH_MIN_MASTER_COVERAGE_RATIO = 0.95
 
 
 @dataclass(frozen=True)
@@ -765,24 +764,17 @@ class MarketSnapshotService:
                 'observed_symbol_count': directional_count,
                 'coverage_ratio': coverage_ratio,
             }
-        if raw_coverage_ratio < KIS_BREADTH_MIN_MASTER_COVERAGE_RATIO:
-            return {
-                **unverified,
-                'reason': 'provider_directional_coverage_below_minimum',
-                'expected_symbol_count': expected_symbol_count,
-                'observed_symbol_count': directional_count,
-                'coverage_ratio': coverage_ratio,
-            }
-
         membership_fingerprint = hashlib.sha256(
             '\n'.join(sorted(symbol_codes)).encode('utf-8')
         ).hexdigest()
         return {
-            'status': 'verified',
+            'status': 'verified' if directional_count == expected_symbol_count else 'bounded',
             'reason': None,
             'expected_symbol_count': expected_symbol_count,
             'observed_symbol_count': directional_count,
             'coverage_ratio': coverage_ratio,
+            'unobserved_symbol_count': expected_symbol_count - directional_count,
+            'risk_count_basis': 'unobserved_as_decliners',
             'limit_bucket_semantics': KIS_BREADTH_LIMIT_BUCKET_SEMANTICS,
             'verification_basis': KIS_BREADTH_VERIFICATION_BASIS,
             'master_count_relation': KIS_BREADTH_MASTER_COUNT_RELATION,

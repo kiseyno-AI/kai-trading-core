@@ -572,7 +572,7 @@ class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
             response_received_at.isoformat(),
         )
 
-    async def test_completed_same_date_kis_master_bounds_provider_directional_breadth(self) -> None:
+    async def test_completed_same_date_kis_master_preserves_bounded_breadth_below_95_percent(self) -> None:
         settings.kis_use_mock = False
         settings.market_snapshot_kis_use_real = True
         service = MarketSnapshotService(
@@ -584,7 +584,7 @@ class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
         service._now = lambda: datetime.fromisoformat('2026-04-29T10:05:20+09:00')
         master_symbols = [
             *(SimpleNamespace(symbol=f'P{index:04d}', market='KOSPI') for index in range(940)),
-            *(SimpleNamespace(symbol=f'Q{index:04d}', market='KOSDAQ') for index in range(1647)),
+            *(SimpleNamespace(symbol=f'Q{index:04d}', market='KOSDAQ') for index in range(1838)),
         ]
         master_state = SimpleNamespace(
             symbols=master_symbols,
@@ -592,9 +592,9 @@ class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
                 'market_date': '2026-04-29',
                 'last_status': 'completed',
                 'last_completed_at': '2026-04-29T00:00:00+00:00',
-                'symbol_count': 2587,
+                'symbol_count': 2778,
                 'kospi_count': 940,
-                'kosdaq_count': 1647,
+                'kosdaq_count': 1838,
             },
         )
 
@@ -607,7 +607,7 @@ class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
         assert result is not None
         kospi = result['markets']['kospi']
         kosdaq = result['markets']['kosdaq']
-        self.assertEqual(kospi['breadth_completeness']['status'], 'verified')
+        self.assertEqual(kospi['breadth_completeness']['status'], 'bounded')
         self.assertEqual(kospi['breadth_completeness']['expected_symbol_count'], 940)
         self.assertEqual(kospi['breadth_completeness']['observed_symbol_count'], 936)
         self.assertEqual(kospi['breadth_completeness']['coverage_ratio'], 0.995745)
@@ -623,9 +623,12 @@ class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
             kospi['breadth_completeness']['master_count_relation'],
             'upper_bound',
         )
-        self.assertEqual(kosdaq['breadth_completeness']['status'], 'verified')
-        self.assertEqual(kosdaq['breadth_completeness']['expected_symbol_count'], 1647)
+        self.assertEqual(kosdaq['breadth_completeness']['status'], 'bounded')
+        self.assertEqual(kosdaq['breadth_completeness']['expected_symbol_count'], 1838)
         self.assertEqual(kosdaq['breadth_completeness']['observed_symbol_count'], 1638)
+        self.assertEqual(kosdaq['breadth_completeness']['unobserved_symbol_count'], 200)
+        self.assertEqual(kosdaq['breadth_completeness']['risk_count_basis'], 'unobserved_as_decliners')
+        self.assertEqual(kosdaq['decliners'], 716)
         self.assertEqual(
             kospi['breadth_completeness']['expected_universe']['provider'],
             'kis_master',
@@ -730,7 +733,7 @@ class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
             'provider_directional_count_exceeds_master_upper_bound',
         )
 
-    async def test_breadth_completeness_rejects_truncated_directional_coverage(self) -> None:
+    async def test_breadth_completeness_bounds_low_directional_coverage_without_claiming_complete(self) -> None:
         service = MarketSnapshotService(
             kis_api_client=FakeKISClient(),
             koreaexim_service=FakeFXService(),
@@ -770,12 +773,11 @@ class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
                 market_row=market_row,
             )
 
-        self.assertEqual(result['status'], 'unverified')
-        self.assertEqual(
-            result['reason'],
-            'provider_directional_coverage_below_minimum',
-        )
+        self.assertEqual(result['status'], 'bounded')
+        self.assertIsNone(result['reason'])
         self.assertEqual(result['coverage_ratio'], 0.797872)
+        self.assertEqual(result['unobserved_symbol_count'], 190)
+        self.assertEqual(result['expected_universe']['symbol_count'], 940)
 
     async def test_flow_failure_keeps_fresh_index_leg_available(self) -> None:
         settings.kis_use_mock = False

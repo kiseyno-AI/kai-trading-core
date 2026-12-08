@@ -1348,6 +1348,9 @@ def _current_live_market_buy_authority(
                 'advance_decline_ratio',
                 'expected_symbol_count',
                 'observed_symbol_count',
+                'unobserved_symbol_count',
+                'risk_count_basis',
+                'raw_buckets',
                 'limit_bucket_semantics',
             )
         },
