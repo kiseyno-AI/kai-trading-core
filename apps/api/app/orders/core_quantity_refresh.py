@@ -611,6 +611,12 @@ class CoreQuantityRefreshService:
             for account_rows in groups.values():
                 due = []
                 settled_rows = []
+                account = account_rows[0].account_reference
+                last_account_probe = self._last_account_event_probe.get(account)
+                accounting_retry_due = last_account_probe is None or now - last_account_probe >= timedelta(
+                    seconds=settings.core_quantity_event_refresh_seconds,
+                )
+                has_outdated_accounting = False
                 replayed_pending = False
                 runtime_payload = None
                 account_event_due = False
@@ -632,6 +638,8 @@ class CoreQuantityRefreshService:
                     last_ack = _datetime(state.get('last_ack_at')) or _datetime(policy.get('calculated_at'))
                     expires = _datetime(policy.get('valid_until'))
                     inputs = _object(policy.get('sizing_inputs'))
+                    outdated_accounting = inputs.get('portfolio_accounting_version') != PORTFOLIO_ACCOUNTING_VERSION
+                    has_outdated_accounting |= outdated_accounting
                     event_due = bool(
                         last_ack is not None
                         and now - last_ack >= timedelta(seconds=settings.core_quantity_event_refresh_seconds)
@@ -641,13 +649,12 @@ class CoreQuantityRefreshService:
                     if (
                         state.get('calculated_phase') != phase or last_ack is None or expires is None
                         or expires <= now or now - last_ack >= timedelta(seconds=settings.core_quantity_refresh_seconds)
-                        or inputs.get('portfolio_accounting_version') != PORTFOLIO_ACCOUNTING_VERSION
+                        or outdated_accounting and accounting_retry_due
                         or event_due
                     ):
                         due.append(row)
                 # Finish exact ACK replay before publishing another account-wide allocation.
                 if not replayed_pending and not due:
-                    account = account_rows[0].account_reference
                     last_ack = max((_datetime(_state(row).get('last_ack_at'))
                                     or _datetime(_object(_state(row).get('policy')).get('calculated_at')))
                                    for row in account_rows)
@@ -678,6 +685,8 @@ class CoreQuantityRefreshService:
                     result['skipped_count'] += len(settled_rows)
                     continue
                 due = settled_rows
+                if has_outdated_accounting:
+                    self._last_account_event_probe[account] = now
                 try:
                     context_rows = [row for row in rows if row.account_reference == account_rows[0].account_reference]
                     sized, executions, uncertain = await self._calculate(account_rows, snapshots, _elapsed_now(now, started), context_rows,

@@ -100,6 +100,9 @@ The persisted `portfolio_accounting_version` also admits one refresh on the
 next eligible scheduler tick after an accounting upgrade. Its acknowledged
 replacement policy records the current version, so restarts do not repeat the
 upgrade or leave old zero quantities waiting for the two-hour interval.
+Retries admitted only by the version change share the existing account-probe
+interval (default 300 seconds). Pending ACK replay, fills and periodic renewal
+retain their existing priority.
 Closed, holiday, disabled and dry-run execution
 states do not submit quantity revisions. EOD recovery admission and active
 recovery work do not gate quantity refresh or plan handoff. Existing per-plan

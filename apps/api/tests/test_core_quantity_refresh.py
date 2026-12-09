@@ -660,6 +660,39 @@ def test_accounting_upgrade_refreshes_persisted_quantities_once(persisted_runtim
     assert len(integration.client.calls) == 1
 
 
+def test_failed_accounting_upgrade_waits_for_the_account_retry_interval(persisted_runtime, monkeypatch):
+    integration, accounts, accept = persisted_runtime
+    service = CoreQuantityRefreshService(integration, accounts)
+    rows = integration._load_next_open_rows(target_trade_date=NOW.date())
+    asyncio.run(service.prepare_initial(rows, {1: snapshot()}, now=NOW))
+    accept()
+    with core_quantity_refresh.session_scope() as db:
+        row = db.get(SignalDeciderExecutionPlanItem, 1)
+        submission = copy.deepcopy(row.submission_payload)
+        submission['core_quantity_sizing']['policy']['sizing_inputs'].pop('portfolio_accounting_version')
+        row.submission_payload = submission
+    original_readback = integration.client.list_execution_plans
+    attempts = []
+    failing = True
+
+    async def readback(**kwargs):
+        attempts.append(kwargs)
+        if failing:
+            raise TimeoutError('readback temporarily unavailable')
+        return await original_readback(**kwargs)
+
+    monkeypatch.setattr(integration.client, 'list_execution_plans', readback)
+    accounts.now = NOW + timedelta(seconds=10)
+    assert asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))['failed_count'] == 1
+    accounts.now += timedelta(seconds=1)
+    assert asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))['skipped_count'] == 1
+    assert len(attempts) == 1
+    accounts.now = NOW + timedelta(seconds=311)
+    failing = False
+    assert asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))['updated_count'] == 1
+    assert len(attempts) == 2
+
+
 def test_fill_event_refreshes_before_two_hours_and_own_ack_never_retriggers(persisted_runtime):
     integration, accounts, accept = persisted_runtime
     service = CoreQuantityRefreshService(integration, accounts)
