@@ -22,11 +22,53 @@ from app.orders.account_inquiry_service import trading_account_inquiry_service
 from app.orders.core_quantity_sizing import _decimal, _whole, calculate_core_quantity_targets
 from app.orders.core_portfolio_risk import entry_risk_per_share, portfolio_risk_headroom
 from app.orders.entry_pattern_entry_score import resolve_snapshot_entry_selection
+from app.orders.entry_expectancy import estimate_entry_expectancy
+from app.orders.entry_expectancy_observations import holding_horizon_sessions, load_entry_expectancy_observations
 from app.orders.execution_handoff_contract import CoreQuantityPolicy, ExecutionQuantityRefreshPayload
-from app.orders.next_open_execution import _execution_plan_row_authority_fingerprint, _trigger_entry_price_values
+from app.orders.next_open_execution import (
+    _execution_plan_row_authority_fingerprint, _trigger_entry_price_values,
+    _is_krx_next_open_snapshot, _snapshot_request_payload,
+    _specific_snapshot_krx_market, _short_term_tactical_action,
+)
 
 
 PORTFOLIO_ACCOUNTING_VERSION = 'core_quantity_accounting_v2'
+LEGACY_ALLOCATION_VERSION = 'legacy_reward_risk_v1'
+EXPECTANCY_ALLOCATION_VERSION = 'krx_entry_expectancy_allocation_v1'
+_EXPECTANCY_LOAD_TIMEOUT_SECONDS = 2
+
+
+def _allocation_version() -> str:
+    return EXPECTANCY_ALLOCATION_VERSION if settings.core_quantity_expectancy_enabled else LEGACY_ALLOCATION_VERSION
+
+
+def _stock_relative_baseline(row: Any, snapshot: Any) -> dict | None:
+    context = _object(_snapshot_request_payload(snapshot).get('symbol_day_context'))
+    price = _object(context.get('price_context'))
+    close = _decimal(price.get('close_price'))
+    captured = _datetime(price.get('captured_at'))
+    created = _datetime(getattr(snapshot, 'created_at', None))
+    market = _specific_snapshot_krx_market(snapshot)
+    try:
+        day = row.target_trade_date
+        previous = KRX_EXCHANGE_CALENDAR.previous_session(day.isoformat()).date()
+        closed_at = KRX_EXCHANGE_CALENDAR.session_close(previous.isoformat()).to_pydatetime()
+        opened_at = KRX_EXCHANGE_CALENDAR.session_open(day.isoformat()).to_pydatetime()
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if (
+        market not in {'KOSPI', 'KOSDAQ'} or getattr(snapshot, 'symbol', None) != row.symbol
+        or row.source_market_date != previous or getattr(snapshot, 'market_date', None) != previous
+        or price.get('trade_date') != previous.isoformat() or close is None or close <= 0
+        or captured is None or created is None or not closed_at <= captured <= created < opened_at
+    ):
+        return None
+    return {
+        'schema_version': 'krx_stock_relative_baseline_v1', 'source': 'core_frozen_decision_snapshot',
+        'symbol': row.symbol, 'market': market, 'market_date': day.isoformat(),
+        'previous_market_date': previous.isoformat(), 'close': str(close),
+        'snapshot_id': row.decision_snapshot_id, 'captured_at': captured.isoformat(),
+    }
 
 
 def _datetime(value: Any) -> datetime | None:
@@ -106,15 +148,33 @@ def _session_window(day: date, now: datetime) -> tuple[str, datetime]:
 
 
 class CoreQuantityRefreshService:
-    def __init__(self, integration: Any, account_service: Any = None) -> None:
+    def __init__(self, integration: Any, account_service: Any = None, *, expectancy_loader: Any = None) -> None:
         self.integration = integration
         self.account_service = account_service or trading_account_inquiry_service
         self._lock = asyncio.Lock()
         self._last_account_event_probe: dict[str, datetime] = {}
+        self.expectancy_loader = expectancy_loader or load_entry_expectancy_observations
+        self._expectancy_cache: tuple[datetime, dict] | None = None
+        self._expectancy_load: tuple[datetime, asyncio.Task] | None = None
+
+    async def _load_expectancy(self, now: datetime) -> dict:
+        data = await asyncio.to_thread(self.expectancy_loader, as_of=now)
+        if not isinstance(data, dict) or not isinstance(data.get('observations'), list):
+            raise ValueError('invalid_expectancy_evidence')
+        self._expectancy_cache = now, data
+        return data
 
     @staticmethod
     def _candidate(row: Any, snapshot: Any, execution: dict | None = None) -> dict:
         values = _trigger_entry_price_values(snapshot)
+        original_wait = bool(
+            str(getattr(snapshot, 'next_day_open_action', None) or getattr(snapshot, 'decision_action', '')).lower() == 'wait'
+            and str(getattr(snapshot, 'entry_price_basis', '')).lower() in {'trigger_limit', 'trigger'}
+            and _is_krx_next_open_snapshot(snapshot)
+            and all(value is not None and value > 0 for value in values.values())
+            and (getattr(snapshot, 'agent_name', None) != 'short-term-decider'
+                 or _short_term_tactical_action(snapshot) in {'wait', 'watch_for_trigger'})
+        )
         reference = _decimal(row.estimated_reference_price)
         entry_ceiling = values['chase_limit_price'] or values['trigger_price'] or reference
         frozen = {
@@ -139,6 +199,9 @@ class CoreQuantityRefreshService:
             **values, 'price_contract_digest': digest,
             'confidence_score_10': entry_selection.get('entry_score_10'),
             'entry_selection': entry_selection,
+            'holding_horizon_sessions': holding_horizon_sessions(snapshot),
+            'entry_expectancy_eligible': original_wait,
+            'stock_relative_baseline': _stock_relative_baseline(row, snapshot),
             'expected_return_pct': getattr(snapshot, 'expected_return_pct', None),
             'atr_pct_14': technical.get('atr_pct_14'),
             'max_safe_notional_krw': feasibility.get('max_safe_notional_krw'),
@@ -146,6 +209,61 @@ class CoreQuantityRefreshService:
             'pending_buy_quantity': execution.get('open_quantity', 0),
             'entry_closed': execution.get('entry_closed') is True,
         }
+
+    async def _attach_expectancy(self, candidates: list[dict], now: datetime, cost_bps: Decimal) -> None:
+        if not settings.core_quantity_expectancy_enabled:
+            return
+        eligible = []
+        for candidate in candidates:
+            if candidate.get('entry_expectancy_eligible') is True:
+                eligible.append(candidate)
+            else:
+                candidate['entry_expectancy'] = {
+                    'schema_version': 'entry_expectancy_v1', 'status': 'unsupported_contract',
+                    'allocation_multiplier': 1, 'expected_net_return_pct': None,
+                    'reasons': ['not_original_trigger_wait'],
+                }
+        if not eligible:
+            return
+        try:
+            cached = self._expectancy_cache
+            if cached is not None and timedelta(0) <= now - cached[0] < timedelta(seconds=300):
+                data = cached[1]
+            else:
+                pending = self._expectancy_load
+                if pending is None or pending[1].done():
+                    task = asyncio.create_task(self._load_expectancy(now))
+                    task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+                    pending = self._expectancy_load = (now, task)
+                if not timedelta(0) <= now - pending[0] < timedelta(seconds=300):
+                    raise ValueError('expectancy_evidence_cutoff_mismatch')
+                # One bounded background replay serves all cohorts. A slow DB read
+                # must not hold initial handoff or spawn duplicate replay threads.
+                data = await asyncio.wait_for(asyncio.shield(pending[1]), _EXPECTANCY_LOAD_TIMEOUT_SECONDS)
+            if _object(data.get('audit')).get('reason') == 'stored_evidence_unavailable':
+                raise ValueError('stored_expectancy_evidence_unavailable')
+            for candidate in eligible:
+                forecast = estimate_entry_expectancy(
+                    candidate, data['observations'], as_of=now, round_trip_cost_bps=cost_bps,
+                    population_complete=data.get('population_complete') is True,
+                )
+                forecast.update(
+                    decision_agent_name=candidate['decision_agent_name'],
+                    holding_horizon_sessions=candidate['holding_horizon_sessions'],
+                    price_contract_digest=candidate['price_contract_digest'],
+                    round_trip_cost_bps=str(cost_bps), as_of=now.isoformat(),
+                    observation_model=_object(data.get('audit')).get('execution_model'),
+                    evidence_cutoff=_object(data.get('audit')).get('as_of'),
+                )
+                candidate['entry_expectancy'] = forecast
+        except Exception as exc:
+            # Optional learning cannot revoke an otherwise valid quantity or delay delivery.
+            for candidate in eligible:
+                candidate['entry_expectancy'] = {
+                    'schema_version': 'entry_expectancy_v1', 'status': 'load_error',
+                    'allocation_multiplier': 1, 'expected_net_return_pct': None,
+                    'reasons': ['stored_expectancy_evidence_unavailable'], 'error_type': type(exc).__name__,
+                }
 
     @staticmethod
     def policy_matches_source(row: Any, snapshot: Any) -> bool:
@@ -250,6 +368,7 @@ class CoreQuantityRefreshService:
         portfolio_risk, portfolio_audit = Decimal(0), {}
         cost_bps = Decimal(str(settings.signal_decider_next_open_non_spread_round_trip_cost_bps))
         cost_rate = cost_bps / 10000
+        await self._attach_expectancy(candidates, now, cost_bps)
         try:
             runtime = runtime_payload if runtime_payload is not None else await self.integration.client.get_runtime_status()
             quantity_account = _object(runtime.get('core_quantity_account'))
@@ -415,6 +534,11 @@ class CoreQuantityRefreshService:
             source = by_id[item['core_plan_item_id']]
             item['audit']['price_contract_digest'] = source['price_contract_digest']
             item['audit']['entry_selection'] = source['entry_selection']
+            item['audit']['allocation_policy_version'] = _allocation_version()
+            if source.get('stock_relative_baseline') is not None:
+                item['audit']['stock_relative_baseline'] = source['stock_relative_baseline']
+            if source.get('entry_expectancy') is not None:
+                item['audit']['entry_expectancy'] = source['entry_expectancy']
             item['audit']['operational_limits'] = {key: str(value) for key, value in operational_limits.items()}
             item['audit']['account_submission_uncertain'] = uncertain
             item['audit']['runtime_account_as_of'] = runtime_at.isoformat() if runtime_at is not None else None
@@ -638,12 +762,17 @@ class CoreQuantityRefreshService:
                     last_ack = _datetime(state.get('last_ack_at')) or _datetime(policy.get('calculated_at'))
                     expires = _datetime(policy.get('valid_until'))
                     inputs = _object(policy.get('sizing_inputs'))
-                    outdated_accounting = inputs.get('portfolio_accounting_version') != PORTFOLIO_ACCOUNTING_VERSION
+                    outdated_accounting = (
+                        inputs.get('portfolio_accounting_version') != PORTFOLIO_ACCOUNTING_VERSION
+                        or inputs.get('allocation_policy_version', LEGACY_ALLOCATION_VERSION) != _allocation_version()
+                    )
                     has_outdated_accounting |= outdated_accounting
                     event_due = bool(
                         last_ack is not None
                         and now - last_ack >= timedelta(seconds=settings.core_quantity_event_refresh_seconds)
-                        and (inputs.get('account_error') or inputs.get('execution_event_fingerprint')
+                        and (inputs.get('account_error')
+                             or _object(inputs.get('entry_expectancy')).get('status') == 'load_error'
+                             or inputs.get('execution_event_fingerprint')
                              != event_fingerprint)
                     )
                     if (

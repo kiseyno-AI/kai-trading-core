@@ -96,6 +96,44 @@ GET /market/snapshot
 ```
 
 ## Example response
+
+Each market row may also carry `intraday_context`. The existing cache JSON retains
+at most 12 same-session observations from the last 1,200 seconds, with the exact
+KOSPI/KOSDAQ index identity and completed-master membership hash. `ready` means
+at least three distinct provider timestamps spanning 600 seconds; it describes
+available history, not a recovery judgment. Unverified/current-stale data is
+`unavailable`; insufficient history is `warming`. These states do not block the
+ordinary snapshot or daily/handoff paths. Reading adds no provider calls.
+
+The breadth lower bound counts only known advances; the upper bound also allows
+all unobserved members to be advances. `up_ratio_delta` compares current lower
+with anchor upper so missing members cannot manufacture improvement. Example
+optional market-row field:
+
+```json
+{
+  "intraday_context": {
+    "schema_version": "krx_market_intraday_v1",
+    "source": "kis_index_intraday_bar",
+    "market": "KOSPI",
+    "index_code": "0001",
+    "session_date": "2026-12-08",
+    "observed_at": "2026-12-08T10:15:00+09:00",
+    "status": "ready",
+    "reason": null,
+    "membership_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "window_seconds": 600,
+    "index_change_delta_pp": 0.18,
+    "up_ratio_delta": 0.03,
+    "observations": [
+      {"observed_at": "2026-12-08T10:05:00+09:00", "value": 2700.0, "change_percent": 0.0, "up_ratio": 0.40, "up_ratio_upper": 0.41},
+      {"observed_at": "2026-12-08T10:10:00+09:00", "value": 2702.0, "change_percent": 0.07, "up_ratio": 0.42, "up_ratio_upper": 0.43},
+      {"observed_at": "2026-12-08T10:15:00+09:00", "value": 2705.0, "change_percent": 0.18, "up_ratio": 0.44, "up_ratio_upper": 0.45}
+    ]
+  }
+}
+```
+
 ```json
 {
   "as_of": "2026-04-30T13:15:00+09:00",

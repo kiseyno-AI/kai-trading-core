@@ -463,6 +463,79 @@ class InMemoryFXSnapshotStore:
 
 
 class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_snapshot_retains_verified_same_session_intraday_context_after_restart(self) -> None:
+        settings.kis_use_mock = False
+        settings.market_snapshot_kis_use_real = True
+        client = FakeKISClient()
+        cache = InMemoryCacheStore()
+        master_symbols = [
+            *(SimpleNamespace(symbol=f'P{index:04d}', market='KOSPI') for index in range(940)),
+            *(SimpleNamespace(symbol=f'Q{index:04d}', market='KOSDAQ') for index in range(1838)),
+        ]
+        master_state = SimpleNamespace(
+            symbols=master_symbols,
+            snapshot=lambda: {
+                'market_date': '2026-04-29', 'last_status': 'completed',
+                'last_completed_at': '2026-04-29T00:00:00+00:00',
+                'symbol_count': 2778, 'kospi_count': 940, 'kosdaq_count': 1838,
+            },
+        )
+        with patch('app.market.snapshot.master_refresh_state', master_state):
+            first = MarketSnapshotService(
+                kis_api_client=client, koreaexim_service=FakeFXService(), cache_store=cache,
+                fx_snapshot_store_instance=self.fx_snapshot_store,
+            )
+            snapshot = await first.refresh_market_snapshot_if_due(trigger='test', force=True)
+            self.assertEqual(snapshot['markets']['kospi']['intraday_context']['status'], 'warming')
+            client.provider_session_time = '101000'
+            first._now = lambda: datetime.fromisoformat('2026-04-29T10:10:20+09:00')
+            snapshot = await first.refresh_market_snapshot_if_due(trigger='test', force=True)
+            self.assertEqual(snapshot['markets']['kospi']['intraday_context']['status'], 'warming')
+            client.provider_session_time = '101500'
+            restarted = MarketSnapshotService(
+                kis_api_client=client, koreaexim_service=FakeFXService(), cache_store=cache,
+                fx_snapshot_store_instance=self.fx_snapshot_store,
+            )
+            restarted._now = lambda: datetime.fromisoformat('2026-04-29T10:15:20+09:00')
+            snapshot = await restarted.refresh_market_snapshot_if_due(trigger='test', force=True)
+            context = snapshot['markets']['kospi']['intraday_context']
+            self.assertEqual(context['status'], 'ready')
+            self.assertEqual(context['market'], 'KOSPI')
+            self.assertEqual(context['window_seconds'], 600)
+            self.assertEqual([row['observed_at'] for row in context['observations']], [
+                '2026-04-29T10:05:00+09:00', '2026-04-29T10:10:00+09:00',
+                '2026-04-29T10:15:00+09:00',
+            ])
+            self.assertEqual(context['observations'][-1]['up_ratio'], 512 / 940)
+            self.assertEqual(context['observations'][-1]['up_ratio_upper'], 516 / 940)
+            self.assertEqual(len(client.index_time_calls), 6)
+            # Repeated reads of one provider bar never manufacture independent history.
+            snapshot = await restarted.refresh_market_snapshot_if_due(trigger='duplicate', force=True)
+            self.assertEqual(len(snapshot['markets']['kospi']['intraday_context']['observations']), 3)
+            from app.schemas.market import MarketSnapshotResponse
+
+            validated = MarketSnapshotResponse.model_validate(snapshot).model_dump()
+            self.assertEqual(validated['markets']['kospi']['intraday_context']['status'], 'ready')
+            for minute in range(16, 46):
+                client.provider_session_time = f'10{minute:02d}00'
+                checked = datetime.fromisoformat(f'2026-04-29T10:{minute:02d}:20+09:00')
+                restarted._now = lambda checked=checked: checked
+                snapshot = await restarted.refresh_market_snapshot_if_due(trigger='bounded', force=True)
+            context = snapshot['markets']['kospi']['intraday_context']
+            self.assertEqual(len(context['observations']), 12)
+            self.assertLessEqual(context['window_seconds'], 1200)
+            client.provider_session_time = '112000'
+            restarted._now = lambda: datetime.fromisoformat('2026-04-29T11:20:20+09:00')
+            snapshot = await restarted.refresh_market_snapshot_if_due(trigger='gap', force=True)
+            self.assertEqual(snapshot['markets']['kospi']['intraday_context']['status'], 'warming')
+            self.assertEqual(len(snapshot['markets']['kospi']['intraday_context']['observations']), 1)
+            client.provider_business_date = '20260430'
+            client.provider_session_time = '101500'
+            restarted._now = lambda: datetime.fromisoformat('2026-04-30T10:15:20+09:00')
+            snapshot = await restarted.refresh_market_snapshot_if_due(trigger='new_session', force=True)
+            self.assertEqual(snapshot['markets']['kospi']['intraday_context']['status'], 'unavailable')
+            self.assertEqual(snapshot['markets']['kospi']['intraday_context']['observations'], [])
+
     def setUp(self) -> None:
         self.now_patcher = patch.object(
             MarketSnapshotService,
@@ -562,6 +635,7 @@ class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kospi['index_leg']['status'], 'ready')
         self.assertEqual(kospi['index_leg']['observation_source'], 'kis_index_intraday_bar')
         self.assertEqual(kospi['breadth_completeness']['status'], 'unverified')
+        self.assertEqual(kospi['intraday_context']['status'], 'unavailable')
 
     async def test_refresh_binds_provider_age_and_success_to_response_receipt_time(self) -> None:
         settings.kis_use_mock = False

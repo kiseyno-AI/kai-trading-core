@@ -1,0 +1,149 @@
+import asyncio
+import copy
+from datetime import timedelta
+from threading import Event
+
+from app.orders import core_quantity_refresh
+from app.orders.core_quantity_refresh import CoreQuantityRefreshService
+from app.market.session import KRX_EXCHANGE_CALENDAR
+from app.db_models import SignalDeciderExecutionPlanItem
+from tests.test_core_quantity_refresh import Accounts, Integration, NOW, persisted_runtime, plan_row, snapshot
+
+
+def evidence(**kwargs):
+    observations = []
+    for offset in range(80, 30, -1):
+        created = NOW - timedelta(days=offset)
+        end = created + timedelta(days=7)
+        observations.append({
+            'decision_agent_name': 'signal-decider', 'holding_horizon_sessions': 5,
+            'symbol': '005930', 'source_day': created.date().isoformat(),
+            'source_snapshot_id': offset, 'source_created_at': created,
+            'horizon_end_at': end, 'outcome_known_at': end,
+            'trigger_price': 100, 'chase_limit_price': 100, 'target_price': 130,
+            'stop_loss_price': 95, 'entry_price': 100, 'outcome': 'target_first',
+        })
+    return {'population_complete': True, 'observations': observations, 'audit': {'execution_model': 'test'}}
+
+
+def watched_source():
+    source = snapshot()
+    source.suggested_holding_period = '5거래일'
+    source.next_day_open_action = source.decision_action = 'wait'
+    source.entry_price_basis = 'trigger_limit'
+    source.market_date = plan_row().source_market_date
+    source.symbol = '005930'
+    source.created_at = KRX_EXCHANGE_CALENDAR.session_close(source.market_date.isoformat()).to_pydatetime() + timedelta(minutes=10)
+    source.feedback_received_at = source.created_at
+    source.request_payload = {'symbol_day_context': {'market': 'KOSPI', 'price_context': {
+        'trade_date': source.market_date.isoformat(), 'close_price': 100,
+        'captured_at': (source.created_at - timedelta(minutes=5)).isoformat(),
+    }}}
+    return source
+
+
+def test_initial_quantity_precomputes_probability_evidence_without_rerunning_deciders(monkeypatch):
+    monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_expectancy_enabled', True)
+    row, source = plan_row(), watched_source()
+    service = CoreQuantityRefreshService(Integration(), Accounts(), expectancy_loader=evidence)
+    response = asyncio.run(service.prepare_initial([row], {1: source}, now=NOW, dry_run=True))
+    inputs = row.submission_payload['core_quantity_sizing']['policy']['sizing_inputs']
+    assert response['prepared_count'] == 1
+    assert inputs['allocation_policy_version'] == 'krx_entry_expectancy_allocation_v1'
+    assert inputs['entry_expectancy']['status'] == 'available'
+    assert inputs['entry_expectancy']['expected_net_return_pct'] > 0
+    assert 0 < inputs['entry_expectancy']['p_target_first'] < 1
+    assert source.target_price == 130 and source.stop_loss_price == 95
+    baseline = inputs['stock_relative_baseline']
+    assert baseline['previous_market_date'] == row.source_market_date.isoformat()
+    assert baseline['close'] == '100'
+
+
+def test_optional_evidence_failure_preserves_quantity_and_delivery(monkeypatch):
+    monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_expectancy_enabled', True)
+
+    def unavailable(**kwargs):
+        raise TimeoutError('stored evidence busy')
+
+    row, source = plan_row(), watched_source()
+    service = CoreQuantityRefreshService(Integration(), Accounts(), expectancy_loader=unavailable)
+    response = asyncio.run(service.prepare_initial([row], {1: source}, now=NOW, dry_run=True))
+    policy = row.submission_payload['core_quantity_sizing']['policy']
+    assert response['prepared_count'] == 1
+    assert policy['target_quantity'] == 99
+    assert policy['sizing_inputs']['entry_expectancy']['status'] == 'load_error'
+
+
+def test_immediate_buy_keeps_legacy_allocation_instead_of_wait_trained_probabilities(monkeypatch):
+    monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_expectancy_enabled', True)
+    row, source = plan_row(), watched_source()
+    source.next_day_open_action = source.decision_action = 'buy'
+    source.entry_price_basis = 'next_open'
+    source.response_payload = {}
+    service = CoreQuantityRefreshService(Integration(), Accounts(), expectancy_loader=evidence)
+    result = asyncio.run(service.prepare_initial([row], {1: source}, now=NOW, dry_run=True))
+    policy = row.submission_payload['core_quantity_sizing']['policy']
+    assert result['prepared_count'] == 1
+    assert policy['target_quantity'] == 99
+    assert policy['sizing_inputs']['entry_expectancy']['status'] == 'unsupported_contract'
+
+
+def test_stale_source_close_cannot_become_current_session_relative_strength():
+    row, source = plan_row(), watched_source()
+    row.target_trade_date += timedelta(days=1)
+    assert CoreQuantityRefreshService._candidate(row, source).get('stock_relative_baseline') is None
+
+
+def test_enabling_expectancy_upgrades_accepted_quantities_once_without_replanning(persisted_runtime, monkeypatch):
+    integration, accounts, accept = persisted_runtime
+    monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_expectancy_enabled', False)
+    service = CoreQuantityRefreshService(integration, accounts, expectancy_loader=evidence)
+    rows = integration._load_next_open_rows(target_trade_date=NOW.date())
+    asyncio.run(service.prepare_initial(rows, {1: snapshot()}, now=NOW))
+    accept()
+    before = integration._load_next_open_rows(target_trade_date=NOW.date())[0]
+    initial = copy.deepcopy(before.submission_payload['core_quantity_sizing']['initial_policy'])
+    monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_expectancy_enabled', True)
+    accounts.now = NOW + timedelta(seconds=10)
+
+    result = asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))
+
+    assert result['updated_count'] == 1
+    assert len(integration.client.calls) == 1
+    with core_quantity_refresh.session_scope() as db:
+        row = db.get(SignalDeciderExecutionPlanItem, 1)
+        state = row.submission_payload['core_quantity_sizing']
+        assert state['initial_policy'] == initial
+        assert state['policy']['sizing_inputs']['allocation_policy_version'] == 'krx_entry_expectancy_allocation_v1'
+    accounts.now += timedelta(minutes=6)
+    restarted = CoreQuantityRefreshService(integration, accounts, expectancy_loader=evidence)
+    assert asyncio.run(restarted.refresh_if_due(NOW.date(), now=accounts.now))['skipped_count'] == 1
+    assert len(integration.client.calls) == 1
+
+
+def test_slow_optional_replay_cannot_hold_handoff_or_start_duplicate_loads(monkeypatch):
+    monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_expectancy_enabled', True)
+    monkeypatch.setattr(core_quantity_refresh, '_EXPECTANCY_LOAD_TIMEOUT_SECONDS', 0.01)
+    release = Event()
+    calls = []
+
+    def slow(**kwargs):
+        calls.append(kwargs)
+        release.wait(timeout=2)
+        return evidence(**kwargs)
+
+    async def scenario():
+        service = CoreQuantityRefreshService(Integration(), Accounts(), expectancy_loader=slow)
+        try:
+            for _ in range(2):
+                row = plan_row()
+                result = await service.prepare_initial([row], {1: watched_source()}, now=NOW, dry_run=True)
+                policy = row.submission_payload['core_quantity_sizing']['policy']
+                assert result['prepared_count'] == 1
+                assert policy['target_quantity'] == 99
+                assert policy['sizing_inputs']['entry_expectancy']['status'] == 'load_error'
+            assert len(calls) == 1
+        finally:
+            release.set()
+
+    asyncio.run(scenario())

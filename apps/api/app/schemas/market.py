@@ -106,6 +106,10 @@ class MarketSnapshotMarket(BaseModel):
     provider_business_date: str | None = None
     provider_session_time: str | None = None
     index_leg: MarketSnapshotIndexLeg | None = None
+    intraday_context: dict | None = Field(
+        default=None,
+        description='Bounded same-session KRX index/breadth observations; unavailable or warming is not recovery evidence.',
+    )
     foreign_net_quantity: int | None = None
     foreign_net_value: int | None = Field(
         default=None,
