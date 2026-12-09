@@ -1070,6 +1070,23 @@ A review of 2026-09-28..11-06 found that small, partial failures stopped the who
 
 Not changed: the stage executor used by resume runs keeps its stricter summary-cutoff proof, and an OpenClaw gateway outage still fails every dispatch. Both rules for the summaries -> deciders edge (first run: finished partial; resume: exact lineage proof) live side by side in `app/eod/agent_chain_gates.py`.
 
+### Completed primary cohorts during data retries
+
+A whole-market primary run can store an empty `run_metadata.symbols` list. This
+does not mean its successful inputs still need analysis. Recovery resolves the
+primary run linked by the exact EOD collection ID, validates its summary,
+decider and plan completion proofs and original cutoff, then matches the input
+publication proofs against the retry ledger. The request universe is distinct
+from the smaller role-specific candidate scopes.
+
+An interrupted later suffix must not hide that completed chain. Keep its consumed
+input symbols when reconciling a later completed suffix marker; only newly
+successful debt symbols can open another analysis continuation. Remaining DART
+debt retains its exact stage/symbol retry scope. Unknown or corrupt completion
+authority reports unavailable recovery evidence rather than authorizing broad
+model replay. Preserve the original decisions and plans under their own
+validation; never rerun models merely to reconstruct tracking metadata.
+
 ## Known ways a daily table ends up partially populated
 
 These are behaviors of the current code, each observed in production data. Use `python -m app.internal.daily_coverage_audit` (see "Daily data coverage audit") to detect them; none of them is fixed by the audit itself.

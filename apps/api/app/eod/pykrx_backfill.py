@@ -3987,6 +3987,153 @@ def _followup_stage_debt_terminal_cohort(
     return cohort_basis, sorted(cohort)
 
 
+def _completed_primary_followup_cohort(
+    *,
+    pipeline_run: object,
+    latest_eod_run: Mapping[str, Any],
+    state: Mapping[str, Any],
+) -> list[str] | None:
+    """Return consumed inputs, [] for unfinished work, or None for unknown proof."""
+
+    if not isinstance(pipeline_run, Mapping):
+        return None
+    metadata = pipeline_run.get('run_metadata')
+    eod_metadata = latest_eod_run.get('run_metadata')
+    stages = pipeline_run.get('stages')
+    if not (
+        isinstance(metadata, Mapping)
+        and isinstance(eod_metadata, Mapping)
+        and isinstance(stages, Mapping)
+        and metadata.get('entrypoint') == AUTO_EOD_PIPELINE_ENTRYPOINT
+        and metadata.get('mode') == 'daily_auto'
+        and pipeline_run.get('id') == eod_metadata.get('daily_pipeline_run_id')
+        and pipeline_run.get('market_date') == state.get('market_date')
+        and metadata.get('eod_collection_run_id') == state.get('eod_collection_run_id')
+        and latest_eod_run.get('id') == state.get('eod_collection_run_id')
+        and isinstance(state.get('proofs_by_stage'), Mapping)
+        and pipeline_run.get('completed_at')
+    ):
+        return None
+    terminal_statuses = [
+        stages[stage].get('status') if isinstance(stages.get(stage), Mapping) else None
+        for stage in TERMINAL_FOLLOWUP_CONTINUATION_STAGES
+    ]
+    if terminal_statuses != ['completed'] * len(TERMINAL_FOLLOWUP_CONTINUATION_STAGES):
+        # Only explicit unfinished states can admit a first success cohort.
+        # Missing/unknown rows and a conflicting completed parent are not proof.
+        if pipeline_run.get('status') in ('partial', 'failed', 'interrupted', 'running') and all(
+            status in ('completed', 'pending', 'blocked', 'partial', 'failed', 'interrupted', 'running')
+            for status in terminal_statuses
+        ):
+            return []
+        return None
+
+    # Use the same structural proof validators as scheduled completion and
+    # explicit stage recovery; labels and aggregate counts are not authority.
+    from app.eod.daily_pipeline_stages import DailyPipelineStageService
+
+    proofs: dict[str, dict[str, Any]] = {}
+    for stage_id in TERMINAL_FOLLOWUP_CONTINUATION_STAGES:
+        stage = stages.get(stage_id)
+        if not isinstance(stage, Mapping) or not daily_pipeline_outcome_is_satisfied(
+            {**stage, 'stage': stage_id}
+        ):
+            return None
+        details = stage.get('details')
+        source_ids = stage.get('source_run_ids')
+        proof = DailyPipelineStageService.validated_stage_completion_scope_proof(
+            stage_id,
+            details.get('completion_scope_proof') if isinstance(details, Mapping) else None,
+        )
+        if not (
+            proof is not None
+            and isinstance(source_ids, Mapping)
+            and source_ids.get('eod_run_id') == latest_eod_run['id']
+        ):
+            return None
+        proofs[stage_id] = proof
+    summary, decider, plan = (proofs[stage] for stage in TERMINAL_FOLLOWUP_CONTINUATION_STAGES)
+    if not (
+        _summary_cutoff_proof_from_stage(stages['agent_feedback_summaries'])
+        and stages['agent_feedback_summaries']['source_run_ids'].get('agent_feedback_run_id')
+        == summary['source_run_id']
+        and stages['signal_decider']['source_run_ids'].get('agent_feedback_run_id')
+        == decider['source_run_id']
+        and _stage_result_summary(stages['signal_decider']).get('run_id')
+        == decider['source_run_id']
+        and decider['source_summary_run_id'] == summary['source_run_id']
+        and decider['knowledge_cutoff_at'] == summary['knowledge_cutoff_at']
+        and decider['admitted_symbols'] == summary['scope_symbols']
+        and decider['failed_items'] == 0
+        and plan['parent_run_id'] == decider['source_run_id']
+        and plan['parent_summary_run_id'] == summary['source_run_id']
+        and plan['parent_admitted_symbols'] == decider['admitted_symbols']
+        and plan['parent_completed_symbols'] == decider['completed_symbols']
+        and stages['next_open_execution_plan']['source_run_ids'].get('parent_signal_decider_run_id')
+        == decider['source_run_id']
+        and stages['next_open_execution_plan']['source_run_ids'].get('source_summary_run_id')
+        == summary['source_run_id']
+    ):
+        return None
+    source_run = agent_context_feedback_run_state_service.get_run(run_id=summary['source_run_id'])
+    request = source_run.get('request_payload') if isinstance(source_run, Mapping) else None
+    source_role_scopes = request.get('role_symbol_scopes') if isinstance(request, Mapping) else None
+    if not (
+        isinstance(request, Mapping)
+        and source_run.get('run_id') == summary['source_run_id']
+        and source_run.get('market_date') == state['market_date']
+        and source_run.get('status') == 'completed'
+        and source_run.get('completed_count') == summary['total_item_count']
+        and source_run.get('failed_count') == 0
+        and request.get('roles') == summary['roles']
+        and request.get('fs_div') in ('CFS', 'OFS')
+        and _parse_aware_activity_datetime(request.get('knowledge_cutoff_at'))
+        == _parse_aware_activity_datetime(summary['knowledge_cutoff_at'])
+        and isinstance(source_role_scopes, Mapping)
+        and set(source_role_scopes) == set(summary['roles'])
+        and all(
+            isinstance(source_role_scopes[role], list)
+            and len(source_role_scopes[role]) == len(summary['role_symbol_scopes'][role])
+            and sorted(_dedupe_symbol_codes(source_role_scopes[role]))
+            == summary['role_symbol_scopes'][role]
+            for role in summary['roles']
+        )
+    ):
+        return None
+    requested = request.get('requested_symbols')
+    admission = _validated_followup_admission_partition(eod_metadata)
+    if not isinstance(requested, list) or admission is None:
+        return None
+    consumed = set(_dedupe_symbol_codes(requested))
+    if not consumed or len(consumed) != len(requested):
+        return None
+    for stage_id in FOLLOWUP_EXACT_RECOVERY_STAGE_ORDER:
+        publication = requested if stage_id == 'signal_features' else admission['selected_stock_codes']
+        validated = _validated_followup_exact_partition(
+            stage_id=stage_id, stage=stages.get(stage_id),
+            expected_market_date=state['market_date'],
+            expected_publication_symbols=publication,
+            allowed_partition_symbols=admission['selected_stock_codes'],
+            allow_quality_only_partial=True,
+        )
+        current_proofs = (state.get('proofs_by_stage') or {}).get(stage_id)
+        if validated is None or not isinstance(current_proofs, list) or not all(
+            isinstance(current, Mapping) for current in current_proofs
+        ):
+            return None
+        partition, original_proof = validated
+        if stage_id == 'signal_features' and set(partition['successful_stock_codes']) != set(requested):
+            return None
+        if original_proof not in current_proofs:
+            return None
+        # A later exact publication invalidates only its own symbols. New
+        # successes outside the original consumed cohort still advance.
+        for current in current_proofs:
+            if current != original_proof:
+                consumed.difference_update(current.get('selected_stock_codes') or [])
+    return sorted(consumed)
+
+
 def _validated_followup_stage_debt_terminal_progression_marker(
     value: object,
     *,
@@ -8311,6 +8458,42 @@ class PykrxBackfillService:
             )
             if terminal_cohort is not None:
                 cohort_basis, cohort_symbols = terminal_cohort
+                primary_run = (
+                    pipeline_run
+                    if run_metadata.get('entrypoint') == AUTO_EOD_PIPELINE_ENTRYPOINT
+                    else None
+                )
+                if (
+                    type(latest_eod_metadata.get('daily_pipeline_run_id')) is int
+                    and (primary_run is None or primary_run.get('id')
+                         != latest_eod_metadata['daily_pipeline_run_id'])
+                ):
+                    primary_run = daily_pipeline_run_state_service.get_run(
+                        pipeline_run_id=latest_eod_metadata['daily_pipeline_run_id'],
+                    )
+                primary_consumed = (
+                    _completed_primary_followup_cohort(
+                        pipeline_run=primary_run,
+                        latest_eod_run=latest_eod_run,
+                        state=stage_debt_state,
+                    )
+                    if primary_run is not None or 'daily_pipeline_run_id' in latest_eod_metadata
+                    else []
+                )
+                if primary_consumed is None:
+                    result = build_daily_skip_result(
+                        reason='followup_completed_primary_authority_unavailable',
+                        market_date=market_date,
+                        latest_available_trade_date=latest_available_trade_date,
+                        existing_run=latest_eod_run,
+                    )
+                    result['followup_recovery'] = {
+                        'status': 'state_unavailable', 'retry_scheduled': False,
+                        'blocker': 'completed_primary_scope_proof_unavailable',
+                        'stage_debt_preserved': True,
+                    }
+                    return result
+                processed_terminal_symbols.update(primary_consumed)
                 latest_suffix_symbols = sorted(
                     _dedupe_symbol_codes(
                         run_metadata.get('symbols') or []
@@ -8355,7 +8538,7 @@ class PykrxBackfillService:
                         validated_terminal_marker = (
                             suffix_reconciliation.get('marker')
                         )
-                        processed_terminal_symbols = set(
+                        processed_terminal_symbols.update(
                             (
                                 validated_terminal_marker.get(
                                     'processed_stock_codes'
@@ -8785,6 +8968,17 @@ class PykrxBackfillService:
             dart_recovery_scope = {
                 'required': True, 'ready': True,
                 'symbols': list(full_point_in_time_scope),
+            }
+        elif (
+            stage_debt_request is not None
+            and stage_debt_request[0] == 'fundamentals_daily_refresh'
+            and stage_debt_scope_outcome is not None
+        ):
+            # A later interrupted suffix need not contain the original DART
+            # row; the validated debt ledger already binds its exact retry.
+            dart_recovery_scope = {
+                'required': True, 'ready': True, 'source': 'stage_debt',
+                'symbols': list(stage_debt_request[1]),
             }
         else:
             dart_recovery_scope = _resolve_dart_followup_recovery_scope(
