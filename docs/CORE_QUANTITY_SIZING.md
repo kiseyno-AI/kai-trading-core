@@ -96,6 +96,10 @@ order is submitted.
 It makes no quote/provider call. A mere
 price tick, readback timestamp or own quantity revision cannot trigger a loop.
 Only an admitted recomputation performs the existing bounded account reads.
+The persisted `portfolio_accounting_version` also admits one refresh on the
+next eligible scheduler tick after an accounting upgrade. Its acknowledged
+replacement policy records the current version, so restarts do not repeat the
+upgrade or leave old zero quantities waiting for the two-hour interval.
 Closed, holiday, disabled and dry-run execution
 states do not submit quantity revisions. EOD recovery admission and active
 recovery work do not gate quantity refresh or plan handoff. Existing per-plan

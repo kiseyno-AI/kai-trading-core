@@ -26,6 +26,9 @@ from app.orders.execution_handoff_contract import CoreQuantityPolicy, ExecutionQ
 from app.orders.next_open_execution import _execution_plan_row_authority_fingerprint, _trigger_entry_price_values
 
 
+PORTFOLIO_ACCOUNTING_VERSION = 'core_quantity_accounting_v2'
+
+
 def _datetime(value: Any) -> datetime | None:
     try:
         parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace('Z', '+00:00'))
@@ -418,6 +421,7 @@ class CoreQuantityRefreshService:
             item['audit']['account_local_unacknowledged_buy_notional_krw'] = str(local_reserved) if local_reserved is not None else None
             item['audit']['outside_cohort_target_notional_krw'] = str(outside_target_notional)
             item['audit']['outside_cohort_unsubmitted_notional_krw'] = str(sum(outside_virtual.values(), Decimal(0)))
+            item['audit']['portfolio_accounting_version'] = PORTFOLIO_ACCOUNTING_VERSION
             item['audit'].update(portfolio_audit)
             item['audit']['execution_event_fingerprint'] = _execution_event_fingerprint(rows)
             ceiling = _decimal(source['chase_limit_price'])
@@ -637,6 +641,7 @@ class CoreQuantityRefreshService:
                     if (
                         state.get('calculated_phase') != phase or last_ack is None or expires is None
                         or expires <= now or now - last_ack >= timedelta(seconds=settings.core_quantity_refresh_seconds)
+                        or inputs.get('portfolio_accounting_version') != PORTFOLIO_ACCOUNTING_VERSION
                         or event_due
                     ):
                         due.append(row)

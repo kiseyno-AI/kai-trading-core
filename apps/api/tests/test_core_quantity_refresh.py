@@ -631,6 +631,35 @@ def test_scheduled_refresh_counts_unacknowledged_outside_grant_once(persisted_ru
     assert not _row_has_accepted_exec_dispatch(outside)
 
 
+def test_accounting_upgrade_refreshes_persisted_quantities_once(persisted_runtime):
+    integration, accounts, accept = persisted_runtime
+    service = CoreQuantityRefreshService(integration, accounts)
+    rows = integration._load_next_open_rows(target_trade_date=NOW.date())
+    asyncio.run(service.prepare_initial(rows, {1: snapshot()}, now=NOW))
+    accept()
+    with core_quantity_refresh.session_scope() as db:
+        row = db.get(SignalDeciderExecutionPlanItem, 1)
+        submission = copy.deepcopy(row.submission_payload)
+        state = submission['core_quantity_sizing']
+        state['policy']['sizing_inputs'].pop('portfolio_accounting_version', None)
+        initial = copy.deepcopy(state['initial_policy'])
+        row.submission_payload = submission
+    accounts.now = NOW + timedelta(seconds=10)
+
+    result = asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))
+
+    assert result['updated_count'] == 1
+    assert len(integration.client.calls) == 1
+    row = integration._load_next_open_rows(target_trade_date=NOW.date())[0]
+    state = row.submission_payload['core_quantity_sizing']
+    assert state['policy']['sizing_inputs']['portfolio_accounting_version'] == 'core_quantity_accounting_v2'
+    assert state['initial_policy'] == initial
+    accounts.now = NOW + timedelta(minutes=6)
+    restarted = CoreQuantityRefreshService(integration, accounts)
+    assert asyncio.run(restarted.refresh_if_due(NOW.date(), now=accounts.now))['skipped_count'] == 1
+    assert len(integration.client.calls) == 1
+
+
 def test_fill_event_refreshes_before_two_hours_and_own_ack_never_retriggers(persisted_runtime):
     integration, accounts, accept = persisted_runtime
     service = CoreQuantityRefreshService(integration, accounts)
