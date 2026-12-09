@@ -43,6 +43,17 @@ holdings. Missing, ambiguous or mismatched evidence permits no new BUY allowance
 the normal plan/monitoring handoff, daily pipeline and protective SELL flow remain
 independent. Failed account evidence is retried after the event debounce below.
 
+An outside Core row with missing dispatch acceptance proof can still describe
+the same allowance already reported by Exec. Accounting matches exactly one
+commitment by its expected external plan, canonical Core entry key, symbol,
+unchanged source/price binding, sizing ceiling, stop and risk distance. Exec's
+allowance remains fully reserved; the local fallback reserves only any excess
+above the remote cumulative filled, pending and conditional quantity. Ambiguous
+or conflicting bindings retain the separate local reserve. This accounting
+match never accepts a dispatch ACK, makes a row dispatchable or authorizes a
+quantity revision. Complete, fresh account and inventory evidence is still
+required before any resulting headroom can be used.
+
 Existing holdings reserve `quantity * (max(current_mark - stop, 0) + current_mark
 * cost_rate)`. New and pending BUYs reserve `max(entry - stop, ATR_distance) +
 entry * cost_rate` per share. `cost_rate` is the configured full round-trip cost,
