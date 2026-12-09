@@ -15,7 +15,7 @@ Signal-decider and short-term-decider remain independent candidates, sharing
 account cash and aggregate symbol-exposure limits.
 
 The shared deterministic calculator allocates NET available cash by confidence
-and conservative net expected reward relative to stop/volatility risk. It caps
+and target upside less costs relative to stop/volatility risk. It caps
 whole shares by loss budget, account symbol concentration and available source
 liquidity ceilings. There is no fixed one-million-won allocation or minimum.
 The effective risk fraction (the tighter of Core and Exec, at most 1.5%) is now
@@ -79,8 +79,73 @@ consume both resources until cancellation is acknowledged. The calculator keeps
 the original relative weights, then makes one stable, bounded residual pass
 over candidates with remaining capacity. It cannot exceed account cash, shared
 risk, aggregate symbol/liquidity or configured absolute total limits, or sell
-filled shares. It leaves residual cash where no whole share fits. No probability
-or Kelly model, score threshold or price contract changes in this rollout.
+filled shares. It leaves residual cash where no whole share fits. Probability
+adjustments below never discount simultaneous commitments or change scores,
+price contracts, or order admission.
+
+## Stored-outcome expectancy adjustment
+
+`CORE_QUANTITY_EXPECTANCY_ENABLED` defaults to false. When enabled, original
+canonical KRX trigger-WAIT plans can tilt their existing allocation weight by
+`entry_expectancy.allocation_multiplier` in `[0.5, 1.5]`. Immediate BUY and other
+unsupported contracts retain the existing allocation. This is a bounded model
+adjustment rather than a new BUY signal or an optimal/Kelly sizing claim.
+
+The adapter reads stored original decision snapshots and stored daily bars only.
+It uses the configured agent-generation cutoff, original next-session admission,
+KRX-calendar holding windows, and source/receipt timestamps available at the
+calculation cutoff. Plans first published after their original next-session open
+are excluded before replay; their entry window is never shifted. It retains
+non-entry, timeout, immature and missing-path records, instead of training only
+on completed winners and losers. Incomplete paths cannot become zero returns.
+An isolated read-only DB transaction has a bounded statement timeout; no new
+provider, agent or order call is introduced. A single background replay has a
+two-second caller wait limit; a slow replay continues filling the cache without
+blocking handoff or starting duplicate loads for another cohort. A service-local
+five-minute cache is reused only forward in time. Evidence failures preserve the old allocation
+and are eligible for the existing debounced retry; daily handoff is independent.
+
+The pure estimator separates decider role and explicit holding horizon, selects
+fixed reward/risk and stop-distance cells, and discounts overlapping windows
+with one source-day weight divided by the horizon. It requires at least ten
+entered source dates and three horizon-adjusted dates, and refuses a matching
+mature cohort with missing outcomes. A neutral-gross ten-effective-date prior
+shrinks target/stop/timeout probabilities; a two-standard-deviation uncertainty
+adjustment shrinks estimated edge before the multiplier is bounded. These are
+fixed conservative evidence gates, not out-of-sample calibration guarantees.
+
+Net expected return is `p_target * target_return - p_stop * stop_distance +
+p_timeout * timeout_return - configured_round_trip_cost`. Historical net timeout
+labels are first converted back to gross using their own cost basis, so current
+costs are deducted exactly once. The replay conservatively orders ambiguous
+daily-bar touches and recognizes gap stops. The estimator still values stops at
+the planned stop distance: it does not estimate gap-loss severity, orderbook
+liquidity, actual fills, or entry probability (`p_entry` remains null).
+
+For equal baseline weights, multipliers 1.5 and 0.5 split cash 75/25. If all
+weights decrease, the calculator scales both allocatable cash and allocation-risk
+budget by `min(sum(adjusted_weights) / sum(baseline_weights), 1)`. The bounded
+residual pass cannot spend that deliberately retained cash. Actual account risk
+headroom remains separately reported and fully reserves existing commitments.
+
+Private `sizing_inputs.entry_expectancy` includes status, role/horizon, model
+version, cutoff, probabilities, costed expected return, uncertainty, sample
+counts, exclusion reasons and price-contract binding. Invalid binding, horizon,
+probabilities, costs or multiplier leaves the adjustment neutral.
+`net_expected_return_basis=probability_weighted_outcomes` distinguishes an
+available forecast from the legacy `target_upside_less_cost` proxy. Insufficient
+evidence is an explicit unavailable status, with multiplier 1; it cannot be
+interpreted as an estimated profitable edge. A stored-data audit on 2026-12-09
+left all 104 recent candidates neutral under these gates, so the deployment
+alone does not promise different quantities or improved realized profits.
+
+`sizing_inputs.stock_relative_baseline` independently certifies a frozen source
+close for Exec's optional KRX recovery check. It binds the exact symbol, KOSPI or
+KOSDAQ, decision snapshot, target session, immediately previous KRX session,
+positive close and aware source capture time. Core requires capture after that
+session's close and before snapshot creation, with creation before the target
+open. Stale or unverifiable closes are omitted. This optional evidence cannot
+raise the immutable Core quantity or authorize an order.
 
 ## Shared lifecycle
 
@@ -102,10 +167,15 @@ order is submitted.
 It makes no quote/provider call. A mere
 price tick, readback timestamp or own quantity revision cannot trigger a loop.
 Only an admitted recomputation performs the existing bounded account reads.
-The persisted `portfolio_accounting_version` also admits one refresh on the
+The persisted `portfolio_accounting_version` and `allocation_policy_version`
+also admit one refresh on the
 next eligible scheduler tick after an accounting upgrade. Its acknowledged
 replacement policy records the current version, so restarts do not repeat the
-upgrade or leave old zero quantities waiting for the two-hour interval.
+upgrade or leave old quantities waiting for the two-hour interval. Enabling the
+expectancy flag changes the allocation version to
+`krx_entry_expectancy_allocation_v1`; its acknowledged revision carries that
+marker and the optional stock baseline without rerunning decisions. Missing
+allocation markers are treated as legacy when the flag is disabled.
 Retries admitted only by the version change share the existing account-probe
 interval (default 300 seconds). Pending ACK replay, fills and periodic renewal
 retain their existing priority.

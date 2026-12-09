@@ -30,6 +30,7 @@ from app.market.snapshot_store import (
     MarketSnapshotCacheStore,
     market_snapshot_cache_store,
 )
+from app.market.krx_intraday_context import build_krx_intraday_context
 
 
 class MarketSnapshotConfigurationError(RuntimeError):
@@ -616,6 +617,9 @@ class MarketSnapshotService:
             row['breadth_completeness'] = self._build_breadth_completeness(
                 target=target,
                 market_row=row,
+            )
+            row['intraday_context'] = build_krx_intraday_context(
+                row, cached_markets.get(target.key), checked_at=collected_at,
             )
         response = {
             'as_of': provider_observed_at.isoformat() if provider_observed_at is not None else None,

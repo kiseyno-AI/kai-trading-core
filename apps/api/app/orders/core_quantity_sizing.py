@@ -23,6 +23,34 @@ def _whole(value: Any) -> int | None:
     return int(number) if number is not None and number >= 0 and number == number.to_integral_value() else None
 
 
+def _expectancy_adjustment(row: Mapping[str, Any], cost_bps: Decimal) -> tuple[Decimal, dict | None]:
+    evidence = row.get('entry_expectancy')
+    if not isinstance(evidence, dict):
+        return Decimal(1), None
+    if evidence.get('status') != 'available':
+        return Decimal(1), dict(evidence)
+    multiplier = _decimal(evidence.get('allocation_multiplier'))
+    horizon = _whole(row.get('holding_horizon_sessions'))
+    probabilities = [_decimal(evidence.get(key)) for key in ('p_target_first', 'p_stop_first', 'p_timeout')]
+    binding = row.get('price_contract_digest')
+    if (
+        evidence.get('schema_version') != 'entry_expectancy_v1'
+        or not isinstance(binding, str) or len(binding) != 64
+        or evidence.get('price_contract_digest') != binding
+        or evidence.get('decision_agent_name') != row.get('decision_agent_name')
+        or horizon is None or horizon < 1
+        or _whole(evidence.get('holding_horizon_sessions')) != horizon
+        or _decimal(evidence.get('round_trip_cost_bps')) != cost_bps
+        or multiplier is None or not Decimal('0.5') <= multiplier <= Decimal('1.5')
+        or _decimal(evidence.get('expected_net_return_pct')) is None
+        or any(p is None or not 0 <= p <= 1 for p in probabilities)
+        or abs(sum((p or Decimal(0) for p in probabilities), Decimal(0)) - 1) > Decimal('0.000001')
+    ):
+        return Decimal(1), {'schema_version': 'entry_expectancy_v1', 'status': 'ignored_invalid',
+                            'reasons': ['expectancy_material_mismatch'], 'allocation_multiplier': 1}
+    return multiplier, dict(evidence)
+
+
 def calculate_core_quantity_targets(
     candidates: Sequence[Mapping[str, Any]],
     *,
@@ -166,8 +194,12 @@ def calculate_core_quantity_targets(
         if row.get('max_safe_notional_krw') is not None and (liquidity is None or liquidity < 0):
             warnings.append('invalid_liquidity_cap_ignored')
             liquidity = None
-        weight = confidence / 10 * net_return / (risk_distance / entry * 100)
-        item.update(entry=entry, net_return=net_return, risk_distance=risk_distance, weight=weight, liquidity=liquidity)
+        baseline_weight = confidence / 10 * net_return / (risk_distance / entry * 100)
+        multiplier, expectancy = _expectancy_adjustment(row, round_trip_cost_bps)
+        weight = baseline_weight * multiplier
+        item.update(entry=entry, net_return=net_return, risk_distance=risk_distance,
+                    weight=weight, baseline_weight=baseline_weight, liquidity=liquidity,
+                    expectancy=expectancy, expectancy_multiplier=multiplier)
         weights[row['symbol']] += weight
         own_reservations[row['symbol']] += pending * entry
         filled_notionals[row['symbol']] += filled * entry
@@ -175,6 +207,11 @@ def calculate_core_quantity_targets(
             liquidity_limits[row['symbol']] = min(liquidity, liquidity_limits.get(row['symbol'], liquidity))
 
     total_weight = sum(weights.values(), Decimal(0))
+    baseline_weight = sum((item.get('baseline_weight', Decimal(0)) for item in prepared), Decimal(0))
+    utilization = min(total_weight / baseline_weight, Decimal(1)) if baseline_weight > 0 else Decimal(1)
+    available_portfolio_risk = portfolio_risk
+    if portfolio_risk is not None:
+        portfolio_risk *= utilization
     total_remaining = max(total_buy_cap - committed_notional, Decimal(0)) if total_buy_cap is not None else None
     portfolio_remaining = max(portfolio_risk - pending_risk, Decimal(0)) if portfolio_risk is not None else None
     total_filled = sum(all_filled_notionals.values(), Decimal(0))
@@ -182,7 +219,7 @@ def calculate_core_quantity_targets(
         sum(all_pending_notionals.values(), Decimal(0)) * round_trip_cost_bps / 10000
         if portfolio_risk is not None else Decimal(0)
     )
-    allocation_cash = max(cash - pending_cost_reserve, Decimal(0)) if cash is not None else None
+    allocation_cash = max(cash - pending_cost_reserve, Decimal(0)) * utilization if cash is not None else None
     result = []
     for item in prepared:
         row, reasons = item['row'], item['reasons']
@@ -195,14 +232,17 @@ def calculate_core_quantity_targets(
             'max_symbol_notional_krw': str(absolute_symbol_cap) if absolute_symbol_cap is not None else None,
             'max_total_buy_notional_krw': str(total_buy_cap) if total_buy_cap is not None else None,
             'warnings': item['warnings'], 'reasons': reasons,
+            'expectancy_budget_utilization': str(utilization),
         }
         if total_buy_cap is not None and not total_commitment_known:
             reasons.append('total_buy_commitments_unproven')
         if portfolio_risk is not None:
             audit.update({
-                'available_portfolio_risk_krw': str(portfolio_risk),
+                'available_portfolio_risk_krw': str(available_portfolio_risk),
+                'allocation_portfolio_risk_krw': str(portfolio_risk),
                 'pending_portfolio_risk_krw': str(pending_risk),
-                'portfolio_risk_headroom_krw': str(portfolio_remaining),
+                'portfolio_risk_headroom_krw': str(max(available_portfolio_risk - pending_risk, Decimal(0))),
+                'allocation_portfolio_risk_headroom_krw': str(portfolio_remaining),
                 'available_cash_before_pending_cost_reserve_krw': str(cash) if cash is not None else None,
                 'pending_buy_cost_reserve_krw': str(pending_cost_reserve),
                 'allocation_cash_krw': str(allocation_cash) if allocation_cash is not None else None,
@@ -283,11 +323,20 @@ def calculate_core_quantity_targets(
                 quantity = max(filled, min(limits.values()))
                 audit.update({
                     'sizing_price': str(entry), 'net_expected_return_pct': str(item['net_return']),
+                    'net_expected_return_basis': 'target_upside_less_cost',
                     'risk_distance': str(item['risk_distance']), 'risk_budget_krw': str(risk_budget),
                     'allocation_weight': str(weight), 'cash_share_krw': str(cash_share),
                     'symbol_remaining_krw': str(symbol_remaining), 'quantity_limits': limits,
                     'held_quantity_preserved': filled > min(limits.values()),
                 })
+                if item['expectancy'] is not None:
+                    audit.update(entry_expectancy=item['expectancy'],
+                                 expectancy_allocation_multiplier=str(item['expectancy_multiplier']),
+                                 target_upside_less_cost_pct=str(item['net_return']))
+                    if item['expectancy'].get('status') == 'available':
+                        audit['net_expected_return_pct'] = str(item['expectancy']['expected_net_return_pct'])
+                        audit['net_expected_return_basis'] = 'probability_weighted_outcomes'
+                        audit['allocation_method'] = 'probability_weighted_net_expectancy_v1'
         remaining = max(quantity - filled, 0)
         result.append({
             'core_plan_item_id': row.get('core_plan_item_id'), 'symbol': row.get('symbol'),
@@ -380,7 +429,7 @@ def calculate_core_quantity_targets(
                 'portfolio_target_risk_committed_krw': str(target_risk_used),
                 'portfolio_additional_risk_committed_krw': str(new_risk_used),
                 'portfolio_additional_cash_committed_krw': str(cash_used),
-                'pending_risk_over_budget_krw': str(max(pending_risk - portfolio_risk, Decimal(0))),
+                'pending_risk_over_budget_krw': str(max(pending_risk - available_portfolio_risk, Decimal(0))),
                 'redistribution_method': 'one_pass_weight_then_plan_item_id',
             })
     return result
