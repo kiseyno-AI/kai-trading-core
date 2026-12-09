@@ -137,6 +137,7 @@ class KISClient:
         # works across the several event loops Core uses.
         self._request_slot_lock = threading.Lock()
         self._next_request_slot_at = 0.0
+        self._next_ledger_read_slot_at = 0.0
 
     def _reserve_request_slot_delay(self) -> float:
         """Reserve the next request slot and return how long to wait for it."""
@@ -149,7 +150,22 @@ class KISClient:
             self._next_request_slot_at = start + interval
             return start - now
 
-    async def _wait_for_request_slot(self) -> None:
+    async def _wait_for_request_slot(self, *, ledger_read: bool = False) -> None:
+        ledger_interval = float(settings.kis_ledger_read_min_interval_seconds or 0) if ledger_read else 0.0
+        if ledger_interval > 0:
+            interval = float(settings.kis_min_request_interval_seconds or 0)
+            while True:
+                with self._request_slot_lock:
+                    now = time.monotonic()
+                    ready = max(self._next_ledger_read_slot_at, self._next_request_slot_at if interval > 0 else now)
+                    delay = ready - now
+                    if delay <= 0:
+                        self._next_ledger_read_slot_at = now + ledger_interval
+                        if interval > 0:
+                            self._next_request_slot_at = now + interval
+                        return
+                # Waiting ledger reads leave future quote/order capacity unreserved.
+                await asyncio.sleep(delay)
         delay = self._reserve_request_slot_delay()
         if delay > 0:
             await asyncio.sleep(delay)
@@ -729,7 +745,10 @@ class KISClient:
             if hashkey:
                 headers['hashkey'] = hashkey
 
-        await self._wait_for_request_slot()
+        if method.upper() == 'GET' and path.startswith('/uapi/domestic-stock/v1/trading/'):
+            await self._wait_for_request_slot(ledger_read=True)
+        else:
+            await self._wait_for_request_slot()
         client_options: dict[str, Any] = {}
         if deadline_guard is not None:
             async def check_request_deadline(_request: httpx.Request) -> None:
