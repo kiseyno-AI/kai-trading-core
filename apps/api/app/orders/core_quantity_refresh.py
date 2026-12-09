@@ -159,7 +159,8 @@ class CoreQuantityRefreshService:
 
     async def _load_expectancy(self, now: datetime) -> dict:
         data = await asyncio.to_thread(self.expectancy_loader, as_of=now)
-        if not isinstance(data, dict) or not isinstance(data.get('observations'), list):
+        if (not isinstance(data, dict) or not isinstance(data.get('observations'), list)
+                or _object(data.get('audit')).get('reason') == 'stored_evidence_unavailable'):
             raise ValueError('invalid_expectancy_evidence')
         self._expectancy_cache = now, data
         return data

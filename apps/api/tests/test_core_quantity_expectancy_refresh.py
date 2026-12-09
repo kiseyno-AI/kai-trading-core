@@ -151,6 +151,32 @@ def test_slow_optional_replay_cannot_hold_handoff_or_start_duplicate_loads(monke
     asyncio.run(scenario())
 
 
+def test_transient_stored_replay_error_is_retried_without_caching_failure(monkeypatch):
+    monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_expectancy_enabled', True)
+    calls = []
+
+    def recovering(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return {'observations': [], 'population_complete': False,
+                    'audit': {'reason': 'stored_evidence_unavailable'}}
+        return evidence(**kwargs)
+
+    async def scenario():
+        accounts = Accounts()
+        service = CoreQuantityRefreshService(Integration(), accounts, expectancy_loader=recovering)
+        first = plan_row()
+        await service.prepare_initial([first], {1: watched_source()}, now=NOW, dry_run=True)
+        assert first.submission_payload['core_quantity_sizing']['policy']['sizing_inputs']['entry_expectancy']['status'] == 'load_error'
+        accounts.now = NOW + timedelta(seconds=360)
+        retried = plan_row()
+        await service.prepare_initial([retried], {1: watched_source()}, now=accounts.now, dry_run=True)
+        assert retried.submission_payload['core_quantity_sizing']['policy']['sizing_inputs']['entry_expectancy']['status'] == 'available'
+        assert len(calls) == 2
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('debounce', [300, 7200])
 def test_completed_slow_replay_is_used_at_first_debounced_retry(monkeypatch, debounce):
     monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_expectancy_enabled', True)

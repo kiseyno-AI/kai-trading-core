@@ -105,7 +105,9 @@ blocking handoff or starting duplicate loads for another cohort. The stored dail
 evidence cache keeps its original load cutoff and is reused only forward in time
 for at least fifteen minutes, or the configured event debounce plus five minutes
 when larger. This lets the first debounced retry consume a completed slow replay
-instead of expiring it and starting another timeout. The account/risk evidence
+instead of expiring it and starting another timeout. A transient stored-read
+failure is never cached, so the normal debounced retry reads the store again.
+The account/risk evidence
 still uses its existing short freshness limits. Evidence failures preserve the old allocation
 and are eligible for the existing debounced retry; daily handoff is independent.
 
