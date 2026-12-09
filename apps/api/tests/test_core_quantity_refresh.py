@@ -14,6 +14,7 @@ from sqlalchemy.pool import StaticPool
 from app.db_models import SignalDeciderExecutionPlanItem
 from app.orders import core_quantity_refresh
 from app.orders.core_quantity_refresh import CoreQuantityRefreshService
+from app.orders.exec_integration import _row_has_accepted_exec_dispatch
 
 
 NOW = datetime(2026, 11, 11, 0, 0, tzinfo=timezone.utc)
@@ -218,6 +219,146 @@ def test_duplicate_outside_liabilities_are_rejected_instead_of_releasing_risk(mo
     policy = row.submission_payload['core_quantity_sizing']['policy']
     assert policy['target_quantity'] == 0
     assert policy['sizing_inputs']['account_error'] == 'quantity_portfolio_commitment_unproven'
+
+
+@pytest.fixture
+def missing_dispatch_ack():
+    old, new = plan_row(), plan_row(2)
+    old.symbol = '000660'
+
+    class CashAccount(Accounts):
+        equity = 60000
+
+        async def get_account_summary(self, **kwargs):
+            packet = await super().get_account_summary(**kwargs)
+            packet['valuation']['total_asset_value'] = self.equity
+            return packet
+
+        async def get_buying_power(self, **kwargs):
+            packet = await super().get_buying_power(**kwargs)
+            packet['buying_power']['orderable_cash'] = 100000
+            return packet
+
+    packet = runtime_snapshot()
+
+    class Client(RuntimeClient):
+        async def get_runtime_status(self):
+            return packet
+
+    integration = Integration()
+    integration.client = Client()
+    accounts = CashAccount()
+    service = CoreQuantityRefreshService(integration, accounts)
+    sources = {1: snapshot(), 2: snapshot(2)}
+    asyncio.run(service.prepare_initial([old], sources, now=NOW, dry_run=True))
+    assert old.submission_payload['core_quantity_sizing']['initial_policy']['target_quantity'] == 163
+    old.submission_payload['exec_dispatch'] = {
+        'plan_id': 'external-1', 'dispatch_status': 'accepted',
+        'item_links': [{'side': 'buy', 'core_item_key': 'core-plan-1:next_open_buy'}],
+        'contract_proof': {},
+    }
+    entry = commitment(1, {'target_quantity': 163, 'filled_quantity': 0,
+                           'open_quantity': 0}, '000660', remote='replacement-1')
+    entry['core_item_key'] = 'core-plan-1:next_open_buy'
+    packet['core_quantity_account']['portfolio_risk']['commitments'] = [entry]
+    accounts.equity = 100000
+    return service, integration, old, new, sources, packet
+
+
+def test_missing_dispatch_ack_counts_the_same_outside_allowance_once(missing_dispatch_ack):
+    service, integration, old, new, sources, _ = missing_dispatch_ack
+    original_dispatch = copy.deepcopy(old.submission_payload['exec_dispatch'])
+    result = asyncio.run(service.prepare_initial([old, new], sources, now=NOW, dry_run=True))
+
+    assert result['prepared_count'] == 1
+    policy = new.submission_payload['core_quantity_sizing']['policy']
+    assert policy['target_quantity'] == 109
+    audit = policy['sizing_inputs']
+    assert Decimal(audit['portfolio_outside_commitment_risk_krw']) == Decimal('896.5')
+    assert Decimal(audit['portfolio_local_commitment_risk_krw']) == 0
+    assert Decimal(audit['available_portfolio_risk_krw']) == Decimal('603.5')
+    assert Decimal(audit['outside_cohort_target_notional_krw']) == 16300
+    assert Decimal(audit['outside_cohort_unsubmitted_notional_krw']) == 16300
+    assert integration._accepted_execution_plan_id_for_rows([old]) is None
+    assert not _row_has_accepted_exec_dispatch(old)
+    assert old.submission_payload['exec_dispatch'] == original_dispatch
+
+
+@pytest.mark.parametrize(('remote_target', 'remote_risk', 'local_risk', 'new_target', 'outside_notional'), [
+    (120, '660', '236.5', 109, 16300),
+    (200, '1100', '0', 72, 20000),
+])
+def test_unacknowledged_overlap_preserves_the_larger_allowance(
+    missing_dispatch_ack, remote_target, remote_risk, local_risk, new_target, outside_notional,
+):
+    service, _, old, new, sources, packet = missing_dispatch_ack
+    packet['core_quantity_account']['portfolio_risk']['commitments'][0]['unsubmitted_quantity'] = remote_target
+    asyncio.run(service.prepare_initial([old, new], sources, now=NOW, dry_run=True))
+    policy = new.submission_payload['core_quantity_sizing']['policy']
+    assert policy['target_quantity'] == new_target
+    audit = policy['sizing_inputs']
+    assert Decimal(audit['portfolio_outside_commitment_risk_krw']) == Decimal(remote_risk)
+    assert Decimal(audit['portfolio_local_commitment_risk_krw']) == Decimal(local_risk)
+    assert Decimal(audit['outside_cohort_target_notional_krw']) == outside_notional
+
+
+def test_unacknowledged_overlap_does_not_charge_sold_fills_or_pending_twice(missing_dispatch_ack):
+    service, _, old, new, sources, packet = missing_dispatch_ack
+    entry = packet['core_quantity_account']['portfolio_risk']['commitments'][0]
+    entry.update(filled_quantity=20, open_quantity=10, unsubmitted_quantity=133)
+    asyncio.run(service.prepare_initial([old, new], sources, now=NOW, dry_run=True))
+    policy = new.submission_payload['core_quantity_sizing']['policy']
+    assert policy['target_quantity'] == 129
+    audit = policy['sizing_inputs']
+    assert Decimal(audit['portfolio_outside_commitment_risk_krw']) == Decimal('786.5')
+    assert Decimal(audit['portfolio_local_commitment_risk_krw']) == 0
+    assert Decimal(audit['outside_cohort_unsubmitted_notional_krw']) == 13300
+    assert Decimal(audit['outside_cohort_pending_cost_reserve_krw']) == 5
+
+
+@pytest.mark.parametrize('changed', [
+    'external_plan_id', 'core_item_key', 'symbol', 'sizing_price', 'stop_loss_price',
+    'risk_distance', 'source_binding', 'multiple_plans', 'spoofed_link',
+])
+def test_conflicting_outside_bindings_never_release_local_reserves(missing_dispatch_ack, changed):
+    service, _, old, new, sources, packet = missing_dispatch_ack
+    evidence = packet['core_quantity_account']['portfolio_risk']
+    entry = evidence['commitments'][0]
+    if changed == 'source_binding':
+        old.submission_payload['core_quantity_sizing']['source_binding'] = 'different-source'
+    elif changed == 'multiple_plans':
+        other = {**entry, 'commitment_key': 'other:entry', 'execution_plan_id': 'other-plan', 'sizing_price': '99'}
+        evidence['commitments'].append(other)
+    elif changed == 'spoofed_link':
+        entry['core_item_key'] = 'core-plan-77:next_open_buy'
+        old.submission_payload['exec_dispatch']['item_links'][0]['core_item_key'] = entry['core_item_key']
+    else:
+        entry[changed] = {
+            'external_plan_id': 'other-external', 'core_item_key': 'core-plan-77:next_open_buy',
+            'symbol': '000270', 'sizing_price': '99', 'stop_loss_price': '94', 'risk_distance': '6',
+        }[changed]
+    asyncio.run(service.prepare_initial([old, new], sources, now=NOW, dry_run=True))
+    policy = new.submission_payload['core_quantity_sizing']['policy']
+    assert policy['target_quantity'] == 0
+    assert Decimal(policy['sizing_inputs']['portfolio_local_commitment_risk_krw']) == Decimal('896.5')
+
+
+@pytest.mark.parametrize('invalid', ['status', 'stale', 'future', 'account', 'schema'])
+def test_overlap_cannot_replace_complete_fresh_account_evidence(missing_dispatch_ack, invalid):
+    service, _, old, new, sources, packet = missing_dispatch_ack
+    evidence = packet['core_quantity_account']['portfolio_risk']
+    if invalid == 'status':
+        evidence['status'] = 'unavailable'
+    elif invalid in {'stale', 'future'}:
+        evidence['as_of'] = (NOW + timedelta(seconds=-301 if invalid == 'stale' else 10)).isoformat()
+    elif invalid == 'account':
+        evidence['account_reference'] = 'KIS:other-00'
+    else:
+        evidence['schema_version'] = 'unknown'
+    asyncio.run(service.prepare_initial([old, new], sources, now=NOW, dry_run=True))
+    policy = new.submission_payload['core_quantity_sizing']['policy']
+    assert policy['target_quantity'] == 0
+    assert policy['sizing_inputs']['account_error'].startswith('quantity_portfolio_')
 
 
 def test_prior_session_pending_buys_share_the_same_symbol_exposure_ceiling(monkeypatch):
@@ -441,6 +582,53 @@ def test_two_hour_refresh_survives_restart_and_changes_only_quantity(persisted_r
     assert stored.submission_payload['core_quantity_sizing']['initial_policy'] == initial
     restarted = CoreQuantityRefreshService(integration, accounts)
     assert asyncio.run(restarted.refresh_if_due(NOW.date(), now=accounts.now + timedelta(minutes=5)))['skipped_count'] == 1
+
+
+def test_scheduled_refresh_counts_unacknowledged_outside_grant_once(persisted_runtime, monkeypatch):
+    integration, accounts, accept = persisted_runtime
+    service = CoreQuantityRefreshService(integration, accounts)
+    rows = integration._load_next_open_rows(target_trade_date=NOW.date())
+    asyncio.run(service.prepare_initial(rows, {1: snapshot()}, now=NOW))
+    accept()
+    with core_quantity_refresh.session_scope() as db:
+        outside = SignalDeciderExecutionPlanItem(**vars(plan_row(2)))
+        outside.symbol = '000660'
+        db.add(outside)
+    outside = next(row for row in integration._load_next_open_rows(target_trade_date=NOW.date()) if row.id == 2)
+    asyncio.run(CoreQuantityRefreshService(Integration(), Accounts()).prepare_initial([outside], {2: snapshot(2)}, now=NOW))
+    with core_quantity_refresh.session_scope() as db:
+        outside = db.get(SignalDeciderExecutionPlanItem, 2)
+        outside.execution_status = 'revocation_manual_review'
+        outside.submission_payload = {**outside.submission_payload, 'exec_dispatch': {
+            'plan_id': 'external-2', 'dispatch_status': 'accepted', 'contract_proof': {},
+            'item_links': [{'side': 'buy', 'core_item_key': 'core-plan-2:next_open_buy'}],
+        }}
+    original_runtime = integration.client.get_runtime_status
+
+    async def runtime():
+        packet = await original_runtime()
+        entry = commitment(2, {'target_quantity': 99, 'filled_quantity': 0, 'open_quantity': 0}, '000660')
+        entry['core_item_key'] = 'core-plan-2:next_open_buy'
+        packet['core_quantity_account']['portfolio_risk']['commitments'].append(entry)
+        return packet
+
+    monkeypatch.setattr(integration.client, 'get_runtime_status', runtime)
+    monkeypatch.setattr(integration, '_load_snapshots', lambda rows: {1: snapshot(), 2: snapshot(2)})
+    monkeypatch.setattr(integration, '_accepted_execution_plan_id_for_rows', lambda rows: 'remote-1' if rows[0].id == 1 else None)
+    accounts.now = NOW + timedelta(minutes=6)
+
+    result = asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))
+
+    assert result['updated_count'] == 1
+    updated = integration._load_next_open_rows(target_trade_date=NOW.date())
+    policy = next(row for row in updated if row.id == 1).submission_payload['core_quantity_sizing']['policy']
+    assert Decimal(policy['sizing_inputs']['portfolio_local_commitment_risk_krw']) == 0
+    assert Decimal(policy['sizing_inputs']['portfolio_outside_commitment_risk_krw']) == Decimal('544.5')
+    assert Decimal(policy['sizing_inputs']['outside_cohort_target_notional_krw']) == 9900
+    assert integration.client.calls[0]['items'][0]['target_quantity'] == policy['target_quantity']
+    outside = next(row for row in updated if row.id == 2)
+    assert outside.execution_status == 'revocation_manual_review'
+    assert not _row_has_accepted_exec_dispatch(outside)
 
 
 def test_fill_event_refreshes_before_two_hours_and_own_ack_never_retriggers(persisted_runtime):

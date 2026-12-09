@@ -156,6 +156,41 @@ class CoreQuantityRefreshService:
             == CoreQuantityRefreshService._candidate(row, snapshot)['price_contract_digest']
         )
 
+    @staticmethod
+    def _outside_overlap_quantity(row: Any, snapshot: Any, evidence: dict) -> int:
+        if evidence.get('account_reference') != row.account_reference or not CoreQuantityRefreshService.policy_matches_source(row, snapshot):
+            return 0
+        dispatch = _object(_object(row.submission_payload).get('exec_dispatch'))
+        external_id = dispatch.get('plan_id')
+        links = [item for item in dispatch.get('item_links', []) if isinstance(item, dict) and item.get('side') == 'buy']
+        if (
+            not isinstance(external_id, str) or not external_id or len(links) != 1
+            or links[0].get('core_item_key') not in {
+                f'core-plan-{row.id}:intraday_watch_buy', f'core-plan-{row.id}:next_open_buy',
+            }
+        ):
+            return 0
+        matches = [item for item in evidence.get('commitments', []) if isinstance(item, dict)
+                   and item.get('external_plan_id') == external_id and item.get('core_item_key') == links[0]['core_item_key']]
+        if len(matches) != 1:
+            return 0
+        remote = matches[0]
+        inputs = _object(_object(_state(row).get('initial_policy')).get('sizing_inputs'))
+        ceiling = _decimal(inputs.get('sizing_price'))
+        stop = _decimal(CoreQuantityRefreshService._candidate(row, snapshot)['stop_loss_price'])
+        distance = _decimal(inputs.get('risk_distance'))
+        quantities = [_whole(remote.get(key)) for key in ('filled_quantity', 'open_quantity', 'unsubmitted_quantity')]
+        if (
+            remote.get('symbol') != row.symbol or not isinstance(remote.get('execution_plan_id'), str)
+            or not remote['execution_plan_id'] or ceiling is None or stop is None or not 0 < stop < ceiling
+            or distance is None or distance <= 0 or any(value is None for value in quantities)
+            or _decimal(remote.get('sizing_price')) != ceiling or _decimal(remote.get('stop_loss_price')) != stop
+            or _decimal(remote.get('risk_distance')) != max(distance, ceiling - stop)
+        ):
+            return 0
+        # Accounting overlap never supplies acceptance or quantity-delivery authority.
+        return sum(quantities)
+
     async def _remote(self, rows: list) -> tuple[dict[int, dict], bool]:
         states, plans = {}, {}
         uncertain = False
@@ -262,18 +297,19 @@ class CoreQuantityRefreshService:
                 ceiling = _decimal(_object(initial.get('sizing_inputs')).get('sizing_price'))
                 if ceiling is None or ceiling <= 0:
                     raise ValueError('quantity_existing_target_price_unproven')
-                outside_target_notional += committed * ceiling
-                outside_virtual[context.symbol] += max(target - filled - opened, 0) * ceiling
+                source = snapshots.get(context.decision_snapshot_id)
+                overlap = self._outside_overlap_quantity(context, source, risk_evidence) if not accepted and not execution else 0
+                outside_target_notional += max(committed - overlap, 0) * ceiling
+                outside_virtual[context.symbol] += max(target - filled - opened - overlap, 0) * ceiling
                 outside_pending_notional += opened * ceiling
                 identity = (execution.get('execution_plan_id'), execution.get('core_item_key'))
                 if not accepted or identity not in evidence_entries:
-                    source = snapshots.get(context.decision_snapshot_id)
                     if source is None:
                         raise ValueError('quantity_portfolio_local_source_unproven')
                     candidate = self._candidate(context, source)
                     stop = _decimal(candidate['stop_loss_price'])
                     distance = _decimal(_object(initial.get('sizing_inputs')).get('risk_distance'))
-                    outside_local_risk += max(target - filled, opened) * entry_risk_per_share(
+                    outside_local_risk += max(max(target - filled, opened) - overlap, 0) * entry_risk_per_share(
                         ceiling, stop, distance if distance is not None else ceiling - (stop or 0), cost_rate,
                     )
             usable = next(item for item in candidates if _decimal(item['chase_limit_price']) is not None
