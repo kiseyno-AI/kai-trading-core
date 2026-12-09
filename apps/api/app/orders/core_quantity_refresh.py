@@ -226,8 +226,9 @@ class CoreQuantityRefreshService:
         if not eligible:
             return
         try:
+            cache_ttl = timedelta(seconds=max(900, settings.core_quantity_event_refresh_seconds + 300))
             cached = self._expectancy_cache
-            if cached is not None and timedelta(0) <= now - cached[0] < timedelta(seconds=300):
+            if cached is not None and timedelta(0) <= now - cached[0] < cache_ttl:
                 data = cached[1]
             else:
                 pending = self._expectancy_load
@@ -235,7 +236,7 @@ class CoreQuantityRefreshService:
                     task = asyncio.create_task(self._load_expectancy(now))
                     task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
                     pending = self._expectancy_load = (now, task)
-                if not timedelta(0) <= now - pending[0] < timedelta(seconds=300):
+                if not timedelta(0) <= now - pending[0] < cache_ttl:
                     raise ValueError('expectancy_evidence_cutoff_mismatch')
                 # One bounded background replay serves all cohorts. A slow DB read
                 # must not hold initial handoff or spawn duplicate replay threads.
