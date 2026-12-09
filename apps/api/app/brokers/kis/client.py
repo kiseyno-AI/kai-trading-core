@@ -157,15 +157,19 @@ class KISClient:
             while True:
                 with self._request_slot_lock:
                     now = time.monotonic()
-                    ready = max(self._next_ledger_read_slot_at, self._next_request_slot_at if interval > 0 else now)
-                    delay = ready - now
+                    delay = self._next_ledger_read_slot_at - now
                     if delay <= 0:
-                        self._next_ledger_read_slot_at = now + ledger_interval
+                        start = max(now, self._next_request_slot_at) if interval > 0 else now
+                        self._next_ledger_read_slot_at = start + ledger_interval
                         if interval > 0:
-                            self._next_request_slot_at = now + interval
-                        return
+                            self._next_request_slot_at = start + interval
+                        delay = start - now
+                        break
                 # Waiting ledger reads leave future quote/order capacity unreserved.
                 await asyncio.sleep(delay)
+            if delay > 0:
+                await asyncio.sleep(delay)
+            return
         delay = self._reserve_request_slot_delay()
         if delay > 0:
             await asyncio.sleep(delay)
@@ -745,14 +749,19 @@ class KISClient:
             if hashkey:
                 headers['hashkey'] = hashkey
 
-        if method.upper() == 'GET' and path.startswith('/uapi/domestic-stock/v1/trading/'):
-            await self._wait_for_request_slot(ledger_read=True)
-        else:
+        ledger_read = (
+            method.upper() == 'GET' and path.startswith('/uapi/domestic-stock/v1/trading/')
+            and settings.kis_ledger_read_min_interval_seconds > 0
+        )
+        if not ledger_read:
             await self._wait_for_request_slot()
         client_options: dict[str, Any] = {}
-        if deadline_guard is not None:
+        if ledger_read or deadline_guard is not None:
             async def check_request_deadline(_request: httpx.Request) -> None:
-                deadline_guard()
+                if ledger_read:
+                    await self._wait_for_request_slot(ledger_read=True)
+                if deadline_guard is not None:
+                    deadline_guard()
 
             client_options['event_hooks'] = {'request': [check_request_deadline]}
         async with httpx.AsyncClient(base_url=self.base_url, timeout=15.0, **client_options) as client:

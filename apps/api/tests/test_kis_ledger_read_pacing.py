@@ -13,12 +13,13 @@ from app.core.settings import settings
 
 
 @contextmanager
-def paced_client(*, ledger_interval=1.0, global_interval=0.0, sleeper=None):
+def paced_client(*, ledger_interval=1.0, global_interval=0.0, sleeper=None, setup_delays=()):
     client = KISClient(use_mock=True)
     clock = SimpleNamespace(now=100.0)
     requests = []
     sleeps = []
     real_client = httpx.AsyncClient
+    setup_delays = iter(setup_delays)
 
     async def sleep(seconds):
         sleeps.append(seconds)
@@ -29,6 +30,7 @@ def paced_client(*, ledger_interval=1.0, global_interval=0.0, sleeper=None):
         return httpx.Response(200, json={'rt_cd': '0', 'output1': [], 'output2': {}, 'output': {}})
 
     def http_client(*args, **kwargs):
+        clock.now += next(setup_delays, 0)
         return real_client(*args, transport=httpx.MockTransport(transport), **kwargs)
 
     with (
@@ -91,6 +93,58 @@ def test_global_pacing_still_applies_to_quotes_between_ledger_reads():
             await client.fetch_domestic_account_balance(account_number='12345678', account_product_code='01')
             await client.fetch_domestic_quote('005930')
             assert [item[0] for item in requests] == [100.0, 100.25, 101.0, 101.25]
+
+    asyncio.run(run())
+
+
+def test_client_setup_does_not_compress_the_ledger_send_interval():
+    async def run():
+        with paced_client(setup_delays=(0.75, 0)) as (client, _, requests, _):
+            for _ in range(2):
+                await client.fetch_domestic_account_balance(account_number='12345678', account_product_code='01')
+            assert [item[0] for item in requests] == [100.75, 101.75]
+
+    asyncio.run(run())
+
+
+def test_new_quote_reservations_cannot_starve_a_waiting_ledger_read():
+    async def run():
+        real_sleep = asyncio.sleep
+        waiters = []
+        tasks = []
+
+        async def sleep(seconds):
+            release = asyncio.Event()
+            waiters.append((asyncio.current_task(), seconds, release))
+            await release.wait()
+
+        with paced_client(global_interval=0.25, sleeper=sleep) as (client, clock, requests, _):
+            try:
+                client._next_request_slot_at = 100.75
+                ledger = asyncio.create_task(client.fetch_domestic_account_balance(
+                    account_number='12345678', account_product_code='01',
+                ))
+                tasks.append(ledger)
+                for _ in range(5):
+                    await real_sleep(0)
+                assert len(waiters) == 1
+                assert waiters[0][0] is ledger
+                for _ in range(3):
+                    tasks.append(asyncio.create_task(client.fetch_domestic_quote('005930')))
+                for _ in range(5):
+                    await real_sleep(0)
+                assert len(waiters) == 4
+                clock.now = 100.75
+                waiters[0][2].set()
+                for _ in range(5):
+                    await real_sleep(0)
+                assert ledger.done()
+                assert requests[0] == (100.75, 'GET', '/uapi/domestic-stock/v1/trading/inquire-balance')
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     asyncio.run(run())
 
