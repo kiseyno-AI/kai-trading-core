@@ -159,7 +159,8 @@ class CoreQuantityRefreshService:
 
     async def _load_expectancy(self, now: datetime) -> dict:
         data = await asyncio.to_thread(self.expectancy_loader, as_of=now)
-        if not isinstance(data, dict) or not isinstance(data.get('observations'), list):
+        if (not isinstance(data, dict) or not isinstance(data.get('observations'), list)
+                or _object(data.get('audit')).get('reason') == 'stored_evidence_unavailable'):
             raise ValueError('invalid_expectancy_evidence')
         self._expectancy_cache = now, data
         return data
@@ -226,8 +227,9 @@ class CoreQuantityRefreshService:
         if not eligible:
             return
         try:
+            cache_ttl = timedelta(seconds=max(900, settings.core_quantity_event_refresh_seconds + 300))
             cached = self._expectancy_cache
-            if cached is not None and timedelta(0) <= now - cached[0] < timedelta(seconds=300):
+            if cached is not None and timedelta(0) <= now - cached[0] < cache_ttl:
                 data = cached[1]
             else:
                 pending = self._expectancy_load
@@ -235,7 +237,7 @@ class CoreQuantityRefreshService:
                     task = asyncio.create_task(self._load_expectancy(now))
                     task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
                     pending = self._expectancy_load = (now, task)
-                if not timedelta(0) <= now - pending[0] < timedelta(seconds=300):
+                if not timedelta(0) <= now - pending[0] < cache_ttl:
                     raise ValueError('expectancy_evidence_cutoff_mismatch')
                 # One bounded background replay serves all cohorts. A slow DB read
                 # must not hold initial handoff or spawn duplicate replay threads.

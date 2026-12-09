@@ -3,6 +3,8 @@ import copy
 from datetime import timedelta
 from threading import Event
 
+import pytest
+
 from app.orders import core_quantity_refresh
 from app.orders.core_quantity_refresh import CoreQuantityRefreshService
 from app.market.session import KRX_EXCHANGE_CALENDAR
@@ -142,6 +144,68 @@ def test_slow_optional_replay_cannot_hold_handoff_or_start_duplicate_loads(monke
                 assert result['prepared_count'] == 1
                 assert policy['target_quantity'] == 99
                 assert policy['sizing_inputs']['entry_expectancy']['status'] == 'load_error'
+            assert len(calls) == 1
+        finally:
+            release.set()
+
+    asyncio.run(scenario())
+
+
+def test_transient_stored_replay_error_is_retried_without_caching_failure(monkeypatch):
+    monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_expectancy_enabled', True)
+    calls = []
+
+    def recovering(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return {'observations': [], 'population_complete': False,
+                    'audit': {'reason': 'stored_evidence_unavailable'}}
+        return evidence(**kwargs)
+
+    async def scenario():
+        accounts = Accounts()
+        service = CoreQuantityRefreshService(Integration(), accounts, expectancy_loader=recovering)
+        first = plan_row()
+        await service.prepare_initial([first], {1: watched_source()}, now=NOW, dry_run=True)
+        assert first.submission_payload['core_quantity_sizing']['policy']['sizing_inputs']['entry_expectancy']['status'] == 'load_error'
+        accounts.now = NOW + timedelta(seconds=360)
+        retried = plan_row()
+        await service.prepare_initial([retried], {1: watched_source()}, now=accounts.now, dry_run=True)
+        assert retried.submission_payload['core_quantity_sizing']['policy']['sizing_inputs']['entry_expectancy']['status'] == 'available'
+        assert len(calls) == 2
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('debounce', [300, 7200])
+def test_completed_slow_replay_is_used_at_first_debounced_retry(monkeypatch, debounce):
+    monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_expectancy_enabled', True)
+    monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_event_refresh_seconds', debounce)
+    monkeypatch.setattr(core_quantity_refresh, '_EXPECTANCY_LOAD_TIMEOUT_SECONDS', 0.01)
+    release, calls = Event(), []
+
+    def slow(**kwargs):
+        calls.append(kwargs)
+        release.wait(timeout=2)
+        data = evidence(**kwargs)
+        data['audit']['as_of'] = kwargs['as_of'].isoformat()
+        return data
+
+    async def scenario():
+        accounts = Accounts()
+        service = CoreQuantityRefreshService(Integration(), accounts, expectancy_loader=slow)
+        try:
+            first = plan_row()
+            await service.prepare_initial([first], {1: watched_source()}, now=NOW, dry_run=True)
+            assert first.submission_payload['core_quantity_sizing']['policy']['sizing_inputs']['entry_expectancy']['status'] == 'load_error'
+            release.set()
+            await service._expectancy_load[1]  # Synchronize the completed loader, not a new calculation.
+            accounts.now = NOW + timedelta(seconds=debounce + 60)
+            retried = plan_row()
+            await service.prepare_initial([retried], {1: watched_source()}, now=accounts.now, dry_run=True)
+            forecast = retried.submission_payload['core_quantity_sizing']['policy']['sizing_inputs']['entry_expectancy']
+            assert forecast['status'] == 'available'
+            assert forecast['evidence_cutoff'] == calls[0]['as_of'].isoformat()
             assert len(calls) == 1
         finally:
             release.set()
