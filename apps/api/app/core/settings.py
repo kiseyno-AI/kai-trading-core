@@ -117,6 +117,7 @@ class Settings(BaseSettings):
     # shares with kai-trading-exec, which spaces its own calls by 0.12s (~8/s); 0.1s
     # keeps Core at ~10/s so the two together stay under the limit.
     kis_min_request_interval_seconds: float = Field(default=0.1, ge=0, le=10, allow_inf_nan=False)
+    kis_ledger_read_min_interval_seconds: float = Field(default=1.0, ge=0, le=10, allow_inf_nan=False)
     kis_realtime_trending_cache_ttl_seconds: int = 20
     kis_realtime_order_notice_enabled: bool = True
     kis_realtime_price_enabled: bool = True

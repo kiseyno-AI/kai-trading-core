@@ -43,6 +43,12 @@ holdings. Missing, ambiguous or mismatched evidence permits no new BUY allowance
 the normal plan/monitoring handoff, daily pipeline and protective SELL flow remain
 independent. Failed account evidence is retried after the event debounce below.
 
+Domestic account/ledger GETs also use
+`KIS_LEDGER_READ_MIN_INTERVAL_SECONDS` (default 1 second, per Core client) to
+spread simultaneous balance, asset and buying-power reads. This local pacing
+setting complements the general REST interval; broker quotas also cover other
+clients. Quote GETs and order POSTs retain their existing transport rules.
+
 An outside Core row with missing dispatch acceptance proof can still describe
 the same allowance already reported by Exec. Accounting matches exactly one
 commitment by its expected external plan, canonical Core entry key, symbol,
