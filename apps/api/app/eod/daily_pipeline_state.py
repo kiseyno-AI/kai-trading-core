@@ -1973,6 +1973,20 @@ class DailyPipelineRunStateService:
                 'repaired_stage_run_ids': sorted(repaired_stage_run_ids),
             }
 
+    def get_run(self, *, pipeline_run_id: int) -> dict[str, Any] | None:
+        """Read one linked run without a newer context hiding its authority."""
+
+        with session_scope() as session:
+            row = session.get(DailyPipelineRun, pipeline_run_id)
+            if row is None:
+                return None
+            stages = list(session.execute(
+                select(DailyPipelineStageRun)
+                .where(DailyPipelineStageRun.pipeline_run_id == row.id)
+                .order_by(DailyPipelineStageRun.id.asc())
+            ).scalars())
+            return self._serialize_run(row, stages)
+
     def get_latest_run(
         self,
         *,
