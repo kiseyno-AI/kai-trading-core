@@ -25,6 +25,10 @@ from app.orders.entry_pattern_entry_score import resolve_snapshot_entry_selectio
 from app.orders.entry_expectancy import estimate_entry_expectancy
 from app.orders.entry_expectancy_observations import holding_horizon_sessions, load_entry_expectancy_observations
 from app.orders.execution_handoff_contract import CoreQuantityPolicy, ExecutionQuantityRefreshPayload
+from app.orders.stock_strength_evidence import (
+    SCHEMA_VERSION as STOCK_STRENGTH_VERSION, StockStrengthEvidence,
+    WAIT_SECONDS as STOCK_STRENGTH_WAIT_SECONDS,
+)
 from app.orders.next_open_execution import (
     _execution_plan_row_authority_fingerprint, _trigger_entry_price_values,
     _is_krx_next_open_snapshot, _snapshot_request_payload,
@@ -148,7 +152,8 @@ def _session_window(day: date, now: datetime) -> tuple[str, datetime]:
 
 
 class CoreQuantityRefreshService:
-    def __init__(self, integration: Any, account_service: Any = None, *, expectancy_loader: Any = None) -> None:
+    def __init__(self, integration: Any, account_service: Any = None, *, expectancy_loader: Any = None,
+                 stock_strength_evidence: StockStrengthEvidence | None = None) -> None:
         self.integration = integration
         self.account_service = account_service or trading_account_inquiry_service
         self._lock = asyncio.Lock()
@@ -156,6 +161,7 @@ class CoreQuantityRefreshService:
         self.expectancy_loader = expectancy_loader or load_entry_expectancy_observations
         self._expectancy_cache: tuple[datetime, dict] | None = None
         self._expectancy_load: tuple[datetime, asyncio.Task] | None = None
+        self.stock_strength_evidence = stock_strength_evidence
 
     async def _load_expectancy(self, now: datetime) -> dict:
         data = await asyncio.to_thread(self.expectancy_loader, as_of=now)
@@ -164,6 +170,17 @@ class CoreQuantityRefreshService:
             raise ValueError('invalid_expectancy_evidence')
         self._expectancy_cache = now, data
         return data
+
+    async def _stock_strength(self, rows: list, snapshots: dict, now: datetime, deadline: float) -> dict:
+        if not settings.core_quantity_stock_strength_enabled or not rows:
+            return {}
+        try:
+            if self.stock_strength_evidence is None:
+                self.stock_strength_evidence = StockStrengthEvidence()
+            return await self.stock_strength_evidence.collect(rows, snapshots, as_of=now,
+                                                               wait_seconds=max(0, deadline - monotonic()))
+        except Exception:
+            return {}  # Optional provider evidence cannot block quantity or handoff.
 
     @staticmethod
     def _candidate(row: Any, snapshot: Any, execution: dict | None = None) -> dict:
@@ -202,7 +219,7 @@ class CoreQuantityRefreshService:
             'entry_selection': entry_selection,
             'holding_horizon_sessions': holding_horizon_sessions(snapshot),
             'entry_expectancy_eligible': original_wait,
-            'stock_relative_baseline': _stock_relative_baseline(row, snapshot),
+            'stock_relative_baseline': None if settings.core_quantity_stock_strength_enabled else _stock_relative_baseline(row, snapshot),
             'expected_return_pct': getattr(snapshot, 'expected_return_pct', None),
             'atr_pct_14': technical.get('atr_pct_14'),
             'max_safe_notional_krw': feasibility.get('max_safe_notional_krw'),
@@ -352,7 +369,9 @@ class CoreQuantityRefreshService:
         return states, uncertain
 
     async def _calculate(self, rows: list, snapshots: dict, now: datetime, context_rows: list | None = None,
-                         runtime_payload: dict | None = None) -> tuple[list, dict[int, dict], bool]:
+                         runtime_payload: dict | None = None,
+                         stock_strength_deadline: float | None = None,
+                         stock_strength_packets: dict | None = None) -> tuple[list, dict[int, dict], bool]:
         started = monotonic()
         context_rows = context_rows or rows
         executions, per_plan_uncertain = await self._remote(context_rows)
@@ -371,6 +390,9 @@ class CoreQuantityRefreshService:
         cost_bps = Decimal(str(settings.signal_decider_next_open_non_spread_round_trip_cost_bps))
         cost_rate = cost_bps / 10000
         await self._attach_expectancy(candidates, now, cost_bps)
+        stock_strength = stock_strength_packets if stock_strength_packets is not None else await self._stock_strength(
+            rows, snapshots, _elapsed_now(now, started), stock_strength_deadline or started + STOCK_STRENGTH_WAIT_SECONDS,
+        )
         try:
             runtime = runtime_payload if runtime_payload is not None else await self.integration.client.get_runtime_status()
             quantity_account = _object(runtime.get('core_quantity_account'))
@@ -537,6 +559,10 @@ class CoreQuantityRefreshService:
             item['audit']['price_contract_digest'] = source['price_contract_digest']
             item['audit']['entry_selection'] = source['entry_selection']
             item['audit']['allocation_policy_version'] = _allocation_version()
+            if settings.core_quantity_stock_strength_enabled:
+                item['audit']['stock_strength_evidence_version'] = STOCK_STRENGTH_VERSION
+            if item['core_plan_item_id'] in stock_strength:
+                item['audit']['krx_stock_strength'] = stock_strength[item['core_plan_item_id']]
             if source.get('stock_relative_baseline') is not None:
                 item['audit']['stock_relative_baseline'] = source['stock_relative_baseline']
             if source.get('entry_expectancy') is not None:
@@ -598,7 +624,8 @@ class CoreQuantityRefreshService:
             for account_rows in groups.values():
                 try:
                     context_rows = [row for row in rows if row.account_reference == account_rows[0].account_reference]
-                    sized, _, uncertain = await self._calculate(account_rows, snapshots, _elapsed_now(now, started), context_rows)
+                    sized, _, uncertain = await self._calculate(account_rows, snapshots, _elapsed_now(now, started), context_rows,
+                                                              stock_strength_deadline=started + STOCK_STRENGTH_WAIT_SECONDS)
                 except Exception as exc:
                     summary['failed_count'] += len(account_rows)
                     summary['items'].append({'status': 'blocked', 'reason_code': _error_code(exc)})
@@ -734,6 +761,25 @@ class CoreQuantityRefreshService:
                     and self.integration._row_is_dispatchable(row)
                 ):
                     groups[row.account_reference].append(row)
+            # Replay every account's exact pending ACK before any optional wait.
+            for account, account_rows in list(groups.items()):
+                pending_rows = [row for row in account_rows if _state(row).get('pending_request')]
+                if not pending_rows:
+                    continue
+                for row in pending_rows:
+                    try:
+                        outcome = await self._deliver_pending(row, now)
+                    except Exception as exc:
+                        outcome = {'core_plan_item_id': row.id, 'status': 'blocked', 'reason_code': _error_code(exc)}
+                    result['items'].append(outcome)
+                    result['updated_count' if outcome['status'] == 'acknowledged' else 'failed_count'] += 1
+                result['skipped_count'] += len(account_rows) - len(pending_rows)
+                del groups[account]
+            strength_rows = [row for group in groups.values() for row in group]
+            ready_strength = await self._stock_strength(
+                strength_rows, snapshots, _elapsed_now(now, started),
+                started + STOCK_STRENGTH_WAIT_SECONDS,
+            )
             for account_rows in groups.values():
                 due = []
                 settled_rows = []
@@ -743,22 +789,12 @@ class CoreQuantityRefreshService:
                     seconds=settings.core_quantity_event_refresh_seconds,
                 )
                 has_outdated_accounting = False
-                replayed_pending = False
                 runtime_payload = None
                 account_event_due = False
                 event_fingerprint = _execution_event_fingerprint(account_rows)
                 phase, valid_until = _session_window(day, now)
                 for row in account_rows:
                     state = _state(row)
-                    if state.get('pending_request'):
-                        replayed_pending = True
-                        try:
-                            outcome = await self._deliver_pending(row, now)
-                        except Exception as exc:
-                            outcome = {'core_plan_item_id': row.id, 'status': 'blocked', 'reason_code': _error_code(exc)}
-                        result['items'].append(outcome)
-                        result['updated_count' if outcome['status'] == 'acknowledged' else 'failed_count'] += 1
-                        continue
                     settled_rows.append(row)
                     policy = state.get('policy') or {}
                     last_ack = _datetime(state.get('last_ack_at')) or _datetime(policy.get('calculated_at'))
@@ -767,6 +803,8 @@ class CoreQuantityRefreshService:
                     outdated_accounting = (
                         inputs.get('portfolio_accounting_version') != PORTFOLIO_ACCOUNTING_VERSION
                         or inputs.get('allocation_policy_version', LEGACY_ALLOCATION_VERSION) != _allocation_version()
+                        or settings.core_quantity_stock_strength_enabled
+                        and inputs.get('stock_strength_evidence_version') != STOCK_STRENGTH_VERSION
                     )
                     has_outdated_accounting |= outdated_accounting
                     event_due = bool(
@@ -774,6 +812,7 @@ class CoreQuantityRefreshService:
                         and now - last_ack >= timedelta(seconds=settings.core_quantity_event_refresh_seconds)
                         and (inputs.get('account_error')
                              or _object(inputs.get('entry_expectancy')).get('status') == 'load_error'
+                             or row.id in ready_strength and inputs.get('krx_stock_strength') != ready_strength[row.id]
                              or inputs.get('execution_event_fingerprint')
                              != event_fingerprint)
                     )
@@ -784,8 +823,7 @@ class CoreQuantityRefreshService:
                         or event_due
                     ):
                         due.append(row)
-                # Finish exact ACK replay before publishing another account-wide allocation.
-                if not replayed_pending and not due:
+                if not due:
                     last_ack = max((_datetime(_state(row).get('last_ack_at'))
                                     or _datetime(_object(_state(row).get('policy')).get('calculated_at')))
                                    for row in account_rows)
@@ -812,7 +850,7 @@ class CoreQuantityRefreshService:
                             # This cheap DB-only event probe cannot gate the regular renewal.
                             runtime_payload = None
                             result['event_probe_error'] = _error_code(exc)
-                if replayed_pending or not due:
+                if not due:
                     result['skipped_count'] += len(settled_rows)
                     continue
                 due = settled_rows
@@ -821,7 +859,9 @@ class CoreQuantityRefreshService:
                 try:
                     context_rows = [row for row in rows if row.account_reference == account_rows[0].account_reference]
                     sized, executions, uncertain = await self._calculate(account_rows, snapshots, _elapsed_now(now, started), context_rows,
-                                                                        runtime_payload=runtime_payload)
+                                                                        runtime_payload=runtime_payload,
+                                                                        stock_strength_deadline=started + STOCK_STRENGTH_WAIT_SECONDS,
+                                                                        stock_strength_packets=ready_strength)
                     targets = {item['core_plan_item_id']: item for item in sized}
                     for item in targets.values():
                         item['audit']['refresh_reason'] = (

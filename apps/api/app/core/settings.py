@@ -168,6 +168,7 @@ class Settings(BaseSettings):
     signal_decider_next_open_account_targets: str = ''
     core_quantity_sizing_enabled: bool = True
     core_quantity_expectancy_enabled: bool = False
+    core_quantity_stock_strength_enabled: bool = False
     core_quantity_refresh_seconds: int = Field(default=7200, ge=60, le=86400)
     core_quantity_event_refresh_seconds: int = Field(default=300, ge=60, le=7200)
     core_quantity_risk_fraction: float = Field(default=0.015, gt=0, le=0.015, allow_inf_nan=False)
