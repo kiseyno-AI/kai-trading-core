@@ -27,3 +27,8 @@ Keep the analyst's OpenClaw model and reasoning setting aligned with both decide
 ## Web handoff
 
 Use the existing server-side Core bearer credential to call `GET /agent-context/daily-review`. A date filter selects one KRX session and the default query returns recent dates newest first. Poll while status is `running` or `retry_wait`. Show the stage, attempt, evidence coverage, and the two role-specific findings and candidate statuses. Render agent text as plain text. See the [endpoint contract](../.codex/skills/fastapi-trading-api/references/api/agent-context-daily-review.md).
+
+As verified on November 30, 2026, Observatory has no daily-review reader or
+report view; this handoff describes the integration contract, not an existing
+viewer. The [November 23–27 monitoring review](research/weekly-monitoring-review-2026-11-30.md)
+records measured outcomes, the visibility gap and ordered improvement slices.
