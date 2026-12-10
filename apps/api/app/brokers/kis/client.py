@@ -826,8 +826,10 @@ class KISClient:
 
         return payload, response.headers.get('tr_cont', '')
 
-    async def _get(self, path: str, *, tr_id: str, params: Mapping[str, Any]) -> dict[str, Any]:
-        body, _ = await self._get_response(path, tr_id=tr_id, params=params)
+    async def _get(self, path: str, *, tr_id: str, params: Mapping[str, Any],
+                   deadline_guard: Callable[[], None] | None = None) -> dict[str, Any]:
+        body, _ = await self._get_response(path, tr_id=tr_id, params=params,
+                                         **({'deadline_guard': deadline_guard} if deadline_guard is not None else {}))
         return body
 
     async def _get_response(
@@ -1140,6 +1142,7 @@ class KISClient:
         end_date: str,
         period_code: str = 'D',
         adjusted_price: str = '0',
+        deadline_guard: Callable[[], None] | None = None,
     ) -> dict:
         return await self._get(
             '/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice',
@@ -1152,6 +1155,26 @@ class KISClient:
                 'FID_PERIOD_DIV_CODE': period_code,
                 'FID_ORG_ADJ_PRC': adjusted_price,
             },
+            **({'deadline_guard': deadline_guard} if deadline_guard is not None else {}),
+        )
+
+    async def fetch_market_index_daily_chart(
+        self, *, market: str, start_date: str, end_date: str,
+        deadline_guard: Callable[[], None] | None = None,
+    ) -> dict:
+        if market not in {'KOSPI', 'KOSDAQ'}:
+            raise ValueError('market must be KOSPI or KOSDAQ')
+        return await self._get(
+            '/uapi/domestic-stock/v1/quotations/inquire-daily-indexchartprice',
+            tr_id='FHKUP03500100',
+            params={
+                'FID_COND_MRKT_DIV_CODE': 'U',
+                'FID_INPUT_ISCD': '0001' if market == 'KOSPI' else '1001',
+                'FID_INPUT_DATE_1': start_date,
+                'FID_INPUT_DATE_2': end_date,
+                'FID_PERIOD_DIV_CODE': 'D',
+            },
+            **({'deadline_guard': deadline_guard} if deadline_guard is not None else {}),
         )
 
     async def fetch_krx_holiday_calendar(

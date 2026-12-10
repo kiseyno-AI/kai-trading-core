@@ -145,8 +145,69 @@ interpreted as an estimated profitable edge. A stored-data audit on 2026-12-09
 left all 104 recent candidates neutral under these gates, so the deployment
 alone does not promise different quantities or improved realized profits.
 
-`sizing_inputs.stock_relative_baseline` independently certifies a frozen source
-close for Exec's optional KRX recovery check. It binds the exact symbol, KOSPI or
+## Optional certified KRX stock-strength history
+
+`CORE_QUANTITY_STOCK_STRENGTH_ENABLED` defaults to false. It adds optional
+`sizing_inputs.krx_stock_strength` evidence for Exec's independently enabled
+intraday caution-sizing rule. Core does not multiply its quantity by this
+evidence. Price contracts, scores, candidate age, holding horizon, target/stop
+prices and decider decisions keep their existing authority.
+
+Before the target session opens, `StockStrengthEvidence` reads authoritative
+real-domain KIS original stock history (`J`, `FID_ORG_ADJ_PRC=1`) and the matching
+KOSPI (`0001`) or KOSDAQ (`1001`) daily index history. The official index endpoint
+is `inquire-daily-indexchartprice`, TR `FHKUP03500100`, market division `U` and
+period `D`; `bstp_nmix_prpr` is already in index points and is never divided by
+100. Both requests use one bounded date range with no automatic pagination.
+Only the exact 21 KRX sessions immediately before the target session are paired;
+current/future bars, gaps, duplicates, invalid OHLC or nonpositive/nonfinite
+closes leave the evidence unavailable.
+
+The packet uses schema `krx_stock_strength_history_v1`, source
+`kis_original_daily_history`, `price_basis=original`, canonical symbol/market,
+target and source dates, string decision snapshot ID, decision role and an aware
+`collected_at`. Its `history` contains ascending `dates`, `stock_closes` and
+`index_closes` as decimal strings. `history_sha256` hashes UTF-8 compact JSON with
+sorted keys. Raw closes support 20 historical returns; Exec owns the descriptive
+strength/volatility calculations. This is a heuristic, with no profitability or
+calibration claim.
+
+Collection is shared across roles and accounts, with at most four concurrent
+provider requests and 256 tracked series. The complete handoff/refresh call has
+one two-second optional wait budget across all accounts. Slow work continues in
+the background; missing, failed or late evidence cannot block the existing
+quantity or dispatch handoff. A failed series retries at most three times per
+process/source date, at least 300 seconds apart and only before the open.
+Completed stock series and per-market index series are reused independently,
+including when the other series fails. No daily stage or decider is rerun.
+No collection is introduced at an Exec trigger or final order check.
+
+Positive series are written atomically without replacement under
+`default_marker_dir()/stock-strength/<source-date>/`, outside Git; the existing
+`SIGNAL_DECIDER_EVALUATION_REFRESH_DIR` override also controls this root. Retain
+this directory across restarts. An existing conflicting or corrupt file stays
+unavailable; it is never silently replaced. Cache reads after the open require
+receipt after the previous close and strictly before the target open. Requests
+queued behind broker pacing also check that cutoff at actual HTTP dispatch, and
+responses arriving at or after the open cannot become positive evidence.
+
+Each publication binds the cached history to the exact immutable snapshot,
+role, symbol, market and source/target dates. Existing accepted policies receive
+the evidence-version upgrade through the quantity refresh; a slow background
+capture becoming ready admits a revision after the existing 300-second event
+debounce. The original `initial_policy` and price-contract digest remain frozen.
+Unavailable evidence does not itself cause repeated account revisions.
+
+The original frozen decision close may differ from authoritative KIS history;
+it is never rewritten or treated as a certified fallback. When this new flag is
+enabled, new/revised policies omit `stock_relative_baseline` even when no new
+packet is available. Corporate-action flags or an adjacent original-close jump
+above 35% reject optional evidence. These checks catch obvious basis ambiguity;
+they are not complete split/corporate-action detection.
+
+With the new flag disabled, legacy `sizing_inputs.stock_relative_baseline`
+describes a frozen decision source close for the earlier optional KRX recovery
+check. It is not an authoritative KIS history certificate. It binds the symbol, KOSPI or
 KOSDAQ, decision snapshot, target session, immediately previous KRX session,
 positive close and aware source capture time. Core requires capture after that
 session's close and before snapshot creation, with creation before the target
