@@ -20,6 +20,7 @@ WORLD_BANK_SOURCE = 'world_bank'
 FRED_SOURCE = 'fred'
 MACRO_CONTEXT_SCHEMA_VERSION = 'macro_context_v1'
 REFRESH_FAILURE_STATUS_PREFIX = 'refresh_failed_at='
+FRED_YOY_OBSERVATION_LIMIT = 15
 
 
 def _has_pending_refresh_failure(
@@ -819,7 +820,7 @@ class MacroContextService:
             try:
                 payload = await self.fred_client.fetch_latest_observations(
                     series_id=config.series_id,
-                    limit=15 if config.transform == 'yoy_percent' else 5,
+                    limit=FRED_YOY_OBSERVATION_LIMIT if config.transform == 'yoy_percent' else 5,
                 )
                 row, value = self._fred_latest_value(config, payload.get('observations') or [])
                 availability = row.get('yoy_availability')
@@ -1022,13 +1023,18 @@ class MacroContextService:
             by_date[day] = value
         unavailable = []
         latest_period = parsed[0][1]['date']
+        latest_day = parsed[0][0]
+        # Missing rows inside the requested monthly window are malformed, even after a valid dot.
+        first_month = latest_day.year * 12 + latest_day.month - FRED_YOY_OBSERVATION_LIMIT
+        first_year, first_month_index = divmod(first_month, 12)
+        requested_window_start = date(first_year, first_month_index + 1, 1)
         for day, row, value in parsed:
             base_day = day.replace(year=day.year - 1)
             if value is None:
                 unavailable.append({'period': row['date'], 'reason': 'observation_missing'})
                 continue
             if base_day not in by_date:
-                if not unavailable or base_day >= parsed[-1][0]:
+                if not unavailable or base_day >= requested_window_start:
                     raise FREDAPIError(f'FRED returned no base observation for {base_day} to compute YoY')
                 continue
             base = by_date[base_day]

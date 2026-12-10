@@ -259,6 +259,7 @@ class MacroContextObservationStore:
                 .with_for_update()
                 .limit(1)
             ).scalar_one_or_none()
+            # shortcut: Unseeded series have no receipt; add a separate store if they need cooldowns.
             if row is None or _normalize_datetime(row.fetched_at) >= checked_at:
                 return False
             detail = str(row.status_detail or '')

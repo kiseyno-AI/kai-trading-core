@@ -114,6 +114,24 @@ def test_incomplete_or_malformed_observation_windows_remain_failures(rows):
     assert result['observations_unavailable'] == 0
 
 
+def test_missing_latest_point_does_not_hide_a_truncated_numeric_base_window():
+    _, result = _refresh({'CPIAUCSL': [('2026-10-01', '.'), ('2026-09-01', '336.298')]})
+    assert result['observations_failed'] == 1
+    assert result['observations_unavailable'] == 0
+
+
+def test_full_requested_window_with_all_calculable_bases_missing_is_not_a_failure():
+    periods = [
+        '2026-10-01', '2026-09-01', '2026-08-01', '2026-07-01', '2026-06-01',
+        '2026-05-01', '2026-04-01', '2026-03-01', '2026-02-01', '2026-01-01',
+        '2025-12-01', '2025-11-01', '2025-10-01', '2025-09-01', '2025-08-01',
+    ]
+    _, result = _refresh({'CPIAUCSL': [(period, '.' if period in periods[-3:] else '330') for period in periods]})
+    assert result['status'] == 'completed'
+    assert result['observations_unavailable'] == 1
+    assert result['observations_failed'] == 0
+
+
 def test_both_daily_execution_wrappers_preserve_success_and_missing_data_quality():
     from app.eod.daily_pipeline_stages import DailyPipelineStageService
     from app.eod.pykrx_pipeline_runner import _run_daily_macro_context_followup
