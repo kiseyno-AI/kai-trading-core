@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+from math import isfinite
 import threading
 from typing import Any, Sequence
 
@@ -29,6 +30,19 @@ def _has_pending_refresh_failure(
     return str(record.status_detail or '').startswith(
         REFRESH_FAILURE_STATUS_PREFIX
     )
+
+
+def _latest_refresh_check_at(record: MacroContextObservationRecord) -> datetime:
+    fetched = record.fetched_at
+    fetched = fetched if fetched.tzinfo else fetched.replace(tzinfo=timezone.utc)
+    raw = (record.payload or {}).get('raw_observation') or {}
+    availability = raw.get('yoy_availability') or {}
+    try:
+        checked = datetime.fromisoformat(availability.get('checked_at') or '')
+    except (TypeError, ValueError):
+        return fetched
+    checked = checked if checked.tzinfo else checked.replace(tzinfo=timezone.utc)
+    return max(fetched, checked)
 
 
 @dataclass(frozen=True)
@@ -222,6 +236,7 @@ def _series_item(
     record: MacroContextObservationRecord | None,
     now: datetime,
     stale_after_hours: int,
+    knowledge_cutoff_at: datetime | None = None,
 ) -> dict[str, Any]:
     if record is None:
         return {
@@ -246,7 +261,7 @@ def _series_item(
     age = _age_hours(record.fetched_at, now=now)
     stale = age is not None and age > stale_after_hours
     status = 'stale' if stale else 'available'
-    return {
+    item = {
         'source': record.source,
         'series_id': record.series_id,
         'series_name': record.series_name or config.series_name,
@@ -264,6 +279,13 @@ def _series_item(
             'freshness_status': 'stale' if stale else 'fresh',
         },
     }
+    raw = (record.payload or {}).get('raw_observation')
+    if config.transform == 'yoy_percent' and isinstance(raw, dict) and isinstance(raw.get('yoy_availability'), dict):
+        availability = dict(raw['yoy_availability'])
+        checked_at = availability.get('checked_at')
+        if not checked_at or knowledge_cutoff_at is None or datetime.fromisoformat(checked_at) < knowledge_cutoff_at:
+            item['availability'] = availability
+    return item
 
 
 def _label_growth(value: float | None) -> str:
@@ -442,52 +464,51 @@ class MacroContextService:
         retry_scope: dict[str, Any] | None = None
         if not force and latest_fetched_at is not None and min_interval.total_seconds() > 0:
             comparable = latest_fetched_at if latest_fetched_at.tzinfo else latest_fetched_at.replace(tzinfo=timezone.utc)
-            if now - comparable.astimezone(timezone.utc) < min_interval:
-                refresh_configs = self._enabled_refresh_series()
-                latest_by_series = self.store.load_latest_by_series(
-                    series_keys=[(config.source, config.series_id) for config in refresh_configs],
-                    as_of_date=now.date(),
+            refresh_configs = self._enabled_refresh_series()
+            latest_by_series = self.store.load_latest_by_series(
+                series_keys=[(config.source, config.series_id) for config in refresh_configs],
+                as_of_date=now.date(),
+            )
+            cutoff = now - min_interval
+            retry_series_keys = {
+                (config.source, config.series_id)
+                for config in refresh_configs
+                if (
+                    (record := latest_by_series.get((config.source, config.series_id))) is None
+                    or _has_pending_refresh_failure(record)
+                    or _latest_refresh_check_at(record) <= cutoff
                 )
-                cutoff = now - min_interval
-                retry_series_keys = {
-                    (config.source, config.series_id)
-                    for config in refresh_configs
-                    if (
-                        (record := latest_by_series.get((config.source, config.series_id))) is None
-                        or _has_pending_refresh_failure(record)
-                        or (
-                            record.fetched_at
-                            if record.fetched_at.tzinfo is not None
-                            else record.fetched_at.replace(tzinfo=timezone.utc)
-                        ).astimezone(timezone.utc)
-                        <= cutoff
-                    )
+            }
+            if not retry_series_keys:
+                next_check = min(
+                    (_latest_refresh_check_at(record) for record in latest_by_series.values()),
+                    default=comparable,
+                )
+                return {
+                    'status': 'skipped',
+                    'reason': 'macro_context_refresh_not_due',
+                    'trigger': trigger,
+                    'latest_fetched_at': latest_fetched_at.isoformat(),
+                    'next_due_at': (next_check + min_interval).isoformat(),
+                    'observations_upserted': 0,
+                    'observations_failed': 0,
+                    'source_statuses': self._configured_source_statuses(),
+                    'context': self.get_context(now=now),
                 }
-                if not retry_series_keys:
-                    return {
-                        'status': 'skipped',
-                        'reason': 'macro_context_refresh_not_due',
-                        'trigger': trigger,
-                        'latest_fetched_at': latest_fetched_at.isoformat(),
-                        'next_due_at': (comparable.astimezone(timezone.utc) + min_interval).isoformat(),
-                        'observations_upserted': 0,
-                        'observations_failed': 0,
-                        'source_statuses': self._configured_source_statuses(),
-                        'context': self.get_context(now=now),
-                    }
-                retry_scope = {
-                    'mode': 'missing_or_due_series',
-                    'missing_or_due_series': [list(key) for key in sorted(retry_series_keys)],
-                    'recent_series_skipped': len(refresh_configs) - len(retry_series_keys),
-                }
+            retry_scope = {
+                'mode': 'missing_or_due_series',
+                'missing_or_due_series': [list(key) for key in sorted(retry_series_keys)],
+                'recent_series_skipped': len(refresh_configs) - len(retry_series_keys),
+            }
 
         source_result = _run_coroutine(
             self._refresh_sources(now=now, only_series_keys=retry_series_keys)
         )
         observations_upserted = int(source_result.get('observations_upserted') or 0)
         observations_failed = int(source_result.get('observations_failed') or 0)
+        observations_unavailable = int(source_result.get('observations_unavailable') or 0)
         context = self.get_context(now=now)
-        if observations_failed == 0 and context.get('status') == 'available':
+        if observations_failed == 0 and (context.get('status') == 'available' or observations_unavailable > 0):
             status = 'completed'
         elif observations_upserted > 0 or context.get('status') in {'partial', 'stale'}:
             status = 'partial'
@@ -499,6 +520,7 @@ class MacroContextService:
             'fetched_at': now.isoformat(),
             'observations_upserted': observations_upserted,
             'observations_failed': observations_failed,
+            'observations_unavailable': observations_unavailable,
             'source_statuses': source_result.get('source_statuses') or {},
             'series_statuses': source_result.get('series_statuses') or [],
             'context': context,
@@ -532,6 +554,7 @@ class MacroContextService:
                 record=latest.get((config.source, config.series_id)),
                 now=resolved_now,
                 stale_after_hours=stale_after_hours,
+                knowledge_cutoff_at=knowledge_cutoff_at,
             )
             series_items.append(item)
             if config.regime_key:
@@ -634,6 +657,7 @@ class MacroContextService:
             'series_statuses': series_statuses,
             'observations_upserted': observations_upserted,
             'observations_failed': observations_failed,
+            'observations_unavailable': int(fred_result.get('observations_unavailable') or 0),
         }
 
     async def _refresh_world_bank(
@@ -782,6 +806,7 @@ class MacroContextService:
         series_statuses: list[dict[str, Any]] = []
         observations_upserted = 0
         observations_failed = 0
+        observations_unavailable = 0
         for index, config in enumerate(configs):
             daily_pipeline_live_progress.thread_stage_progress(
                 {
@@ -797,6 +822,20 @@ class MacroContextService:
                     limit=15 if config.transform == 'yoy_percent' else 5,
                 )
                 row, value = self._fred_latest_value(config, payload.get('observations') or [])
+                availability = row.get('yoy_availability')
+                if value is None:
+                    self.store.mark_refresh_unavailable(
+                        source=FRED_SOURCE, series_id=config.series_id,
+                        checked_at=now, availability=availability,
+                    )
+                    observations_unavailable += 1
+                    series_statuses.append({
+                        'source': FRED_SOURCE, 'series_id': config.series_id,
+                        'status': 'unavailable', 'reason': 'fred_reported_missing_observation',
+                        'retryable': False, 'action_required': 'await_new_observation',
+                        'availability': availability,
+                    })
+                    continue
                 period = str(row.get('date') or '').strip()
                 if not period:
                     raise FREDAPIError('FRED returned an empty observation date')
@@ -829,6 +868,7 @@ class MacroContextService:
                         'observation_period': record.observation_period,
                         'observation_date': record.observation_date.isoformat(),
                         'fetched_at': record.fetched_at.isoformat(),
+                        **({'availability': availability} if isinstance(availability, dict) else {}),
                     }
                 )
             except FREDConfigurationError as exc:
@@ -861,17 +901,20 @@ class MacroContextService:
                     }
                 )
 
-        status = 'available' if observations_upserted == len(configs) and observations_failed == 0 else 'partial' if observations_upserted > 0 else 'unavailable'
+        processed = observations_upserted + observations_unavailable
+        status = 'available' if processed == len(configs) and observations_failed == 0 else 'partial' if processed > 0 else 'unavailable'
         return {
             'source_status': {
                 'status': status,
                 'series_count': len(configs),
                 'observations_upserted': observations_upserted,
                 'observations_failed': observations_failed,
+                'observations_unavailable': observations_unavailable,
             },
             'series_statuses': series_statuses,
             'observations_upserted': observations_upserted,
             'observations_failed': observations_failed,
+            'observations_unavailable': observations_unavailable,
         }
 
     @staticmethod
@@ -945,31 +988,67 @@ class MacroContextService:
         cls,
         config: MacroSeriesConfig,
         rows: Sequence[dict[str, Any]],
-    ) -> tuple[dict[str, Any], float]:
+    ) -> tuple[dict[str, Any], float | None]:
+        if config.transform == 'yoy_percent':
+            return cls._fred_latest_yoy(rows)
         row = cls._select_first_numeric_fred_row(rows)
         if row is None:
             raise FREDAPIError('FRED returned no numeric observations')
         value = _to_float(row.get('value'))
-        if value is None:
+        if value is None or not isfinite(value):
             raise FREDAPIError('FRED returned an empty latest value')
-        if config.transform != 'yoy_percent':
-            return row, value
-        try:
-            latest = date.fromisoformat(str(row.get('date') or '')[:10])
-        except ValueError as exc:
-            raise FREDAPIError('FRED returned an invalid observation date') from exc
-        base_date = latest.replace(year=latest.year - 1).isoformat()
-        base = next(
-            (
-                _to_float(item.get('value'))
-                for item in rows
-                if isinstance(item, dict) and str(item.get('date') or '')[:10] == base_date
-            ),
-            None,
-        )
-        if not base:
-            raise FREDAPIError(f'FRED returned no base observation for {base_date} to compute YoY')
-        return {**row, 'level': row.get('value'), 'base_date': base_date, 'base_level': base}, round((value / base - 1.0) * 100.0, 3)
+        return row, value
+
+    @staticmethod
+    def _fred_latest_yoy(rows: Sequence[dict[str, Any]]) -> tuple[dict[str, Any], float | None]:
+        if not rows:
+            raise FREDAPIError('FRED returned no observations to compute YoY')
+        parsed = []
+        by_date = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                raise FREDAPIError('FRED returned an invalid observation row')
+            period = row.get('date')
+            try:
+                day = date.fromisoformat(str(period))
+            except ValueError as exc:
+                raise FREDAPIError('FRED returned an invalid observation date') from exc
+            if day.isoformat() != period or day.day != 1 or parsed and day >= parsed[-1][0]:
+                raise FREDAPIError('FRED returned invalid descending observation dates')
+            value = None if row.get('value') == '.' else _to_float(row.get('value'))
+            if row.get('value') != '.' and (value is None or not isfinite(value) or value <= 0):
+                raise FREDAPIError('FRED returned an invalid positive YoY index level')
+            parsed.append((day, row, value))
+            by_date[day] = value
+        unavailable = []
+        latest_period = parsed[0][1]['date']
+        for day, row, value in parsed:
+            base_day = day.replace(year=day.year - 1)
+            if value is None:
+                unavailable.append({'period': row['date'], 'reason': 'observation_missing'})
+                continue
+            if base_day not in by_date:
+                if not unavailable or base_day >= parsed[-1][0]:
+                    raise FREDAPIError(f'FRED returned no base observation for {base_day} to compute YoY')
+                continue
+            base = by_date[base_day]
+            if base is None:
+                unavailable.append({'period': row['date'], 'base_period': base_day.isoformat(), 'reason': 'base_observation_missing'})
+                continue
+            result = (value / base - 1.0) * 100.0
+            if not isfinite(result):
+                raise FREDAPIError('FRED returned an invalid YoY result')
+            selected = {**row, 'level': row.get('value'), 'base_date': base_day.isoformat(), 'base_level': base}
+            if unavailable:
+                selected['yoy_availability'] = {
+                    'status': 'fallback_previous_period', 'latest_provider_period': latest_period,
+                    'selected_period': row['date'], 'unavailable_periods': unavailable,
+                }
+            return selected, round(result, 3)
+        return {**rows[0], 'yoy_availability': {
+            'status': 'unavailable', 'latest_provider_period': latest_period,
+            'selected_period': None, 'unavailable_periods': unavailable,
+        }}, None
 
     @staticmethod
     def _select_first_numeric_fred_row(rows: Sequence[dict[str, Any]]) -> dict[str, Any] | None:

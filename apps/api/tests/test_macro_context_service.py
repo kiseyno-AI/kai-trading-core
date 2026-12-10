@@ -695,6 +695,21 @@ class _InMemoryMacroStore:
         )
         return True
 
+    def mark_refresh_unavailable(self, *, source, series_id, checked_at, availability):
+        key = (source, series_id)
+        record = self.records.get(key)
+        if record is None or record.fetched_at >= checked_at:
+            return False
+        payload = dict(record.payload or {})
+        raw = dict(payload.get('raw_observation') or {})
+        raw['yoy_availability'] = {
+            **availability, 'status': 'cached_previous_period',
+            'selected_period': record.observation_period, 'checked_at': checked_at.isoformat(),
+        }
+        payload['raw_observation'] = raw
+        self.records[key] = MacroContextObservationRecord(**{**record.__dict__, 'payload': payload, 'status_detail': None})
+        return True
+
 
 class _OnceFailingWorldBankClient(FakeWorldBankClient):
     def __init__(self, failed_series_id: str) -> None:
