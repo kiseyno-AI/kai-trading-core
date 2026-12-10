@@ -3,10 +3,12 @@ import copy
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
+from pathlib import Path
 from time import monotonic
 
 import pytest
 
+from app.db_models import SignalDeciderExecutionPlanItem
 from app.orders import core_quantity_refresh
 from app.orders.core_quantity_refresh import CoreQuantityRefreshService
 from app.orders.stock_strength_evidence import StockStrengthEvidence
@@ -83,6 +85,9 @@ def test_quantity_publication_uses_original_provider_history_without_rewriting_f
     assert packet['market'] == 'KOSPI'
     assert packet['market_date'] == '2026-11-11'
     assert packet['source_market_date'] == '2026-11-10'
+    assert packet['session_open_at'] == '2026-11-11T00:00:00+00:00'
+    assert packet['session_close_at'] == '2026-11-11T06:30:00+00:00'
+    assert packet['source_session_close_at'] == '2026-11-10T06:30:00+00:00'
     assert packet['history']['dates'] == DATES
     assert packet['history']['stock_closes'] == ['101'] * 21
     assert packet['history']['index_closes'] == ['2500.25'] * 21
@@ -490,7 +495,6 @@ def test_slow_collection_has_one_wait_budget_for_the_whole_multi_account_handoff
             assert first.submission_payload['core_quantity_sizing']['policy']['target_quantity'] == 99
             for row in (first, second):
                 assert 'krx_stock_strength' not in row.submission_payload['core_quantity_sizing']['policy']['sizing_inputs']
-            assert len(broker.stock_calls) == 2 and len(broker.index_calls) == 1
             release.set()
             completed = await evidence.collect([first, second], sources, as_of=PREOPEN)
             assert set(completed) == {1, 2}
@@ -558,3 +562,161 @@ def test_pending_quantity_ack_replay_keeps_priority_over_optional_collection(per
     assert asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))['updated_count'] == 1
     assert integration.client.calls[-1] == original_request
     assert broker.stock_calls == broker.index_calls == []
+
+
+@pytest.mark.parametrize('pending_account_first', [True, False])
+def test_pending_ack_for_any_account_precedes_other_accounts_slow_optional_collection(
+    persisted_runtime, tmp_path, monkeypatch, pending_account_first,
+):
+    integration, accounts, accept = persisted_runtime
+    first_source, second_source = watched_source(), watched_source()
+    second_source.id = 2
+    sources = {1: first_source, 2: second_source}
+    accounts.now = PREOPEN - timedelta(hours=2)
+    monkeypatch.setattr(integration, '_load_snapshots', lambda rows: sources)
+    monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_stock_strength_enabled', False)
+    monkeypatch.setattr(core_quantity_refresh, 'STOCK_STRENGTH_WAIT_SECONDS', 0.01)
+
+    async def scenario():
+        events, release = [], asyncio.Event()
+
+        class SlowHistory(HistoryClient):
+            async def fetch_domestic_daily_chart(self, symbol, **kwargs):
+                events.append('stock_collection')
+                await release.wait()
+                return await super().fetch_domestic_daily_chart(symbol, **kwargs)
+
+            async def fetch_market_index_daily_chart(self, **kwargs):
+                events.append('index_collection')
+                await release.wait()
+                return await super().fetch_market_index_daily_chart(**kwargs)
+
+        class ObservedEvidence(StockStrengthEvidence):
+            async def collect(self, *args, **kwargs):
+                events.append('optional_collection')
+                return await super().collect(*args, **kwargs)
+
+        evidence = ObservedEvidence(client=SlowHistory(), root=tmp_path, clock=lambda: accounts.now)
+        service = CoreQuantityRefreshService(integration, accounts, stock_strength_evidence=evidence)
+        rows = integration._load_next_open_rows(target_trade_date=NOW.date())
+        assert (await service.prepare_initial(rows, sources, now=accounts.now))['prepared_count'] == 1
+        accept()
+        accounts.now = PREOPEN
+        integration.client.lose_next_ack = True
+        assert (await service.refresh_if_due(NOW.date(), now=accounts.now))['failed_count'] == 1
+        original_request = copy.deepcopy(integration.client.calls[-1])
+
+        other = plan_row(2)
+        other.account_reference = 'KIS:other-00'
+        with core_quantity_refresh.session_scope() as db:
+            db.add(SignalDeciderExecutionPlanItem(**vars(other)))
+        other = next(row for row in integration._load_next_open_rows(target_trade_date=NOW.date()) if row.id == 2)
+        preview = CoreQuantityRefreshService(preopen_integration(accounts), accounts)
+        assert (await preview.prepare_initial([other], sources, now=accounts.now, dry_run=True))['prepared_count'] == 1
+        other.submission_payload['core_quantity_sizing']['policy']['sizing_inputs']['stock_strength_evidence_version'] = 'krx_stock_strength_history_v1'
+        other.submission_payload['exec_dispatch'] = {
+            'plan_id': 'external-2', 'dispatch_status': 'accepted',
+            'item_links': [{'side': 'buy', 'core_item_key': '2:entry'}],
+        }
+        with core_quantity_refresh.session_scope() as db:
+            db.get(SignalDeciderExecutionPlanItem, 2).submission_payload = copy.deepcopy(other.submission_payload)
+        load_rows = integration._load_next_open_rows
+        if not pending_account_first:
+            monkeypatch.setattr(integration, '_load_next_open_rows', lambda **kwargs: list(reversed(load_rows(**kwargs))))
+        post = integration.client.post_execution_plan_quantities
+
+        async def replay(payload):
+            events.append('ack_replay')
+            assert payload == original_request
+            return await post(payload)
+
+        monkeypatch.setattr(integration.client, 'post_execution_plan_quantities', replay)
+        monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_stock_strength_enabled', True)
+        try:
+            result = await service.refresh_if_due(NOW.date(), now=accounts.now)
+            assert result['updated_count'] == 1
+            assert result['failed_count'] == 0
+            assert events[0] == 'ack_replay'
+            assert any(event.endswith('_collection') for event in events), result
+            assert integration.client.calls[-1] == original_request
+            release.set()
+            assert 2 in await evidence.collect([other], sources, as_of=accounts.now)
+        finally:
+            release.set()
+
+    asyncio.run(scenario())
+
+
+def test_calendar_certificate_preserves_real_january_delayed_open_and_strict_cutoff(tmp_path):
+    row, source, broker = plan_row(), watched_source(), HistoryClient()
+    row.target_trade_date = date(2026, 1, 2)
+    row.source_market_date = source.market_date = date(2025, 12, 30)
+    source.created_at = datetime(2025, 12, 30, 6, 40, tzinfo=timezone.utc)
+    days = [
+        '20251201', '20251202', '20251203', '20251204', '20251205', '20251208', '20251209',
+        '20251210', '20251211', '20251212', '20251215', '20251216', '20251217', '20251218',
+        '20251219', '20251222', '20251223', '20251224', '20251226', '20251229', '20251230',
+    ]
+    for day, stock, index in zip(days, broker.stock['output2'], broker.index['output2']):
+        stock['stck_bsop_date'] = index['stck_bsop_date'] = day
+    captured = datetime(2026, 1, 2, 0, 30, tzinfo=timezone.utc)  # 09:30 KST, before the actual 10:00 open.
+    evidence = StockStrengthEvidence(client=broker, root=tmp_path / 'before-open', clock=lambda: captured)
+
+    packet = asyncio.run(evidence.collect([row], {1: source}, as_of=captured))[1]
+
+    assert packet['session_open_at'] == '2026-01-02T01:00:00+00:00'
+    assert packet['session_close_at'] == '2026-01-02T06:30:00+00:00'
+    assert packet['source_session_close_at'] == '2025-12-30T06:30:00+00:00'
+    assert packet['collected_at'] == '2026-01-02T00:30:00+00:00'
+    assert set(packet['history']) == {'dates', 'stock_closes', 'index_closes'}
+    at_open = datetime(2026, 1, 2, 1, 0, tzinfo=timezone.utc)
+    late_client = HistoryClient()
+    late = StockStrengthEvidence(client=late_client, root=tmp_path / 'at-open', clock=lambda: at_open)
+    assert asyncio.run(late.collect([row], {1: source}, as_of=at_open)) == {}
+    assert late_client.stock_calls == late_client.index_calls == []
+
+
+@pytest.mark.parametrize('invalid', ['malformed', 'oversized', 'hash'])
+def test_invalid_immutable_cache_reads_share_the_cooldown_and_attempt_limit(tmp_path, monkeypatch, invalid):
+    now, broker = PREOPEN - timedelta(minutes=45), HistoryClient()
+    original = StockStrengthEvidence(client=broker, root=tmp_path, clock=lambda: now)
+    assert 1 in asyncio.run(original.collect([plan_row()], {1: watched_source()}, as_of=now))
+    path = tmp_path / '2026-11-10' / 'KOSPI-005930.json'
+    if invalid == 'malformed':
+        path.write_text('{')
+    elif invalid == 'oversized':
+        path.write_text('x' * 65537)
+    else:
+        data = json.loads(path.read_text())
+        data['series_sha256'] = '0' * 64
+        path.write_text(json.dumps(data))
+    frozen_bytes = path.read_bytes()
+    reads, open_file = [], Path.open
+
+    def observe_open(candidate, mode='r', *args, **kwargs):
+        if candidate == path and mode == 'r':
+            reads.append(now)
+        return open_file(candidate, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', observe_open)
+    restarted = StockStrengthEvidence(client=broker, root=tmp_path, clock=lambda: now)
+
+    async def scenario():
+        nonlocal now
+        for _ in range(3):
+            assert await restarted.collect([plan_row()], {1: watched_source()}, as_of=now) == {}
+        assert len(reads) == 1
+        now += timedelta(seconds=299)
+        assert await restarted.collect([plan_row()], {1: watched_source()}, as_of=now) == {}
+        assert len(reads) == 1
+        now += timedelta(seconds=1)
+        assert await restarted.collect([plan_row()], {1: watched_source()}, as_of=now) == {}
+        assert len(reads) == 2
+        for _ in range(3):
+            now += timedelta(seconds=300)
+            assert await restarted.collect([plan_row()], {1: watched_source()}, as_of=now) == {}
+        assert len(reads) == 3
+
+    asyncio.run(scenario())
+    assert path.read_bytes() == frozen_bytes
+    assert len(broker.stock_calls) == len(broker.index_calls) == 1

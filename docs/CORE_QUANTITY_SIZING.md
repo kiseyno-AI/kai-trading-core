@@ -166,7 +166,13 @@ closes leave the evidence unavailable.
 The packet uses schema `krx_stock_strength_history_v1`, source
 `kis_original_daily_history`, `price_basis=original`, canonical symbol/market,
 target and source dates, string decision snapshot ID, decision role and an aware
-`collected_at`. Its `history` contains ascending `dates`, `stock_closes` and
+`collected_at`. Required aware ISO metadata `session_open_at`, `session_close_at`
+and `source_session_close_at` carries the target open/close and previous-session
+close from Core's exact KRX calendar. Exec uses these authenticated policy fields
+for capture bounds, session length and special opens without another calendar
+GET. For example, 2026-01-02 opens at 10:00 KST and closes at 15:30; a 09:30
+capture remains preopen. These fields stay outside the historical data hash.
+Its `history` contains ascending `dates`, `stock_closes` and
 `index_closes` as decimal strings. `history_sha256` hashes UTF-8 compact JSON with
 sorted keys. Raw closes support 20 historical returns; Exec owns the descriptive
 strength/volatility calculations. This is a heuristic, with no profitability or
@@ -178,9 +184,15 @@ one two-second optional wait budget across all accounts. Slow work continues in
 the background; missing, failed or late evidence cannot block the existing
 quantity or dispatch handoff. A failed series retries at most three times per
 process/source date, at least 300 seconds apart and only before the open.
+Malformed, oversized and hash-invalid cache reads also consume that bounded
+load-attempt budget, preventing repeated reads on every scheduler tick; their
+immutable files remain untouched.
 Completed stock series and per-market index series are reused independently,
 including when the other series fails. No daily stage or decider is rerun.
 No collection is introduced at an Exec trigger or final order check.
+All accounts' persisted pending quantity ACKs replay before any optional
+collection begins. Their exact requests retain priority over another account's
+two-second evidence wait, and replayed cohorts are not recalculated in that call.
 
 Positive series are written atomically without replacement under
 `default_marker_dir()/stock-strength/<source-date>/`, outside Git; the existing

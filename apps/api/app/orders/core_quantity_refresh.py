@@ -761,10 +761,21 @@ class CoreQuantityRefreshService:
                     and self.integration._row_is_dispatchable(row)
                 ):
                     groups[row.account_reference].append(row)
-            # Exact pending ACK replay keeps priority over optional collection.
-            strength_rows = [row for group in groups.values()
-                             if not any(_state(item).get('pending_request') for item in group)
-                             for row in group]
+            # Replay every account's exact pending ACK before any optional wait.
+            for account, account_rows in list(groups.items()):
+                pending_rows = [row for row in account_rows if _state(row).get('pending_request')]
+                if not pending_rows:
+                    continue
+                for row in pending_rows:
+                    try:
+                        outcome = await self._deliver_pending(row, now)
+                    except Exception as exc:
+                        outcome = {'core_plan_item_id': row.id, 'status': 'blocked', 'reason_code': _error_code(exc)}
+                    result['items'].append(outcome)
+                    result['updated_count' if outcome['status'] == 'acknowledged' else 'failed_count'] += 1
+                result['skipped_count'] += len(account_rows) - len(pending_rows)
+                del groups[account]
+            strength_rows = [row for group in groups.values() for row in group]
             ready_strength = await self._stock_strength(
                 strength_rows, snapshots, _elapsed_now(now, started),
                 started + STOCK_STRENGTH_WAIT_SECONDS,
@@ -778,22 +789,12 @@ class CoreQuantityRefreshService:
                     seconds=settings.core_quantity_event_refresh_seconds,
                 )
                 has_outdated_accounting = False
-                replayed_pending = False
                 runtime_payload = None
                 account_event_due = False
                 event_fingerprint = _execution_event_fingerprint(account_rows)
                 phase, valid_until = _session_window(day, now)
                 for row in account_rows:
                     state = _state(row)
-                    if state.get('pending_request'):
-                        replayed_pending = True
-                        try:
-                            outcome = await self._deliver_pending(row, now)
-                        except Exception as exc:
-                            outcome = {'core_plan_item_id': row.id, 'status': 'blocked', 'reason_code': _error_code(exc)}
-                        result['items'].append(outcome)
-                        result['updated_count' if outcome['status'] == 'acknowledged' else 'failed_count'] += 1
-                        continue
                     settled_rows.append(row)
                     policy = state.get('policy') or {}
                     last_ack = _datetime(state.get('last_ack_at')) or _datetime(policy.get('calculated_at'))
@@ -822,8 +823,7 @@ class CoreQuantityRefreshService:
                         or event_due
                     ):
                         due.append(row)
-                # Finish exact ACK replay before publishing another account-wide allocation.
-                if not replayed_pending and not due:
+                if not due:
                     last_ack = max((_datetime(_state(row).get('last_ack_at'))
                                     or _datetime(_object(_state(row).get('policy')).get('calculated_at')))
                                    for row in account_rows)
@@ -850,7 +850,7 @@ class CoreQuantityRefreshService:
                             # This cheap DB-only event probe cannot gate the regular renewal.
                             runtime_payload = None
                             result['event_probe_error'] = _error_code(exc)
-                if replayed_pending or not due:
+                if not due:
                     result['skipped_count'] += len(settled_rows)
                     continue
                 due = settled_rows

@@ -70,6 +70,7 @@ class StockStrengthEvidence:
         source = KRX_EXCHANGE_CALENDAR.previous_session(day.isoformat()).date()
         dates = [item.date().isoformat() for item in KRX_EXCHANGE_CALENDAR.sessions_window(source.isoformat(), -21)]
         opened = KRX_EXCHANGE_CALENDAR.session_open(day.isoformat()).to_pydatetime()
+        target_closed = KRX_EXCHANGE_CALENDAR.session_close(day.isoformat()).to_pydatetime()
         closed = KRX_EXCHANGE_CALENDAR.session_close(source.isoformat()).to_pydatetime()
         market = _specific_snapshot_krx_market(snapshot)
         if (
@@ -86,7 +87,10 @@ class StockStrengthEvidence:
             raise ValueError('stock_strength_decision_binding_invalid')
         return {'symbol': row.symbol, 'market': market, 'market_date': day.isoformat(),
                 'source_market_date': source.isoformat(), 'decision_snapshot_id': str(row.decision_snapshot_id),
-                'decision_agent_name': row.decision_agent_name, 'dates': dates, 'opened': opened, 'closed': closed}
+                'decision_agent_name': row.decision_agent_name, 'dates': dates,
+                'opened': opened, 'closed': closed, 'target_closed': target_closed,
+                'session_open_at': opened.isoformat(), 'session_close_at': target_closed.isoformat(),
+                'source_session_close_at': closed.isoformat()}
 
     def _guard(self, binding: dict) -> None:
         if not binding['closed'] <= _time(self.clock()) < binding['opened']:
@@ -184,14 +188,14 @@ class StockStrengthEvidence:
                     'source_market_date': binding['source_market_date'], 'dates': binding['dates'],
                     'symbol': binding['symbol'] if kind == 'stock' else None}
         path = self.root / binding['source_market_date'] / f"{binding['market']}-{key[-1]}.json"
+        count, _ = self._attempts.get(key, (0, None))
+        self._attempts[key] = count + 1, _time(self.clock())
         try:
             cached = await asyncio.to_thread(self._read, path, expected, binding, _time(self.clock()))
             if cached is not None:
                 return cached
             async with self._slots:
                 self._guard(binding)
-                count, _ = self._attempts.get(key, (0, None))
-                self._attempts[key] = count + 1, _time(self.clock())
                 params = {'start_date': binding['dates'][0].replace('-', ''),
                           'end_date': binding['source_market_date'].replace('-', ''),
                           'deadline_guard': lambda: self._guard(binding)}
@@ -248,7 +252,8 @@ class StockStrengthEvidence:
             if captured > cutoff:
                 continue
             history = {'dates': list(binding['dates']), 'stock_closes': list(stock['closes']), 'index_closes': list(index['closes'])}
-            packets[row_id] = {key: value for key, value in binding.items() if key not in {'dates', 'opened', 'closed'}}
+            packets[row_id] = {key: value for key, value in binding.items()
+                               if key not in {'dates', 'opened', 'closed', 'target_closed'}}
             packets[row_id].update(schema_version=SCHEMA_VERSION, source=SOURCE, price_basis='original',
                                    collected_at=captured.isoformat(), history=history, history_sha256=_sha(history))
         return packets
