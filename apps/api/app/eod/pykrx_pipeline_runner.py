@@ -1378,7 +1378,7 @@ def _extract_raw_result_counts(
         }
 
     if stage_id == 'macro_context_refresh':
-        succeeded = _int(result.get('observations_upserted'))
+        succeeded = _int(result.get('observations_upserted')) + _int(result.get('observations_unavailable'))
         failed = _int(result.get('observations_failed'))
         total = succeeded + failed
         return {

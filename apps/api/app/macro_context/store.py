@@ -223,11 +223,64 @@ class MacroContextObservationStore:
                 return False
             if _normalize_datetime(row.fetched_at) >= normalized_failed_at:
                 return False
+            raw = (row.payload or {}).get('raw_observation') or {}
+            checked_at = (raw.get('yoy_availability') or {}).get('checked_at')
+            if checked_at and _normalize_datetime(checked_at) >= normalized_failed_at:
+                return False
             normalized_reason = ' '.join(str(reason).split())[:500]
             row.status_detail = (
                 f'refresh_failed_at={normalized_failed_at.isoformat()}; '
                 f'{normalized_reason}'
             )
+            session.flush()
+            return True
+
+    def mark_refresh_unavailable(
+        self,
+        *,
+        source: str,
+        series_id: str,
+        checked_at: datetime,
+        availability: dict[str, Any],
+    ) -> bool:
+        """Annotate an existing value without changing its observation or freshness."""
+        with session_scope() as session:
+            row = session.execute(
+                select(MacroContextObservation)
+                .where(
+                    MacroContextObservation.source == source,
+                    MacroContextObservation.series_id == series_id,
+                )
+                .order_by(
+                    MacroContextObservation.observation_date.desc(),
+                    MacroContextObservation.fetched_at.desc(),
+                    MacroContextObservation.id.desc(),
+                )
+                .with_for_update()
+                .limit(1)
+            ).scalar_one_or_none()
+            # shortcut: Unseeded series have no receipt; add a separate store if they need cooldowns.
+            if row is None or _normalize_datetime(row.fetched_at) >= checked_at:
+                return False
+            detail = str(row.status_detail or '')
+            if detail.startswith('refresh_failed_at='):
+                failed_at = detail.split(';', 1)[0].removeprefix('refresh_failed_at=')
+                if _normalize_datetime(failed_at) >= checked_at:
+                    return False
+            payload = deepcopy(row.payload or {})
+            raw = dict(payload.get('raw_observation') or {})
+            prior_check = (raw.get('yoy_availability') or {}).get('checked_at')
+            if prior_check and _normalize_datetime(prior_check) >= checked_at:
+                return False
+            raw['yoy_availability'] = {
+                **deepcopy(availability),
+                'status': 'cached_previous_period',
+                'selected_period': row.observation_period,
+                'checked_at': checked_at.isoformat(),
+            }
+            payload['raw_observation'] = raw
+            row.payload = payload
+            row.status_detail = None
             session.flush()
             return True
 
