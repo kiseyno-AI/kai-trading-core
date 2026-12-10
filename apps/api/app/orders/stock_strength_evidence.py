@@ -213,6 +213,8 @@ class StockStrengthEvidence:
             return None
 
     def _task(self, kind: str, binding: dict) -> asyncio.Task | None:
+        if _time(self.clock()) < binding['closed']:
+            return None
         key = binding['source_market_date'], binding['market'], binding['symbol'] if kind == 'stock' else 'index'
         task = self._loads.get(key)
         if task is not None and (not task.done() or not task.cancelled() and task.result() is not None):

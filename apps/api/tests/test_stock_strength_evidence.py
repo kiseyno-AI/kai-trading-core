@@ -720,3 +720,32 @@ def test_invalid_immutable_cache_reads_share_the_cooldown_and_attempt_limit(tmp_
     asyncio.run(scenario())
     assert path.read_bytes() == frozen_bytes
     assert len(broker.stock_calls) == len(broker.index_calls) == 1
+
+
+def test_preclose_ticks_do_not_read_cache_or_spend_the_first_eligible_load(tmp_path, monkeypatch):
+    now = datetime(2026, 11, 10, 5, 0, tzinfo=timezone.utc)
+    source, broker = watched_source(), HistoryClient()
+    source.created_at = datetime(2026, 11, 10, 4, 0, tzinfo=timezone.utc)
+    reads, open_file = [], Path.open
+
+    def observe_open(candidate, mode='r', *args, **kwargs):
+        if candidate.is_relative_to(tmp_path) and mode == 'r':
+            reads.append(now)
+        return open_file(candidate, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', observe_open)
+    evidence = StockStrengthEvidence(client=broker, root=tmp_path, clock=lambda: now)
+
+    async def scenario():
+        nonlocal now
+        for _ in range(3):
+            assert await evidence.collect([plan_row()], {1: source}, as_of=now) == {}
+            now += timedelta(seconds=300)
+        assert reads == []
+        assert broker.stock_calls == broker.index_calls == []
+        now = datetime(2026, 11, 10, 6, 31, tzinfo=timezone.utc)
+        packet = (await evidence.collect([plan_row()], {1: source}, as_of=now))[1]
+        assert packet['collected_at'] == '2026-11-10T06:31:00+00:00'
+        assert len(broker.stock_calls) == len(broker.index_calls) == 1
+
+    asyncio.run(scenario())
