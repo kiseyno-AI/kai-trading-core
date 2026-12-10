@@ -1034,7 +1034,7 @@ class MacroContextService:
                 unavailable.append({'period': row['date'], 'reason': 'observation_missing'})
                 continue
             if base_day not in by_date:
-                if not unavailable or base_day >= requested_window_start:
+                if not unavailable or base_day >= min(requested_window_start, parsed[-1][0]):
                     raise FREDAPIError(f'FRED returned no base observation for {base_day} to compute YoY')
                 continue
             base = by_date[base_day]
