@@ -4,17 +4,18 @@ from pydantic import ValidationError
 from app.core.settings import Settings
 
 
-def test_market_open_drive_settings_use_bounded_five_minute_refresh() -> None:
+def test_market_open_drive_settings_use_bounded_fifteen_second_refresh() -> None:
     configured = Settings(_env_file=None)
 
-    assert configured.market_snapshot_open_drive_refresh_interval_seconds == 300
+    assert configured.market_snapshot_open_drive_refresh_interval_seconds == 15
     assert configured.market_snapshot_open_drive_max_age_seconds == 360
+    assert configured.market_snapshot_investor_flow_refresh_interval_seconds == 300
 
 
 @pytest.mark.parametrize(
     ('field_name', 'value'),
     (
-        ('market_snapshot_open_drive_refresh_interval_seconds', 59),
+        ('market_snapshot_open_drive_refresh_interval_seconds', 9),
         ('market_snapshot_open_drive_refresh_interval_seconds', 601),
         ('market_snapshot_open_drive_max_age_seconds', 59),
         ('market_snapshot_open_drive_max_age_seconds', 901),

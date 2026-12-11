@@ -71,6 +71,8 @@ class EODBackgroundRunner:
     def __init__(self, interval_seconds: int = 60) -> None:
         self.interval_seconds = interval_seconds
         self._task: asyncio.Task | None = None
+        self._market_authority_task: asyncio.Task | None = None
+        self._market_authority_tick: dict | None = None
         self._running = False
         self._step_timeout_cooldowns: dict[str, datetime] = {}
         self._blocking_step_tasks: dict[str, asyncio.Task] = {}
@@ -142,6 +144,15 @@ class EODBackgroundRunner:
                 else None
             ),
             'task_alive': bool(self._task is not None and not self._task.done()),
+            'market_authority': {
+                'enabled': settings.background_runner_enabled,
+                'task_alive': bool(
+                    self._market_authority_task is not None
+                    and not self._market_authority_task.done()
+                ),
+                'interval_seconds': settings.market_snapshot_open_drive_refresh_interval_seconds,
+                'last_tick': dict(self._market_authority_tick) if self._market_authority_tick else None,
+            },
             'interval_seconds': self.interval_seconds,
             'started_at': self._started_at.isoformat() if self._started_at else None,
             'stopped_at': self._stopped_at.isoformat() if self._stopped_at else None,
@@ -218,19 +229,14 @@ class EODBackgroundRunner:
         return current
 
     def _next_poll_interval_seconds(self, market: object | None) -> int:
-        if self._open_drive_market_time(market) is None:
-            return self.interval_seconds
-        return min(
-            self.interval_seconds,
-            settings.market_snapshot_open_drive_refresh_interval_seconds,
-        )
+        return self.interval_seconds
 
     def _claim_market_snapshot_open_drive_refresh(self, market: object) -> bool:
         current = self._open_drive_market_time(market)
         if current is None:
             return False
 
-        interval_seconds = settings.market_snapshot_open_drive_refresh_interval_seconds
+        interval_seconds = settings.market_snapshot_investor_flow_refresh_interval_seconds
         window_start = current.replace(hour=8, minute=50, second=0, microsecond=0)
         elapsed_seconds = int((current - window_start).total_seconds())
         bucket_started_at = window_start + timedelta(
@@ -429,10 +435,19 @@ class EODBackgroundRunner:
         self._started_at = datetime.now(timezone.utc)
         self._stopped_at = None
         self._task = asyncio.create_task(self._run_loop(), name='eod-background-runner')
+        if settings.background_runner_enabled:
+            self._market_authority_task = asyncio.create_task(
+                self._run_market_authority_loop(), name='krx-market-buy-authority',
+            )
 
     async def stop(self) -> None:
         self._running = False
         self._stopped_at = datetime.now(timezone.utc)
+        if self._market_authority_task:
+            self._market_authority_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._market_authority_task
+            self._market_authority_task = None
         # Cancelling an asyncio.to_thread wrapper cannot stop its worker thread.
         # Keep the task registered until its callback observes real completion so
         # a same-process restart cannot launch a duplicate critical refresh.
@@ -451,6 +466,54 @@ class EODBackgroundRunner:
                 with suppress(asyncio.CancelledError):
                     await admission
         await auto_pykrx_eod_scheduler.stop()
+
+    async def _run_market_authority_loop(self) -> None:
+        """Publish market changes without waiting for planning or daily work."""
+        loop = asyncio.get_running_loop()
+        while self._running:
+            started = loop.time()
+            tick: dict = {'started_at': datetime.now(timezone.utc).isoformat(), 'error': None}
+            self._market_authority_tick = tick
+            try:
+                market = await async_get_market_state()
+                if not settings.background_runner_enabled or self._open_drive_market_time(market) is None:
+                    tick['status'] = 'idle'
+                else:
+                    # Poll cadence is not an expiry for valid completed data;
+                    # individual broker requests already have bounded waits.
+                    snapshot = await market_snapshot_service.refresh_market_indices_if_due(
+                        trigger='market_authority:open',
+                    )
+                    if not self._running:
+                        return
+                    tick['collection_seconds'] = round(loop.time() - started, 3)
+                    if snapshot is None:
+                        tick['status'] = 'collection_in_flight'
+                    else:
+                        delivery_started = loop.time()
+                        result = (
+                            await signal_decider_exec_integration_service.synchronize_current_buy_authority()
+                            if market.state == 'OPEN'
+                            else {'accounts': {}, 'errors': []}
+                        )
+                        accounts = result.get('accounts') or {}
+                        delivery_failed = bool(result.get('errors')) or any(
+                            account.get('errors') for account in accounts.values()
+                        )
+                        tick['status'] = 'delivery_failed' if delivery_failed else 'completed'
+                        tick['action'] = result.get('route_action')
+                        tick['source_observed_at'] = result.get('source_observed_at')
+                        tick['delivery_seconds'] = round(loop.time() - delivery_started, 3)
+                        tick['acknowledged'] = bool(accounts) and all(
+                            account.get('ack') is not None for account in accounts.values()
+                        )
+            except Exception as exc:
+                tick.update(status='error', error=type(exc).__name__)
+                logger.warning('Market authority tick failed: %s', type(exc).__name__)
+            finally:
+                tick['completed_at'] = datetime.now(timezone.utc).isoformat()
+            interval = float(settings.market_snapshot_open_drive_refresh_interval_seconds)
+            await asyncio.sleep(max(1.0, interval - (loop.time() - started)))
 
     async def _run_blocking_step(
         self,
@@ -863,16 +926,13 @@ class EODBackgroundRunner:
                         ),
                     )
                     force_index_refresh = self._claim_market_snapshot_open_drive_refresh(market)
-                    await self._run_buy_authority_critical_step(
-                        name='market_snapshot_refresh_if_due',
-                        market=market,
-                        awaitable=self._run_async_step(
-                            'market_snapshot_refresh_if_due',
-                            market_snapshot_service.refresh_market_snapshot_if_due(
-                                trigger='background_runner:open',
-                                force_index=force_index_refresh,
-                            ),
-                            fail_closed=True,
+                    # Index authority is owned by the independent fast task;
+                    # optional FX/flow timeouts must not revoke valid BUY plans.
+                    await self._run_async_step(
+                        'market_snapshot_refresh_if_due',
+                        market_snapshot_service.refresh_market_snapshot_if_due(
+                            trigger='background_runner:open',
+                            force_index=force_index_refresh,
                         ),
                     )
                     market_snapshot_refreshed = True

@@ -118,6 +118,42 @@ def core_buy_authority_scope_key(
     )
 
 
+def _observation_is_superseded(
+    session: Session,
+    state: CoreExecBuyAuthorityState,
+    observation: CoreBuyAuthorityObservationV1,
+) -> bool:
+    if state.latest_observation_id == observation.observation_id:
+        return False
+    stored_evaluation = state.evaluated_at
+    if stored_evaluation.tzinfo is None:
+        stored_evaluation = stored_evaluation.replace(tzinfo=timezone.utc)
+    if observation.market_date < state.market_date or observation.evaluated_at < stored_evaluation:
+        return True
+    if observation.market_date != state.market_date:
+        return False
+    for index, market in enumerate(observation.market_evidence):
+        if market.status != 'available' or market.observed_at is None:
+            continue
+        evidence = CoreExecBuyAuthorityOutbox.payload['market_evidence'][index]
+        # Retain the last proven source even across unavailable observations.
+        previous = session.scalar(
+            select(evidence['observed_at'].as_string())
+            .where(
+                CoreExecBuyAuthorityOutbox.scope_key == state.scope_key,
+                CoreExecBuyAuthorityOutbox.payload['market_date'].as_string() == observation.market_date.isoformat(),
+                evidence['status'].as_string() == 'available',
+                evidence['authoritative'].as_boolean().is_(True),
+                evidence['observed_at'].as_string().is_not(None),
+            )
+            .order_by(CoreExecBuyAuthorityOutbox.delivery_sequence.desc())
+            .limit(1)
+        )
+        if previous is not None and market.observed_at < _parse_datetime(previous):
+            return True
+    return False
+
+
 def build_core_buy_authority_observation(
     *,
     route_authority: dict[str, Any],
@@ -260,6 +296,10 @@ class CoreExecBuyAuthorityBridge:
             elif existing is not None and state is None:
                 conflict_message = (
                     'durable observation exists without its authority scope state'
+                )
+            elif state is not None and _observation_is_superseded(session, state, observation):
+                return StagedCoreBuyAuthorityObservation(
+                    observation_id=state.latest_observation_id, scope_key=scope_key,
                 )
             elif existing is None:
                 if observation.action == 'block_new_buy':

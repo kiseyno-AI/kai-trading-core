@@ -149,7 +149,7 @@ agent-sized plans remain compatible. See [quantity planning](CORE_QUANTITY_SIZIN
 - `POST /disclosures/dart/fundamentals/backfill/current-universe?symbol_limit=25&symbol_offset=0&capture_limit=250&fs_div=CFS`
 - `GET /disclosures/dart/filings/document?rcept_no=20250312000123`
 - `GET /disclosures/dart/filings/xbrl?rcept_no=20250312000123&report_code=11011`
-- `GET /eod/status`
+- `GET /eod/status` (includes `background_runner.market_authority`: the independent 15-second index collection and scoped authority delivery task, with liveness, source/action, ACK and latency diagnostics)
 - `GET /eod/freshness`
 - `GET /eod/pipeline/status?market_date=YYYY-MM-DD&fs_div=CFS&include_diagnostics=false&include_feedback_context=false`
 - `GET /eod/pipeline/live?events=40`

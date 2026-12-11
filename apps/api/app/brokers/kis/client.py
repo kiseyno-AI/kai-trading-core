@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from app.brokers.kis.request_rate_limit import KISRequestRateLimitError, KISRequestRateLimiter
 from app.brokers.kis.token_cache import (
     CachedKISToken,
     CachedKISTokenFailure,
@@ -173,6 +174,33 @@ class KISClient:
         delay = self._reserve_request_slot_delay()
         if delay > 0:
             await asyncio.sleep(delay)
+
+    async def _wait_for_shared_request_slot(self, *, timeout_seconds: float = 10.0) -> None:
+        try:
+            interval = (
+                settings.kis_shared_rest_demo_interval_seconds if self.use_mock
+                else settings.kis_shared_rest_real_interval_seconds
+            )
+            limiter = KISRequestRateLimiter(
+                directory=settings.kis_token_cache_directory,
+                environment=self._environment(), app_key=settings.kis_app_key,
+                interval_seconds=max(interval, settings.kis_min_request_interval_seconds),
+            )
+            deadline = limiter.deadline_after(timeout_seconds)
+            while True:
+                limiter.remaining_seconds(deadline)
+                admission = await run_token_cache_io(limiter.try_acquire_lease, deadline_ns=deadline)
+                remaining = limiter.remaining_seconds(deadline)
+                if admission.delay_seconds == 0 and admission.is_current():
+                    limiter.remaining_seconds(deadline)
+                    return
+                if admission.delay_seconds > 0:
+                    await asyncio.sleep(min(remaining, admission.delay_seconds))
+        except KISRequestRateLimitError as exc:
+            raise KISClientError('Shared KIS REST request budget is unavailable', retryable=True) from exc
+
+    async def _shared_request_hook(self, _request: httpx.Request) -> None:
+        await self._wait_for_shared_request_slot()
 
     def _environment(self) -> str:
         return 'demo' if self.use_mock else 'real'
@@ -511,6 +539,7 @@ class KISClient:
             async with httpx.AsyncClient(
                 base_url=self.base_url,
                 timeout=float(settings.kis_token_request_timeout_seconds),
+                event_hooks={'request': [self._shared_request_hook]},
             ) as client:
                 try:
                     async with asyncio.timeout(
@@ -645,7 +674,10 @@ class KISClient:
             'appkey': settings.kis_app_key,
             'secretkey': settings.kis_app_secret,
         }
-        async with httpx.AsyncClient(base_url=self.base_url, timeout=15.0) as client:
+        async with httpx.AsyncClient(
+            base_url=self.base_url, timeout=15.0,
+            event_hooks={'request': [self._shared_request_hook]},
+        ) as client:
             try:
                 response = await request_with_audit(
                     client,
@@ -681,7 +713,10 @@ class KISClient:
         }
 
     async def _issue_hashkey(self, *, headers: Mapping[str, str], payload: Mapping[str, Any]) -> str | None:
-        async with httpx.AsyncClient(base_url=self.base_url, timeout=15.0) as client:
+        async with httpx.AsyncClient(
+            base_url=self.base_url, timeout=15.0,
+            event_hooks={'request': [self._shared_request_hook]},
+        ) as client:
             try:
                 response = await request_with_audit(
                     client,
@@ -755,15 +790,16 @@ class KISClient:
         )
         if not ledger_read:
             await self._wait_for_request_slot()
-        client_options: dict[str, Any] = {}
-        if ledger_read or deadline_guard is not None:
-            async def check_request_deadline(_request: httpx.Request) -> None:
-                if ledger_read:
-                    await self._wait_for_request_slot(ledger_read=True)
-                if deadline_guard is not None:
-                    deadline_guard()
+        async def check_request_deadline(_request: httpx.Request) -> None:
+            if ledger_read:
+                await self._wait_for_request_slot(ledger_read=True)
+            if deadline_guard is not None:
+                deadline_guard()
+            await self._wait_for_shared_request_slot()
+            if deadline_guard is not None:
+                deadline_guard()
 
-            client_options['event_hooks'] = {'request': [check_request_deadline]}
+        client_options: dict[str, Any] = {'event_hooks': {'request': [check_request_deadline]}}
         async with httpx.AsyncClient(base_url=self.base_url, timeout=15.0, **client_options) as client:
             try:
                 response = await request_with_audit(

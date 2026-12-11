@@ -34,8 +34,10 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
         disposition: RecoveryOnlyScheduleDisposition,
         *,
         refreshed_market_state: MarketState | None = None,
+        runner: EODBackgroundRunner | None = None,
+        snapshot_error: Exception | None = None,
     ) -> dict[str, object]:
-        runner = EODBackgroundRunner(interval_seconds=0)
+        runner = runner or EODBackgroundRunner(interval_seconds=0)
         market_state = MarketState(
             market='KRX',
             state='OPEN',
@@ -80,7 +82,7 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
                 patch(
                     'app.eod.runner.market_snapshot_service.'
                     'refresh_market_snapshot_if_due',
-                    new=AsyncMock(),
+                    new=AsyncMock(side_effect=snapshot_error),
                 )
             )
             stack.enter_context(
@@ -152,6 +154,20 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
             'reconcile': reconcile,
             'refresh_portfolio': refresh_portfolio,
         }
+
+    async def test_optional_market_failures_do_not_revoke_valid_market_authority(self) -> None:
+        runner = EODBackgroundRunner(interval_seconds=0)
+        with patch.object(
+            runner_module.signal_decider_exec_integration_service,
+            'revoke_delegated_buys_for_unavailable_market_evidence',
+            new=AsyncMock(),
+        ) as revoke:
+            for _ in range(3):
+                await self._run_open_recovery_disposition_tick(
+                    RecoveryOnlyScheduleDisposition.NO_DEBT,
+                    runner=runner, snapshot_error=TimeoutError('slow optional flow/FX'),
+                )
+            revoke.assert_not_awaited()
 
     def test_runner_has_no_wait_recheck_runtime_surface(self) -> None:
         runner = EODBackgroundRunner(interval_seconds=60)
@@ -312,7 +328,7 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
             runner._buy_authority_critical_failures,
         )
 
-    def test_open_drive_poll_interval_cannot_undersample_refresh_buckets(self) -> None:
+    def test_fast_market_collection_does_not_accelerate_daily_or_planning_work(self) -> None:
         runner = EODBackgroundRunner(interval_seconds=900)
         open_market = MarketState(
             market='KRX',
@@ -332,9 +348,9 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
 
         with patch(
             'app.eod.runner.settings.market_snapshot_open_drive_refresh_interval_seconds',
-            300,
+            15,
         ):
-            self.assertEqual(runner._next_poll_interval_seconds(open_market), 300)
+            self.assertEqual(runner._next_poll_interval_seconds(open_market), 900)
             self.assertEqual(runner._next_poll_interval_seconds(after_window), 900)
 
     def test_open_drive_snapshot_force_due_obeys_window_and_five_minute_cadence(self) -> None:
@@ -664,7 +680,7 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
                     return_exceptions=True,
                 )
 
-    async def test_open_snapshot_timeout_fails_closed_before_plan_and_dispatch(self) -> None:
+    async def test_open_optional_snapshot_timeout_keeps_plan_and_dispatch_running(self) -> None:
         runner = EODBackgroundRunner(interval_seconds=0)
         market_state = MarketState(
             market='KRX',
@@ -714,8 +730,8 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
                 runner._running = True
                 await runner._run_loop()
 
-            refresh_plan.assert_not_called()
-            dispatch_plan.assert_not_awaited()
+            refresh_plan.assert_called_once()
+            dispatch_plan.assert_awaited_once()
             revoke_delegated_buys.assert_not_awaited()
         finally:
             release_snapshot.set()
