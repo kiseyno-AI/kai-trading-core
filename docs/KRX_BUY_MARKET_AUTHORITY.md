@@ -29,9 +29,15 @@ verified index evidence.
 
 The existing `core_exec_buy_authority_observation_v1` contract carries both
 markets' decision, source time and reason, exact scope and canonical material
-fingerprint. A fresh advancing allow releases the scoped fence through its
+fingerprint. Each market also carries `breadth_fingerprint`, binding its market,
+UTC observation time and exact conservative advancing/declining/unchanged/universe
+counts. Exec computes the same digest from verified cached counts. Changed
+numbers supersede an older allow even when provider timestamps are identical.
+A fresh advancing allow releases the scoped fence through its
 existing persisted state, item projection and matching ACK. No 15-minute recovery
 cooldown or two-observation streak applies to Core-managed market admission.
+The ACK retains `healthy_observation_count` for compatibility and diagnostics;
+it is not a recovery waiting condition.
 
 Exec must not use the legacy hourly risk-flag latch or the allocation-only
 35%/0.70 thresholds to overrule this market decision. Allocation can still reduce
@@ -40,7 +46,9 @@ quantity, including to zero when whole-share or capital limits require it.
 If either cached index observation is newer than its corresponding accepted
 Core evidence, admission waits for the new Core observation. Compare each
 market's source watermark independently; the route's oldest timestamp alone
-cannot detect a newer observation in the other market. Old, replayed, conflicting
+cannot detect a newer observation in the other market. A changed valid count
+fingerprint with later trusted Core evaluation also permits same-time correction
+of a block. Old, replayed, conflicting
 or incomplete evidence cannot release a newer block.
 
 Source times continue to establish freshness, same-session membership and
@@ -52,6 +60,12 @@ its ACK are processed, not when a wall-clock timer expires.
 Account risk, runtime pause/kill, current prices, full costs, order ownership,
 quantity commitments and protective exits retain their own controls. No daily
 agent rerun is necessary for market recovery.
+
+Deploy the compatible Exec receiver before the Core emitter. The new digest is
+an optional v1 field so old packets still parse with their original identity;
+they cannot authorize a proven Core entry against fresh cached numerical
+evidence until a matching new Core observation supplies the digest. No database
+migration is required.
 
 ## Why the policies differed
 

@@ -1508,6 +1508,7 @@ def _current_route_live_market_buy_authority(
                 'status': 'available' if source_ready else 'unavailable',
                 'authoritative': source_ready,
                 'action': 'allow' if source_allows else 'block_new_buy',
+                'market_breadth': authority.get('market_breadth') if source_ready else None,
                 'observed_at': (
                     observed_at.isoformat()
                     if source_ready and observed_at is not None

@@ -1,6 +1,16 @@
 # GET /trading/orders/next-open-execution and POST /trading/orders/next-open-execution/run-if-due
 
 ## Summary
+Core-managed v4 KRX entry uses one current scoped Core market-admission
+decision. Its existing internal authority observation adds optional
+`market_evidence[].breadth_fingerprint`, binding the market, UTC source time and
+exact conservative up/down/flat/universe counts. Matching current evidence
+releases a market block without a fixed recovery wait; a newer observation or
+same-time count correction requires a new matching Core decision. Deploy the
+compatible Exec receiver before the Core emitter. Read-only Core request paths
+and their authentication remain unchanged. See
+[the market-authority contract](../../../../../docs/KRX_BUY_MARKET_AUTHORITY.md).
+
 Core-sized BUY policies now reserve one shared account-wide downside budget,
 including current net holdings, pending BUYs and all simultaneous conditional
 rights. The effective Core/Exec risk fraction is at most 1.5%; fee reserves and
