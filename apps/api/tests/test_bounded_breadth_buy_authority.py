@@ -106,6 +106,52 @@ def _observation(
     )
 
 
+@pytest.mark.parametrize(
+    ('counts', 'expected_action'),
+    [
+        ((350, 100, 550), 'allow'),
+        ((320, 100, 580), 'allow'),
+        ((300, 100, 600), 'block_new_buy'),
+        ((400, 0, 600), 'block_new_buy'),
+    ],
+)
+def test_current_numbers_alone_determine_market_recovery(
+    counts: tuple[int, int, int], expected_action: str,
+) -> None:
+    def snapshot_at(
+        values: tuple[int, int, int], observed_at: str,
+    ) -> dict[str, Any]:
+        snapshot = _snapshot_context(kosdaq_counts=values, observed_at=observed_at)
+        for market in snapshot['payload']['markets'].values():
+            up, flat, down = values
+            market.update(advancers=up, unchanged=flat, decliners=down)
+            market['breadth_raw_buckets'].update(
+                advancers=up, unchanged=flat, decliners=down,
+            )
+            completeness = market['breadth_completeness']
+            completeness.update(
+                status='verified', expected_symbol_count=1000,
+                observed_symbol_count=1000, unobserved_symbol_count=0,
+                coverage_ratio=1.0,
+            )
+            completeness['expected_universe']['symbol_count'] = 1000
+        return snapshot
+
+    blocked = _observation(
+        snapshot_at((200, 10, 790), OBSERVED_AT), server_time=OBSERVED_AT,
+    )
+    recovered_at = '2026-12-08T11:50:01+09:00'
+    current = _observation(
+        snapshot_at(counts, recovered_at), server_time=recovered_at,
+    )
+
+    assert blocked.action == 'block_new_buy'
+    assert current.action == expected_action
+    assert current.authoritative is True
+    assert current.source_observed_at == datetime.fromisoformat(recovered_at)
+    assert current.observation_id != blocked.observation_id
+
+
 @pytest.mark.parametrize('session_time', ['14:31:00', '15:00:00', '15:30:00'])
 def test_regular_session_normal_breadth_delivers_allow_after_strategy_window(
     session_time: str,

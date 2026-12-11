@@ -1389,6 +1389,7 @@ def _current_live_market_buy_authority(
         market_relative_provenance=unavailable_provenance,
         open_drive_context=open_drive,
     )
+    # Core owns market admission; Exec sizing posture must not replace this decision.
     risk_off = bool(
         regime.get('posture') == 'risk_off'
         and regime.get('recommended_exec_action') == 'reject'
