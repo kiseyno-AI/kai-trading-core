@@ -174,3 +174,36 @@ class MarketAuthorityFastRunnerTests(unittest.IsolatedAsyncioTestCase):
                 publish.assert_not_awaited()
             finally:
                 await runner.stop()
+
+    async def test_completed_index_is_published_even_when_collection_exceeds_cadence(self) -> None:
+        runner = EODBackgroundRunner()
+        release_main = asyncio.Event()
+        delivered = asyncio.Event()
+
+        async def collect(**_kwargs):
+            await asyncio.sleep(1.1)
+            return {'status': 'ready'}
+
+        async def publish():
+            delivered.set()
+            return {'route_action': 'allow', 'accounts': {}, 'errors': []}
+
+        market = SimpleNamespace(
+            market='KRX', state='OPEN', is_trading_day=True,
+            server_time='2026-12-11T10:00:00+09:00',
+        )
+        with (
+            patch.object(runner, '_run_loop', AsyncMock(side_effect=release_main.wait)),
+            patch('app.eod.runner.settings.background_runner_enabled', True),
+            patch('app.eod.runner.settings.market_snapshot_open_drive_refresh_interval_seconds', 1),
+            patch('app.eod.runner.async_get_market_state', AsyncMock(return_value=market)),
+            patch('app.eod.runner.market_snapshot_service.refresh_market_indices_if_due', AsyncMock(side_effect=collect)),
+            patch('app.eod.runner.signal_decider_exec_integration_service.synchronize_current_buy_authority', AsyncMock(side_effect=publish)),
+            patch('app.eod.runner.auto_pykrx_eod_scheduler.stop', AsyncMock()),
+        ):
+            try:
+                await runner.start()
+                await asyncio.wait_for(delivered.wait(), timeout=2)
+                assert not release_main.is_set()
+            finally:
+                await runner.stop()

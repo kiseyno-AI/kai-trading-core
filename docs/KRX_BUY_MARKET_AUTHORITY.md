@@ -111,7 +111,9 @@ with a longer shared interval in both services.
 configured interval, source observation, last action, ACK presence and measured
 collection/delivery durations. Fifteen seconds is a collection target, not a
 guaranteed end-to-end deadline: provider response time, shared-budget contention
-and the durable ACK still take time. Threshold recovery has no additional timer.
+and the durable ACK still take time. Completed valid proof is delivered even when
+collection crosses its next polling slot; individual broker waits remain bounded.
+Threshold recovery has no additional timer.
 
 ## Why the policies differed
 

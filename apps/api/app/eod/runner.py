@@ -479,12 +479,10 @@ class EODBackgroundRunner:
                 if not settings.background_runner_enabled or self._open_drive_market_time(market) is None:
                     tick['status'] = 'idle'
                 else:
-                    # An unfinished collection is not new recovery evidence.
-                    snapshot = await asyncio.wait_for(
-                        market_snapshot_service.refresh_market_indices_if_due(
-                            trigger='market_authority:open',
-                        ),
-                        timeout=float(settings.market_snapshot_open_drive_refresh_interval_seconds),
+                    # Poll cadence is not an expiry for valid completed data;
+                    # individual broker requests already have bounded waits.
+                    snapshot = await market_snapshot_service.refresh_market_indices_if_due(
+                        trigger='market_authority:open',
                     )
                     if not self._running:
                         return
