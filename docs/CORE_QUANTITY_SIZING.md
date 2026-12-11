@@ -288,8 +288,10 @@ quantity calculations. It is also an execution ceiling when an immediate BUY
 has no separate chase price; quantity revisions cannot raise this ceiling.
 Exec subtracts lifetime fills and outstanding BUY reservations again at its
 final order boundary. Unknown broker submission outcomes prohibit increases.
-Existing pause, kill switch, market/hourly risk-off, cash, exposure, cost and
-broker limits remain execution checks.
+Existing pause, kill switch, current scoped Core market authority, cash,
+exposure, cost and broker limits remain execution checks. Core-managed v4 KRX
+buys use the [single market-admission policy](KRX_BUY_MARKET_AUTHORITY.md);
+allocation posture and the legacy hourly latch do not add a second veto.
 
 Inspect the existing Core plan response's `submission.core_quantity_sizing` for
 calculation inputs, current policy, pending delivery, last ACK and errors. Exec's

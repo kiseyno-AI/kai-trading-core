@@ -22,6 +22,7 @@ from app.orders.buy_authority_contract import (
     CoreBuyAuthorityAckV1,
     CoreBuyAuthorityObservationV1,
     core_buy_authority_material_fingerprint,
+    market_breadth_material_fingerprint,
 )
 
 
@@ -174,6 +175,11 @@ def build_core_buy_authority_observation(
                 'action': item.get('action'),
                 'observed_at': _parse_datetime(item.get('observed_at')),
                 'reason_code': item.get('reason_code'),
+                'breadth_fingerprint': market_breadth_material_fingerprint(
+                    market=str(item.get('market')),
+                    observed_at=_parse_datetime(item.get('observed_at')),
+                    breadth=item.get('market_breadth') or {},
+                ),
             }
             for item in evidence
             if isinstance(item, dict)

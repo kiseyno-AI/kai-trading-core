@@ -1989,7 +1989,10 @@ agent output and plan ranking:
 | Coverage | Fresh authoritative evidence for both KOSPI and KOSDAQ, including a route-wide observation when the candidate set is empty |
 | Scope | The exact KIS/KRX/KRW runtime mode and account reference; unrelated US, crypto, runtime, or account lanes are not projected |
 | Delivery | Core commits the scoped authority state and pending outbox row in one transaction, then calls Exec `POST /runtime/core-buy-authority/observations` |
-| Identity | A canonical material fingerprint plus idempotent `observation_id`; duplicates cannot advance a healthy streak, and stale or conflicting reuse fails closed |
+| Identity | A canonical material fingerprint plus idempotent `observation_id`; duplicates cannot clear a newer block, and stale or conflicting reuse fails closed |
+| Numerical identity | Per-market `breadth_fingerprint` binds market, UTC source time and conservative up/down/flat/universe integer counts; same-time corrections require a matching current Core decision |
+| Market policy | Core is the single admission authority; both markets must clear the existing 30%/60%/0.50 severe-breadth predicate |
+| Recovery | One fresh advancing allow, followed by completed projection and matching ACK; no fixed recovery cooldown or healthy-observation streak |
 | OPEN admission | The latest exact-scope ACK must match the observation and report both `fence_active=false` and `projection_pending=false` before Core dispatches a new v4 buy |
 
 Unavailable or stale required market evidence produces an explicit
@@ -2001,11 +2004,17 @@ items. An interrupted projection therefore remains fenced and is safely
 retryable by observation ID.
 
 A healthy authority ACK releases only the applicable scoped market-authority
-fence. Account-drawdown latches use the separate account-recovery observer
-contract. Neither recovery resumes a paused or kill-switched runtime, bypasses
-the independent hourly risk-off gate, or reactivates a rejected, cancelled, or
-expired order. Every fresh candidate must re-enter the current runtime, account,
-session, quote, sizing, exposure, and broker-boundary gates.
+fence. Core-managed v4 KRX buys do not depend on the legacy hourly risk-flag
+latch or a second Exec sizing-posture veto. Newer cached evidence for either
+market supersedes an older allow until Core publishes its current decision.
+Account-drawdown latches retain their separate account-recovery contract.
+Neither recovery resumes a paused or kill-switched runtime or reactivates a
+rejected, cancelled, or expired order. Every candidate must re-enter the current
+runtime, account, session, quote, sizing, exposure, and broker-boundary gates.
+See [the numerical policy and source-ordering contract](KRX_BUY_MARKET_AUTHORITY.md).
+The optional digest preserves legacy packet identities when absent. Deploy the
+compatible Exec receiver first; verified Core emissions populate the digest.
+`healthy_observation_count` remains informational for ACK compatibility.
 
 ## Exec evidence constraints visible through Core
 

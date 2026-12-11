@@ -7,6 +7,10 @@ from typing import Any
 import pytest
 
 from app.orders.buy_authority_bridge import build_core_buy_authority_observation
+from app.orders.buy_authority_contract import (
+    CoreBuyAuthorityObservationV1,
+    core_buy_authority_material_fingerprint,
+)
 from app.orders.next_open_execution import _current_route_live_market_buy_authority
 
 
@@ -106,6 +110,52 @@ def _observation(
     )
 
 
+@pytest.mark.parametrize(
+    ('counts', 'expected_action'),
+    [
+        ((350, 100, 550), 'allow'),
+        ((320, 100, 580), 'allow'),
+        ((300, 100, 600), 'block_new_buy'),
+        ((400, 0, 600), 'block_new_buy'),
+    ],
+)
+def test_current_numbers_alone_determine_market_recovery(
+    counts: tuple[int, int, int], expected_action: str,
+) -> None:
+    def snapshot_at(
+        values: tuple[int, int, int], observed_at: str,
+    ) -> dict[str, Any]:
+        snapshot = _snapshot_context(kosdaq_counts=values, observed_at=observed_at)
+        for market in snapshot['payload']['markets'].values():
+            up, flat, down = values
+            market.update(advancers=up, unchanged=flat, decliners=down)
+            market['breadth_raw_buckets'].update(
+                advancers=up, unchanged=flat, decliners=down,
+            )
+            completeness = market['breadth_completeness']
+            completeness.update(
+                status='verified', expected_symbol_count=1000,
+                observed_symbol_count=1000, unobserved_symbol_count=0,
+                coverage_ratio=1.0,
+            )
+            completeness['expected_universe']['symbol_count'] = 1000
+        return snapshot
+
+    blocked = _observation(
+        snapshot_at((200, 10, 790), OBSERVED_AT), server_time=OBSERVED_AT,
+    )
+    recovered_at = '2026-12-08T11:50:01+09:00'
+    current = _observation(
+        snapshot_at(counts, recovered_at), server_time=recovered_at,
+    )
+
+    assert blocked.action == 'block_new_buy'
+    assert current.action == expected_action
+    assert current.authoritative is True
+    assert current.source_observed_at == datetime.fromisoformat(recovered_at)
+    assert current.observation_id != blocked.observation_id
+
+
 @pytest.mark.parametrize('session_time', ['14:31:00', '15:00:00', '15:30:00'])
 def test_regular_session_normal_breadth_delivers_allow_after_strategy_window(
     session_time: str,
@@ -121,6 +171,33 @@ def test_regular_session_normal_breadth_delivers_allow_after_strategy_window(
     assert observation.source_observed_at == datetime.fromisoformat(observed_at)
     assert all(item.authoritative for item in observation.market_evidence)
     assert all(item.reason_code == 'market_regime_normal' for item in observation.market_evidence)
+
+
+def test_same_time_breadth_correction_changes_authority_identity() -> None:
+    before = _observation(_snapshot_context(kosdaq_counts=(650, 100, 996)))
+    corrected = _observation(_snapshot_context(kosdaq_counts=(651, 100, 995)))
+
+    assert before.action == corrected.action == 'allow'
+    assert before.source_observed_at == corrected.source_observed_at
+    assert before.evaluated_at == corrected.evaluated_at
+    assert before.observation_id != corrected.observation_id
+    assert before.market_evidence[0].breadth_fingerprint == corrected.market_evidence[0].breadth_fingerprint
+    assert before.market_evidence[1].breadth_fingerprint != corrected.market_evidence[1].breadth_fingerprint
+
+
+def test_legacy_observation_fingerprint_survives_optional_breadth_proof() -> None:
+    current = _observation(_snapshot_context(kosdaq_counts=(650, 100, 996)))
+    legacy = current.model_dump(mode='python')
+    for evidence in legacy['market_evidence']:
+        evidence.pop('breadth_fingerprint')
+    # Captured from the original v1 encoder before adding numerical evidence.
+    expected = '9af8b37ac517033475610faf2450f42389c278ea5889a71e2c530e14b8136a88'
+    legacy['material_fingerprint'] = expected
+    legacy['observation_id'] = f'buy-authority-v1:{expected}'
+    parsed = CoreBuyAuthorityObservationV1.model_validate(legacy)
+
+    assert all(item.breadth_fingerprint is None for item in parsed.market_evidence)
+    assert core_buy_authority_material_fingerprint(parsed.model_dump(mode='python')) == expected
 
 
 @pytest.mark.parametrize('decliners', [668, 669, 670])
