@@ -103,8 +103,9 @@ class Settings(BaseSettings):
     kis_use_mock: bool = True
     market_snapshot_kis_use_real: bool = True
     market_snapshot_refresh_interval_seconds: int = 3600
-    market_snapshot_open_drive_refresh_interval_seconds: int = Field(default=300, ge=60, le=600)
+    market_snapshot_open_drive_refresh_interval_seconds: int = Field(default=15, ge=10, le=600)
     market_snapshot_open_drive_max_age_seconds: int = Field(default=360, ge=60, le=900)
+    market_snapshot_investor_flow_refresh_interval_seconds: int = Field(default=300, ge=60, le=3600)
     kis_hts_id: str = ''
     kis_token_refresh_margin_seconds: int = Field(default=300, ge=0, le=172_799)
     kis_token_failure_cooldown_seconds: int = Field(default=60, ge=60, le=3600)
@@ -113,10 +114,11 @@ class Settings(BaseSettings):
     kis_token_min_issue_interval_seconds: int = Field(default=60, ge=60, le=3600)
     kis_token_cache_directory: str = '~/.cache/kai-trading/kis-oauth-tokens'
     # Minimum spacing between Core's KIS REST requests (seconds); 0 disables the
-    # limiter. KIS enforces a per-app-key rate limit (about 20 requests/s) that Core
-    # shares with kai-trading-exec, which spaces its own calls by 0.12s (~8/s); 0.1s
-    # keeps Core at ~10/s so the two together stay under the limit.
+    # limiter. Independent caller pacing remains in addition to the same-host
+    # per-application REST budget shared with Exec through the OAuth cache directory.
     kis_min_request_interval_seconds: float = Field(default=0.1, ge=0, le=10, allow_inf_nan=False)
+    kis_shared_rest_real_interval_seconds: float = Field(default=0.1, ge=0.1, le=10, allow_inf_nan=False)
+    kis_shared_rest_demo_interval_seconds: float = Field(default=1.0, ge=1.0, le=10, allow_inf_nan=False)
     kis_ledger_read_min_interval_seconds: float = Field(default=1.0, ge=0, le=10, allow_inf_nan=False)
     kis_realtime_trending_cache_ttl_seconds: int = 20
     kis_realtime_order_notice_enabled: bool = True

@@ -28,6 +28,8 @@ from app.integrations.fx.client import KoreaEximAPIError
 from app.market.snapshot_store import (
     MarketSnapshotCacheRecord,
     MarketSnapshotCacheStore,
+    build_market_snapshot_metadata,
+    invalidate_market_snapshot_indices,
     market_snapshot_cache_store,
 )
 from app.market.krx_intraday_context import build_krx_intraday_context
@@ -276,6 +278,8 @@ class MarketSnapshotService:
             else refresh_interval_seconds
         )
         self.refresh_interval_seconds = max(int(configured_interval), 0)
+        self._index_refresh_lock = asyncio.Lock()
+        self._index_refresh_task: asyncio.Task[dict[str, Any] | None] | None = None
         self._refresh_lock = asyncio.Lock()
         self._refresh_task: asyncio.Task[dict[str, Any] | None] | None = None
 
@@ -382,12 +386,60 @@ class MarketSnapshotService:
             'Market snapshot cache is empty. Wait for the background refresh to complete.'
         )
 
+    async def refresh_market_indices_if_due(
+        self, *, trigger: str, force: bool = False,
+    ) -> dict[str, Any] | None:
+        """Publish current index proof without waiting for optional market legs."""
+        async with self._index_refresh_lock:
+            if self._index_refresh_task is not None and not self._index_refresh_task.done():
+                refresh_task = self._index_refresh_task
+            else:
+                cache_record = self.cache_store.load()
+                attempted_at = self._now()
+                interval = int(settings.market_snapshot_open_drive_refresh_interval_seconds)
+                midnight = attempted_at.replace(hour=0, minute=0, second=0, microsecond=0)
+                elapsed = int((attempted_at - midnight).total_seconds())
+                bucket_started_at = midnight + timedelta(seconds=(elapsed // interval) * interval)
+                previous_attempt = cache_record.last_refresh_attempted_at if cache_record else None
+                if not force and previous_attempt is not None and previous_attempt >= bucket_started_at:
+                    return self._completed_index_snapshot(cache_record)
+                claim = getattr(self.cache_store, 'try_claim_refresh_bucket', None)
+                if not force and callable(claim) and not claim(
+                    bucket_started_at=bucket_started_at,
+                    attempted_at=attempted_at,
+                    refresh_trigger=trigger,
+                ):
+                    return self._completed_index_snapshot(self.cache_store.load())
+                refresh_task = asyncio.create_task(
+                    self._refresh_market_snapshot(
+                        cache_record=cache_record, trigger=trigger,
+                        include_optional_legs=False, include_investor_flow=False,
+                        attempted_at=attempted_at,
+                    ),
+                    name='market-index-refresh',
+                )
+                self._index_refresh_task = refresh_task
+        return await asyncio.shield(refresh_task)
+
+    def _completed_index_snapshot(
+        self, cache_record: MarketSnapshotCacheRecord | None,
+    ) -> dict[str, Any] | None:
+        payload = self._decorate_cached_payload(cache_record)
+        if payload is None or cache_record is None:
+            return None
+        attempted_at = cache_record.last_refresh_attempted_at
+        completed_at = cache_record.last_refresh_succeeded_at
+        failed_index = cache_record.last_refresh_status == 'error' and any(
+            isinstance(row.get('index_leg'), Mapping)
+            and row['index_leg'].get('status') == 'unavailable'
+            for row in payload.get('markets', {}).values() if isinstance(row, Mapping)
+        )
+        if attempted_at is not None and (completed_at is None or attempted_at > completed_at) and not failed_index:
+            return None
+        return payload
+
     async def refresh_market_snapshot_if_due(
-        self,
-        *,
-        trigger: str,
-        force: bool = False,
-        force_index: bool = False,
+        self, *, trigger: str, force: bool = False, force_index: bool = False,
     ) -> dict[str, Any] | None:
         async with self._refresh_lock:
             if self._refresh_task is not None and not self._refresh_task.done():
@@ -395,59 +447,34 @@ class MarketSnapshotService:
             else:
                 cache_record = self.cache_store.load()
                 optional_legs_due = self._optional_legs_are_due(cache_record)
-                if (
-                    not force
-                    and not force_index
-                    and not self._refresh_is_due(cache_record)
-                    and not optional_legs_due
-                ):
+                if not force and not force_index and not self._refresh_is_due(cache_record) and not optional_legs_due:
                     return self._decorate_cached_payload(cache_record)
-                include_optional_legs = force or optional_legs_due
-                include_investor_flow = force or force_index or optional_legs_due
-                attempted_at = self._now()
-                claim_refresh_bucket = getattr(
-                    self.cache_store,
-                    'try_claim_refresh_bucket',
-                    None,
-                )
-                if force_index and not force and callable(claim_refresh_bucket):
-                    interval_seconds = max(
-                        int(settings.market_snapshot_open_drive_refresh_interval_seconds),
-                        1,
-                    )
-                    local_midnight = attempted_at.replace(
-                        hour=0,
-                        minute=0,
-                        second=0,
-                        microsecond=0,
-                    )
-                    elapsed_seconds = int(
-                        (attempted_at - local_midnight).total_seconds()
-                    )
-                    bucket_started_at = local_midnight + timedelta(
-                        seconds=(elapsed_seconds // interval_seconds)
-                        * interval_seconds
-                    )
-                    claimed = claim_refresh_bucket(
-                        bucket_started_at=bucket_started_at,
-                        attempted_at=attempted_at,
-                        refresh_trigger=trigger,
-                    )
-                    if not claimed:
-                        return self._decorate_cached_payload(self.cache_store.load())
-                    cache_record = self.cache_store.load()
                 refresh_task = asyncio.create_task(
-                    self._refresh_market_snapshot(
-                        cache_record=cache_record,
-                        trigger=trigger,
-                        include_optional_legs=include_optional_legs,
-                        include_investor_flow=include_investor_flow,
-                        attempted_at=attempted_at,
+                    self._refresh_full_snapshot(
+                        trigger=trigger, force=force,
+                        include_optional_legs=force or optional_legs_due,
+                        include_investor_flow=force or force_index or optional_legs_due,
                     ),
                     name='market-snapshot-refresh',
                 )
                 self._refresh_task = refresh_task
         return await asyncio.shield(refresh_task)
+
+    async def _refresh_full_snapshot(
+        self, *, trigger: str, force: bool,
+        include_optional_legs: bool, include_investor_flow: bool,
+    ) -> dict[str, Any] | None:
+        snapshot = await self.refresh_market_indices_if_due(trigger=trigger, force=force)
+        if snapshot is None or snapshot.get('freshness', {}).get('last_refresh_status') == 'error':
+            return snapshot
+        cache_record = self.cache_store.load()
+        return await self._refresh_market_snapshot(
+            cache_record=cache_record, trigger=trigger,
+            include_optional_legs=include_optional_legs,
+            include_investor_flow=include_investor_flow,
+            attempted_at=(cache_record.last_refresh_attempted_at if cache_record else None) or self._now(),
+            include_indices=False,
+        )
 
     async def _refresh_market_snapshot(
         self,
@@ -457,6 +484,7 @@ class MarketSnapshotService:
         include_optional_legs: bool,
         include_investor_flow: bool,
         attempted_at: datetime,
+        include_indices: bool = True,
     ) -> dict[str, Any] | None:
         cached_payload = cache_record.payload if cache_record is not None else None
         last_successful_refresh_at = cache_record.last_refresh_succeeded_at if cache_record is not None else None
@@ -467,6 +495,7 @@ class MarketSnapshotService:
             stale_payload = self._build_stale_payload_from_cache(
                 cached_payload,
                 stale_reason='market_snapshot_configuration_blocked',
+                invalidate_indices=include_indices,
             )
             stored_record = self.cache_store.save(
                 payload=stale_payload,
@@ -475,6 +504,7 @@ class MarketSnapshotService:
                 last_refresh_status='error',
                 last_refresh_error=error,
                 refresh_trigger=trigger,
+                **({'preserve_indices': True} if not include_indices else {}),
             )
             if stale_payload is not None:
                 logger.warning('Market snapshot refresh blocked by configuration; serving cached snapshot: %s', error)
@@ -487,11 +517,13 @@ class MarketSnapshotService:
                 refreshed_at=attempted_at,
                 include_optional_legs=include_optional_legs,
                 include_investor_flow=include_investor_flow,
+                include_indices=include_indices,
             )
         except Exception as exc:
             stale_payload = self._build_stale_payload_from_cache(
                 cached_payload,
                 stale_reason=self._classify_refresh_failure_reason(exc),
+                invalidate_indices=include_indices,
             )
             stored_record = self.cache_store.save(
                 payload=stale_payload,
@@ -500,6 +532,7 @@ class MarketSnapshotService:
                 last_refresh_status='error',
                 last_refresh_error=str(exc),
                 refresh_trigger=trigger,
+                **({'preserve_indices': True} if not include_indices else {}),
             )
             if stale_payload is not None:
                 logger.warning('Market snapshot refresh failed; serving stale cached snapshot: %s', exc)
@@ -524,6 +557,7 @@ class MarketSnapshotService:
             last_refresh_status=refresh_status,
             last_refresh_error=refresh_error,
             refresh_trigger=trigger,
+            **({'preserve_indices': True} if not include_indices else {}),
         )
         return self._decorate_cached_payload(stored_record)
 
@@ -534,13 +568,15 @@ class MarketSnapshotService:
         refreshed_at: datetime,
         include_optional_legs: bool,
         include_investor_flow: bool | None = None,
+        include_indices: bool = True,
     ) -> dict[str, Any]:
         if include_investor_flow is None:
             include_investor_flow = include_optional_legs
         kis_api_client = self._effective_kis_client()
 
-        # Prime the shared token cache once before fanning out multiple KIS reads.
-        await kis_api_client.issue_access_token()
+        if include_indices:
+            # Prime once before concurrent KIS index reads.
+            await kis_api_client.issue_access_token()
 
         cached_markets = (
             cache_record.payload.get('markets')
@@ -549,22 +585,21 @@ class MarketSnapshotService:
         )
         if not isinstance(cached_markets, Mapping):
             cached_markets = {}
-        market_rows_task = asyncio.gather(
-            *(
-                self._fetch_market_row(
-                    kis_api_client,
-                    target,
-                    include_optional_legs=include_optional_legs,
-                    include_investor_flow=include_investor_flow,
-                    cached_market_row=(
-                        cached_markets.get(target.key)
-                        if isinstance(cached_markets.get(target.key), Mapping)
-                        else None
-                    ),
-                )
-                for target in MARKET_SNAPSHOT_TARGETS
+        market_rows_task = asyncio.gather(*(
+            self._fetch_market_row(
+                kis_api_client, target,
+                include_optional_legs=False,
+                include_investor_flow=False,
+                cached_market_row=cached_markets.get(target.key),
             )
-        )
+            if include_indices else self._refresh_market_row_flow(
+                kis_api_client, target,
+                index_row=cached_markets[target.key],
+                cached_market_row=cached_markets.get(target.key),
+                include_investor_flow=include_investor_flow,
+            )
+            for target in MARKET_SNAPSHOT_TARGETS
+        ))
         usd_krw_task = (
             asyncio.create_task(
                 self._fetch_usd_krw_snapshot(cache_record=cache_record, refreshed_at=refreshed_at)
@@ -640,7 +675,7 @@ class MarketSnapshotService:
             'usd_krw': usd_krw_snapshot,
         }
         response.update(
-            self._build_snapshot_metadata(
+            build_market_snapshot_metadata(
                 market_rows=market_rows,
                 usd_krw_snapshot=usd_krw_snapshot,
                 fx_leg_status=fx_leg_status,
@@ -803,6 +838,16 @@ class MarketSnapshotService:
     ) -> dict[str, Any]:
         if include_investor_flow is None:
             include_investor_flow = include_optional_legs
+        index_row = await self._fetch_market_index_row(kis_api_client, target)
+        return await self._refresh_market_row_flow(
+            kis_api_client, target, index_row=index_row,
+            cached_market_row=cached_market_row,
+            include_investor_flow=include_investor_flow,
+        )
+
+    async def _fetch_market_index_row(
+        self, kis_api_client: KISClient, target: MarketSnapshotTarget,
+    ) -> dict[str, Any]:
         index_payload_before = await kis_api_client.fetch_market_index_price(
             index_code=target.index_code
         )
@@ -915,6 +960,79 @@ class MarketSnapshotService:
             await asyncio.sleep(0.2)
             index_output_before = index_output
             index_before_received_at = index_received_at
+        upper_limit_count = _parse_int(index_output.get('uplm_issu_cnt'), field_name='uplm_issu_cnt')
+        advancers = _parse_int(index_output.get('ascn_issu_cnt'), field_name='ascn_issu_cnt')
+        unchanged = _parse_int(index_output.get('stnr_issu_cnt'), field_name='stnr_issu_cnt')
+        decliners = _parse_int(index_output.get('down_issu_cnt'), field_name='down_issu_cnt')
+        lower_limit_count = _parse_int(index_output.get('lslm_issu_cnt'), field_name='lslm_issu_cnt')
+
+        return {
+            'label': target.label,
+            'index_code': target.index_code,
+            'value': _parse_float(index_output.get('bstp_nmix_prpr'), field_name='bstp_nmix_prpr'),
+            'change': _parse_float(index_output.get('bstp_nmix_prdy_vrss'), field_name='bstp_nmix_prdy_vrss'),
+            'change_percent': _parse_float(
+                index_output.get('bstp_nmix_prdy_ctrt'),
+                field_name='bstp_nmix_prdy_ctrt',
+            ),
+            'open': _parse_float(index_output.get('bstp_nmix_oprc'), field_name='bstp_nmix_oprc'),
+            'high': _parse_float(index_output.get('bstp_nmix_hgpr'), field_name='bstp_nmix_hgpr'),
+            'low': _parse_float(index_output.get('bstp_nmix_lwpr'), field_name='bstp_nmix_lwpr'),
+            'volume': _parse_int(index_output.get('acml_vol'), field_name='acml_vol'),
+            'trading_value': _parse_int(index_output.get('acml_tr_pbmn'), field_name='acml_tr_pbmn'),
+            'trading_value_unit': KIS_TRADING_VALUE_UNIT,
+            'prior_trading_value': _parse_int(index_output.get('prdy_tr_pbmn'), field_name='prdy_tr_pbmn'),
+            'prior_trading_value_unit': KIS_TRADING_VALUE_UNIT,
+            'upper_limit_count': upper_limit_count,
+            'advancers': advancers,
+            'unchanged': unchanged,
+            'decliners': decliners,
+            'lower_limit_count': lower_limit_count,
+            'breadth_raw_buckets': {
+                'upper_limit_count': upper_limit_count,
+                'advancers': advancers,
+                'unchanged': unchanged,
+                'decliners': decliners,
+                'lower_limit_count': lower_limit_count,
+            },
+            'provider_business_date': (
+                provider_observed_at.date().isoformat() if provider_observed_at is not None else None
+            ),
+            'provider_session_time': (
+                provider_observed_at.strftime('%H:%M:%S') if provider_observed_at is not None else None
+            ),
+            'provider_observed_at': (
+                provider_observed_at.isoformat() if provider_observed_at is not None else None
+            ),
+            'index_leg': {
+                'status': 'ready' if provider_observation_current_session else 'unverified',
+                'observation_source': KIS_INDEX_OBSERVATION_SOURCE,
+                'collected_at': index_received_at.isoformat(),
+                'current_before_collected_at': (
+                    index_before_received_at.isoformat()
+                ),
+                'current_after_collected_at': index_received_at.isoformat(),
+                'provider_observed_at': (
+                    provider_observed_at.isoformat() if provider_observed_at is not None else None
+                ),
+                'observation_age_seconds': provider_observation_age_seconds,
+                'observation_payload_match': observation_payload_match,
+                'error': provider_observation_error,
+            },
+        }
+
+    async def _refresh_market_row_flow(
+        self,
+        kis_api_client: KISClient,
+        target: MarketSnapshotTarget,
+        *,
+        index_row: Mapping[str, Any],
+        cached_market_row: Mapping[str, Any] | None,
+        include_investor_flow: bool,
+    ) -> dict[str, Any]:
+        provider_observed_at = _normalize_iso_datetime(index_row.get('provider_observed_at'))
+        index_leg = index_row.get('index_leg') or {}
+        observation_payload_match = index_leg.get('observation_payload_match')
         flow_error: str | None = None
         flow_collected_at: datetime | None = None
         flow_provider_observed_at: datetime | None = None
@@ -1074,65 +1192,8 @@ class MarketSnapshotService:
                 'error': flow_error,
             }
 
-        upper_limit_count = _parse_int(index_output.get('uplm_issu_cnt'), field_name='uplm_issu_cnt')
-        advancers = _parse_int(index_output.get('ascn_issu_cnt'), field_name='ascn_issu_cnt')
-        unchanged = _parse_int(index_output.get('stnr_issu_cnt'), field_name='stnr_issu_cnt')
-        decliners = _parse_int(index_output.get('down_issu_cnt'), field_name='down_issu_cnt')
-        lower_limit_count = _parse_int(index_output.get('lslm_issu_cnt'), field_name='lslm_issu_cnt')
-
         return {
-            'label': target.label,
-            'index_code': target.index_code,
-            'value': _parse_float(index_output.get('bstp_nmix_prpr'), field_name='bstp_nmix_prpr'),
-            'change': _parse_float(index_output.get('bstp_nmix_prdy_vrss'), field_name='bstp_nmix_prdy_vrss'),
-            'change_percent': _parse_float(
-                index_output.get('bstp_nmix_prdy_ctrt'),
-                field_name='bstp_nmix_prdy_ctrt',
-            ),
-            'open': _parse_float(index_output.get('bstp_nmix_oprc'), field_name='bstp_nmix_oprc'),
-            'high': _parse_float(index_output.get('bstp_nmix_hgpr'), field_name='bstp_nmix_hgpr'),
-            'low': _parse_float(index_output.get('bstp_nmix_lwpr'), field_name='bstp_nmix_lwpr'),
-            'volume': _parse_int(index_output.get('acml_vol'), field_name='acml_vol'),
-            'trading_value': _parse_int(index_output.get('acml_tr_pbmn'), field_name='acml_tr_pbmn'),
-            'trading_value_unit': KIS_TRADING_VALUE_UNIT,
-            'prior_trading_value': _parse_int(index_output.get('prdy_tr_pbmn'), field_name='prdy_tr_pbmn'),
-            'prior_trading_value_unit': KIS_TRADING_VALUE_UNIT,
-            'upper_limit_count': upper_limit_count,
-            'advancers': advancers,
-            'unchanged': unchanged,
-            'decliners': decliners,
-            'lower_limit_count': lower_limit_count,
-            'breadth_raw_buckets': {
-                'upper_limit_count': upper_limit_count,
-                'advancers': advancers,
-                'unchanged': unchanged,
-                'decliners': decliners,
-                'lower_limit_count': lower_limit_count,
-            },
-            'provider_business_date': (
-                provider_observed_at.date().isoformat() if provider_observed_at is not None else None
-            ),
-            'provider_session_time': (
-                provider_observed_at.strftime('%H:%M:%S') if provider_observed_at is not None else None
-            ),
-            'provider_observed_at': (
-                provider_observed_at.isoformat() if provider_observed_at is not None else None
-            ),
-            'index_leg': {
-                'status': 'ready' if provider_observation_current_session else 'unverified',
-                'observation_source': KIS_INDEX_OBSERVATION_SOURCE,
-                'collected_at': index_received_at.isoformat(),
-                'current_before_collected_at': (
-                    index_before_received_at.isoformat()
-                ),
-                'current_after_collected_at': index_received_at.isoformat(),
-                'provider_observed_at': (
-                    provider_observed_at.isoformat() if provider_observed_at is not None else None
-                ),
-                'observation_age_seconds': provider_observation_age_seconds,
-                'observation_payload_match': observation_payload_match,
-                'error': provider_observation_error,
-            },
+            **dict(index_row),
             'flow_leg': flow_leg,
             'foreign_net_quantity': (
                 _parse_int(flow_output.get('frgn_ntby_qty'), field_name='frgn_ntby_qty')
@@ -1492,65 +1553,6 @@ class MarketSnapshotService:
             'captured_at': None,
         }
 
-    def _build_snapshot_metadata(
-        self,
-        *,
-        market_rows: list[Mapping[str, Any]],
-        usd_krw_snapshot: Mapping[str, Any],
-        fx_leg_status: str,
-    ) -> dict[str, Any]:
-        missing_fields: list[str] = []
-        index_statuses = [
-            str(_require_mapping(row.get('index_leg'), field_name='index_leg').get('status'))
-            for row in market_rows
-        ]
-        flow_statuses = [
-            str(_require_mapping(row.get('flow_leg'), field_name='flow_leg').get('status'))
-            for row in market_rows
-        ]
-        index_leg_status = (
-            'ready'
-            if index_statuses and all(status == 'ready' for status in index_statuses)
-            else 'unverified'
-            if index_statuses and all(status == 'unverified' for status in index_statuses)
-            else 'partial'
-        )
-        flow_leg_status = (
-            'ready'
-            if flow_statuses and all(status == 'ready' for status in flow_statuses)
-            else 'cached'
-            if flow_statuses and all(status == 'cached' for status in flow_statuses)
-            else 'unverified'
-            if flow_statuses and all(status == 'unverified' for status in flow_statuses)
-            else 'unavailable'
-            if flow_statuses and all(status == 'unavailable' for status in flow_statuses)
-            else 'partial'
-        )
-        if flow_leg_status != 'ready':
-            missing_fields.append('markets.investor_flow')
-        if usd_krw_snapshot.get('rate') is None:
-            missing_fields.append('usd_krw.rate')
-        if usd_krw_snapshot.get('effective_date') is None:
-            missing_fields.append('usd_krw.effective_date')
-
-        if index_leg_status != 'ready' or missing_fields:
-            status = 'partial'
-        elif usd_krw_snapshot.get('status') == 'stale':
-            status = 'stale'
-        else:
-            status = 'ready'
-
-        return {
-            'status': status,
-            'missing_fields': missing_fields,
-            'stale_reason': usd_krw_snapshot.get('stale_reason'),
-            'legs': {
-                'index': {'status': index_leg_status},
-                'flow': {'status': flow_leg_status},
-                'fx': {'status': fx_leg_status},
-            },
-        }
-
     def _classify_fx_stale_reason(self, detail: str) -> str:
         if 'result=4' in detail:
             return 'koreaexim_quota_exhausted'
@@ -1570,6 +1572,7 @@ class MarketSnapshotService:
         cached_payload: dict[str, Any] | None,
         *,
         stale_reason: str,
+        invalidate_indices: bool = False,
     ) -> dict[str, Any] | None:
         if (
             not isinstance(cached_payload, dict)
@@ -1579,6 +1582,8 @@ class MarketSnapshotService:
         payload = normalize_market_snapshot_payload(cached_payload)
         payload['status'] = 'stale'
         payload['stale_reason'] = stale_reason
+        if invalidate_indices:
+            payload = invalidate_market_snapshot_indices(payload, reason=stale_reason)
         missing_fields = payload.get('missing_fields')
         if isinstance(missing_fields, list):
             payload['missing_fields'] = list(missing_fields)

@@ -5,8 +5,12 @@ from datetime import date, datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from sqlalchemy import delete
+
 from app.brokers.kis.client import KISClient, KISClientError
 from app.core.settings import settings
+from app.db import engine, session_scope
+from app.db_models import CurrentMarketSnapshotCache
 from app.fx.snapshot_store import FXRateSnapshotRecord
 from app.integrations.fx.client import KoreaEximAPIError
 from app.market.snapshot import (
@@ -18,7 +22,9 @@ from app.market.snapshot import (
     _parse_float,
     _parse_int,
 )
-from app.market.snapshot_store import MarketSnapshotCacheRecord
+from app.market.snapshot_store import (
+    MarketSnapshotCacheRecord, MarketSnapshotCacheStore, merge_market_snapshot_optional_legs,
+)
 from app.orders.next_open_execution import (
     _run_live_market_snapshot_refresher_on_loop,
 )
@@ -327,6 +333,18 @@ class FakeFXService:
         }
 
 
+class BlockingFXService(FakeFXService):
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def get_exchange_rates(self, **kwargs):
+        self.started.set()
+        await self.release.wait()
+        return await super().get_exchange_rates(**kwargs)
+
+
 class SequencedFXService:
     def __init__(self, responses: list[dict | Exception]) -> None:
         self.responses = list(responses)
@@ -385,9 +403,14 @@ class InMemoryCacheStore:
         last_refresh_status: str,
         last_refresh_error: str | None,
         refresh_trigger: str | None,
+        preserve_indices: bool = False,
     ) -> MarketSnapshotCacheRecord:
         created_at = self.record.created_at if self.record is not None else last_refresh_attempted_at
         payload_copy = deepcopy(payload) if isinstance(payload, dict) else None
+        if preserve_indices and self.record is not None and self.record.payload is not None and payload_copy is not None:
+            payload_copy = merge_market_snapshot_optional_legs(self.record.payload, payload_copy)
+            if self.record.last_refresh_attempted_at is not None and (last_refresh_attempted_at is None or self.record.last_refresh_attempted_at > last_refresh_attempted_at):
+                last_refresh_attempted_at = self.record.last_refresh_attempted_at
         self.record = MarketSnapshotCacheRecord(
             payload=payload_copy,
             snapshot_status=payload_copy.get('status') if payload_copy is not None else None,
@@ -1439,6 +1462,344 @@ class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.index_calls.count('0001'), 2)
         self.assertEqual(client.index_calls.count('1001'), 2)
         self.assertEqual(client.index_time_calls, ['0001', '1001'])
+
+    async def test_fast_index_refresh_does_not_wait_for_slow_optional_refresh(self) -> None:
+        settings.kis_use_mock = False
+        settings.market_snapshot_kis_use_real = True
+        client = FakeKISClient()
+        fx = BlockingFXService()
+        service = MarketSnapshotService(
+            kis_api_client=client,
+            koreaexim_service=fx,
+            cache_store=InMemoryCacheStore(),
+            fx_snapshot_store_instance=self.fx_snapshot_store,
+        )
+        full_refresh = asyncio.create_task(
+            service.refresh_market_snapshot_if_due(trigger='slow_optional', force=True)
+        )
+        try:
+            await asyncio.wait_for(fx.started.wait(), timeout=1)
+            snapshot = await asyncio.wait_for(
+                service.refresh_market_indices_if_due(trigger='fast_market'),
+                timeout=1,
+            )
+            self.assertIsNotNone(snapshot)
+            assert snapshot is not None
+            self.assertEqual(snapshot['markets']['kospi']['provider_session_time'], '10:05:00')
+            self.assertFalse(full_refresh.done())
+            self.assertEqual(len(client.index_calls), 4)
+            self.assertEqual(client.index_time_calls, ['0001', '1001'])
+        finally:
+            fx.release.set()
+            await full_refresh
+
+    async def test_fast_and_full_refresh_share_one_index_flight(self) -> None:
+        settings.kis_use_mock = False
+        settings.market_snapshot_kis_use_real = True
+        client = BlockingKISClient()
+        fx = FakeFXService()
+        service = MarketSnapshotService(
+            kis_api_client=client, koreaexim_service=fx,
+            cache_store=InMemoryCacheStore(),
+            fx_snapshot_store_instance=self.fx_snapshot_store,
+        )
+        fast = asyncio.create_task(service.refresh_market_indices_if_due(trigger='fast_first'))
+        await asyncio.wait_for(client.index_started.wait(), timeout=1)
+        full = asyncio.create_task(
+            service.refresh_market_snapshot_if_due(trigger='full_same_bucket', force_index=True)
+        )
+        await asyncio.sleep(0)
+        client.release_index.set()
+        fast_result, full_result = await asyncio.gather(fast, full)
+
+        assert fast_result is not None and full_result is not None
+        self.assertEqual(client.token_calls, 1)
+        self.assertEqual(len(client.index_calls), 4)
+        self.assertEqual(client.index_time_calls, ['0001', '1001'])
+        self.assertEqual(len(fx.calls), 1)
+
+    async def _assert_pending_shared_index_claim(self, *, read_before_claim: bool) -> None:
+        from tests.test_bounded_breadth_buy_authority import _observation, _snapshot_context
+
+        class PreviouslyReadCacheStore(MarketSnapshotCacheStore):
+            def __init__(self, previously_read: MarketSnapshotCacheRecord) -> None:
+                self.previously_read = previously_read
+
+            def load(self):
+                if self.previously_read is not None:
+                    result = self.previously_read
+                    self.previously_read = None
+                    return result
+                return super().load()
+
+        CurrentMarketSnapshotCache.__table__.create(bind=engine, checkfirst=True)
+        cache = MarketSnapshotCacheStore()
+        previous = _snapshot_context(kosdaq_counts=(1000, 100, 600))
+        self.assertEqual(_observation(previous).action, 'allow')
+        previous_completed_at = datetime.fromisoformat('2026-12-08T11:50:20+09:00')
+        current = datetime.fromisoformat('2026-12-08T11:50:36+09:00')
+        with session_scope() as session:
+            session.execute(delete(CurrentMarketSnapshotCache))
+        cache.save(
+            payload=previous['payload'],
+            last_refresh_attempted_at=previous_completed_at,
+            last_refresh_succeeded_at=previous_completed_at,
+            last_refresh_status='success', last_refresh_error=None, refresh_trigger='previous_allow',
+        )
+        previously_read = cache.load()
+        owner_client = BlockingKISClient()
+        owner_client.provider_business_date = '20261208'
+        owner_client.provider_session_time = '115030'
+        loser_client = FakeKISClient()
+        owner = MarketSnapshotService(
+            kis_api_client=owner_client, cache_store=cache,
+            koreaexim_service=FakeFXService(), fx_snapshot_store_instance=self.fx_snapshot_store,
+        )
+        loser = MarketSnapshotService(
+            kis_api_client=loser_client,
+            cache_store=PreviouslyReadCacheStore(previously_read) if read_before_claim else MarketSnapshotCacheStore(),
+            koreaexim_service=FakeFXService(), fx_snapshot_store_instance=self.fx_snapshot_store,
+        )
+        owner._now = loser._now = lambda: current
+        refresh = asyncio.create_task(owner.refresh_market_indices_if_due(trigger='bucket_owner'))
+        try:
+            await asyncio.wait_for(owner_client.index_started.wait(), timeout=1)
+            pending = await loser.refresh_market_indices_if_due(trigger='losing_worker')
+            self.assertIsNone(pending)
+            self.assertEqual(loser_client.token_calls, 0)
+            self.assertEqual(loser_client.index_calls, [])
+            cached_read = await loser.get_market_snapshot()
+            self.assertEqual(cached_read['as_of'], '2026-12-08T11:50:00+09:00')
+        finally:
+            owner_client.release_index.set()
+            await refresh
+            with session_scope() as session:
+                session.execute(delete(CurrentMarketSnapshotCache))
+
+    async def test_shared_index_claim_returns_pending_instead_of_previous_allow(self) -> None:
+        await self._assert_pending_shared_index_claim(read_before_claim=False)
+
+    async def test_lost_shared_index_claim_returns_pending_after_stale_initial_read(self) -> None:
+        await self._assert_pending_shared_index_claim(read_before_claim=True)
+
+    async def test_rejected_provider_regression_disables_retained_allow_until_valid_retry(self) -> None:
+        from tests.test_bounded_breadth_buy_authority import _observation, _snapshot_context
+
+        CurrentMarketSnapshotCache.__table__.create(bind=engine, checkfirst=True)
+        cache = MarketSnapshotCacheStore()
+        previous = _snapshot_context(kosdaq_counts=(1000, 100, 600))
+        self.assertEqual(_observation(previous).action, 'allow')
+        prior_attempt = datetime.fromisoformat('2026-12-08T11:50:20+09:00')
+        current = datetime.fromisoformat('2026-12-08T11:50:36+09:00')
+        with session_scope() as session:
+            session.execute(delete(CurrentMarketSnapshotCache))
+        cache.save(
+            payload=previous['payload'], last_refresh_attempted_at=prior_attempt,
+            last_refresh_succeeded_at=prior_attempt,
+            last_refresh_status='success', last_refresh_error=None, refresh_trigger='initial_allow',
+        )
+        client = FakeKISClient()
+        client.provider_business_date = '20261208'
+        client.provider_session_time = '114945'
+        service = MarketSnapshotService(
+            kis_api_client=client, cache_store=cache,
+            koreaexim_service=FakeFXService(), fx_snapshot_store_instance=self.fx_snapshot_store,
+        )
+        service._now = lambda: current
+        try:
+            rejected = await service.refresh_market_indices_if_due(trigger='fresh_but_regressed_index')
+            assert rejected is not None
+            self.assertEqual(rejected['as_of'], '2026-12-08T11:50:00+09:00')
+            self.assertEqual(rejected['markets']['kospi']['value'], 2700.0)
+            self.assertEqual(rejected['markets']['kospi']['index_leg']['status'], 'unavailable')
+            ordinary_read = await service.get_market_snapshot()
+            record = cache.load()
+            assert record is not None
+            context = {**previous, 'payload': ordinary_read, 'last_refresh_status': record.last_refresh_status}
+            self.assertEqual(_observation(context, server_time=current.isoformat()).action, 'block_new_buy')
+
+            retry = _snapshot_context(kosdaq_counts=(1000, 100, 600), observed_at='2026-12-08T11:50:45+09:00')
+            completed = datetime.fromisoformat('2026-12-08T11:50:51+09:00')
+            cache.save(
+                payload=retry['payload'], last_refresh_attempted_at=completed,
+                last_refresh_succeeded_at=completed,
+                last_refresh_status='success', last_refresh_error=None, refresh_trigger='validated_retry',
+            )
+            recovered = await service.get_market_snapshot()
+            self.assertEqual(_observation({**retry, 'payload': recovered}, server_time=completed.isoformat()).action, 'allow')
+        finally:
+            with session_scope() as session:
+                session.execute(delete(CurrentMarketSnapshotCache))
+
+    async def test_optional_flow_parse_failure_does_not_invalidate_completed_index(self) -> None:
+        class MalformedFlowClient(FakeKISClient):
+            async def fetch_investor_time_by_market(self, **kwargs):
+                result = await super().fetch_investor_time_by_market(**kwargs)
+                result['output'][0]['frgn_ntby_qty'] = 'malformed flow'
+                return result
+
+        CurrentMarketSnapshotCache.__table__.create(bind=engine, checkfirst=True)
+        with session_scope() as session:
+            session.execute(delete(CurrentMarketSnapshotCache))
+        service = MarketSnapshotService(
+            kis_api_client=MalformedFlowClient(), cache_store=MarketSnapshotCacheStore(),
+            koreaexim_service=FakeFXService(), fx_snapshot_store_instance=self.fx_snapshot_store,
+        )
+        try:
+            snapshot = await service.refresh_market_snapshot_if_due(trigger='malformed_optional_flow', force=True)
+            assert snapshot is not None
+            self.assertEqual(snapshot['markets']['kospi']['index_leg']['status'], 'ready')
+            self.assertEqual(snapshot['markets']['kosdaq']['index_leg']['status'], 'ready')
+        finally:
+            with session_scope() as session:
+                session.execute(delete(CurrentMarketSnapshotCache))
+
+    async def test_cancelled_fast_waiter_does_not_start_a_second_index_flight(self) -> None:
+        settings.kis_use_mock = False
+        settings.market_snapshot_kis_use_real = True
+        client = BlockingKISClient()
+        service = MarketSnapshotService(
+            kis_api_client=client, koreaexim_service=FakeFXService(),
+            cache_store=InMemoryCacheStore(),
+            fx_snapshot_store_instance=self.fx_snapshot_store,
+        )
+        first = asyncio.create_task(service.refresh_market_indices_if_due(trigger='cancelled_waiter'))
+        await asyncio.wait_for(client.index_started.wait(), timeout=1)
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        second = asyncio.create_task(service.refresh_market_indices_if_due(trigger='replacement_waiter'))
+        client.release_index.set()
+        snapshot = await second
+
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(client.token_calls, 1)
+        self.assertEqual(len(client.index_calls), 4)
+        self.assertEqual(client.flow_calls, [])
+
+    async def test_fast_index_only_refresh_preserves_optional_receipt_times(self) -> None:
+        settings.kis_use_mock = False
+        settings.market_snapshot_kis_use_real = True
+        client = FakeKISClient()
+        fx = FakeFXService()
+        current = datetime.fromisoformat('2026-04-29T10:05:20+09:00')
+        service = MarketSnapshotService(
+            kis_api_client=client, koreaexim_service=fx,
+            cache_store=InMemoryCacheStore(),
+            fx_snapshot_store_instance=self.fx_snapshot_store,
+        )
+        service._now = lambda: current
+        previous = await service.refresh_market_snapshot_if_due(trigger='initial_full', force=True)
+        assert previous is not None
+        current = datetime.fromisoformat('2026-04-29T10:05:36+09:00')
+        client.provider_session_time = '100530'
+        snapshot = await service.refresh_market_indices_if_due(trigger='fast_next_bucket')
+        assert snapshot is not None
+
+        self.assertEqual(len(client.index_calls), 8)
+        self.assertEqual(len(client.flow_calls), 2)
+        self.assertEqual(len(fx.calls), 1)
+        self.assertEqual(snapshot['optional_legs_refreshed_at'], previous['optional_legs_refreshed_at'])
+        self.assertEqual(snapshot['usd_krw'], previous['usd_krw'])
+        self.assertEqual(snapshot['markets']['kospi']['flow_leg']['status'], 'cached')
+        self.assertEqual(snapshot['markets']['kospi']['flow_leg']['collected_at'], previous['markets']['kospi']['flow_leg']['collected_at'])
+
+    async def test_failed_fast_index_proof_stays_unavailable_until_valid_retry(self) -> None:
+        settings.kis_use_mock = False
+        settings.market_snapshot_kis_use_real = True
+        current = datetime.fromisoformat('2026-04-29T10:05:20+09:00')
+        service = MarketSnapshotService(
+            kis_api_client=FakeKISClient(), koreaexim_service=FakeFXService(),
+            cache_store=InMemoryCacheStore(),
+            fx_snapshot_store_instance=self.fx_snapshot_store,
+        )
+        service._now = lambda: current
+        previous = await service.refresh_market_snapshot_if_due(trigger='initial', force=True)
+        assert previous is not None
+        current = datetime.fromisoformat('2026-04-29T10:05:36+09:00')
+        service.kis_api_client = FailingIndexObservationKISClient()
+        failed = await service.refresh_market_indices_if_due(trigger='failed_fast')
+        assert failed is not None
+        self.assertEqual(failed['as_of'], previous['as_of'])
+        for row in failed['markets'].values():
+            self.assertEqual(row['index_leg']['status'], 'unavailable')
+        ordinary = await service.refresh_market_snapshot_if_due(trigger='ordinary_same_bucket', force_index=True)
+        assert ordinary is not None
+        self.assertEqual(ordinary['markets']['kospi']['index_leg']['status'], 'unavailable')
+        self.assertEqual(ordinary['freshness']['last_refresh_status'], 'error')
+
+        current = datetime.fromisoformat('2026-04-29T10:05:51+09:00')
+        client = FakeKISClient()
+        client.provider_session_time = '100545'
+        service.kis_api_client = client
+        recovered = await service.refresh_market_indices_if_due(trigger='valid_retry')
+        assert recovered is not None
+        self.assertEqual(recovered['markets']['kospi']['index_leg']['status'], 'ready')
+        self.assertEqual(recovered['markets']['kosdaq']['index_leg']['status'], 'ready')
+
+    async def test_late_optional_completion_cannot_restore_failed_index_authority(self) -> None:
+        settings.kis_use_mock = False
+        settings.market_snapshot_kis_use_real = True
+        current = datetime.fromisoformat('2026-04-29T10:05:20+09:00')
+        fx = BlockingFXService()
+        service = MarketSnapshotService(
+            kis_api_client=FakeKISClient(), koreaexim_service=fx,
+            cache_store=InMemoryCacheStore(),
+            fx_snapshot_store_instance=self.fx_snapshot_store,
+        )
+        service._now = lambda: current
+        full_refresh = asyncio.create_task(
+            service.refresh_market_snapshot_if_due(trigger='slow_optional', force=True)
+        )
+        try:
+            await asyncio.wait_for(fx.started.wait(), timeout=1)
+            current = datetime.fromisoformat('2026-04-29T10:05:36+09:00')
+            service.kis_api_client = FailingIndexObservationKISClient()
+            await service.refresh_market_indices_if_due(trigger='failed_fast')
+        finally:
+            fx.release.set()
+            await full_refresh
+
+        snapshot = await service.get_market_snapshot()
+        self.assertEqual(snapshot['markets']['kospi']['index_leg']['status'], 'unavailable')
+        self.assertEqual(snapshot['markets']['kosdaq']['index_leg']['status'], 'unavailable')
+        self.assertEqual(snapshot['usd_krw']['rate'], 1444.5)
+
+    async def test_full_optional_completion_preserves_newer_fast_index(self) -> None:
+        settings.kis_use_mock = False
+        settings.market_snapshot_kis_use_real = True
+        client = FakeKISClient()
+        fx = BlockingFXService()
+        cache = InMemoryCacheStore()
+        current = datetime.fromisoformat('2026-04-29T10:05:20+09:00')
+        service = MarketSnapshotService(
+            kis_api_client=client, koreaexim_service=fx, cache_store=cache,
+            fx_snapshot_store_instance=self.fx_snapshot_store,
+        )
+        service._now = lambda: current
+        full_refresh = asyncio.create_task(
+            service.refresh_market_snapshot_if_due(trigger='slow_optional', force=True)
+        )
+        try:
+            await asyncio.wait_for(fx.started.wait(), timeout=1)
+            current = datetime.fromisoformat('2026-04-29T10:05:36+09:00')
+            client.provider_session_time = '100530'
+            refreshed = await asyncio.wait_for(
+                service.refresh_market_indices_if_due(trigger='next_fast_bucket'), timeout=1,
+            )
+            assert refreshed is not None
+            self.assertEqual(refreshed['markets']['kospi']['provider_session_time'], '10:05:30')
+            self.assertEqual(len(client.index_calls), 8)
+        finally:
+            fx.release.set()
+            await full_refresh
+
+        snapshot = await service.get_market_snapshot()
+        self.assertEqual(snapshot['markets']['kospi']['provider_session_time'], '10:05:30')
+        self.assertEqual(snapshot['markets']['kosdaq']['provider_session_time'], '10:05:30')
+        self.assertEqual(snapshot['usd_krw']['rate'], 1444.5)
+        self.assertEqual(snapshot['usd_krw']['source'], 'live')
+        self.assertEqual(snapshot['markets']['kospi']['flow_leg']['provider_session_time'], '10:05:00')
 
     async def test_plan_thread_refresh_joins_app_loop_snapshot_flight(self) -> None:
         settings.kis_use_mock = False

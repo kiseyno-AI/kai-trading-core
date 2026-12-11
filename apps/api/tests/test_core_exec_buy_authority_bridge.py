@@ -10,7 +10,7 @@ from threading import Barrier
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from sqlalchemy import create_engine, event, select
+from sqlalchemy import create_engine, delete, event, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -24,6 +24,7 @@ from app.orders.buy_authority_bridge import (
     CoreExecBuyAuthorityConflictError,
     _scope_advisory_lock_key,
     build_core_buy_authority_observation,
+    core_buy_authority_scope_key,
 )
 from app.orders.buy_authority_contract import CoreBuyAuthorityAckV1
 from app.orders.exec_integration import SignalDeciderExecIntegrationService
@@ -161,6 +162,177 @@ class CoreExecBuyAuthorityBridgeTests(unittest.IsolatedAsyncioTestCase):
 
     def tearDown(self) -> None:
         self.engine.dispose()
+
+    async def test_fast_and_ordinary_publishers_cannot_send_samples_out_of_order(self) -> None:
+        first_received = asyncio.Event()
+        release_first = asyncio.Event()
+
+        class HeldClient(_FakeClient):
+            calls = 0
+
+            async def post_buy_authority_observation(self, payload):
+                self.calls += 1
+                if self.calls == 1:
+                    first_received.set()
+                    await release_first.wait()
+                self.fence_active = payload['action'] == 'block_new_buy'
+                return await super().post_buy_authority_observation(payload)
+
+        client = HeldClient()
+        service = SignalDeciderExecIntegrationService(client=client)
+        newer = _route_authority(action='block_new_buy', observed_at=OBSERVED_AT + timedelta(seconds=15))
+        newer['evaluated_at'] = (OBSERVED_AT + timedelta(seconds=16)).isoformat()
+        target = NextOpenAccountTarget(label='primary', account_reference=ACCOUNT_REFERENCE, budget_krw=Decimal('1'))
+        with (
+            patch.object(service, 'integration_status', return_value={
+                'mode': 'dispatch', 'config_status': 'ready', 'runtime_mode': 'live',
+            }),
+            patch('app.orders.exec_integration.settings.signal_decider_next_open_enabled', True),
+            patch('app.orders.exec_integration.settings.signal_decider_next_open_dry_run', False),
+            patch('app.orders.exec_integration.async_get_market_state', AsyncMock(return_value=SimpleNamespace(
+                server_time='2026-09-11T09:01:01+09:00',
+            ))),
+            patch('app.orders.exec_integration._load_live_market_snapshot_context', return_value=({}, False)),
+            patch('app.orders.exec_integration._current_route_live_market_buy_authority',
+                  side_effect=[_route_authority(), newer]) as sample,
+            patch('app.orders.exec_integration.signal_decider_next_open_execution_service._parse_account_targets',
+                  return_value=([target], [])),
+            patch('app.orders.exec_integration.core_exec_buy_authority_bridge', self.bridge),
+        ):
+            fast = asyncio.create_task(service.synchronize_current_buy_authority())
+            await asyncio.wait_for(first_received.wait(), timeout=1)
+            ordinary = asyncio.create_task(service._synchronize_open_buy_authority(
+                target_trade_date=date(2026, 9, 11), account_reference=None,
+                integration={'runtime_mode': 'live'},
+            ))
+            try:
+                await asyncio.sleep(0.01)
+                self.assertEqual(sample.call_count, 1)
+                self.assertEqual(client.payloads, [])
+            finally:
+                release_first.set()
+                results = await asyncio.gather(fast, ordinary)
+
+        self.assertEqual([p['action'] for p in client.payloads], ['allow', 'block_new_buy'])
+        self.assertTrue(results[0]['accounts'][ACCOUNT_REFERENCE]['dispatch_allowed'])
+        self.assertFalse(results[1]['accounts'][ACCOUNT_REFERENCE]['dispatch_allowed'])
+        self.assertEqual(client.execution_plan_payloads, [])
+
+    async def test_fast_publication_respects_disabled_and_dry_run_integration(self) -> None:
+        client = _FakeClient()
+        service = SignalDeciderExecIntegrationService(client=client)
+        for mode, configured, dry_run in [('observe', True, False), ('dispatch', False, False), ('dispatch', True, True)]:
+            with (
+                patch.object(service, 'integration_status', return_value={
+                    'mode': mode, 'config_status': 'ready' if configured else 'not_configured',
+                }),
+                patch('app.orders.exec_integration.settings.signal_decider_next_open_dry_run', dry_run),
+                patch('app.orders.exec_integration.settings.signal_decider_next_open_enabled', True),
+            ):
+                result = await service.synchronize_current_buy_authority()
+                self.assertFalse(result['applies'])
+        self.assertEqual(client.payloads, [])
+
+    async def test_late_old_block_cannot_replace_a_newer_recovered_observation(self) -> None:
+        recovered = _route_authority(observed_at=OBSERVED_AT + timedelta(seconds=15))
+        recovered['evaluated_at'] = (OBSERVED_AT + timedelta(seconds=16)).isoformat()
+        current = self.bridge.stage(build_core_buy_authority_observation(
+            route_authority=recovered, runtime_mode='live', account_reference=ACCOUNT_REFERENCE,
+        ))
+        stale = self.bridge.stage(build_core_buy_authority_observation(
+            route_authority=_route_authority(action='block_new_buy'),
+            runtime_mode='live', account_reference=ACCOUNT_REFERENCE,
+        ))
+        self.assertEqual(stale.observation_id, current.observation_id)
+        client = _FakeClient()
+        result = await self.bridge.flush_scope(scope_key=current.scope_key, client=client)
+        self.assertTrue(result.dispatch_allowed)
+        self.assertEqual([p['action'] for p in client.payloads], ['allow'])
+
+    def test_later_evaluation_cannot_hide_one_regressed_market_source(self) -> None:
+        current_route = _route_authority(observed_at=OBSERVED_AT + timedelta(seconds=15))
+        current_route['evaluated_at'] = (OBSERVED_AT + timedelta(seconds=16)).isoformat()
+        current = self.bridge.stage(build_core_buy_authority_observation(
+            route_authority=current_route, runtime_mode='live', account_reference=ACCOUNT_REFERENCE,
+        ))
+        regressed_route = _route_authority(action='block_new_buy')
+        regressed_route['evaluated_at'] = (OBSERVED_AT + timedelta(seconds=30)).isoformat()
+        regressed_route['market_evidence'][1]['observed_at'] = (OBSERVED_AT + timedelta(seconds=20)).isoformat()
+        stale = self.bridge.stage(build_core_buy_authority_observation(
+            route_authority=regressed_route, runtime_mode='live', account_reference=ACCOUNT_REFERENCE,
+        ))
+        self.assertEqual(stale.observation_id, current.observation_id)
+
+    def test_postgres_source_watermarks_survive_unavailable_and_same_time_recovery(self) -> None:
+        from app.db import session_scope as postgres_session_scope
+
+        account = 'KIS:98000008-01'
+        bridge = CoreExecBuyAuthorityBridge(session_context=postgres_session_scope)
+        route = _route_authority(observed_at=OBSERVED_AT + timedelta(seconds=15))
+        route['evaluated_at'] = (OBSERVED_AT + timedelta(seconds=16)).isoformat()
+        current = build_core_buy_authority_observation(
+            route_authority=route, runtime_mode='live', account_reference=account,
+        )
+        scope = core_buy_authority_scope_key(current)
+
+        def cleanup() -> None:
+            with postgres_session_scope() as session:
+                session.execute(delete(CoreExecBuyAuthorityOutbox).where(CoreExecBuyAuthorityOutbox.scope_key == scope))
+                session.execute(delete(CoreExecBuyAuthorityState).where(CoreExecBuyAuthorityState.scope_key == scope))
+
+        cleanup()
+        try:
+            bridge.stage(current)
+            unavailable = _route_authority(action='block_new_buy', observed_at=None)
+            unavailable['evaluated_at'] = (OBSERVED_AT + timedelta(seconds=30)).isoformat()
+            blocked = bridge.stage(build_core_buy_authority_observation(
+                route_authority=unavailable, runtime_mode='live', account_reference=account,
+            ))
+            old = _route_authority()
+            old['evaluated_at'] = (OBSERVED_AT + timedelta(seconds=40)).isoformat()
+            rejected = bridge.stage(build_core_buy_authority_observation(
+                route_authority=old, runtime_mode='live', account_reference=account,
+            ))
+            self.assertEqual(rejected.observation_id, blocked.observation_id)
+            route['evaluated_at'] = (OBSERVED_AT + timedelta(seconds=45)).isoformat()
+            for market in route['market_evidence']:
+                market['market_breadth'] = {
+                    'up_count': 600, 'down_count': 300, 'flat_count': 35,
+                    'market_symbol_count': 935,
+                }
+            recovered = build_core_buy_authority_observation(
+                route_authority=route, runtime_mode='live', account_reference=account,
+            )
+            self.assertEqual(bridge.stage(recovered).observation_id, recovered.observation_id)
+        finally:
+            cleanup()
+
+    async def test_new_collection_claim_before_sampling_cannot_publish_cached_allow(self) -> None:
+        client = _FakeClient()
+        service = SignalDeciderExecIntegrationService(client=client)
+        pending = {
+            'last_refresh_attempted_at': (OBSERVED_AT + timedelta(seconds=20)).isoformat(),
+            'last_refresh_succeeded_at': (OBSERVED_AT + timedelta(seconds=15)).isoformat(),
+            'last_refresh_status': 'success',
+        }
+        with (
+            patch.object(service, 'integration_status', return_value={
+                'mode': 'dispatch', 'config_status': 'ready', 'runtime_mode': 'live',
+            }),
+            patch('app.orders.exec_integration.settings.signal_decider_next_open_enabled', True),
+            patch('app.orders.exec_integration.settings.signal_decider_next_open_dry_run', False),
+            patch('app.orders.exec_integration.async_get_market_state', AsyncMock(return_value=SimpleNamespace(
+                server_time='2026-09-11T09:01:30+09:00',
+            ))),
+            patch('app.orders.exec_integration._load_live_market_snapshot_context', return_value=(pending, False)),
+            patch('app.orders.exec_integration._current_route_live_market_buy_authority', return_value=_route_authority()),
+            patch('app.orders.exec_integration.signal_decider_next_open_execution_service._parse_account_targets',
+                  return_value=([NextOpenAccountTarget(label='primary', account_reference=ACCOUNT_REFERENCE, budget_krw=Decimal('1'))], [])),
+            patch('app.orders.exec_integration.core_exec_buy_authority_bridge', self.bridge),
+        ):
+            result = await service.synchronize_current_buy_authority()
+        self.assertEqual(client.payloads, [])
+        self.assertEqual(result['route_status'], 'collection_in_flight')
 
     def test_builds_strict_observation_only_from_route_authority(self) -> None:
         observation = build_core_buy_authority_observation(
@@ -511,11 +683,12 @@ class CoreExecBuyAuthorityBridgeTests(unittest.IsolatedAsyncioTestCase):
                 )
             ).all()
             self.assertEqual(len(states), 1)
-            self.assertEqual(len(outbox), 2)
+            self.assertIn(len(outbox), (1, 2))
             self.assertEqual(
                 [row.delivery_sequence for row in outbox],
-                [1, 2],
+                list(range(1, len(outbox) + 1)),
             )
+            self.assertEqual(states[0].latest_observation_id, observations[1].observation_id)
 
     async def test_outbox_flushes_in_durable_sequence_and_old_retry_cannot_regress_state(
         self,

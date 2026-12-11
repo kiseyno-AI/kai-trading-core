@@ -2806,6 +2806,7 @@ class SignalDeciderExecIntegrationService:
         session_history: MonitoringSessionHistory | None = None,
     ) -> None:
         self.client = client or SignalDeciderExecClient()
+        self._buy_authority_sync_lock = asyncio.Lock()
         self._core_quantity_refresh_service = None
         self._session_history = session_history
         self.dashboard_cache_ttl_seconds = max(int(settings.signal_decider_exec_dashboard_cache_ttl_seconds), 0)
@@ -2839,19 +2840,51 @@ class SignalDeciderExecIntegrationService:
             asyncio.Task[PortfolioHoldingSymbolMembership | None],
         ] = {}
 
+    async def synchronize_current_buy_authority(self) -> dict[str, Any]:
+        """Refresh only the scoped market fence, without planning or orders."""
+        integration = self.integration_status()
+        if (
+            integration.get('mode') != INTEGRATION_MODE_DISPATCH
+            or integration.get('config_status') != 'ready'
+            or not settings.signal_decider_next_open_enabled
+            or settings.signal_decider_next_open_dry_run
+        ):
+            return {'applies': False, 'accounts': {}, 'errors': []}
+        return await self._synchronize_open_buy_authority(
+            target_trade_date=None, account_reference=None, integration=integration,
+        )
+
     async def _synchronize_open_buy_authority(
         self,
         *,
-        target_trade_date: date,
+        target_trade_date: date | None,
+        account_reference: str | None,
+        integration: dict[str, Any],
+    ) -> dict[str, Any]:
+        # Serialize sampling as well as delivery so a late old sample cannot
+        # overwrite a newer fast-lane observation in the durable outbox.
+        async with self._buy_authority_sync_lock:
+            return await self._sample_and_deliver_open_buy_authority(
+                target_trade_date=target_trade_date,
+                account_reference=account_reference,
+                integration=integration,
+            )
+
+    async def _sample_and_deliver_open_buy_authority(
+        self,
+        *,
+        target_trade_date: date | None,
         account_reference: str | None,
         integration: dict[str, Any],
     ) -> dict[str, Any]:
         """Deliver deterministic KRX authority before any OPEN buy dispatch."""
 
-        market_state = await async_get_market_state()
         snapshot_context, snapshot_load_error = await asyncio.to_thread(
             _load_live_market_snapshot_context
         )
+        market_state = await async_get_market_state()
+        if target_trade_date is None:
+            target_trade_date = date.fromisoformat(market_state.server_time[:10])
         route_authority = _current_route_live_market_buy_authority(
             target_trade_date=target_trade_date,
             market_state=market_state,
@@ -2868,6 +2901,14 @@ class SignalDeciderExecIntegrationService:
         }
         if not sync['applies']:
             return sync
+        if sync['route_action'] == 'allow' and isinstance(snapshot_context, dict):
+            attempted = _parse_aware_iso_datetime(snapshot_context.get('last_refresh_attempted_at'))
+            succeeded = _parse_aware_iso_datetime(snapshot_context.get('last_refresh_succeeded_at'))
+            if attempted is not None and (succeeded is None or attempted > succeeded):
+                # Another process may claim a new collection after our fast
+                # refresh returned; that old allow is not recovery evidence.
+                sync.update(route_action='block_new_buy', route_status='collection_in_flight')
+                return sync
 
         configured_targets, target_errors = (
             signal_decider_next_open_execution_service._parse_account_targets()

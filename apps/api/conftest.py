@@ -68,3 +68,21 @@ def block_unmocked_external_http(monkeypatch):
     # Patch only real network transports: MockTransport, ASGITransport, and
     # explicit provider mocks stay usable. Database connections are untouched.
     _install_http_boundary_guard(monkeypatch)
+
+
+def pytest_configure(config):
+    config.addinivalue_line('markers', 'shared_kis_rest_rate_limit: exercise the real shared request budget')
+
+
+@pytest.fixture(autouse=True)
+def isolate_shared_kis_rest_budget(request, monkeypatch):
+    if request.node.get_closest_marker('shared_kis_rest_rate_limit'):
+        return
+    from app.brokers.kis.client import KISClient
+
+    # Existing provider mocks must not write the user's cache or sleep for live
+    # rate limits. Marked budget tests use private temporary directories instead.
+    async def isolated_wait(_self, **_kwargs):
+        return None
+
+    monkeypatch.setattr(KISClient, '_wait_for_shared_request_slot', isolated_wait)

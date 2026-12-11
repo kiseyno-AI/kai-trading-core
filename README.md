@@ -780,7 +780,7 @@ traced to the current KRX session:
 | Session identity | KIS provider business date and session timestamp |
 | Prior turnover | KIS prior-session turnover; PyKRX only when its completed EOD universe exactly matches |
 | Breadth | All five buckets from a complete, same-date KIS symbol master |
-| Intraday index | Refreshed every five minutes from 09:00 to 14:30 KST before plan refresh or dispatch |
+| Intraday index | Independent 15-second index collection during the full KRX session; scoped Core market authority is delivered immediately after validation, without waiting for planning or daily work |
 | Flow and FX | Optional context refreshed hourly and evaluated independently; absence alone does not revoke healthy core authority |
 
 Missing or mismatched required session, index, or breadth proof makes live BUY

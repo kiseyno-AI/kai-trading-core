@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -22,6 +23,67 @@ _SNAPSHOT_QUALITY_RANK = {
     'missing': 1,
     'unavailable': 1,
 }
+
+
+
+def build_market_snapshot_metadata(
+    *, market_rows: list[Mapping[str, Any]],
+    usd_krw_snapshot: Mapping[str, Any], fx_leg_status: str,
+) -> dict[str, Any]:
+    missing_fields: list[str] = []
+    index_statuses = [
+        str((row.get('index_leg') or {}).get('status'))
+        for row in market_rows
+    ]
+    flow_statuses = [
+        str((row.get('flow_leg') or {}).get('status'))
+        for row in market_rows
+    ]
+    index_leg_status = (
+        'ready'
+        if index_statuses and all(status == 'ready' for status in index_statuses)
+        else 'unavailable'
+        if index_statuses and all(status == 'unavailable' for status in index_statuses)
+        else 'unverified'
+        if index_statuses and all(status == 'unverified' for status in index_statuses)
+        else 'partial'
+    )
+    flow_leg_status = (
+        'ready'
+        if flow_statuses and all(status == 'ready' for status in flow_statuses)
+        else 'cached'
+        if flow_statuses and all(status == 'cached' for status in flow_statuses)
+        else 'unverified'
+        if flow_statuses and all(status == 'unverified' for status in flow_statuses)
+        else 'unavailable'
+        if flow_statuses and all(status == 'unavailable' for status in flow_statuses)
+        else 'partial'
+    )
+    if flow_leg_status != 'ready':
+        missing_fields.append('markets.investor_flow')
+    if usd_krw_snapshot.get('rate') is None:
+        missing_fields.append('usd_krw.rate')
+    if usd_krw_snapshot.get('effective_date') is None:
+        missing_fields.append('usd_krw.effective_date')
+
+    if index_leg_status != 'ready' or missing_fields:
+        status = 'partial'
+    elif usd_krw_snapshot.get('status') == 'stale':
+        status = 'stale'
+    else:
+        status = 'ready'
+
+    return {
+        'status': status,
+        'missing_fields': missing_fields,
+        'stale_reason': usd_krw_snapshot.get('stale_reason'),
+        'legs': {
+            'index': {'status': index_leg_status},
+            'flow': {'status': flow_leg_status},
+            'fx': {'status': fx_leg_status},
+        },
+    }
+
 
 
 def _normalize_datetime(value: Any) -> datetime | None:
@@ -118,6 +180,27 @@ def _snapshot_quality(payload: dict[str, Any] | None) -> int:
     )
 
 
+def invalidate_market_snapshot_indices(
+    payload: dict[str, Any], *, reason: str,
+) -> dict[str, Any]:
+    invalidated = deepcopy(payload)
+    markets = invalidated.get('markets')
+    changed = False
+    for row in markets.values() if isinstance(markets, dict) else ():
+        if isinstance(row, dict) and isinstance(row.get('index_leg'), dict):
+            row['index_leg'].update(status='unavailable', error=reason)
+            changed = True
+    if changed:
+        invalidated['status'] = 'stale'
+        invalidated['stale_reason'] = reason
+        legs = invalidated.get('legs')
+        if not isinstance(legs, dict):
+            legs = {}
+            invalidated['legs'] = legs
+        legs['index'] = {'status': 'unavailable'}
+    return invalidated
+
+
 def _payload_can_replace(
     *,
     current: dict[str, Any] | None,
@@ -183,7 +266,77 @@ def _failed_refresh_overlay(
     overlay = deepcopy(current)
     overlay['status'] = 'stale'
     overlay['stale_reason'] = candidate['stale_reason']
+    for key, row in (candidate.get('markets') or {}).items():
+        index_leg = row.get('index_leg') if isinstance(row, dict) else None
+        if isinstance(index_leg, dict) and index_leg.get('status') == 'unavailable':
+            overlay['markets'][key]['index_leg'] = deepcopy(index_leg)
+    candidate_index_leg = (candidate.get('legs') or {}).get('index')
+    if isinstance(candidate_index_leg, dict) and candidate_index_leg.get('status') == 'unavailable':
+        overlay.setdefault('legs', {})['index'] = deepcopy(candidate_index_leg)
     return overlay
+
+
+_FLOW_FIELDS = (
+    'flow_leg', 'foreign_net_quantity', 'foreign_net_value',
+    'institution_net_quantity', 'institution_net_value', 'investor_flow_value_unit',
+)
+
+
+def merge_market_snapshot_optional_legs(
+    index_payload: dict[str, Any], optional_payload: dict[str, Any],
+    *, prefer_optional_on_equal: bool = True,
+) -> dict[str, Any]:
+    """Merge independently collected legs without changing any index evidence."""
+    merged = deepcopy(index_payload)
+    for payload in (index_payload, optional_payload):
+        if any(key in payload and not isinstance(payload[key], dict) for key in ('markets', 'usd_krw', 'legs')):
+            return merged
+        for row in (payload.get('markets') or {}).values():
+            if not isinstance(row, dict) or any(
+                key in row and not isinstance(row[key], dict) for key in ('index_leg', 'flow_leg')
+            ):
+                return merged
+    changed = False
+    base_optional_at = _comparable_datetime(merged.get('optional_legs_refreshed_at'))
+    optional_at = _comparable_datetime(optional_payload.get('optional_legs_refreshed_at'))
+    if optional_at is not None and (
+        base_optional_at is None or optional_at > base_optional_at
+        or (prefer_optional_on_equal and optional_at == base_optional_at)
+    ):
+        for key in ('usd_krw', 'optional_legs_refreshed_at'):
+            if key in optional_payload:
+                merged[key] = deepcopy(optional_payload[key])
+        changed = True
+        fx_status = ((optional_payload.get('legs') or {}).get('fx') or {}).get('status')
+    else:
+        fx_status = ((merged.get('legs') or {}).get('fx') or {}).get('status')
+    for key, row in (merged.get('markets') or {}).items():
+        candidate = (optional_payload.get('markets') or {}).get(key)
+        if not isinstance(row, dict) or not isinstance(candidate, dict):
+            continue
+        current_flow_at = _comparable_datetime((row.get('flow_leg') or {}).get('collected_at'))
+        candidate_flow_at = _comparable_datetime((candidate.get('flow_leg') or {}).get('collected_at'))
+        if candidate_flow_at is not None and (
+            current_flow_at is None or candidate_flow_at > current_flow_at
+            or (prefer_optional_on_equal and candidate_flow_at == current_flow_at)
+        ):
+            row.update({field: deepcopy(candidate[field]) for field in _FLOW_FIELDS if field in candidate})
+            changed = True
+    if changed:
+        original_stale_reason = merged.get('stale_reason')
+        preserve_index_failure = bool(
+            merged.get('status') == 'stale' and original_stale_reason
+            and original_stale_reason != (index_payload.get('usd_krw') or {}).get('stale_reason')
+        )
+        merged.update(build_market_snapshot_metadata(
+            market_rows=list((merged.get('markets') or {}).values()),
+            usd_krw_snapshot=merged.get('usd_krw') or {},
+            fx_leg_status=str(fx_status or 'unavailable'),
+        ))
+        if preserve_index_failure:
+            merged['status'] = 'stale'
+            merged['stale_reason'] = original_stale_reason
+    return merged
 
 
 @dataclass(frozen=True)
@@ -262,6 +415,7 @@ class MarketSnapshotCacheStore:
         last_refresh_status: str,
         last_refresh_error: str | None,
         refresh_trigger: str | None,
+        preserve_indices: bool = False,
     ) -> MarketSnapshotCacheRecord:
         with session_scope() as session:
             row = self._lock_snapshot_row(session)
@@ -273,12 +427,26 @@ class MarketSnapshotCacheStore:
             stored_payload = deepcopy(payload) if isinstance(payload, dict) else None
             current_attempt = _comparable_datetime(row.last_refresh_attempted_at)
             candidate_attempt = _comparable_datetime(last_refresh_attempted_at)
+            current_payload = deepcopy(row.payload) if isinstance(row.payload, dict) else None
+            preserves_current_indices = preserve_indices and current_payload is not None and stored_payload is not None
+            if preserves_current_indices:
+                stored_payload = merge_market_snapshot_optional_legs(current_payload, stored_payload)
+                last_refresh_succeeded_at = row.last_refresh_succeeded_at
+                if current_attempt is not None and (candidate_attempt is None or candidate_attempt <= current_attempt):
+                    candidate_attempt = current_attempt
+                    last_refresh_attempted_at = row.last_refresh_attempted_at
+                    if row.last_refresh_status == 'error':
+                        last_refresh_status = row.last_refresh_status
+                        last_refresh_error = row.last_refresh_error
+            elif last_refresh_status != 'error' and current_payload is not None and stored_payload is not None:
+                stored_payload = merge_market_snapshot_optional_legs(
+                    stored_payload, current_payload, prefer_optional_on_equal=False,
+                )
             if current_attempt is not None and (
                 candidate_attempt is None or candidate_attempt < current_attempt
             ):
                 return self._to_record(row)
 
-            current_payload = deepcopy(row.payload) if isinstance(row.payload, dict) else None
             current_success = _comparable_datetime(row.last_refresh_succeeded_at)
             failed_overlay = _failed_refresh_overlay(
                 current=current_payload,
@@ -288,9 +456,9 @@ class MarketSnapshotCacheStore:
                 current_success=current_success,
                 last_refresh_status=last_refresh_status,
             )
-            if failed_overlay is not None:
+            if failed_overlay is not None and not preserves_current_indices:
                 stored_payload = failed_overlay
-            elif not _payload_can_replace(
+            elif not preserves_current_indices and not _payload_can_replace(
                 current=current_payload,
                 candidate=stored_payload,
             ):
@@ -302,6 +470,15 @@ class MarketSnapshotCacheStore:
                     and _payload_observation_order(stored_payload) is None
                     else MARKET_SNAPSHOT_OBSERVATION_REGRESSED
                 )
+                if current_payload is not None and candidate_attempt is not None and (
+                    current_success is None or candidate_attempt >= current_success
+                ):
+                    retained = invalidate_market_snapshot_indices(
+                        current_payload, reason=row.last_refresh_error,
+                    )
+                    row.payload = retained
+                    row.snapshot_status = retained.get('status')
+                    row.stale_reason = retained.get('stale_reason')
                 row.refresh_trigger = refresh_trigger
                 session.flush()
                 return self._to_record(row)

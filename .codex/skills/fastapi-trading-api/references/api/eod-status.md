@@ -31,6 +31,22 @@ GET /eod/status
     "running": true,
     "task_alive": true,
     "interval_seconds": 60,
+    "market_authority": {
+      "enabled": true,
+      "task_alive": true,
+      "interval_seconds": 15,
+      "last_tick": {
+        "started_at": "2026-04-15T00:31:00+00:00",
+        "completed_at": "2026-04-15T00:31:01+00:00",
+        "status": "completed",
+        "action": "allow",
+        "source_observed_at": "2026-04-15T09:31:00+09:00",
+        "collection_seconds": 0.4,
+        "delivery_seconds": 0.6,
+        "acknowledged": true,
+        "error": null
+      }
+    },
     "heartbeat_at": "2026-04-15T00:31:01+00:00",
     "last_tick": {
       "count": 42,
@@ -100,3 +116,12 @@ regular-session daily chart (`null` until the first check in this process).
 `status` is `ok`, `mismatch` (a stored price differs) or `reference_unavailable`.
 `warnings` may include `stored_prices_differ_from_reference` and
 `stored_volume_differs_from_reference` (volume only; status stays `ok`).
+
+`background_runner.market_authority` reports the independent KRX index collection
+and Core-to-Exec market-fence task. Its 15-second target does not accelerate daily
+or plan refresh work. During OPEN it sends only the validated scoped market
+observation, never an execution plan or an order. Last action `block_new_buy` is
+a valid market outcome; it is distinct from collection/delivery failure. A null
+`last_tick` means this process has not completed its first fast cycle. Provider
+and shared-budget delays may exceed the target. No account identifiers, cash or
+quantities are included in this block.

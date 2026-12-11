@@ -106,6 +106,9 @@ class RecoveryHandoffIsolationTests(unittest.IsolatedAsyncioTestCase):
 
         with ExitStack() as stack:
             stack.enter_context(patch.object(runner_module.settings, 'background_runner_enabled', True))
+            # This harness owns a finite main-loop clock/poll sequence. The
+            # independent market task has its own lifecycle/isolation tests.
+            stack.enter_context(patch.object(runner, '_run_market_authority_loop', AsyncMock()))
             stack.enter_context(patch.object(runner_module, 'async_get_market_state', clock))
             stack.enter_context(patch.object(runner_module.auto_pykrx_eod_scheduler.state, 'active_task', active))
             inspection = stack.enter_context(patch.object(
