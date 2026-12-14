@@ -377,6 +377,9 @@ def compact_exec_response_item(item: Any) -> dict[str, Any] | None:
                 'rejection_disposition',
                 'reason',
                 'retry_after',
+                'source',
+                'event',
+                'recorded_at',
             )
             if decision.get(key) is not None
         }
@@ -417,6 +420,9 @@ def compact_exec_item_link(link: Any) -> dict[str, Any] | None:
     current_state = compact_exec_response_item(link.get('current_state'))
     if current_state:
         compact['current_state'] = current_state
+    prior_rejection = compact_exec_response_item(link.get('prior_retryable_rejection'))
+    if prior_rejection:
+        compact['prior_retryable_rejection'] = prior_rejection
     return compact or None
 
 

@@ -16,6 +16,10 @@ geometry and no blocking reasons before eligibility is restored. Other manual
 review reasons stay fenced. After successful proof recovery, the normal Core
 quantity refresh renews expired policies and validates Exec's revision ACK;
 do not replay an expired policy or rerun daily agents to repair this state.
+An exact legacy watch rejection carrying Exec's persisted transient Core
+authority evidence remains a quantity-renewal candidate. Repeated readback must
+retain that diagnostic truth and accept the exact pending/active state only
+after normal rearming; generic and permanent rejections remain fenced.
 
 When Core quantity sizing is enabled, an account BUY fence still permits Core
 to prepare an initial quantity policy for monitor-only WAIT/watch candidates.
