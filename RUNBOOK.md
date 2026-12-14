@@ -16,6 +16,8 @@ geometry and no blocking reasons before eligibility is restored. Other manual
 review reasons stay fenced. After successful proof recovery, the normal Core
 quantity refresh renews expired policies and validates Exec's revision ACK;
 do not replay an expired policy or rerun daily agents to repair this state.
+Canonical proof binding alone does not restore eligibility; a complete
+follow-up order, execution and scoped-position readback must admit the watch.
 An exact legacy watch rejection carrying Exec's persisted transient Core
 authority evidence remains a quantity-renewal candidate. Repeated readback must
 retain that diagnostic truth and accept the exact pending/active state only

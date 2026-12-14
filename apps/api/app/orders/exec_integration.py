@@ -12686,10 +12686,27 @@ class SignalDeciderExecIntegrationService:
         plan_items = cls._collect_exec_plan_readback_items(plans_result=plans_result)
         keys: set[str] = set()
         for link in item_links:
-            if not cls._retryable_core_authority_rejection(link):
+            if link.get('side') != 'buy' or link.get('intent') != EXEC_INTENT_INTRADAY_WATCH_BUY:
                 continue
             current, mismatch = cls._match_exec_plan_readback_item(link=link, plan_items=plan_items)
             if current is None or mismatch is not None or current.get('_exec_readback_evidence_source') == 'parent_projection':
+                continue
+            current_status = cls._exec_plan_item_status(current)
+            current_decision = current.get('decision') if isinstance(current.get('decision'), dict) else {}
+            current_watch = bool(
+                current_status in {'watch_monitoring_pending', 'watch_monitoring_active'}
+                and current.get('terminal') is False
+                and current_decision.get('action') not in {'reject', 'cancel', 'revoke'}
+                and current_decision.get('decision') not in {'rejected', 'cancelled', 'revoked'}
+                and current_decision.get('rejection_disposition') != 'terminal'
+            )
+            if (
+                restore_unproven_watch and current_watch
+                and cls._current_exec_link_status(link) not in EXEC_MONITORING_TERMINAL_STATUSES
+            ):
+                keys.add(link['core_item_key'])
+                continue
+            if not cls._retryable_core_authority_rejection(link):
                 continue
             observed = _parse_aware_iso_datetime(link['current_state']['decision'].get('recorded_at'))
             if (
@@ -12697,36 +12714,50 @@ class SignalDeciderExecIntegrationService:
                 or observed.astimezone(MARKET_TIME_ZONE).date() != row.target_trade_date
             ):
                 continue
-            if cls._exec_plan_item_status(current) == 'watch_buy_rejected':
+            if current_status == 'watch_buy_rejected':
                 if cls._retryable_core_authority_rejection({**link, 'current_state': current}):
                     keys.add(link['core_item_key'])
                 continue
-            if cls._exec_plan_item_status(current) not in {'watch_monitoring_pending', 'watch_monitoring_active'}:
+            if not current_watch:
                 continue
             submission = row.submission_payload if isinstance(row.submission_payload, dict) else {}
             quantity = submission.get('core_quantity_sizing') or {}
+            if not isinstance(quantity, dict):
+                continue
             policy = quantity.get('policy') or {}
             initial = quantity.get('initial_policy') or {}
+            remote_quantity = current.get('core_quantity_state') or {}
+            if not all(isinstance(value, dict) for value in (policy, initial, remote_quantity)):
+                continue
+            policy_inputs = policy.get('sizing_inputs') or {}
+            initial_inputs = initial.get('sizing_inputs') or {}
+            if not isinstance(policy_inputs, dict) or not isinstance(initial_inputs, dict):
+                continue
             acknowledged_at = _parse_aware_iso_datetime(quantity.get('last_ack_at'))
             calculated_at = _parse_aware_iso_datetime(policy.get('calculated_at'))
             valid_until = _parse_aware_iso_datetime(policy.get('valid_until'))
-            remote_quantity = current.get('core_quantity_state') or {}
+            price_digest = _validated_sha256_hex(policy_inputs.get('price_contract_digest'))
             if (
                 quantity.get('status') == 'acknowledged' and not quantity.get('pending_request')
                 and quantity.get('source_binding') == _row_dispatch_revision_fingerprint(row)
                 and policy.get('type') == initial.get('type') == 'core_sized'
-                and _validated_sha256_hex((policy.get('sizing_inputs') or {}).get('price_contract_digest'))
-                == _validated_sha256_hex((initial.get('sizing_inputs') or {}).get('price_contract_digest'))
-                is not None
+                and price_digest is not None
+                and price_digest == _validated_sha256_hex(initial_inputs.get('price_contract_digest'))
                 and acknowledged_at is not None and observed <= acknowledged_at <= now
                 and calculated_at is not None and observed <= calculated_at <= acknowledged_at
                 and valid_until is not None and valid_until > now
                 and type(policy.get('revision')) is int
+                and policy['revision'] > 0
                 and type(policy.get('target_quantity')) is int
+                and policy['target_quantity'] >= 0
                 and type(remote_quantity.get('revision')) is int
                 and type(remote_quantity.get('target_quantity')) is int
                 and remote_quantity['revision'] == policy['revision']
                 and remote_quantity['target_quantity'] == policy['target_quantity']
+                and remote_quantity.get('entry_closed') is False
+                and remote_quantity.get('submission_uncertain') is False
+                and _safe_decimal(remote_quantity.get('filled_quantity')) == Decimal('0')
+                and _safe_decimal(remote_quantity.get('open_quantity')) == Decimal('0')
             ):
                 keys.add(link['core_item_key'])
         return keys
@@ -13549,7 +13580,6 @@ class SignalDeciderExecIntegrationService:
                     and isinstance(exec_dispatch.get('contract_proof'), dict)
                     else None
                 )
-                restore_unproven_watch = False
                 if (
                     contract_proof is None
                     and self._row_requires_ambiguous_acceptance_reconciliation(
@@ -13568,17 +13598,6 @@ class SignalDeciderExecIntegrationService:
                         )
                     )
                     if recovered_binding is not None:
-                        reconciliation = existing_submission.get('dispatch_reconciliation') or {}
-                        validation = row.validation_payload if isinstance(row.validation_payload, dict) else {}
-                        restore_unproven_watch = bool(
-                            reconciliation.get('reason_code') == 'unproven_remote_acceptance'
-                            and row.target_trade_date == now.astimezone(MARKET_TIME_ZONE).date()
-                            and self._is_intraday_watch_buy_row(row)
-                            and isinstance(validation.get('blocking_reasons'), list)
-                            and not validation['blocking_reasons']
-                            and _validated_sha256_hex(exec_dispatch.get('dispatch_revision_fingerprint'))
-                            == _row_dispatch_revision_fingerprint(row)
-                        )
                         exec_dispatch = {
                             **exec_dispatch,
                             'dispatch_status': EXEC_DISPATCH_STATUS_ACCEPTED,
@@ -13596,6 +13615,18 @@ class SignalDeciderExecIntegrationService:
                         contract_proof = copy.deepcopy(
                             recovered_binding['contract_proof']
                         )
+                reconciliation = existing_submission.get('dispatch_reconciliation') or {}
+                validation = row.validation_payload if isinstance(row.validation_payload, dict) else {}
+                restore_unproven_watch = bool(
+                    row.execution_status == 'revocation_manual_review'
+                    and reconciliation.get('reason_code') == 'unproven_remote_acceptance'
+                    and row.target_trade_date == now.astimezone(MARKET_TIME_ZONE).date()
+                    and self._is_intraday_watch_buy_row(row)
+                    and validation.get('blocking_reasons') == []
+                    and _validated_sha256_hex(exec_dispatch.get('dispatch_revision_fingerprint'))
+                    == _row_dispatch_revision_fingerprint(row)
+                    and _row_has_accepted_exec_dispatch(row, exec_dispatch=exec_dispatch)
+                )
                 item_links, identity_mismatches = self._merge_exec_plan_readback_links(
                     item_links=exec_dispatch.get('item_links') or [],
                     plans_result=plans_result,
@@ -13795,7 +13826,7 @@ class SignalDeciderExecIntegrationService:
                     or exec_dispatch.get('terminal_state_sync')
                 )
                 core_state_sync = exec_dispatch.get('core_state_sync')
-                if restore_unproven_watch and observed_terminal_state_sync is None:
+                if restore_unproven_watch and retryable_authority_keys and observed_terminal_state_sync is None:
                     row.eligibility_status = ELIGIBILITY_MONITOR_CANDIDATE
                     row.execution_status = EXECUTION_STATUS_DELEGATED_FOR_EXEC_AGENT_SIZING
                     existing_submission['dispatch_reconciliation'] = {
