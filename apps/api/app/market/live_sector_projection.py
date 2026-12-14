@@ -28,7 +28,8 @@ LIVE_SECTOR_PROJECTION_SOURCE = 'core_verified_pykrx_sector_plus_kis_current_ses
 LIVE_SECTOR_PROJECTION_MAX_AGE_SECONDS = 360
 LIVE_SECTOR_PROJECTION_MAX_FUTURE_SKEW_SECONDS = 30
 LIVE_SECTOR_PROJECTION_CACHE_TTL_SECONDS = 30
-LIVE_SECTOR_PROJECTION_MAX_COHORT_SYMBOLS = 8
+LIVE_SECTOR_PROJECTION_INITIAL_COHORT_SYMBOLS = 8
+LIVE_SECTOR_PROJECTION_MAX_COHORT_SYMBOLS = 32
 LIVE_SECTOR_PROJECTION_MIN_MARKET_CAP_COVERAGE_RATIO = Decimal('0.60')
 LIVE_SECTOR_PROJECTION_QUOTE_CONCURRENCY = 4
 KRX_REGULAR_SESSION_OPEN = time(9, 0)
@@ -319,8 +320,18 @@ class LiveSectorProjectionService:
 
         weighted_rows.sort(key=lambda row: (-row['prior_market_cap'], row['symbol']))
         total_market_cap = sum(row['prior_market_cap'] for row in weighted_rows)
-        selected_rows = weighted_rows[: self.max_cohort_symbols]
-        selected_market_cap = sum(row['prior_market_cap'] for row in selected_rows)
+        selected_rows: list[dict[str, Any]] = []
+        selected_market_cap = 0
+        initial_count = min(LIVE_SECTOR_PROJECTION_INITIAL_COHORT_SYMBOLS, self.max_cohort_symbols)
+        for row in weighted_rows[: self.max_cohort_symbols]:
+            selected_rows.append(row)
+            selected_market_cap += row['prior_market_cap']
+            if (
+                len(selected_rows) >= initial_count
+                and Decimal(selected_market_cap) / Decimal(total_market_cap)
+                >= self.min_market_cap_coverage_ratio
+            ):
+                break
         coverage_ratio = Decimal(selected_market_cap) / Decimal(total_market_cap)
         cohort_membership_sha = _cohort_membership_sha256(selected_rows)
         return {
