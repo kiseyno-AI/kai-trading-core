@@ -620,7 +620,7 @@ class LiveSectorProjectionService:
         if getattr(self.quote_client, 'use_mock', None) is not False:
             return _unavailable_quote('real_kis_quote_client_unavailable')
         try:
-            raw = await self.quote_client.fetch_domestic_quote(symbol=symbol)
+            raw = await self.quote_client.fetch_domestic_intraday_prices(symbol=symbol)
         except Exception:
             return _unavailable_quote('kis_quote_request_failed')
         return _normalize_current_session_rest_quote(
@@ -731,31 +731,39 @@ def _normalize_current_session_rest_quote(
     checked_at: datetime,
     max_age_seconds: int,
 ) -> dict[str, Any]:
-    output = raw.get('output')
-    if not isinstance(output, Mapping):
+    output1 = raw.get('output1')
+    bars = raw.get('output2')
+    if not isinstance(output1, Mapping) or not isinstance(bars, list) or not bars:
         return _unavailable_quote('kis_quote_output_missing')
-    raw_business_date = str(output.get('stck_bsop_date') or '').strip()
-    raw_time = str(output.get('stck_cntg_hour') or '').strip()
-    if (
-        len(raw_business_date) != 8
-        or not raw_business_date.isdigit()
-        or len(raw_time) < 6
-        or not raw_time[:6].isdigit()
-    ):
-        return _unavailable_quote('kis_quote_provider_timestamp_missing')
-    try:
-        business_date = datetime.strptime(raw_business_date, '%Y%m%d').date()
-        local_time = datetime.strptime(raw_time[:6], '%H%M%S').time()
-    except ValueError:
-        return _unavailable_quote('kis_quote_provider_timestamp_invalid')
-    observed_at = datetime.combine(business_date, local_time, tzinfo=SEOUL_TZ)
-    change_pct = _decimal(output.get('prdy_ctrt'))
+    dated_bars = []
+    for bar in bars:
+        if not isinstance(bar, Mapping):
+            return _unavailable_quote('kis_quote_output_missing')
+        raw_business_date = str(bar.get('stck_bsop_date') or '').strip()
+        raw_time = str(bar.get('stck_cntg_hour') or '').strip()
+        if (
+            len(raw_business_date) != 8
+            or not raw_business_date.isdigit()
+            or len(raw_time) != 6
+            or not raw_time.isdigit()
+        ):
+            return _unavailable_quote('kis_quote_provider_timestamp_missing')
+        try:
+            business_date = datetime.strptime(raw_business_date, '%Y%m%d').date()
+            local_time = datetime.strptime(raw_time, '%H%M%S').time()
+        except ValueError:
+            return _unavailable_quote('kis_quote_provider_timestamp_invalid')
+        dated_bars.append((datetime.combine(business_date, local_time, tzinfo=SEOUL_TZ), bar))
+    observed_at, output = max(dated_bars, key=lambda item: item[0])
+    local_time = observed_at.time()
+    prior_close = _decimal(output1.get('stck_prdy_clpr'))
     current_price = _decimal(output.get('stck_prpr'))
     if (
-        business_date != session_date
+        observed_at.date() != session_date
         or local_time < KRX_REGULAR_SESSION_OPEN
         or local_time > KRX_REGULAR_SESSION_CLOSE
-        or change_pct is None
+        or prior_close is None
+        or prior_close <= 0
         or current_price is None
         or current_price <= 0
         or not _observation_is_current(
@@ -768,10 +776,10 @@ def _normalize_current_session_rest_quote(
         return _unavailable_quote('kis_quote_not_current_session')
     return {
         'quote_status': 'available',
-        'quote_source': 'kis_rest_inquire_price',
+        'quote_source': 'kis_rest_inquire_time_itemchartprice',
         'observed_at': observed_at.isoformat(),
         'current_price': _decimal_number(current_price),
-        'change_pct': _decimal_number(change_pct),
+        'change_pct': _decimal_number((current_price / prior_close - 1) * 100),
         'missing_reason': None,
     }
 

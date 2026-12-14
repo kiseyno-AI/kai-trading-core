@@ -7,6 +7,24 @@ and Exec v4 `core_quantity_state` readback; never rerun the daily pipeline or
 deciders merely to refresh quantity, and never use quantity refresh to change
 accepted price levels or sell filled holdings.
 
+Accepted dispatches retain their bounded request and response acceptance proof
+after activation, including when quantity/readback data needs compaction. Normal
+readback may recover `unproven_remote_acceptance` only from the exact complete
+remote batch ACK, matching destination, original material and unchanged source
+revision. Current-session conditional watches also need valid original price
+geometry and no blocking reasons before eligibility is restored. Other manual
+review reasons stay fenced. After successful proof recovery, the normal Core
+quantity refresh renews expired policies and validates Exec's revision ACK;
+do not replay an expired policy or rerun daily agents to repair this state.
+Canonical proof binding alone does not restore eligibility; a complete
+follow-up order, execution and scoped-position readback must admit the watch.
+An exact legacy watch rejection carrying Exec's persisted transient Core
+authority evidence remains a quantity-renewal candidate. Repeated readback must
+retain that diagnostic truth and accept the exact pending/active state only
+after normal rearming; generic and permanent rejections remain fenced.
+Verified historical pre-broker rejections stay in order history/counts, while
+the overview and daily board classify the proven recovered current watch.
+
 When Core quantity sizing is enabled, an account BUY fence still permits Core
 to prepare an initial quantity policy for monitor-only WAIT/watch candidates.
 The policy may validly have zero quantity; the fence and execution-time checks

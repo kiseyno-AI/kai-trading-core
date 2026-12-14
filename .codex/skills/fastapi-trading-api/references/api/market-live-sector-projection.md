@@ -7,7 +7,7 @@ The endpoint:
 - resolves sector identity from the exact requested PyKRX mapping date;
 - requires complete market-wide PyKRX membership count and SHA-256 proof;
 - starts with up to eight top-market-cap members and expands the deterministic prefix only until 60% market-cap coverage, with a default hard cap of 32 members;
-- uses fresh same-session KIS websocket ticks or real-domain KIS quote timestamps for member returns;
+- uses fresh same-session KIS websocket ticks or provider-dated real-domain KIS stock minute bars for member returns;
 - uses the fresh same-session KIS index leg from the Core market snapshot as the market benchmark; and
 - publishes the oldest contributing provider observation as `observed_at`.
 
@@ -23,6 +23,11 @@ smaller `max_cohort_symbols` remains a hard cap. If the bounded cohort or its
 fresh live quotes still cover less than 60%, the projection remains unavailable.
 Quote concurrency stays at four, all REST calls share the existing Core/Exec
 KIS budget, and per-sector cache/single-flight reuse prevents duplicate builds.
+
+The REST fallback reads `inquire-time-itemchartprice` (`FHKST03010200`). It
+calculates each return from the dated minute price and `stck_prdy_clpr` in that
+same response. Ordinary `inquire-price` responses without provider date/time do
+not establish freshness; server receipt time never replaces the observation.
 
 ## Example request
 ```http

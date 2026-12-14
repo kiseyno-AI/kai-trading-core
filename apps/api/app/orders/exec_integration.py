@@ -418,6 +418,14 @@ EXEC_PLAN_TERMINAL_STATUSES = EXEC_MONITORING_TERMINAL_STATUSES | {
 EXEC_PLAN_WIDE_TERMINAL_OVERRIDE_STATUSES = {
     'contract_quarantined',
 }
+EXEC_RETRYABLE_CORE_BUY_AUTHORITY_REASONS = {
+    'core_buy_authority_missing',
+    'core_buy_authority_projection_pending',
+    'core_buy_authority_blocked',
+    'core_buy_authority_unavailable',
+    'core_buy_authority_stale',
+    'core_buy_authority_superseded',
+}
 EXEC_AGENT_ACCEPTED_ENTRY_STATUSES = {
     'accepted',
     'active',
@@ -2244,9 +2252,14 @@ def _exec_dispatch_item_ack_is_consistent(link: dict[str, Any]) -> bool:
     )
 
 
-def _row_has_accepted_exec_dispatch(row: SignalDeciderExecutionPlanItem) -> bool:
+def _row_has_accepted_exec_dispatch(
+    row: SignalDeciderExecutionPlanItem,
+    *,
+    exec_dispatch: dict[str, Any] | None = None,
+) -> bool:
     submission = row.submission_payload if isinstance(row.submission_payload, dict) else {}
-    exec_dispatch = submission.get('exec_dispatch') if isinstance(submission.get('exec_dispatch'), dict) else {}
+    if exec_dispatch is None:
+        exec_dispatch = submission.get('exec_dispatch') if isinstance(submission.get('exec_dispatch'), dict) else {}
     if _normalize_status(exec_dispatch.get('dispatch_status')) != EXEC_DISPATCH_STATUS_ACCEPTED:
         return False
     plan_id = _normalize_optional_text(exec_dispatch.get('plan_id'))
@@ -3242,6 +3255,7 @@ class SignalDeciderExecIntegrationService:
             in {
                 'ambiguous_remote_acceptance',
                 'ambiguous_remote_acceptance_after_core_revision',
+                'unproven_remote_acceptance',
             }
         )
 
@@ -11749,6 +11763,7 @@ class SignalDeciderExecIntegrationService:
                     'dispatch_revision_fingerprint': (
                         submitted_revision_fingerprint
                     ),
+                    'dispatch_material_fingerprint': payload['metadata']['dispatch_material_fingerprint'],
                     'dispatch_status': EXEC_DISPATCH_STATUS_ACCEPTED,
                     'last_attempt_at': now.isoformat(),
                     'last_success_at': now.isoformat(),
@@ -12289,11 +12304,9 @@ class SignalDeciderExecIntegrationService:
         *,
         exec_dispatch: dict[str, Any],
         plans_result: dict[str, Any],
+        group_exec_dispatches: Sequence[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         plan_id = _normalize_optional_text(exec_dispatch.get('plan_id'))
-        dispatch_material_fingerprint = _normalize_optional_text(
-            exec_dispatch.get('dispatch_material_fingerprint')
-        )
         item_links = [
             dict(link)
             for link in (exec_dispatch.get('item_links') or [])
@@ -12317,6 +12330,11 @@ class SignalDeciderExecIntegrationService:
             if isinstance(request_summary.get('metadata'), dict)
             else {}
         )
+        dispatch_material_fingerprint = _validated_sha256_hex(
+            request_metadata.get('dispatch_material_fingerprint')
+            if exec_dispatch.get('dispatch_material_fingerprint') is None
+            else exec_dispatch.get('dispatch_material_fingerprint')
+        )
         if (
             not plan_id
             or not dispatch_material_fingerprint
@@ -12327,6 +12345,46 @@ class SignalDeciderExecIntegrationService:
             != dispatch_material_fingerprint
         ):
             return None
+        ack_core_item_keys = submitted_core_item_keys
+        if group_exec_dispatches is not None:
+            ack_core_item_keys = []
+            total_item_count = request_summary.get('total_item_count')
+            if type(total_item_count) is not int or total_item_count <= 0:
+                return None
+            for dispatch in group_exec_dispatches:
+                if not isinstance(dispatch, dict):
+                    return None
+                summary = dispatch.get('last_request_summary')
+                summary = summary if isinstance(summary, dict) else {}
+                metadata = summary.get('metadata')
+                metadata = metadata if isinstance(metadata, dict) else {}
+                links = dispatch.get('item_links')
+                links = links if isinstance(links, list) else []
+                keys = [link.get('core_item_key') for link in links if isinstance(link, dict)]
+                request_items = summary.get('row_items')
+                request_items = request_items if isinstance(request_items, list) else []
+                request_keys = [item.get('core_item_key') for item in request_items if isinstance(item, dict)]
+                if (
+                    dispatch.get('plan_id') != plan_id
+                    or _validated_sha256_hex(
+                        metadata.get('dispatch_material_fingerprint')
+                        if dispatch.get('dispatch_material_fingerprint') is None
+                        else dispatch.get('dispatch_material_fingerprint')
+                    ) != dispatch_material_fingerprint
+                    or _validated_exec_destination_binding(dispatch.get('destination_binding')) != destination_binding
+                    or metadata.get('dispatch_material_fingerprint') != dispatch_material_fingerprint
+                    or type(summary.get('total_item_count')) is not int
+                    or summary.get('total_item_count') != total_item_count
+                    or type(summary.get('row_item_count')) is not int
+                    or summary.get('row_item_count') != len(links)
+                    or len(keys) != len(links)
+                    or any(not isinstance(key, str) or not key.strip() for key in keys + request_keys)
+                    or sorted(keys) != sorted(request_keys)
+                ):
+                    return None
+                ack_core_item_keys.extend(keys)
+            if len(ack_core_item_keys) != total_item_count or len(set(ack_core_item_keys)) != total_item_count:
+                return None
         payload = plans_result.get('payload')
         remote_plan = next(
             (
@@ -12356,7 +12414,7 @@ class SignalDeciderExecIntegrationService:
             response_by_key = validate_execution_plan_dispatch_ack(
                 candidate_response,
                 plan_id=plan_id,
-                submitted_core_item_keys=submitted_core_item_keys,
+                submitted_core_item_keys=ack_core_item_keys,
                 expected_dispatch_material_fingerprint=(
                     dispatch_material_fingerprint
                 ),
@@ -12502,6 +12560,7 @@ class SignalDeciderExecIntegrationService:
         *,
         item_links: Sequence[dict[str, Any]],
         plans_result: dict[str, Any],
+        retryable_reopen_keys: set[str] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         plan_items = cls._collect_exec_plan_readback_items(plans_result=plans_result)
         merged_links: list[dict[str, Any]] = []
@@ -12536,13 +12595,22 @@ class SignalDeciderExecIntegrationService:
                 existing_status in EXEC_MONITORING_TERMINAL_STATUSES
                 and status not in EXEC_MONITORING_TERMINAL_STATUSES
                 and not (
-                    existing_status == 'exec_agent_rejected'
-                    and has_exact_current_item_evidence
+                    has_exact_current_item_evidence
+                    and (
+                        existing_status == 'exec_agent_rejected'
+                        or link.get('core_item_key') in (retryable_reopen_keys or set())
+                    )
                 )
             ):
                 merged_links.append(link)
                 continue
             if status:
+                if (
+                    existing_status == 'watch_buy_rejected'
+                    and status not in EXEC_MONITORING_TERMINAL_STATUSES
+                    and link.get('core_item_key') in (retryable_reopen_keys or set())
+                ):
+                    link['prior_retryable_rejection'] = copy.deepcopy(link.get('current_state'))
                 # The exact current item-state tuple is Exec's live truth. A
                 # prior exec_agent_rejected readback can be reopened after
                 # re-sizing/revalidation; retaining that stale state would
@@ -12556,6 +12624,151 @@ class SignalDeciderExecIntegrationService:
                 link['current_state'] = compact_item
             merged_links.append(link)
         return merged_links, identity_mismatches
+
+    @staticmethod
+    def _retryable_core_authority_rejection(link: dict[str, Any]) -> bool:
+        state = link.get('current_state') if isinstance(link.get('current_state'), dict) else {}
+        decision = state.get('decision') if isinstance(state.get('decision'), dict) else {}
+        return bool(
+            link.get('side') == 'buy'
+            and link.get('intent') == EXEC_INTENT_INTRADAY_WATCH_BUY
+            and state.get('core_item_key') == link.get('core_item_key')
+            and state.get('execution_plan_id') == link.get('exec_plan_id')
+            and state.get('execution_plan_item_id') == link.get('exec_plan_item_id')
+            and state.get('status') == 'watch_buy_rejected'
+            and decision.get('reason_code') in EXEC_RETRYABLE_CORE_BUY_AUTHORITY_REASONS
+            and decision.get('action') == 'defer'
+            and decision.get('decision') == 'deferred'
+            and decision.get('reason_family') == 'core_buy_authority'
+            and decision.get('rejection_disposition') == 'defer'
+            and decision.get('source') == 'persisted_monitoring_event'
+            and decision.get('event') == 'watch_buy_rejected'
+            and _parse_aware_iso_datetime(decision.get('recorded_at')) is not None
+        )
+
+    @classmethod
+    def _retryable_core_authority_readback_keys(
+        cls, *, row: SignalDeciderExecutionPlanItem, exec_dispatch: dict[str, Any],
+        item_links: Sequence[dict[str, Any]], plans_result: dict[str, Any],
+        derived_state: dict[str, Any], orders: Sequence[dict[str, Any]], now: datetime,
+        restore_unproven_watch: bool,
+    ) -> set[str]:
+        validation = row.validation_payload if isinstance(row.validation_payload, dict) else {}
+        if (
+            row.target_trade_date != now.astimezone(MARKET_TIME_ZONE).date()
+            or not cls._is_intraday_watch_buy_row(row)
+            or not (restore_unproven_watch or cls._row_is_dispatchable(row))
+            or validation.get('blocking_reasons') != []
+            or _validated_sha256_hex(exec_dispatch.get('dispatch_revision_fingerprint'))
+            != _row_dispatch_revision_fingerprint(row)
+            or not _row_has_accepted_exec_dispatch(row, exec_dispatch=exec_dispatch)
+            or any((derived_state.get('endpoint_statuses') or {}).get(endpoint) != REMOTE_FETCH_STATUS_OK
+                   for endpoint in ('plans', 'orders', 'executions', 'positions'))
+            or derived_state.get('has_plan_attributed_fill_evidence') is not False
+            or type(derived_state.get('matched_execution_count')) is not int
+            or derived_state['matched_execution_count'] != 0
+            or _safe_decimal(derived_state.get('open_quantity')) != Decimal('0')
+            or _safe_decimal(derived_state.get('scoped_position_exposure_quantity')) != Decimal('0')
+        ):
+            return set()
+        for order in orders:
+            metadata = order.get('request_metadata') if isinstance(order.get('request_metadata'), dict) else {}
+            fence = metadata.get('runtime_safety_fence') if isinstance(metadata.get('runtime_safety_fence'), dict) else {}
+            if (
+                order.get('status') != 'rejected'
+                or fence.get('broker_call_started') is not False
+                or 'submitted_at' not in order or order['submitted_at'] is not None
+                or 'broker_order_id' not in order or order['broker_order_id'] is not None
+                or order.get('last_error_code') != 'market_regime_final_evidence_unavailable'
+                or order.get('last_error_classification') != 'runtime_safety_control'
+                or order.get('last_error_retryable') is not True
+                or any(key in order and _safe_decimal(order[key]) != Decimal('0')
+                       for key in ('filled_quantity', 'executed_quantity', 'cumulative_filled_quantity', 'remaining_quantity'))
+            ):
+                return set()
+        plan_items = cls._collect_exec_plan_readback_items(plans_result=plans_result)
+        keys: set[str] = set()
+        for link in item_links:
+            if link.get('side') != 'buy' or link.get('intent') != EXEC_INTENT_INTRADAY_WATCH_BUY:
+                continue
+            current, mismatch = cls._match_exec_plan_readback_item(link=link, plan_items=plan_items)
+            if current is None or mismatch is not None or current.get('_exec_readback_evidence_source') == 'parent_projection':
+                continue
+            current_status = cls._exec_plan_item_status(current)
+            current_decision = current.get('decision') if isinstance(current.get('decision'), dict) else {}
+            current_watch = bool(
+                current_status in {'watch_monitoring_pending', 'watch_monitoring_active'}
+                and current.get('terminal') is False
+                and current_decision.get('action') not in {'reject', 'cancel', 'revoke'}
+                and current_decision.get('decision') not in {'rejected', 'cancelled', 'revoked'}
+                and current_decision.get('rejection_disposition') != 'terminal'
+            )
+            if (
+                restore_unproven_watch and current_watch
+                and cls._current_exec_link_status(link) not in EXEC_MONITORING_TERMINAL_STATUSES
+                and not link.get('prior_retryable_rejection')
+            ):
+                keys.add(link['core_item_key'])
+                continue
+            rejection_link = (
+                link if cls._retryable_core_authority_rejection(link)
+                else {**link, 'current_state': link.get('prior_retryable_rejection')}
+            )
+            if not cls._retryable_core_authority_rejection(rejection_link):
+                continue
+            observed = _parse_aware_iso_datetime(rejection_link['current_state']['decision'].get('recorded_at'))
+            if (
+                observed is None or observed > now
+                or observed.astimezone(MARKET_TIME_ZONE).date() != row.target_trade_date
+            ):
+                continue
+            if current_status == 'watch_buy_rejected':
+                if cls._retryable_core_authority_rejection({**link, 'current_state': current}):
+                    keys.add(link['core_item_key'])
+                continue
+            if not current_watch:
+                continue
+            submission = row.submission_payload if isinstance(row.submission_payload, dict) else {}
+            quantity = submission.get('core_quantity_sizing') or {}
+            if not isinstance(quantity, dict):
+                continue
+            policy = quantity.get('policy') or {}
+            initial = quantity.get('initial_policy') or {}
+            remote_quantity = current.get('core_quantity_state') or {}
+            if not all(isinstance(value, dict) for value in (policy, initial, remote_quantity)):
+                continue
+            policy_inputs = policy.get('sizing_inputs') or {}
+            initial_inputs = initial.get('sizing_inputs') or {}
+            if not isinstance(policy_inputs, dict) or not isinstance(initial_inputs, dict):
+                continue
+            acknowledged_at = _parse_aware_iso_datetime(quantity.get('last_ack_at'))
+            calculated_at = _parse_aware_iso_datetime(policy.get('calculated_at'))
+            valid_until = _parse_aware_iso_datetime(policy.get('valid_until'))
+            price_digest = _validated_sha256_hex(policy_inputs.get('price_contract_digest'))
+            if (
+                quantity.get('status') == 'acknowledged' and not quantity.get('pending_request')
+                and quantity.get('source_binding') == _row_dispatch_revision_fingerprint(row)
+                and policy.get('type') == initial.get('type') == 'core_sized'
+                and price_digest is not None
+                and price_digest == _validated_sha256_hex(initial_inputs.get('price_contract_digest'))
+                and acknowledged_at is not None and observed <= acknowledged_at <= now
+                and calculated_at is not None and observed <= calculated_at <= acknowledged_at
+                and valid_until is not None and valid_until > now
+                and type(policy.get('revision')) is int
+                and policy['revision'] > 0
+                and type(policy.get('target_quantity')) is int
+                and policy['target_quantity'] >= 0
+                and type(remote_quantity.get('revision')) is int
+                and type(remote_quantity.get('target_quantity')) is int
+                and remote_quantity['revision'] == policy['revision']
+                and remote_quantity['target_quantity'] == policy['target_quantity']
+                and remote_quantity.get('entry_closed') is False
+                and remote_quantity.get('submission_uncertain') is False
+                and _safe_decimal(remote_quantity.get('filled_quantity')) == Decimal('0')
+                and _safe_decimal(remote_quantity.get('open_quantity')) == Decimal('0')
+            ):
+                keys.add(link['core_item_key'])
+        return keys
 
     @staticmethod
     def _current_exec_link_status(link: dict[str, Any]) -> str | None:
@@ -12881,6 +13094,7 @@ class SignalDeciderExecIntegrationService:
         derived_state: dict[str, Any],
         now: datetime,
         trigger: str,
+        retryable_authority_keys: set[str] | None = None,
     ) -> dict[str, Any] | None:
         derived_status = _normalize_status(derived_state.get('derived_status'))
         if derived_status not in {'failed', UI_BOARD_STATUS_CANCELLED}:
@@ -12889,6 +13103,8 @@ class SignalDeciderExecIntegrationService:
             item_links=item_links,
             derived_status=derived_status,
         )
+        terminal_links = [link for link in terminal_links
+                          if link.get('core_item_key') not in (retryable_authority_keys or set())]
         if not terminal_links:
             return None
         acknowledged_revocation = cls._acknowledged_revocation_terminal_evidence(
@@ -13382,12 +13598,18 @@ class SignalDeciderExecIntegrationService:
                         self._bind_ambiguous_dispatch_from_strict_readback_ack(
                             exec_dispatch=exec_dispatch,
                             plans_result=plans_result,
+                            group_exec_dispatches=[
+                                peer.submission_payload.get('exec_dispatch') or {}
+                                if isinstance(peer.submission_payload, dict) else {}
+                                for peer in persisted_rows
+                            ],
                         )
                     )
                     if recovered_binding is not None:
                         exec_dispatch = {
                             **exec_dispatch,
                             'dispatch_status': EXEC_DISPATCH_STATUS_ACCEPTED,
+                            'dispatch_material_fingerprint': recovered_binding['contract_proof']['dispatch_material_fingerprint'],
                             'last_success_at': now.isoformat(),
                             'last_error': None,
                             'item_links': recovered_binding['item_links'],
@@ -13401,6 +13623,18 @@ class SignalDeciderExecIntegrationService:
                         contract_proof = copy.deepcopy(
                             recovered_binding['contract_proof']
                         )
+                reconciliation = existing_submission.get('dispatch_reconciliation') or {}
+                validation = row.validation_payload if isinstance(row.validation_payload, dict) else {}
+                restore_unproven_watch = bool(
+                    row.execution_status == 'revocation_manual_review'
+                    and reconciliation.get('reason_code') == 'unproven_remote_acceptance'
+                    and row.target_trade_date == now.astimezone(MARKET_TIME_ZONE).date()
+                    and self._is_intraday_watch_buy_row(row)
+                    and validation.get('blocking_reasons') == []
+                    and _validated_sha256_hex(exec_dispatch.get('dispatch_revision_fingerprint'))
+                    == _row_dispatch_revision_fingerprint(row)
+                    and _row_has_accepted_exec_dispatch(row, exec_dispatch=exec_dispatch)
+                )
                 item_links, identity_mismatches = self._merge_exec_plan_readback_links(
                     item_links=exec_dispatch.get('item_links') or [],
                     plans_result=plans_result,
@@ -13532,6 +13766,22 @@ class SignalDeciderExecIntegrationService:
                         'positions': positions_result['status'],
                     },
                 )
+                retryable_authority_keys = self._retryable_core_authority_readback_keys(
+                    row=row, exec_dispatch=exec_dispatch, item_links=item_links,
+                    plans_result=plans_result, derived_state=derived_state,
+                    orders=matched_orders, now=now, restore_unproven_watch=restore_unproven_watch,
+                )
+                if retryable_authority_keys:
+                    item_links, _ = self._merge_exec_plan_readback_links(
+                        item_links=item_links, plans_result=plans_result,
+                        retryable_reopen_keys=retryable_authority_keys,
+                    )
+                    derived_state = self._derive_remote_state(
+                        row=row, item_links=item_links, orders=matched_orders,
+                        executions=matched_executions, positions=matched_positions,
+                        endpoint_statuses=derived_state['endpoint_statuses'],
+                        recovered_watch_keys=retryable_authority_keys,
+                    )
                 readback = {
                     'last_synced_at': now.isoformat(),
                     'trigger': trigger,
@@ -13577,6 +13827,7 @@ class SignalDeciderExecIntegrationService:
                         derived_state=derived_state,
                         now=now,
                         trigger=trigger,
+                        retryable_authority_keys=retryable_authority_keys,
                     )
                 )
                 terminal_state_sync = (
@@ -13584,6 +13835,16 @@ class SignalDeciderExecIntegrationService:
                     or exec_dispatch.get('terminal_state_sync')
                 )
                 core_state_sync = exec_dispatch.get('core_state_sync')
+                if restore_unproven_watch and retryable_authority_keys and observed_terminal_state_sync is None:
+                    row.eligibility_status = ELIGIBILITY_MONITOR_CANDIDATE
+                    row.execution_status = EXECUTION_STATUS_DELEGATED_FOR_EXEC_AGENT_SIZING
+                    existing_submission['dispatch_reconciliation'] = {
+                        'status': 'reconciled',
+                        'reason_code': 'unproven_remote_acceptance_rebound',
+                        'observed_at': now.isoformat(),
+                        'trigger': trigger,
+                        'plan_id': exec_dispatch.get('plan_id'),
+                    }
                 if observed_terminal_state_sync is None and terminal_state_sync is None:
                     core_state_sync = self._sync_intraday_exec_watch_state(
                         row=row,
@@ -14086,6 +14347,7 @@ class SignalDeciderExecIntegrationService:
         executions: Sequence[dict[str, Any]],
         positions: Sequence[dict[str, Any]],
         endpoint_statuses: dict[str, str],
+        recovered_watch_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         if any(status != REMOTE_FETCH_STATUS_OK for status in endpoint_statuses.values()):
             return {
@@ -14105,10 +14367,34 @@ class SignalDeciderExecIntegrationService:
         buy_quantity = Decimal('0')
         sell_quantity = Decimal('0')
         order_status_counts: Counter[str] = Counter()
+        current_order_status_counts: Counter[str] = Counter()
+        recovered_entry_links = {
+            link.get('exec_plan_item_id'): link
+            for link in item_links
+            if link.get('core_item_key') in (recovered_watch_keys or set())
+            and self._current_exec_link_status(link) in {'watch_monitoring_pending', 'watch_monitoring_active'}
+            and self._retryable_core_authority_rejection({**link, 'current_state': link.get('prior_retryable_rejection')})
+        }
+        historical_prebroker_rejection_count = 0
         for order in orders:
             status = _normalize_status(order.get('status') or order.get('current_status') or order.get('broker_status'))
             if status:
                 order_status_counts[status] += 1
+                recovered_entry = recovered_entry_links.get(_normalize_optional_text(
+                    order.get('execution_plan_item_id') or order.get('plan_item_id')
+                    or _extract_field(order, 'execution_plan_item', 'id')
+                ))
+                source_identity = order.get('source_identity') or {}
+                if (
+                    recovered_entry is not None and status == 'rejected' and order.get('side') == 'buy'
+                    and order.get('core_item_key') in (None, recovered_entry.get('core_item_key'))
+                    and order.get('execution_plan_id') in (None, recovered_entry.get('exec_plan_id'))
+                    and isinstance(source_identity, dict)
+                    and source_identity.get('source_plan_item_id') in (None, recovered_entry.get('core_item_key'))
+                ):
+                    historical_prebroker_rejection_count += 1
+                else:
+                    current_order_status_counts[status] += 1
         for execution in executions:
             quantity = _safe_decimal(execution.get('quantity') or execution.get('filled_quantity')) or Decimal('0')
             side = _normalize_status(execution.get('side'))
@@ -14158,7 +14444,7 @@ class SignalDeciderExecIntegrationService:
             order_status_counts.keys()
         )
         plan_item_status_counts = Counter(item_status_values)
-        status_set = item_statuses.union(set(order_status_counts.keys()))
+        status_set = item_statuses.union(set(current_order_status_counts.keys()))
         has_entry_fill_evidence = (
             buy_quantity > Decimal('0')
             or self._has_order_fill_evidence(orders=orders, side='buy')
@@ -14246,6 +14532,9 @@ class SignalDeciderExecIntegrationService:
             'matched_execution_count': len(executions),
             'plan_item_status_counts': dict(sorted(plan_item_status_counts.items())),
             'order_status_counts': dict(sorted(order_status_counts.items())),
+            **({'historical_prebroker_rejection_count': historical_prebroker_rejection_count,
+                'current_order_status_counts': dict(sorted(current_order_status_counts.items()))}
+               if historical_prebroker_rejection_count else {}),
             'endpoint_statuses': endpoint_statuses,
             'terminal_decision': terminal_decision,
         }
@@ -16468,6 +16757,15 @@ class SignalDeciderExecIntegrationService:
         remote_state = item.get('remote_state') if isinstance(item.get('remote_state'), dict) else {}
         derived_status = _normalize_optional_text(remote_state.get('derived_status'), lowercase=True)
         failed_order_statuses = order_statuses & REMOTE_TERMINAL_FAILURE_STATUSES
+        submission = item.get('submission') if isinstance(item.get('submission'), dict) else {}
+        derived = _extract_field(submission, 'exec_dispatch', 'readback', 'derived_state')
+        if (
+            isinstance(derived, dict)
+            and type(derived.get('historical_prebroker_rejection_count')) is int
+            and derived['historical_prebroker_rejection_count'] > 0
+            and isinstance(derived.get('current_order_status_counts'), dict)
+        ):
+            failed_order_statuses = set(derived['current_order_status_counts']) & REMOTE_TERMINAL_FAILURE_STATUSES
 
         if order_statuses & REMOTE_PARTIAL_STATUSES:
             return UI_BOARD_STATUS_PARTIAL

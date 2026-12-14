@@ -377,6 +377,9 @@ def compact_exec_response_item(item: Any) -> dict[str, Any] | None:
                 'rejection_disposition',
                 'reason',
                 'retry_after',
+                'source',
+                'event',
+                'recorded_at',
             )
             if decision.get(key) is not None
         }
@@ -417,6 +420,9 @@ def compact_exec_item_link(link: Any) -> dict[str, Any] | None:
     current_state = compact_exec_response_item(link.get('current_state'))
     if current_state:
         compact['current_state'] = current_state
+    prior_rejection = compact_exec_response_item(link.get('prior_retryable_rejection'))
+    if prior_rejection:
+        compact['prior_retryable_rejection'] = prior_rejection
     return compact or None
 
 
@@ -1154,7 +1160,10 @@ def slim_signal_decider_exec_submission_payload(
         _normalize_text(core_activation.get('status'), lowercase=True)
         == 'pending'
     )
-    if pending_activation:
+    preserve_acceptance_evidence = pending_activation or (
+        _normalize_text(exec_dispatch.get('dispatch_status'), lowercase=True) == 'accepted'
+    )
+    if preserve_acceptance_evidence:
         compact_request_summary = _compact_pending_activation_request_summary(
             request_summary
         )
@@ -1167,6 +1176,7 @@ def slim_signal_decider_exec_submission_payload(
             critical_exec['last_response_summary'] = compact_response_summary
 
     optional_exec: dict[str, Any] = {
+        'readback': compact_exec_readback(exec_dispatch.get('readback')),
         'last_attempt_at': exec_dispatch.get('last_attempt_at'),
         'last_success_at': exec_dispatch.get('last_success_at'),
         'attempts': [
@@ -1178,9 +1188,6 @@ def slim_signal_decider_exec_submission_payload(
         optional_exec['last_request_summary'] = request_summary
     if isinstance(response_summary, dict) and not pending_activation:
         optional_exec['last_response_summary'] = response_summary
-    readback = compact_exec_readback(exec_dispatch.get('readback'))
-    if readback:
-        optional_exec['readback'] = readback
     core_state_sync = exec_dispatch.get('core_state_sync')
     if isinstance(core_state_sync, dict):
         optional_exec['core_state_sync'] = _shallow_slim(core_state_sync)

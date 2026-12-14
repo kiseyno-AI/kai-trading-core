@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from app.orders.exec_payload_slimming import (
     SIGNAL_DECIDER_EXEC_SUBMISSION_MAX_BYTES,
     compact_exec_item_link,
@@ -29,6 +31,36 @@ def test_quantity_write_ahead_survives_diagnostic_payload_slimming():
     }, max_bytes=1500)
     assert result.payload['core_quantity_sizing'] == state
     assert json_size_bytes(result.payload) <= 1500
+
+
+def test_current_readback_precedes_optional_dispatch_diagnostics() -> None:
+    derived = {
+        'derived_status': 'pending', 'matched_order_count': 1,
+        'order_status_counts': {'rejected': 1}, 'historical_prebroker_rejection_count': 1,
+        'current_order_status_counts': {},
+    }
+    result = slim_signal_decider_exec_submission_payload({
+        'exec_dispatch': {
+            'plan_id': 'plan-1', 'dispatch_status': 'accepted', 'item_links': [],
+            'last_request_summary': {'metadata': {'dispatch_material_fingerprint': 'a' * 64},
+                                     'diagnostic_blob': 'x' * 3500},
+            'readback': {
+                'last_synced_at': '2026-04-30T00:00:00+00:00',
+                'orders': {'status': 'ok', 'count': 1, 'items': [{
+                    'id': 'old-prebroker-rejection', 'execution_plan_item_id': 'entry-1',
+                    'status': 'rejected', 'side': 'buy',
+                }]},
+                'derived_state': derived,
+            },
+        },
+    }, max_bytes=4500)
+
+    readback = result.payload['exec_dispatch']['readback']
+    assert readback['derived_state'] == derived
+    assert readback['orders']['count'] == 1
+    assert readback['orders']['items'][0]['status'] == 'rejected'
+    assert result.payload['exec_dispatch']['last_request_summary']['metadata']['dispatch_material_fingerprint'] == 'a' * 64
+    assert json_size_bytes(result.payload) <= 4500
 
 
 def test_compact_exec_readback_preserves_execution_plan_item_identity() -> None:
@@ -876,7 +908,8 @@ def test_acknowledged_revocation_proof_survives_repeated_oversized_slimming() ->
         payload = result.payload
 
 
-def test_pending_activation_exact_replay_evidence_is_non_evictable() -> None:
+@pytest.mark.parametrize('activation_status', ['pending', 'activated'])
+def test_pending_activation_exact_replay_evidence_is_non_evictable(activation_status) -> None:
     item_links = [
         {
             'core_item_key': 'core-plan-17717:intraday_watch_buy',
@@ -945,7 +978,7 @@ def test_pending_activation_exact_replay_evidence_is_non_evictable() -> None:
                         'schema_version': 'core_execution_activation_binding_v1',
                         'mode': 'core_confirmed',
                         'authority_generation_fingerprint': 'e' * 64,
-                        'status': 'pending',
+                        'status': activation_status,
                         'dispatch_material_fingerprint': 'c' * 64,
                     },
                 },
@@ -953,7 +986,8 @@ def test_pending_activation_exact_replay_evidence_is_non_evictable() -> None:
                 'last_request_summary': request_summary,
                 'last_response_summary': response_summary,
             },
-        }
+        },
+        max_bytes=6000,
     )
 
     assert result.payload is not None
@@ -973,3 +1007,7 @@ def test_pending_activation_exact_replay_evidence_is_non_evictable() -> None:
     assert replay_response['row_item_count'] == 1
     assert replay_response['row_items'] == response_summary['row_items']
     assert replay_response['contract_ack'] == response_summary['contract_ack']
+    for _ in range(3):
+        result = slim_signal_decider_exec_submission_payload(result.payload, max_bytes=6000)
+        assert result.payload['exec_dispatch']['last_request_summary'] == replay_request
+        assert result.payload['exec_dispatch']['last_response_summary'] == replay_response
