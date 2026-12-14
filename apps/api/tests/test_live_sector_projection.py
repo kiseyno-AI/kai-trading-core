@@ -152,6 +152,11 @@ def _realtime_quotes() -> dict[str, dict]:
     }
 
 
+def _uniform_realtime_quotes(count: int) -> dict[str, dict]:
+    quote = _realtime_quotes()['000001']
+    return {f'{index:06d}': deepcopy(quote) for index in range(1, count + 1)}
+
+
 class LiveSectorProjectionServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancelled_waiter_does_not_leave_a_reusable_stale_projection(self) -> None:
         checked_at = CHECKED_AT
@@ -255,6 +260,87 @@ class LiveSectorProjectionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['cohort']['live_market_cap_coverage_ratio'], 1.0)
         self.assertEqual(rest.calls, [])
         self.assertNotEqual(result['projection']['sector_return_pct'], 99.0)
+
+    async def test_adaptive_cohort_expands_only_until_required_coverage(self) -> None:
+        realtime = FakeRealtimePriceService(_uniform_realtime_quotes(20))
+        rest = FakeQuoteClient()
+        service = LiveSectorProjectionService(
+            sector_rows_loader=FakeRowsLoader(_sector_rows(market_caps=(10,) * 20)[::-1]),
+            market_state_loader=lambda: _async_value(_market_state()),
+            market_snapshot_loader=lambda: _async_value(_snapshot()),
+            realtime_price_service=realtime,
+            quote_client=rest,
+            now=lambda: CHECKED_AT,
+        )
+
+        result = await service.get_projection(symbol='000020', source_market_date=SOURCE_DATE)
+
+        self.assertEqual(result['status'], 'ready')
+        self.assertEqual(result['cohort']['selected_symbol_count'], 12)
+        self.assertEqual(result['cohort']['market_cap_coverage_ratio'], 0.6)
+        self.assertEqual(result['cohort']['max_symbols'], 32)
+        self.assertEqual(realtime.calls, [f'{index:06d}' for index in range(1, 13)])
+        self.assertEqual(rest.calls, [])
+        self.assertEqual(result['projection']['sector_return_pct'], 2.0)
+        self.assertEqual(result['projection']['relative_return_pct'], 1.5)
+
+    async def test_adaptive_cohort_keeps_existing_eight_when_already_covered(self) -> None:
+        realtime = FakeRealtimePriceService(_uniform_realtime_quotes(20))
+        service = LiveSectorProjectionService(
+            sector_rows_loader=FakeRowsLoader(_sector_rows(market_caps=(91,) + (1,) * 19)),
+            market_state_loader=lambda: _async_value(_market_state()),
+            market_snapshot_loader=lambda: _async_value(_snapshot()),
+            realtime_price_service=realtime,
+            quote_client=FakeQuoteClient(),
+            now=lambda: CHECKED_AT,
+        )
+
+        result = await service.get_projection(symbol='000001', source_market_date=SOURCE_DATE)
+
+        self.assertEqual(result['status'], 'ready')
+        self.assertEqual(result['cohort']['selected_symbol_count'], 8)
+        self.assertEqual(realtime.calls, [f'{index:06d}' for index in range(1, 9)])
+
+    async def test_adaptive_cohort_still_blocks_when_default_hard_cap_cannot_cover(self) -> None:
+        realtime = FakeRealtimePriceService(_uniform_realtime_quotes(60))
+        rest = FakeQuoteClient()
+        service = LiveSectorProjectionService(
+            sector_rows_loader=FakeRowsLoader(_sector_rows(market_caps=(1,) * 60)),
+            market_state_loader=lambda: _async_value(_market_state()),
+            market_snapshot_loader=lambda: _async_value(_snapshot()),
+            realtime_price_service=realtime,
+            quote_client=rest,
+            now=lambda: CHECKED_AT,
+        )
+
+        result = await service.get_projection(symbol='000001', source_market_date=SOURCE_DATE)
+
+        self.assertEqual(result['status'], 'unavailable')
+        self.assertEqual(result['reason'], 'sector_cohort_market_cap_coverage_below_threshold')
+        self.assertEqual(result['cohort']['selected_symbol_count'], 32)
+        self.assertEqual(realtime.calls, [])
+        self.assertEqual(rest.calls, [])
+
+    async def test_adaptive_cohort_still_requires_live_quote_coverage(self) -> None:
+        realtime = FakeRealtimePriceService(_uniform_realtime_quotes(11))
+        rest = FakeQuoteClient()
+        service = LiveSectorProjectionService(
+            sector_rows_loader=FakeRowsLoader(_sector_rows(market_caps=(10,) * 20)),
+            market_state_loader=lambda: _async_value(_market_state()),
+            market_snapshot_loader=lambda: _async_value(_snapshot()),
+            realtime_price_service=realtime,
+            quote_client=rest,
+            now=lambda: CHECKED_AT,
+        )
+
+        result = await service.get_projection(symbol='000001', source_market_date=SOURCE_DATE)
+
+        self.assertEqual(result['status'], 'unavailable')
+        self.assertEqual(result['reason'], 'current_session_sector_quote_coverage_below_threshold')
+        self.assertEqual(result['cohort']['selected_symbol_count'], 12)
+        self.assertEqual(result['cohort']['live_market_cap_coverage_ratio'], 0.55)
+        self.assertIsNone(result['projection']['sector_return_pct'])
+        self.assertEqual(rest.calls, ['000012'])
 
     async def test_preopen_reports_pending_without_loading_live_evidence(self) -> None:
         async def unexpected_snapshot() -> dict:

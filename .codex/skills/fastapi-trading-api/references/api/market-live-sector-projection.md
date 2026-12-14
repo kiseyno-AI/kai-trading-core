@@ -6,7 +6,7 @@ Returns a conservative current-session sector proxy for one KRX symbol without t
 The endpoint:
 - resolves sector identity from the exact requested PyKRX mapping date;
 - requires complete market-wide PyKRX membership count and SHA-256 proof;
-- selects at most eight top-market-cap members and reports sector/cohort coverage;
+- starts with up to eight top-market-cap members and expands the deterministic prefix only until 60% market-cap coverage, with a default hard cap of 32 members;
 - uses fresh same-session KIS websocket ticks or real-domain KIS quote timestamps for member returns;
 - uses the fresh same-session KIS index leg from the Core market snapshot as the market benchmark; and
 - publishes the oldest contributing provider observation as `observed_at`.
@@ -17,6 +17,12 @@ The endpoint:
 - `unavailable` for closed sessions, stale/wrong-date evidence, incomplete mapping proof, or insufficient coverage.
 
 Stored PyKRX `change_pct`, close, and other EOD performance fields are never used to calculate the live return.
+
+The cohort stays at the initial size when it already covers 60%; an explicitly
+smaller `max_cohort_symbols` remains a hard cap. If the bounded cohort or its
+fresh live quotes still cover less than 60%, the projection remains unavailable.
+Quote concurrency stays at four, all REST calls share the existing Core/Exec
+KIS budget, and per-sector cache/single-flight reuse prevents duplicate builds.
 
 ## Example request
 ```http
