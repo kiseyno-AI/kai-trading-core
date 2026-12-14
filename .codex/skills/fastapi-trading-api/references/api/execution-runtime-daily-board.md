@@ -9,6 +9,11 @@ Each row includes compact `today_activity` facts for the requested `market_date`
 
 When Exec readback shows an active or pending short-term watch while core still has stale `blocked/planned` validation state, the row keeps the original core gate evidence but is displayed from Exec watch truth. Those rows expose `exec_watch_state_sync` and `core_state_divergence_warning` so dashboards can label the divergence instead of treating it as a failed or unhandled candidate.
 
+After verified transient-watch recovery and a fresh matching quantity ACK,
+proven historical pre-broker rejections remain in order history and counts but
+do not override the current pending/active watch status. Unproven or permanent
+failures retain their failure classification.
+
 Price fields are display-oriented and cache-first: realtime websocket prices are preferred, but rows can fall back to local current-quote/cache or recent daily close with explicit source, freshness, and realtime subscription metadata.
 
 ## Contract source

@@ -13145,6 +13145,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
             'last_error_code': 'market_regime_final_evidence_unavailable',
             'last_error_classification': 'runtime_safety_control', 'last_error_retryable': True,
             'request_metadata': {'runtime_safety_fence': {'broker_call_started': False}},
+            'source_identity': {'source_plan_item_id': entry['core_item_key']},
         }]}
         with session_scope() as session:
             row = session.get(SignalDeciderExecutionPlanItem, row_ids[0])
@@ -13215,11 +13216,47 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
             result = await quantity.refresh_if_due(self.target_trade_date, now=now)
         self.assertEqual(result['updated_count'], 1, result)
         self.client.post_execution_plan_quantities.assert_awaited_once()
-        for status in ('watch_monitoring_pending', 'watch_monitoring_active'):
-            entry['status'] = status
-            await self.service.list_signal_decider_exec_overview(
-                target_trade_date=self.target_trade_date, refresh=True, trigger='renewed_authority_readback',
+
+        async def public_readback(*, refresh=True):
+            overview = await self.service.list_signal_decider_exec_overview(
+                target_trade_date=self.target_trade_date, refresh=refresh, trigger='renewed_authority_readback',
             )
+            public_item = next(item for item in overview['items'] if item['plan_item_id'] == row_ids[0])
+            with (
+                patch.object(self.service, '_load_dashboard_read_model_overview', AsyncMock(return_value=overview)),
+                patch.object(self.service, '_load_dashboard_cached_payload', return_value=None),
+            ):
+                board = await self.service.get_runtime_daily_board(
+                    market_date=self.target_trade_date, refresh=False, trigger='renewed_authority_board',
+                )
+            board_item = next(item for item in board['items'] if item['plan_item_id'] == row_ids[0])
+            return public_item, board_item
+
+        for readback_index, status in enumerate(('watch_monitoring_pending',) * 3 + ('watch_monitoring_active',) * 3):
+            if readback_index == 1:
+                with session_scope() as session:
+                    row = session.get(SignalDeciderExecutionPlanItem, row_ids[0])
+                    submission = copy.deepcopy(row.submission_payload)
+                    for summary_key in ('last_request_summary', 'last_response_summary'):
+                        submission['exec_dispatch'][summary_key]['diagnostic_blob'] = 'x' * 14_000
+                    submission['optional_diagnostic'] = 'x' * 40_000
+                    row.submission_payload = slim_signal_decider_exec_submission_payload(submission).payload
+                    self.assertTrue(_row_has_accepted_exec_dispatch(row))
+                    self.assertLessEqual(json_size_bytes(row.submission_payload), SIGNAL_DECIDER_EXEC_SUBMISSION_MAX_BYTES)
+                compact_item, compact_board_item = await public_readback(refresh=False)
+                self.assertEqual(compact_item['remote_state']['derived_status'], 'pending')
+                self.assertEqual(compact_item['remote_state']['orders'][0]['status'], 'rejected')
+                self.assertEqual(compact_board_item['status'], 'accepted')
+                self.assertFalse(compact_item['exec_monitoring_active'])
+                self.assertFalse(compact_board_item['exec_monitoring_active'])
+            entry['status'] = status
+            public_item, board_item = await public_readback()
+            self.assertEqual(public_item['remote_state']['derived_status'], 'pending')
+            self.assertEqual(public_item['exec_monitoring_active'], status == 'watch_monitoring_active')
+            self.assertEqual(public_item['remote_state']['orders'][0]['status'], 'rejected')
+            self.assertEqual(board_item['status'], 'accepted')
+            self.assertEqual(board_item['exec_monitoring_active'], status == 'watch_monitoring_active')
+            self.assertEqual(board_item['monitoring_state'], 'watching_fill' if status == 'watch_monitoring_active' else 'idle')
             with session_scope() as session:
                 row = session.get(SignalDeciderExecutionPlanItem, row_ids[0])
                 self.assertEqual(row.eligibility_status, 'monitor_candidate')
@@ -13228,6 +13265,81 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                 link = next(link for link in row.submission_payload['exec_dispatch']['item_links'] if link['side'] == 'buy')
                 self.assertEqual(link['current_state']['status'], status)
                 self.assertEqual(link['prior_retryable_rejection']['decision']['reason_code'], 'core_buy_authority_superseded')
+                readback = row.submission_payload['exec_dispatch']['readback']
+                self.assertEqual(readback['orders']['count'], 1)
+                self.assertEqual(readback['derived_state']['matched_order_count'], 1)
+                self.assertEqual(readback['derived_state']['order_status_counts'], {'rejected': 1})
+                self.assertEqual(readback['derived_state']['historical_prebroker_rejection_count'], 1)
+                self.assertEqual(readback['derived_state']['current_order_status_counts'], {})
+                self.assertLessEqual(json_size_bytes(row.submission_payload), SIGNAL_DECIDER_EXEC_SUBMISSION_MAX_BYTES)
+
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, row_ids[0])
+            recovered_submission = copy.deepcopy(row.submission_payload)
+            recovered_validation = copy.deepcopy(row.validation_payload)
+            recovered_trace = copy.deepcopy(row.traceability_payload)
+        recovered_remote = copy.deepcopy(self.client.plan_response)
+        rejected_orders = copy.deepcopy(self.client.order_response)
+        for case in ('unknown_broker_start', 'submitted_rejection', 'permanent_order', 'another_unknown_order',
+                     'sell_sibling_order', 'wrong_core_alias', 'wrong_plan_alias', 'wrong_source_alias',
+                     'missing_prior_audit', 'wrong_prior_binding', 'expired_ack', 'mismatched_ack',
+                     'changed_source', 'permanent_current_decision', 'permanent_protective_exit'):
+            with self.subTest(history_fence=case):
+                self.client.plan_response = copy.deepcopy(recovered_remote)
+                self.client.order_response = copy.deepcopy(rejected_orders)
+                order = self.client.order_response['items'][0]
+                remote_entry = next(item for item in self.client.plan_response['items'][0]['items']
+                                    if item['core_item_key'] == entry['core_item_key'])
+                submission = copy.deepcopy(recovered_submission)
+                stored_entry = next(link for link in submission['exec_dispatch']['item_links'] if link['side'] == 'buy')
+                if case == 'unknown_broker_start':
+                    order['request_metadata']['runtime_safety_fence'].pop('broker_call_started')
+                elif case == 'submitted_rejection':
+                    order['submitted_at'] = now.isoformat()
+                elif case == 'permanent_order':
+                    order.update(last_error_code='permanent_broker_rejection', last_error_retryable=False)
+                elif case == 'another_unknown_order':
+                    self.client.order_response['items'].append({**order, 'id': 'another-failed-order', 'last_error_code': 'unknown'})
+                elif case == 'sell_sibling_order':
+                    stop = next(link for link in submission['exec_dispatch']['item_links'] if link['intent'] == EXEC_INTENT_STOP_SELL)
+                    order.update(side='sell', execution_plan_item_id=stop['exec_plan_item_id'])
+                    order['source_identity']['source_plan_item_id'] = stop['core_item_key']
+                elif case == 'wrong_core_alias':
+                    order['core_item_key'] = 'different-core-item'
+                elif case == 'wrong_plan_alias':
+                    order['execution_plan_id'] = 'different-remote-plan'
+                elif case == 'wrong_source_alias':
+                    order['source_identity']['source_plan_item_id'] = 'different-core-item'
+                elif case == 'missing_prior_audit':
+                    stored_entry.pop('prior_retryable_rejection')
+                elif case == 'wrong_prior_binding':
+                    stored_entry['prior_retryable_rejection']['execution_plan_item_id'] = 'different-entry'
+                elif case == 'expired_ack':
+                    submission['core_quantity_sizing']['policy']['valid_until'] = (now - timedelta(seconds=1)).isoformat()
+                elif case == 'mismatched_ack':
+                    remote_entry['core_quantity_state']['revision'] = 27
+                elif case == 'permanent_current_decision':
+                    remote_entry['decision'] = {'action': 'reject', 'decision': 'rejected', 'reason_code': 'permanent_risk',
+                                                'rejection_disposition': 'terminal'}
+                elif case == 'permanent_protective_exit':
+                    stop = next(item for item in self.client.plan_response['items'][0]['items']
+                                if item['core_item_key'] == f'core-plan-{row_ids[0]}:stop_sell')
+                    stop.update(status='rejected', terminal=True, decision={'action': 'reject', 'reason_code': 'permanent_exit'})
+                with session_scope() as session:
+                    row = session.get(SignalDeciderExecutionPlanItem, row_ids[0])
+                    row.submission_payload = submission
+                    row.validation_payload = copy.deepcopy(recovered_validation)
+                    row.traceability_payload = copy.deepcopy(recovered_trace)
+                    row.eligibility_status = 'monitor_candidate'
+                    row.execution_status = EXECUTION_STATUS_DELEGATED_FOR_EXEC_AGENT_SIZING
+                    if case == 'changed_source':
+                        row.validation_payload = {**row.validation_payload, 'blocking_reasons': [{'code': 'new_source_block'}]}
+                public_item, board_item = await public_readback()
+                self.assertEqual(public_item['remote_state']['derived_status'], 'failed')
+                self.assertFalse(public_item['exec_monitoring_active'])
+                self.assertEqual(board_item['status'], 'failed')
+                self.assertFalse(board_item['exec_monitoring_active'])
+                self.assertEqual(public_item['remote_state']['orders'][0]['status'], 'rejected')
 
     async def test_unproven_permanent_rejection_cannot_race_quantity_refresh(self) -> None:
         row_ids, remote = await self._seed_accepted_trigger_group()

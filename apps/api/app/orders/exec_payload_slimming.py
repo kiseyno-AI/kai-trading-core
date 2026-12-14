@@ -1176,6 +1176,7 @@ def slim_signal_decider_exec_submission_payload(
             critical_exec['last_response_summary'] = compact_response_summary
 
     optional_exec: dict[str, Any] = {
+        'readback': compact_exec_readback(exec_dispatch.get('readback')),
         'last_attempt_at': exec_dispatch.get('last_attempt_at'),
         'last_success_at': exec_dispatch.get('last_success_at'),
         'attempts': [
@@ -1187,9 +1188,6 @@ def slim_signal_decider_exec_submission_payload(
         optional_exec['last_request_summary'] = request_summary
     if isinstance(response_summary, dict) and not pending_activation:
         optional_exec['last_response_summary'] = response_summary
-    readback = compact_exec_readback(exec_dispatch.get('readback'))
-    if readback:
-        optional_exec['readback'] = readback
     core_state_sync = exec_dispatch.get('core_state_sync')
     if isinstance(core_state_sync, dict):
         optional_exec['core_state_sync'] = _shallow_slim(core_state_sync)

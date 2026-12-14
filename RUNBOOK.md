@@ -22,6 +22,8 @@ An exact legacy watch rejection carrying Exec's persisted transient Core
 authority evidence remains a quantity-renewal candidate. Repeated readback must
 retain that diagnostic truth and accept the exact pending/active state only
 after normal rearming; generic and permanent rejections remain fenced.
+Verified historical pre-broker rejections stay in order history/counts, while
+the overview and daily board classify the proven recovered current watch.
 
 When Core quantity sizing is enabled, an account BUY fence still permits Core
 to prepare an initial quantity policy for monitor-only WAIT/watch candidates.

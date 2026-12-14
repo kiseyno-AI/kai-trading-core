@@ -33,6 +33,36 @@ def test_quantity_write_ahead_survives_diagnostic_payload_slimming():
     assert json_size_bytes(result.payload) <= 1500
 
 
+def test_current_readback_precedes_optional_dispatch_diagnostics() -> None:
+    derived = {
+        'derived_status': 'pending', 'matched_order_count': 1,
+        'order_status_counts': {'rejected': 1}, 'historical_prebroker_rejection_count': 1,
+        'current_order_status_counts': {},
+    }
+    result = slim_signal_decider_exec_submission_payload({
+        'exec_dispatch': {
+            'plan_id': 'plan-1', 'dispatch_status': 'accepted', 'item_links': [],
+            'last_request_summary': {'metadata': {'dispatch_material_fingerprint': 'a' * 64},
+                                     'diagnostic_blob': 'x' * 3500},
+            'readback': {
+                'last_synced_at': '2026-04-30T00:00:00+00:00',
+                'orders': {'status': 'ok', 'count': 1, 'items': [{
+                    'id': 'old-prebroker-rejection', 'execution_plan_item_id': 'entry-1',
+                    'status': 'rejected', 'side': 'buy',
+                }]},
+                'derived_state': derived,
+            },
+        },
+    }, max_bytes=4500)
+
+    readback = result.payload['exec_dispatch']['readback']
+    assert readback['derived_state'] == derived
+    assert readback['orders']['count'] == 1
+    assert readback['orders']['items'][0]['status'] == 'rejected'
+    assert result.payload['exec_dispatch']['last_request_summary']['metadata']['dispatch_material_fingerprint'] == 'a' * 64
+    assert json_size_bytes(result.payload) <= 4500
+
+
 def test_compact_exec_readback_preserves_execution_plan_item_identity() -> None:
     compact = compact_exec_readback(
         {
