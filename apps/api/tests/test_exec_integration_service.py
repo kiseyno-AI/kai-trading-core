@@ -13091,6 +13091,158 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(_row_has_accepted_exec_dispatch(row))
             row.submission_payload = original
 
+    async def _seed_accepted_trigger_group(self) -> tuple[list[int], dict]:
+        original = (self.symbol, self.snapshot_id, self.plan_item_id, self.main_client_order_id)
+        row_ids = []
+        for index in range(4):
+            if index:
+                self.symbol = f'P{uuid4().hex[:5].upper()}'
+                self.main_client_order_id = f'proof-{self.symbol}'
+                self._seed_symbol()
+                self.snapshot_id = self._seed_snapshot()
+                self.plan_item_id = self._seed_plan_item()
+            self._configure_signal_trigger_plan_contract()
+            with session_scope() as session:
+                row = session.get(SignalDeciderExecutionPlanItem, self.plan_item_id)
+                row.traceability_payload = {**row.traceability_payload, 'entry_price_basis': 'trigger_limit'}
+            row_ids.append(self.plan_item_id)
+        self.symbol, self.snapshot_id, self.plan_item_id, self.main_client_order_id = original
+        await self.service.dispatch_next_open_plan(
+            target_trade_date=self.target_trade_date, account_reference=self.account_reference,
+            refresh_plan=False, dry_run=False, force=True, trigger='seed_proof_group',
+        )
+        payload = self.client.post_calls[-1]
+        self.assertEqual(len(payload['items']), 12)
+        remote = _accepted_plan_readback_for_payload(payload)
+        remote['items'][0]['items'] = [
+            {**ack, 'status': 'watch_monitoring_active'}
+            for ack in remote['items'][0]['item_acks']
+        ]
+        self.client.plan_response = remote
+        return row_ids, remote
+
+    async def test_activated_acceptance_proof_survives_oversized_storage_and_readback(self) -> None:
+        row_ids, _remote = await self._seed_accepted_trigger_group()
+        for _ in range(3):
+            with session_scope() as session:
+                for row_id in row_ids:
+                    row = session.get(SignalDeciderExecutionPlanItem, row_id)
+                    self.assertTrue(_row_has_accepted_exec_dispatch(row))
+                    submission = copy.deepcopy(row.submission_payload)
+                    submission['core_quantity_sizing'] = {'diagnostic': 'q' * 9_000}
+                    for key in ('last_request_summary', 'last_response_summary'):
+                        submission['exec_dispatch'][key]['diagnostic_blob'] = 'x' * 14_000
+                    row.submission_payload = slim_signal_decider_exec_submission_payload(submission).payload
+                    self.assertTrue(_row_has_accepted_exec_dispatch(row))
+                    self.assertLessEqual(json_size_bytes(row.submission_payload), SIGNAL_DECIDER_EXEC_SUBMISSION_MAX_BYTES)
+            await self.service.list_signal_decider_exec_overview(
+                target_trade_date=self.target_trade_date, refresh=True, trigger='proof_retention_readback',
+            )
+            with session_scope() as session:
+                for row_id in row_ids:
+                    row = session.get(SignalDeciderExecutionPlanItem, row_id)
+                    self.assertTrue(_row_has_accepted_exec_dispatch(row))
+                    response = row.submission_payload['exec_dispatch']['last_response_summary']
+                    self.assertEqual(response['accepted_item_count'], 12)
+                    self.assertEqual(len(response['row_items']), 3)
+
+    async def test_unproven_acceptance_requires_complete_original_group_ack_and_unchanged_source(self) -> None:
+        row_ids, remote = await self._seed_accepted_trigger_group()
+        with session_scope() as session:
+            originals = {row_id: copy.deepcopy(session.get(SignalDeciderExecutionPlanItem, row_id).submission_payload)
+                         for row_id in row_ids}
+            original_validation = copy.deepcopy(session.get(SignalDeciderExecutionPlanItem, row_ids[0]).validation_payload)
+        for corruption in (
+            'none', 'legacy_null_top', 'legacy_missing_top', 'full_count', 'missing_ack',
+            'extra_ack', 'material_fingerprint', 'remote_fingerprint_invalid',
+            'local_fingerprint', 'metadata_invalid', 'metadata_conflict',
+            'top_invalid', 'top_conflict', 'peer_top_invalid', 'peer_top_conflict',
+            'legacy_invalid_metadata', 'legacy_peer_metadata_conflict',
+            'local_count', 'changed_source', 'other_manual_review',
+        ):
+            with self.subTest(corruption=corruption):
+                self.client.plan_response = copy.deepcopy(remote)
+                remote_plan = self.client.plan_response['items'][0]
+                if corruption == 'full_count':
+                    remote_plan['accepted_item_count'] = 3
+                elif corruption == 'missing_ack':
+                    remote_plan['item_acks'].pop()
+                elif corruption == 'extra_ack':
+                    remote_plan['item_acks'].append({**remote_plan['item_acks'][0], 'core_item_key': 'unexpected'})
+                elif corruption == 'material_fingerprint':
+                    remote_plan['contract_ack']['dispatch_material_fingerprint'] = 'f' * 64
+                elif corruption == 'remote_fingerprint_invalid':
+                    remote_plan['contract_ack']['dispatch_material_fingerprint'] = 'invalid'
+                with session_scope() as session:
+                    for row_id in row_ids:
+                        row = session.get(SignalDeciderExecutionPlanItem, row_id)
+                        row.submission_payload = copy.deepcopy(originals[row_id])
+                        if corruption in {'legacy_null_top', 'legacy_invalid_metadata', 'legacy_peer_metadata_conflict'}:
+                            submission = copy.deepcopy(row.submission_payload)
+                            submission['exec_dispatch']['dispatch_material_fingerprint'] = None
+                            row.submission_payload = submission
+                        elif corruption == 'legacy_missing_top':
+                            submission = copy.deepcopy(row.submission_payload)
+                            submission['exec_dispatch'].pop('dispatch_material_fingerprint', None)
+                            row.submission_payload = submission
+                        row.eligibility_status = 'monitor_candidate'
+                        row.execution_status = EXECUTION_STATUS_DELEGATED_FOR_EXEC_AGENT_SIZING
+                    row = session.get(SignalDeciderExecutionPlanItem, row_ids[0])
+                    row.validation_payload = copy.deepcopy(original_validation)
+                    submission = copy.deepcopy(row.submission_payload)
+                    submission['exec_dispatch'].pop('contract_proof', None)
+                    submission['exec_dispatch'].pop('last_response_summary', None)
+                    if corruption == 'local_fingerprint':
+                        submission['exec_dispatch']['last_request_summary']['metadata'].pop('dispatch_material_fingerprint')
+                    elif corruption in {'metadata_invalid', 'legacy_invalid_metadata'}:
+                        submission['exec_dispatch']['last_request_summary']['metadata']['dispatch_material_fingerprint'] = 'invalid'
+                    elif corruption == 'metadata_conflict':
+                        submission['exec_dispatch']['last_request_summary']['metadata']['dispatch_material_fingerprint'] = 'e' * 64
+                    elif corruption in {'top_invalid', 'top_conflict'}:
+                        submission['exec_dispatch']['dispatch_material_fingerprint'] = (
+                            'invalid' if corruption == 'top_invalid' else 'e' * 64
+                        )
+                    if corruption in {'peer_top_invalid', 'peer_top_conflict', 'legacy_peer_metadata_conflict'}:
+                        peer = session.get(SignalDeciderExecutionPlanItem, row_ids[1])
+                        peer_submission = copy.deepcopy(peer.submission_payload)
+                        if corruption == 'legacy_peer_metadata_conflict':
+                            peer_submission['exec_dispatch']['last_request_summary']['metadata']['dispatch_material_fingerprint'] = 'e' * 64
+                        else:
+                            peer_submission['exec_dispatch']['dispatch_material_fingerprint'] = (
+                                'invalid' if corruption == 'peer_top_invalid' else 'e' * 64
+                            )
+                        peer.submission_payload = peer_submission
+                    if corruption == 'local_count':
+                        submission['exec_dispatch']['last_request_summary']['total_item_count'] = 3
+                    submission['dispatch_reconciliation'] = {
+                        'status': 'manual_review_required',
+                        'reason_code': 'unproven_remote_acceptance' if corruption != 'other_manual_review' else 'different_manual_reason',
+                    }
+                    row.submission_payload = submission
+                    row.execution_status = 'revocation_manual_review'
+                    row.eligibility_status = 'blocked'
+                    if corruption == 'changed_source':
+                        row.validation_payload = {**row.validation_payload,
+                                                  'blocking_reasons': [{'code': 'source_no_longer_eligible'}]}
+                await self.service.list_signal_decider_exec_overview(
+                    target_trade_date=self.target_trade_date, refresh=True, trigger='recover_original_group_ack',
+                )
+                with session_scope() as session:
+                    row = session.get(SignalDeciderExecutionPlanItem, row_ids[0])
+                    if corruption in {'none', 'legacy_null_top', 'legacy_missing_top'}:
+                        self.assertTrue(_row_has_accepted_exec_dispatch(row))
+                        self.assertEqual(row.eligibility_status, 'monitor_candidate')
+                        self.assertEqual(row.execution_status, EXECUTION_STATUS_DELEGATED_FOR_EXEC_AGENT_SIZING)
+                        self.assertEqual(row.submission_payload['exec_dispatch']['last_response_summary']['accepted_item_count'], 12)
+                        self.assertEqual(len(row.submission_payload['exec_dispatch']['item_links']), 3)
+                        self.assertEqual(
+                            row.submission_payload['exec_dispatch']['dispatch_material_fingerprint'],
+                            originals[row.id]['exec_dispatch']['last_request_summary']['metadata']['dispatch_material_fingerprint'],
+                        )
+                    else:
+                        self.assertEqual(row.eligibility_status, 'blocked')
+                        self.assertEqual(row.execution_status, 'revocation_manual_review')
+
     async def test_accepted_dispatch_proof_binds_distinct_exec_internal_plan_id(
         self,
     ) -> None:

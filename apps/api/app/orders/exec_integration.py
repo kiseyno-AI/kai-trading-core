@@ -3242,6 +3242,7 @@ class SignalDeciderExecIntegrationService:
             in {
                 'ambiguous_remote_acceptance',
                 'ambiguous_remote_acceptance_after_core_revision',
+                'unproven_remote_acceptance',
             }
         )
 
@@ -11749,6 +11750,7 @@ class SignalDeciderExecIntegrationService:
                     'dispatch_revision_fingerprint': (
                         submitted_revision_fingerprint
                     ),
+                    'dispatch_material_fingerprint': payload['metadata']['dispatch_material_fingerprint'],
                     'dispatch_status': EXEC_DISPATCH_STATUS_ACCEPTED,
                     'last_attempt_at': now.isoformat(),
                     'last_success_at': now.isoformat(),
@@ -12289,11 +12291,9 @@ class SignalDeciderExecIntegrationService:
         *,
         exec_dispatch: dict[str, Any],
         plans_result: dict[str, Any],
+        group_exec_dispatches: Sequence[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         plan_id = _normalize_optional_text(exec_dispatch.get('plan_id'))
-        dispatch_material_fingerprint = _normalize_optional_text(
-            exec_dispatch.get('dispatch_material_fingerprint')
-        )
         item_links = [
             dict(link)
             for link in (exec_dispatch.get('item_links') or [])
@@ -12317,6 +12317,11 @@ class SignalDeciderExecIntegrationService:
             if isinstance(request_summary.get('metadata'), dict)
             else {}
         )
+        dispatch_material_fingerprint = _validated_sha256_hex(
+            request_metadata.get('dispatch_material_fingerprint')
+            if exec_dispatch.get('dispatch_material_fingerprint') is None
+            else exec_dispatch.get('dispatch_material_fingerprint')
+        )
         if (
             not plan_id
             or not dispatch_material_fingerprint
@@ -12327,6 +12332,46 @@ class SignalDeciderExecIntegrationService:
             != dispatch_material_fingerprint
         ):
             return None
+        ack_core_item_keys = submitted_core_item_keys
+        if group_exec_dispatches is not None:
+            ack_core_item_keys = []
+            total_item_count = request_summary.get('total_item_count')
+            if type(total_item_count) is not int or total_item_count <= 0:
+                return None
+            for dispatch in group_exec_dispatches:
+                if not isinstance(dispatch, dict):
+                    return None
+                summary = dispatch.get('last_request_summary')
+                summary = summary if isinstance(summary, dict) else {}
+                metadata = summary.get('metadata')
+                metadata = metadata if isinstance(metadata, dict) else {}
+                links = dispatch.get('item_links')
+                links = links if isinstance(links, list) else []
+                keys = [link.get('core_item_key') for link in links if isinstance(link, dict)]
+                request_items = summary.get('row_items')
+                request_items = request_items if isinstance(request_items, list) else []
+                request_keys = [item.get('core_item_key') for item in request_items if isinstance(item, dict)]
+                if (
+                    dispatch.get('plan_id') != plan_id
+                    or _validated_sha256_hex(
+                        metadata.get('dispatch_material_fingerprint')
+                        if dispatch.get('dispatch_material_fingerprint') is None
+                        else dispatch.get('dispatch_material_fingerprint')
+                    ) != dispatch_material_fingerprint
+                    or _validated_exec_destination_binding(dispatch.get('destination_binding')) != destination_binding
+                    or metadata.get('dispatch_material_fingerprint') != dispatch_material_fingerprint
+                    or type(summary.get('total_item_count')) is not int
+                    or summary.get('total_item_count') != total_item_count
+                    or type(summary.get('row_item_count')) is not int
+                    or summary.get('row_item_count') != len(links)
+                    or len(keys) != len(links)
+                    or any(not isinstance(key, str) or not key.strip() for key in keys + request_keys)
+                    or sorted(keys) != sorted(request_keys)
+                ):
+                    return None
+                ack_core_item_keys.extend(keys)
+            if len(ack_core_item_keys) != total_item_count or len(set(ack_core_item_keys)) != total_item_count:
+                return None
         payload = plans_result.get('payload')
         remote_plan = next(
             (
@@ -12356,7 +12401,7 @@ class SignalDeciderExecIntegrationService:
             response_by_key = validate_execution_plan_dispatch_ack(
                 candidate_response,
                 plan_id=plan_id,
-                submitted_core_item_keys=submitted_core_item_keys,
+                submitted_core_item_keys=ack_core_item_keys,
                 expected_dispatch_material_fingerprint=(
                     dispatch_material_fingerprint
                 ),
@@ -13372,6 +13417,7 @@ class SignalDeciderExecIntegrationService:
                     and isinstance(exec_dispatch.get('contract_proof'), dict)
                     else None
                 )
+                restore_unproven_watch = False
                 if (
                     contract_proof is None
                     and self._row_requires_ambiguous_acceptance_reconciliation(
@@ -13382,12 +13428,29 @@ class SignalDeciderExecIntegrationService:
                         self._bind_ambiguous_dispatch_from_strict_readback_ack(
                             exec_dispatch=exec_dispatch,
                             plans_result=plans_result,
+                            group_exec_dispatches=[
+                                peer.submission_payload.get('exec_dispatch') or {}
+                                if isinstance(peer.submission_payload, dict) else {}
+                                for peer in persisted_rows
+                            ],
                         )
                     )
                     if recovered_binding is not None:
+                        reconciliation = existing_submission.get('dispatch_reconciliation') or {}
+                        validation = row.validation_payload if isinstance(row.validation_payload, dict) else {}
+                        restore_unproven_watch = bool(
+                            reconciliation.get('reason_code') == 'unproven_remote_acceptance'
+                            and row.target_trade_date == now.astimezone(MARKET_TIME_ZONE).date()
+                            and self._is_intraday_watch_buy_row(row)
+                            and isinstance(validation.get('blocking_reasons'), list)
+                            and not validation['blocking_reasons']
+                            and _validated_sha256_hex(exec_dispatch.get('dispatch_revision_fingerprint'))
+                            == _row_dispatch_revision_fingerprint(row)
+                        )
                         exec_dispatch = {
                             **exec_dispatch,
                             'dispatch_status': EXEC_DISPATCH_STATUS_ACCEPTED,
+                            'dispatch_material_fingerprint': recovered_binding['contract_proof']['dispatch_material_fingerprint'],
                             'last_success_at': now.isoformat(),
                             'last_error': None,
                             'item_links': recovered_binding['item_links'],
@@ -13584,6 +13647,16 @@ class SignalDeciderExecIntegrationService:
                     or exec_dispatch.get('terminal_state_sync')
                 )
                 core_state_sync = exec_dispatch.get('core_state_sync')
+                if restore_unproven_watch and observed_terminal_state_sync is None:
+                    row.eligibility_status = ELIGIBILITY_MONITOR_CANDIDATE
+                    row.execution_status = EXECUTION_STATUS_DELEGATED_FOR_EXEC_AGENT_SIZING
+                    existing_submission['dispatch_reconciliation'] = {
+                        'status': 'reconciled',
+                        'reason_code': 'unproven_remote_acceptance_rebound',
+                        'observed_at': now.isoformat(),
+                        'trigger': trigger,
+                        'plan_id': exec_dispatch.get('plan_id'),
+                    }
                 if observed_terminal_state_sync is None and terminal_state_sync is None:
                     core_state_sync = self._sync_intraday_exec_watch_state(
                         row=row,

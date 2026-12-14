@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from app.orders.exec_payload_slimming import (
     SIGNAL_DECIDER_EXEC_SUBMISSION_MAX_BYTES,
     compact_exec_item_link,
@@ -876,7 +878,8 @@ def test_acknowledged_revocation_proof_survives_repeated_oversized_slimming() ->
         payload = result.payload
 
 
-def test_pending_activation_exact_replay_evidence_is_non_evictable() -> None:
+@pytest.mark.parametrize('activation_status', ['pending', 'activated'])
+def test_pending_activation_exact_replay_evidence_is_non_evictable(activation_status) -> None:
     item_links = [
         {
             'core_item_key': 'core-plan-17717:intraday_watch_buy',
@@ -945,7 +948,7 @@ def test_pending_activation_exact_replay_evidence_is_non_evictable() -> None:
                         'schema_version': 'core_execution_activation_binding_v1',
                         'mode': 'core_confirmed',
                         'authority_generation_fingerprint': 'e' * 64,
-                        'status': 'pending',
+                        'status': activation_status,
                         'dispatch_material_fingerprint': 'c' * 64,
                     },
                 },
@@ -953,7 +956,8 @@ def test_pending_activation_exact_replay_evidence_is_non_evictable() -> None:
                 'last_request_summary': request_summary,
                 'last_response_summary': response_summary,
             },
-        }
+        },
+        max_bytes=6000,
     )
 
     assert result.payload is not None
@@ -973,3 +977,7 @@ def test_pending_activation_exact_replay_evidence_is_non_evictable() -> None:
     assert replay_response['row_item_count'] == 1
     assert replay_response['row_items'] == response_summary['row_items']
     assert replay_response['contract_ack'] == response_summary['contract_ack']
+    for _ in range(3):
+        result = slim_signal_decider_exec_submission_payload(result.payload, max_bytes=6000)
+        assert result.payload['exec_dispatch']['last_request_summary'] == replay_request
+        assert result.payload['exec_dispatch']['last_response_summary'] == replay_response

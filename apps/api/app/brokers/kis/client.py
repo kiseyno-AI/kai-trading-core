@@ -938,6 +938,19 @@ class KISClient:
             },
         )
 
+    async def fetch_domestic_intraday_prices(self, symbol: str) -> dict:
+        return await self._get(
+            '/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice',
+            tr_id='FHKST03010200',
+            params={
+                'FID_COND_MRKT_DIV_CODE': 'J',
+                'FID_INPUT_ISCD': symbol,
+                'FID_INPUT_HOUR_1': datetime.now(_KIS_TIMEZONE).strftime('%H%M%S'),
+                'FID_PW_DATA_INCU_YN': 'N',
+                'FID_ETC_CLS_CODE': '',
+            },
+        )
+
     async def fetch_overseas_quote(self, *, exchange: str, symbol: str) -> dict[str, Any]:
         normalized_symbol = symbol.strip().upper()
         if not normalized_symbol:

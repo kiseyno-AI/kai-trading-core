@@ -1154,7 +1154,10 @@ def slim_signal_decider_exec_submission_payload(
         _normalize_text(core_activation.get('status'), lowercase=True)
         == 'pending'
     )
-    if pending_activation:
+    preserve_acceptance_evidence = pending_activation or (
+        _normalize_text(exec_dispatch.get('dispatch_status'), lowercase=True) == 'accepted'
+    )
+    if preserve_acceptance_evidence:
         compact_request_summary = _compact_pending_activation_request_summary(
             request_summary
         )

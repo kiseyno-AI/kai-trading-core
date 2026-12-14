@@ -90,7 +90,7 @@ class FakeQuoteClient:
         self.quotes = quotes or {}
         self.calls: list[str] = []
 
-    async def fetch_domestic_quote(self, symbol: str) -> dict:
+    async def fetch_domestic_intraday_prices(self, symbol: str) -> dict:
         self.calls.append(symbol)
         return deepcopy(self.quotes.get(symbol) or {})
 
@@ -155,6 +155,27 @@ def _realtime_quotes() -> dict[str, dict]:
 def _uniform_realtime_quotes(count: int) -> dict[str, dict]:
     quote = _realtime_quotes()['000001']
     return {f'{index:06d}': deepcopy(quote) for index in range(1, count + 1)}
+
+
+def _minute_quote(
+    *,
+    current_price: str = '1020',
+    prior_close: str = '1000',
+    business_date: str = '20261105',
+    quote_time: str = '095900',
+) -> dict:
+    return {
+        'output1': {
+            'stck_prdy_clpr': prior_close,
+            'stck_prpr': '9999',
+            'prdy_ctrt': '88.0',
+        },
+        'output2': [{
+            'stck_bsop_date': business_date,
+            'stck_cntg_hour': quote_time,
+            'stck_prpr': current_price,
+        }],
+    }
 
 
 class LiveSectorProjectionServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -377,14 +398,7 @@ class LiveSectorProjectionServiceTests(unittest.IsolatedAsyncioTestCase):
             for symbol, fields in _realtime_quotes().items()
         }
         prior_day_rest = {
-            symbol: {
-                'output': {
-                    'stck_bsop_date': '20261104',
-                    'stck_cntg_hour': '152900',
-                    'stck_prpr': '1000',
-                    'prdy_ctrt': '88.0',
-                }
-            }
+            symbol: _minute_quote(business_date='20261104', quote_time='152900')
             for symbol in stale_realtime
         }
         service = LiveSectorProjectionService(
@@ -461,28 +475,27 @@ class LiveSectorProjectionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['cohort']['market_cap_coverage_ratio'], 0.4)
         self.assertEqual(realtime.calls, [])
 
-    async def test_rest_fallback_requires_provider_session_timestamp(self) -> None:
+    async def test_rest_fallback_uses_dated_minute_price_and_same_response_prior_close(self) -> None:
         rest_quotes = {
-            symbol: {
-                'output': {
-                    'stck_bsop_date': '20261105',
-                    'stck_cntg_hour': observed_time,
-                    'stck_prpr': current_price,
-                    'prdy_ctrt': change_pct,
-                }
-            }
-            for symbol, observed_time, current_price, change_pct in (
-                ('000001', '095940', '1000', '2.0'),
-                ('000002', '095945', '2000', '0.0'),
-                ('000003', '095950', '3000', '-1.0'),
+            symbol: _minute_quote(current_price=current_price, prior_close=prior_close)
+            for symbol, current_price, prior_close in (
+                ('000001', '1020', '1000'),
+                ('000002', '2000', '2000'),
+                ('000003', '2970', '3000'),
             )
         }
+        rest_quotes['000001']['output2'].insert(0, {
+            'stck_bsop_date': '20261105',
+            'stck_cntg_hour': '095800',
+            'stck_prpr': '9999',
+        })
+        rest = FakeQuoteClient(rest_quotes)
         service = LiveSectorProjectionService(
             sector_rows_loader=FakeRowsLoader(_sector_rows()),
             market_state_loader=lambda: _async_value(_market_state()),
             market_snapshot_loader=lambda: _async_value(_snapshot()),
             realtime_price_service=FakeRealtimePriceService({}),
-            quote_client=FakeQuoteClient(rest_quotes),
+            quote_client=rest,
             now=lambda: CHECKED_AT,
             cache_ttl_seconds=0,
         )
@@ -494,10 +507,85 @@ class LiveSectorProjectionServiceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result['status'], 'ready')
         self.assertEqual(result['projection']['sector_return_pct'], 0.8)
+        self.assertEqual(result['observed_at'], '2026-11-05T09:59:00+09:00')
+        self.assertEqual(result['cohort']['symbols'][0]['current_price'], 1020)
+        self.assertEqual(rest.calls, ['000001', '000002', '000003'])
         self.assertEqual(
             {member['quote_source'] for member in result['cohort']['symbols']},
-            {'kis_rest_inquire_price'},
+            {'kis_rest_inquire_time_itemchartprice'},
         )
+
+    async def test_rest_fallback_rejects_invalid_provider_evidence(self) -> None:
+        invalid_fields = (
+            ('output1', 'stck_prdy_clpr', None),
+            ('output1', 'stck_prdy_clpr', '0'),
+            ('output1', 'stck_prdy_clpr', '-1'),
+            ('output1', 'stck_prdy_clpr', 'NaN'),
+            ('output1', 'stck_prdy_clpr', 'Infinity'),
+            ('output2', 'stck_prpr', None),
+            ('output2', 'stck_prpr', '0'),
+            ('output2', 'stck_prpr', '-1'),
+            ('output2', 'stck_prpr', 'NaN'),
+            ('output2', 'stck_prpr', 'Infinity'),
+            ('output2', 'stck_bsop_date', None),
+            ('output2', 'stck_bsop_date', '20260230'),
+            ('output2', 'stck_bsop_date', '20261104'),
+            ('output2', 'stck_cntg_hour', None),
+            ('output2', 'stck_cntg_hour', '250000'),
+            ('output2', 'stck_cntg_hour', '095900invalid'),
+            ('output2', 'stck_cntg_hour', '085900'),
+            ('output2', 'stck_cntg_hour', '153100'),
+            ('output2', 'stck_cntg_hour', '095359'),
+            ('output2', 'stck_cntg_hour', '100031'),
+        )
+        for section, field, value in invalid_fields:
+            with self.subTest(section=section, field=field, value=value):
+                quote = _minute_quote()
+                output = quote[section][0] if section == 'output2' else quote[section]
+                output[field] = value
+                service = LiveSectorProjectionService(
+                    sector_rows_loader=FakeRowsLoader(_sector_rows(market_caps=(100,))),
+                    market_state_loader=lambda: _async_value(_market_state()),
+                    market_snapshot_loader=lambda: _async_value(_snapshot()),
+                    realtime_price_service=FakeRealtimePriceService({}),
+                    quote_client=FakeQuoteClient({'000001': quote}),
+                    now=lambda: CHECKED_AT,
+                    cache_ttl_seconds=0,
+                )
+
+                result = await service.get_projection(
+                    symbol='000001', source_market_date=SOURCE_DATE,
+                )
+
+                self.assertEqual(result['status'], 'unavailable')
+                self.assertEqual(result['cohort']['live_market_cap_coverage_ratio'], 0.0)
+                self.assertIsNone(result['projection']['sector_return_pct'])
+                self.assertIsNone(result['observed_at'])
+
+    async def test_rest_fallback_rejects_mock_and_unverified_clients(self) -> None:
+        for use_mock in (True, None):
+            with self.subTest(use_mock=use_mock):
+                rest = FakeQuoteClient({'000001': _minute_quote()})
+                rest.use_mock = use_mock
+                service = LiveSectorProjectionService(
+                    sector_rows_loader=FakeRowsLoader(_sector_rows(market_caps=(100,))),
+                    market_state_loader=lambda: _async_value(_market_state()),
+                    market_snapshot_loader=lambda: _async_value(_snapshot()),
+                    realtime_price_service=FakeRealtimePriceService({}),
+                    quote_client=rest,
+                    now=lambda: CHECKED_AT,
+                )
+
+                result = await service.get_projection(
+                    symbol='000001', source_market_date=SOURCE_DATE,
+                )
+
+                self.assertEqual(result['status'], 'unavailable')
+                self.assertEqual(rest.calls, [])
+                self.assertEqual(
+                    result['cohort']['symbols'][0]['missing_reason'],
+                    'real_kis_quote_client_unavailable',
+                )
 
 
 class FakeLiveSectorProjectionService:
