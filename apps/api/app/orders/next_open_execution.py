@@ -61,6 +61,7 @@ from app.db_models import (
     AgentContextFeedbackFailure,
     AgentContextFeedbackRun,
     BrokerOrder,
+    CoreExecBuyAuthorityState,
     CurrentMarketSnapshotCache,
     DailyActionSummary,
     DailyAdvancedValueFactorResult,
@@ -874,6 +875,74 @@ def _set_plan_refresh_transaction_timeouts(session: Any) -> None:
     session.execute(text(f'SET LOCAL lock_timeout = {lock_timeout_ms}'))
     session.execute(
         text(f'SET LOCAL idle_in_transaction_session_timeout = {timeout_ms}')
+    )
+
+
+def _can_defer_preopen_refresh(
+    session: Any, *, source_market_date: date, target_trade_date: date, scope_state: dict[str, Any],
+) -> bool:
+    """Only a single blocked cohort with no existing authority can wait."""
+    parents = scope_state.get('source_parent_run_id_by_key') or {}
+    blocked = scope_state.get('blocked_source_scope_keys') or set()
+    if (
+        len(set(parents.values())) != 1
+        or not parents.keys() <= blocked
+        or not (scope_state.get('selected_by_key') or {}).keys() <= blocked
+    ):
+        return False
+
+    run = AgentContextFeedbackRun
+    parent = session.execute(select(run.status, run.updated_at).where(
+        run.run_id == next(iter(parents.values())),
+        run.market_date == source_market_date,
+        run.status == 'running',
+        run.completed_at.is_(None),
+    )).mappings().one_or_none()
+    if parent is None or agent_context_feedback_run_state_service._is_stale_running_row(dict(parent)):
+        return False
+    if session.scalar(select(CoreExecBuyAuthorityState.scope_key).where(
+        CoreExecBuyAuthorityState.market_date == target_trade_date,
+    ).limit(1)) is not None:
+        return False
+
+    plan = SignalDeciderExecutionPlanItem
+    trace = plan.traceability_payload
+    rows = session.execute(select(
+        plan.source_market_date, plan.execution_window, plan.planned_side,
+        plan.symbol, plan.decision_agent_name, plan.eligibility_status, plan.execution_status,
+        plan.first_ready_at, plan.submitted_at, plan.order_request_id, plan.broker_order_row_id,
+        plan.submission_payload, trace['handoff_active'].label('handoff_active'),
+        trace['exec_monitoring_active'].label('monitoring_active'),
+        trace['exec_agent_approved'].label('approved'),
+        trace['approval_state'].label('approval_state'),
+        plan.validation_payload['handoff'].label('handoff'),
+        plan.validation_payload['blocking_reasons'].label('reasons'),
+    ).where(plan.target_trade_date == target_trade_date))
+    return all(
+        row.source_market_date == source_market_date
+        and (row.symbol, row.decision_agent_name) in parents
+        and row.execution_window == EXECUTION_WINDOW_NEXT_OPEN
+        and row.planned_side == 'buy'
+        and row.execution_status == EXECUTION_STATUS_PLANNED
+        and row.eligibility_status == ELIGIBILITY_BLOCKED
+        and row.first_ready_at is None
+        and row.submitted_at is None
+        and row.order_request_id is None
+        and row.broker_order_row_id is None
+        and row.submission_payload in (None, {})
+        and row.handoff_active is False
+        and row.monitoring_active is False
+        and row.approved is None
+        and row.approval_state == 'blocked'
+        and isinstance(row.handoff, dict)
+        and row.handoff.get('approval_state') == 'blocked'
+        and row.handoff.get('exec_monitoring_active') is False
+        and isinstance(row.reasons, list)
+        and any(
+            isinstance(reason, dict) and reason.get('code') == 'agent_context_incomplete_candidate_set'
+            for reason in row.reasons
+        )
+        for row in rows
     )
 
 
@@ -4788,6 +4857,30 @@ class SignalDeciderNextOpenExecutionService:
                 session,
                 target_trade_date=resolved_target_date,
             )
+            # A source SHARE lock would block the decider's own lease UPDATE.
+            # Recheck after preflight, under the date lock, before taking that fence.
+            if (
+                trigger == 'preopen_scheduler'
+                and _compact_response
+                and not force
+                and completion_parent_proof is None
+                and initial_market_state.state == 'PREOPEN'
+                and initial_market_state.market == 'KRX'
+                and initial_market_state.is_trading_day
+                and initial_market_state.server_time[:10] == resolved_target_date.isoformat()
+                and _can_defer_preopen_refresh(
+                    session, source_market_date=source_market_date, target_trade_date=resolved_target_date,
+                    scope_state=snapshot_generation_state['scope_state'],
+                )
+                and self.market_state_getter().state == 'PREOPEN'
+            ):
+                return {
+                    'triggered': False,
+                    'status': 'deferred',
+                    'reason': 'source_decision_cohort_running',
+                    'completion_manifest': None,
+                    'items': [],
+                }
             _lock_dispatch_authority_source_tables(session)
             if not force:
                 # Repairs must finish before these source-table locks are held,

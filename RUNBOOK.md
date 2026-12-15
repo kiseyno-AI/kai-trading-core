@@ -404,6 +404,16 @@ risk, price, quote, account, session, kill-switch and order-authority checks
 remain required. CLOSED daily collection and explicit stage recovery continue
 to use the original rules; no historical failure is erased or marked completed.
 
+The PREOPEN planner checks the decision source separately from recovery status.
+When one live daily decider cohort still blocks every source candidate, the
+scheduler can return `deferred` with `source_decision_cohort_running` before
+taking the source-table locks that would block the decider heartbeat. This
+requires no target-day buy authority and either no plans or only unsubmitted
+BUY rows blocked on that same incomplete cohort. This result carries no
+completion proof and grants no authority. The next tick rechecks the source.
+Existing monitoring, submissions, sells, manual requests, both post-decider
+paths and OPEN refreshes keep their normal verification.
+
 - Core server should stay up 24/7.
 - The API startup path primes the persisted `/market/snapshot` cache once. On KRX trading days, an independent task owned by `background_runner.start/stop` refreshes validated KOSPI/KOSDAQ index evidence every `MARKET_SNAPSHOT_OPEN_DRIVE_REFRESH_INTERVAL_SECONDS` (default 15s) during 08:50–15:31 KST. During OPEN it immediately stages and delivers the resulting scoped Core market authority to Exec. It does not wait for master collection, plan refresh, quantity refresh, daily processing, investor flow or FX. Existing same-session completed master evidence is still required; missing proof blocks buys. The main orchestration loop retains its existing interval and work.
 - Investor flow remains on `MARKET_SNAPSHOT_INVESTOR_FLOW_REFRESH_INTERVAL_SECONDS` (default 300s); FX remains on `MARKET_SNAPSHOT_REFRESH_INTERVAL_SECONDS` (default 3600s). Slow auxiliary completion merges only its own fields and cannot regress newer index observations. Shared index single-flight and durable bucket claims coalesce fast, startup and plan callers. Failed index collection preserves old source times and invalidates index authority until a valid refresh; optional FX/flow failure preserves independently valid index evidence. The 08:50 PREOPEN preparation cannot authorize BUY before same-day regular-session evidence. Source age still uses `MARKET_SNAPSHOT_OPEN_DRIVE_MAX_AGE_SECONDS` (default 360s).
