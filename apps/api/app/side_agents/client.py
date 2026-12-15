@@ -85,7 +85,10 @@ class SideAgentClient:
             try:
                 contract = analyst_contract(agent)
                 prompt = contract.decode('utf-8') + '\n\n' + build_message(task, payload)
-                output, _ = codex.execute(prompt, timeout=max(1, int(self.timeout_seconds)), effort='low')
+                output, _, _ = codex.execute_observed(
+                    prompt, expected_model=codex.ANALYST_MODEL, binary=settings.krx_codex_decider_binary,
+                    effort='high', timeout=max(1, int(self.timeout_seconds)),
+                )
                 if analyst_contract(agent) != contract:
                     raise SideAgentDispatchError('side_agent_contract_changed')
                 return json.dumps(output, ensure_ascii=False, allow_nan=False)

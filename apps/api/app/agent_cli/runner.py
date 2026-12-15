@@ -12,6 +12,9 @@ import subprocess
 import tempfile
 
 
+ANALYST_MODEL = 'openai/gpt-6.3-astra'
+
+
 def strict_json(raw: str | bytes) -> dict:
     def unique(pairs):
         obj = dict(pairs)

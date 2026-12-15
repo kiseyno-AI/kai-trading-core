@@ -18,7 +18,7 @@ from tests.test_agent_context_orchestrator import (
     _patch_feedback_eligibility,
 )
 
-ROLE = 'technical-summarizer'
+ROLE = 'eod-summarizer'
 SPEC = next(s for s in dispatch.DISPATCH_SPECS if s.role == ROLE)
 DAY = date(2026, 12, 14)
 
@@ -56,13 +56,21 @@ def test_child_publishes_fresh_cli_results_without_gateway_or_cleanup(monkeypatc
     def send(prompt, **options):
         [item] = json.loads(prompt.split('Assigned batch payload:\n')[1])
         assert 'request_run_id' not in item
-        assert (options.get('schema') is not None) == (role == ROLE)
+        assert (options.get('schema') is not None) == (role == 'technical-summarizer')
+        assert options['effort'] == {'eod-summarizer': 'low', 'technical-summarizer': 'high',
+                                     'fundamental-summarizer': 'medium'}[role]
         calls.append(item['symbol'])
         response = answer(item['symbol'])
         response['items'][0]['feedback']['role'] = role
         return response, {'input_tokens': 31, 'output_tokens': 7}
 
-    monkeypatch.setattr(runner, 'execute', send)
+    def observed(prompt, **options):
+        assert role != ROLE and options['expected_model'] == 'openai/gpt-6.3-astra'
+        assert options['binary'] == dispatch.settings.krx_codex_decider_binary
+        return *send(prompt, **options), {'provider': 'openai', 'model': 'gpt-6.3-astra'}
+
+    monkeypatch.setattr(runner, 'execute_observed', observed)
+    monkeypatch.setattr(runner, 'execute', send if role == ROLE else Mock(side_effect=AssertionError('unverified')))
     with _patch_feedback_eligibility('005930', '000660'):
         result = engine.dispatch_for_symbols(market_date=DAY, symbols=['005930', '000660'], roles=[role],
                                              reuse_existing=False, request_run_id='test-child',
@@ -74,12 +82,18 @@ def test_child_publishes_fresh_cli_results_without_gateway_or_cleanup(monkeypatc
     assert len(published) == 2
     for row in published:
         meta = row['summary']
-        assert meta['model'] == 'codex-cli/default' and meta['session_key'] is None
+        assert meta['model'] == ('codex-cli/default' if role == ROLE else 'openai/gpt-6.3-astra')
+        assert meta['session_key'] is None
         assert meta['request_run_id'] == 'test-child' and meta['batch_symbols'] == [row['symbol']]
         assert meta['response_correlation']['attribution_status'] == 'matched'
         assert meta['raw_response']['usage']['input_tokens'] == 31
         assert meta['decision_provenance']['model_identity'] is None
         runtime = meta['decision_provenance']['runtime_contract']
+        if role != ROLE:
+            assert runtime['verified'] and runtime['reasoning_effort'] == (
+                'high' if role == 'technical-summarizer' else 'medium')
+        else:
+            assert 'verified' not in runtime and 'reasoning_effort' not in runtime
         assert runtime['role'] == role and runtime['provider'] == 'codex_cli' and runtime['profile_sha256']
         assert meta['decision_provenance']['prompt_sha256'].startswith('sha256:')
         assert row['feedback']['response_contract_valid'] is True
@@ -91,7 +105,7 @@ def test_cli_rejects_cross_role_or_session_and_ambiguous_inputs(monkeypatch):
     client = DailyCodex(ROLE)
     item = source('005930')
     for spec, items in [(SPEC, [item, item]), (SPEC, [dict(item, market_date='2026-12-11')]),
-                        (SPEC, [dict(item, currency='USD')]), (dispatch.DISPATCH_SPECS[0], [item])]:
+                        (SPEC, [dict(item, currency='USD')]), (next(s for s in dispatch.DISPATCH_SPECS if s.role != ROLE), [item])]:
         with pytest.raises(dispatch.AgentDispatchTerminalError):
             client.dispatch_batch(spec=spec, market_date=DAY, batch_items=items)
     assert not send.called
@@ -132,8 +146,8 @@ def test_bad_responses_bound_calls_but_skipped_symbols_can_recover_in_a_new_pare
     assert result['decoded'] == answer('005930') and send.call_count == 4
 
 
-@pytest.mark.parametrize(('roles', 'parent'), [([ROLE], None), ([ROLE, 'eod-summarizer'], 'parent')])
-def test_daily_cli_requires_a_technical_only_child(roles, parent):
+@pytest.mark.parametrize(('roles', 'parent'), [([ROLE], None), ([ROLE, 'technical-summarizer'], 'parent')])
+def test_daily_cli_requires_a_matching_child(roles, parent):
     with pytest.raises(ValueError, match='matching single-role child'):
         dispatch.AgentFeedbackOrchestrator().dispatch_for_symbols(
             market_date=DAY, symbols=['005930'], roles=roles, parent_run_id=parent,

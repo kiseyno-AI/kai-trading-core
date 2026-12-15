@@ -34,6 +34,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 @pytest.fixture(autouse=True)
 def default_gateway(monkeypatch):
     monkeypatch.setattr(runner.settings, 'krx_daily_codex_enabled', False)
+    monkeypatch.setattr(codex, 'execute', lambda *a, **kw: pytest.fail('unverified Codex dispatch'))
 
 
 def kst(hour: int, minute: int = 0, day: int = 9) -> datetime:
@@ -271,10 +272,11 @@ def test_market_context_runs_once_and_is_idempotent(tmp_path):
 
 def test_codex_evening_reviews_use_the_role_contracts_once(tmp_path, monkeypatch):
     monkeypatch.setattr(runner.settings, 'krx_daily_codex_enabled', True)
+    monkeypatch.setattr(runner.settings, 'krx_codex_decider_binary', '/test/bin/codex')
     gateway = Gateway([])
     calls = []
 
-    def execute(prompt, *, timeout, effort):
+    def execute(prompt, *, expected_model, binary, timeout, effort):
         agent, task, reply = [
             (runner.MARKET_AGENT, 'market_context', market_output()),
             (runner.NEWS_AGENT, 'news_events', news_output(['000660'])),
@@ -284,11 +286,12 @@ def test_codex_evening_reviews_use_the_role_contracts_once(tmp_path, monkeypatch
             DAY, _news_inputs(['000660']), batch_size=1,
         )[0]
         assert prompt == contract.read_text(encoding='utf-8') + '\n\n' + build_message(task, payload)
-        assert timeout == 5 and effort == 'low'
+        assert expected_model == 'openai/gpt-6.3-astra' and effort == 'high'
+        assert binary == '/test/bin/codex' and timeout == 5
         calls.append(agent)
-        return reply, {}
+        return reply, {}, {'provider': 'openai', 'model': 'gpt-6.3-astra'}
 
-    monkeypatch.setattr(codex, 'execute', execute)
+    monkeypatch.setattr(codex, 'execute_observed', execute)
     options = {'news_inputs_loader': lambda d, n: _news_inputs(['000660'])}
     first = _run_due(tmp_path, gateway, kst(21, 30), **options)
     assert [o.status for o in first.outcomes] == ['ok', 'ok']
@@ -297,7 +300,8 @@ def test_codex_evening_reviews_use_the_role_contracts_once(tmp_path, monkeypatch
     assert calls == [runner.MARKET_AGENT, runner.NEWS_AGENT] and not gateway.calls
 
 
-def test_codex_news_failures_keep_backoff_and_validate_symbol_identity(tmp_path, monkeypatch):
+@pytest.mark.parametrize('error', ['codex_rate_limited', 'codex_model_unverified'])
+def test_codex_news_failures_keep_backoff_and_validate_symbol_identity(tmp_path, monkeypatch, error):
     monkeypatch.setattr(runner.settings, 'krx_daily_codex_enabled', True)
     monkeypatch.setattr(runner.settings, 'side_agents_news_batch_size', 1)
     gateway = Gateway([])
@@ -306,13 +310,13 @@ def test_codex_news_failures_keep_backoff_and_validate_symbol_identity(tmp_path,
     def execute(prompt, **kwargs):
         calls.append(prompt)
         if len(calls) == 1:
-            raise codex.AgentError('codex_rate_limited')
-        return news_output(['005930']), {}
+            raise codex.AgentError(error)
+        return news_output(['005930']), {}, {'provider': 'openai', 'model': 'gpt-6.3-astra'}
 
-    monkeypatch.setattr(codex, 'execute', execute)
+    monkeypatch.setattr(codex, 'execute_observed', execute)
     options = {'only': [runner.NEWS_AGENT], 'news_inputs_loader': lambda d, n: _news_inputs(['000660', '005930'])}
     first = _run_due(tmp_path, gateway, kst(21, 30), **options)
-    assert [o.detail for o in first.outcomes] == ['codex_rate_limited']
+    assert [o.detail for o in first.outcomes] == [error]
     assert _run_due(tmp_path, gateway, kst(21, 40), **options).outcomes[0].detail == 'retry_gap'
     assert _run_due(tmp_path, gateway, kst(22), **options).outcomes[0].status == 'rejected'
     assert not list((tmp_path / runner.NEWS_AGENT).glob('*.json'))
@@ -329,9 +333,9 @@ def test_codex_refuses_cross_role_and_changed_contracts(tmp_path, monkeypatch):
     def execute(prompt, **kwargs):
         assert prompt.startswith('review v1')
         contract.write_text('review v2')
-        return postmortem_output(), {}
+        return postmortem_output(), {}, {'provider': 'openai', 'model': 'gpt-6.3-astra'}
 
-    monkeypatch.setattr(codex, 'execute', execute)
+    monkeypatch.setattr(codex, 'execute_observed', execute)
     analyst = Gateway([]).client()
     with pytest.raises(SideAgentDispatchError, match='invalid_side_agent_task'):
         analyst.call(agent=runner.POSTMORTEM_AGENT, task='market_context', payload={})

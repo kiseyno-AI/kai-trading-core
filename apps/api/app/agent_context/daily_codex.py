@@ -50,7 +50,10 @@ class DailyCodex:
         diagnostics: dict[str, str | None] = {'provider': 'codex_cli', 'failure_kind': 'dispatch_failed'}
         try:
             instructions, options = profile(self.role)
-            before = codex_contract.snapshot(self.role, instructions, options) if self.role in DECIDER_ROLES else None
+            before = (
+                codex_contract.snapshot(self.role, instructions, options)
+                if self.role in codex_contract.VERIFIED_ROLES else None
+            )
             prompt = instructions + '\n\n' + build_prompt(self.role, market_date, symbol, item)
         except (KeyError, OSError, TypeError, ValueError):
             raise AgentDispatchTerminalError('codex_invalid_input_or_profile', details=diagnostics) from None
@@ -78,20 +81,24 @@ class DailyCodex:
                     prompt, timeout=timeout, effort=options['reasoning_effort'], schema=options.get('schema'),
                 )
             else:
-                expected = expected_decider_model(self.role, settings_obj=settings)
+                expected = (
+                    expected_decider_model(self.role, settings_obj=settings)
+                    if self.role in DECIDER_ROLES else runner.ANALYST_MODEL
+                )
                 if not expected:
                     raise runner.AgentError('codex_expected_model_invalid')
                 output, usage, observation = runner.execute_observed(
                     prompt, expected_model=expected, binary=settings.krx_codex_decider_binary,
                     timeout=timeout, effort=options['reasoning_effort'], schema=options.get('schema'),
                 )
-                identity = build_observed_model_identity(
-                    role=self.role, expected_model=expected, actual_provider=observation['provider'],
-                    actual_model=observation['model'], actual_source_fingerprint=observation['fingerprint'],
-                    actual_identity_source='codex_cli_completed_session',
-                )
-                if not identity or identity['actual_model_ref'] != expected:
-                    raise runner.AgentError('codex_model_identity_mismatch')
+                if self.role in DECIDER_ROLES:
+                    identity = build_observed_model_identity(
+                        role=self.role, expected_model=expected, actual_provider=observation['provider'],
+                        actual_model=observation['model'], actual_source_fingerprint=observation['fingerprint'],
+                        actual_identity_source='codex_cli_completed_session',
+                    )
+                    if not identity or identity['actual_model_ref'] != expected:
+                        raise runner.AgentError('codex_model_identity_mismatch')
                 model = expected
                 try:
                     runtime = codex_contract.verify(before, codex_contract.snapshot(self.role, instructions, options))
