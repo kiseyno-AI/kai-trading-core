@@ -3181,8 +3181,20 @@ def _validated_followup_stage_debt_state(
     parent_symbols: Sequence[str],
     publication_symbols: Sequence[str],
     require_pending: bool = True,
+    eod_metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     if not isinstance(value, Mapping):
+        return None
+    interrupted_id = value.get('interrupted_primary_id')
+    if interrupted_id is not None and not (
+        type(interrupted_id) is int and interrupted_id > 0
+        and eod_metadata is not None and eod_metadata.get('daily_pipeline_run_id') == interrupted_id
+        and set(parent_symbols) == set(publication_symbols)
+        and _failed_at_first_factor(
+            daily_pipeline_run_state_service.get_run(pipeline_run_id=interrupted_id),
+            eod_metadata, market_date, eod_collection_run_id,
+        )
+    ):
         return None
     if not set(_dedupe_symbol_codes(parent_symbols)).issubset(
         set(_dedupe_symbol_codes(publication_symbols))
@@ -3466,7 +3478,9 @@ def _validated_followup_stage_debt_state(
             stage_id,
             stage_pending | stage_successful | stage_terminal,
             eligible | inherited_terminal,
-            full_price_pending=stage_pending == parent_set and not normalized_proofs.get(stage_id),
+            full_price_pending=(
+                interrupted_id is not None and stage_pending == parent_set and not normalized_proofs.get(stage_id)
+            ),
         ):
             eligible = set(parent_set)
             inherited_terminal = set()
@@ -3508,6 +3522,7 @@ def _validated_followup_stage_debt_state(
         'successful_by_stage': successful,
         'terminal_by_stage': terminal,
         'proofs_by_stage': normalized_proofs,
+        **({'interrupted_primary_id': interrupted_id} if interrupted_id is not None else {}),
         'recovery_progress_count': recovery_progress_count,
         'recovery_attempts_by_stage': recovery_attempts,
         'applied_recovery_pipeline_run_ids': applied_run_ids,
@@ -3526,6 +3541,7 @@ def _canonicalize_followup_stage_debt_graph(
     terminal: dict[str, list[str]],
     proofs: Mapping[str, Sequence[Mapping[str, Any]]],
     admit_newly_eligible: bool,
+    initial_factors: bool = False,
 ) -> None:
     """Propagate dependency closure without inventing successful output."""
 
@@ -3559,7 +3575,9 @@ def _canonicalize_followup_stage_debt_graph(
                     terminal.get(stage_id) or [],
                 ),
                 eligible | inherited_terminal,
-                full_price_pending=bool(parent) and set(pending.get(stage_id, [])) == parent and not proofs.get(stage_id),
+                full_price_pending=(
+                    initial_factors and set(pending.get(stage_id, [])) == parent and not proofs.get(stage_id)
+                ),
             ):
                 continue
 
@@ -3827,6 +3845,7 @@ def _advance_followup_stage_debt_state(
         terminal=terminal,
         proofs=proofs,
         admit_newly_eligible=True,
+        initial_factors=state.get('interrupted_primary_id') is not None,
     )
 
     normalized_pending = {
@@ -3937,7 +3956,7 @@ def _first_factor_after_progress(
     state: Mapping[str, Any] | None, previous_run_id: object, request: tuple[str, list[str]] | None,
 ) -> bool:
     """Keep retry backoff, but allow the first read of the next unpublished stage."""
-    if state is None or request is None or type(previous_run_id) is not int:
+    if not state or not state.get('interrupted_primary_id') or request is None or type(previous_run_id) is not int:
         return False
     stage, _ = request
     proofs = state.get('proofs_by_stage') or {}
@@ -4034,6 +4053,7 @@ def _failed_at_first_factor(
         and pipeline.get('status') == 'failed' and pipeline.get('current_stage') == first
         and run.get('entrypoint') == AUTO_EOD_PIPELINE_ENTRYPOINT and run.get('mode') == 'daily_auto'
         and run.get('eod_collection_run_id') == eod_id and run.get('resolved_stages') == order
+        and metadata.get('limited_run') is False
         and metadata.get('expected_daily_pipeline_stages') == order
         and set(stages) == set(progress) == prefix
     ):
@@ -4113,7 +4133,8 @@ def _completed_primary_followup_cohort(
     ]
     if terminal_statuses != ['completed'] * len(TERMINAL_FOLLOWUP_CONTINUATION_STAGES):
         if (
-            _failed_at_first_factor(pipeline_run, eod_metadata, state['market_date'], state['eod_collection_run_id'])
+            state.get('interrupted_primary_id') == pipeline_run.get('id')
+            and _failed_at_first_factor(pipeline_run, eod_metadata, state['market_date'], state['eod_collection_run_id'])
             and _followup_stage_debt_recovery_proof_run_ids(state, stage_id=FACTOR_FOLLOWUP_STAGE_ORDER[0])
         ):
             # The original run could not have dispatched feedback. Later
@@ -4670,6 +4691,7 @@ def _resolve_followup_stage_debt_state(
             parent_symbols=parent_symbols,
             publication_symbols=publication_symbols,
             require_pending=False,
+            eod_metadata=latest_eod_metadata,
         )
         if persisted_state is None:
             return {
@@ -5140,7 +5162,6 @@ def _resolve_followup_stage_debt_state(
         and sorted(parent_symbols) == sorted(_dedupe_symbol_codes(latest_eod_metadata['requested_symbols']))
         and _failed_at_first_factor(latest_pipeline_run, latest_eod_metadata, market_date, eod_collection_run_id)
         and set(stage_rows) == set(eod_stage_rows)
-        and latest_eod_metadata.get('limited_run') is False
         and all(
             isinstance(stage_rows.get(name), Mapping) and stage_rows[name].get('status') == 'completed'
             for name in AUTO_DAILY_TRACKED_STAGE_ORDER[:AUTO_DAILY_TRACKED_STAGE_ORDER.index('fundamentals_daily_refresh')]
@@ -5158,6 +5179,7 @@ def _resolve_followup_stage_debt_state(
         terminal=terminal_by_stage,
         proofs=proofs_by_stage,
         admit_newly_eligible=initial_factors,
+        initial_factors=initial_factors,
     )
     pending_by_stage = {
         stage_id: symbols
@@ -5233,6 +5255,7 @@ def _resolve_followup_stage_debt_state(
         'successful_by_stage': successful_by_stage,
         'terminal_by_stage': terminal_by_stage,
         'proofs_by_stage': proofs_by_stage,
+        **({'interrupted_primary_id': latest_eod_metadata['daily_pipeline_run_id']} if initial_factors else {}),
         'recovery_progress_count': 0,
         'recovery_attempts_by_stage': {},
         'applied_recovery_pipeline_run_ids': [],
@@ -11054,6 +11077,7 @@ class PykrxBackfillService:
             parent_symbols=parent_symbols,
             publication_symbols=publication_symbols,
             require_pending=False,
+            eod_metadata=metadata,
         )
         if validated_state is None:
             return {
@@ -11151,6 +11175,7 @@ class PykrxBackfillService:
             parent_symbols=parent_symbols,
             publication_symbols=publication_symbols,
             require_pending=False,
+            eod_metadata=metadata,
         )
         expected_cohort = _followup_stage_debt_terminal_cohort(
             validated_state or {},

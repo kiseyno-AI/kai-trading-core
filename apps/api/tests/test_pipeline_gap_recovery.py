@@ -4412,6 +4412,7 @@ def test_first_factor_interruption_admits_only_proven_unpublished_work(monkeypat
     result = _resolve_followup_stage_debt_state(**args)
     assert result['ready'], result.get('reason')
     state = result['state']
+    assert state['interrupted_primary_id'] == 91
     assert _next_followup_stage_debt_request(state) == ('momentum_factors', parent)
     assert set(state['proofs_by_stage']) == {'fundamentals_daily_refresh', 'piotroski_filter'}
     assert set(state['successful_by_stage']) == set(state['proofs_by_stage'])
@@ -4420,13 +4421,20 @@ def test_first_factor_interruption_admits_only_proven_unpublished_work(monkeypat
         assert state['pending_by_stage'][stage] == expected
     assert 'composite_factors' not in state['pending_by_stage']
     assert 'signal_features' not in state['pending_by_stage']
-    assert _validated_followup_stage_debt_state(
-        state,
-        market_date='2026-10-30',
-        eod_collection_run_id=77,
-        parent_symbols=parent,
-        publication_symbols=parent,
-    )
+    def validate(saved):
+        return _validated_followup_stage_debt_state(
+            saved, market_date='2026-10-30', eod_collection_run_id=77,
+            parent_symbols=parent, publication_symbols=parent, eod_metadata=args['latest_eod_metadata'],
+        )
+
+    with patch.object(recovery.daily_pipeline_run_state_service, 'get_run', return_value=args['latest_pipeline_run']):
+        assert validate(state)['interrupted_primary_id'] == 91
+        assert validate({**state, 'interrupted_primary_id': 92}) is None
+        legacy = dict(state)
+        del legacy['interrupted_primary_id']
+        assert validate(legacy) is None  # Legacy pending alone cannot overrule Piotroski terminal evidence.
+    with patch.object(recovery.daily_pipeline_run_state_service, 'get_run', return_value=None):
+        assert validate(state) is None
     kwargs = {
         'pipeline_run': args['latest_pipeline_run'],
         'latest_eod_run': {'id': 77, 'run_metadata': args['latest_eod_metadata']},
@@ -4462,7 +4470,7 @@ def test_first_factor_interruption_admits_only_proven_unpublished_work(monkeypat
 
 
 @pytest.mark.parametrize(
-    'conflict', ['publication', 'lineage', 'progress', 'later_stage', 'membership', 'unknown']
+    'conflict', ['publication', 'lineage', 'progress', 'later_stage', 'membership', 'unknown', 'limited']
 )
 def test_first_factor_interruption_keeps_ambiguous_work_blocked(monkeypatch, conflict):
     from app.eod import pykrx_backfill as recovery
@@ -4478,6 +4486,8 @@ def test_first_factor_interruption_keeps_ambiguous_work_blocked(monkeypatch, con
         args['stage_rows']['quality_factors'] = {'status': 'partial'}
     if conflict == 'membership':
         metadata['requested_symbols'] = ['000001']
+    if conflict == 'limited':
+        metadata['limited_run'] = True
     if conflict == 'unknown':
         del args['stage_rows']['momentum_factors']['details']['stage_attempt_failed']
     result = _resolve_followup_stage_debt_state(**args)
