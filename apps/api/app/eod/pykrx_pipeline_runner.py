@@ -3315,6 +3315,7 @@ def _run_daily_agent_feedback_followup(
                 knowledge_cutoff_at or datetime.now(timezone.utc)
             ),
             feedback_scope_mode=feedback_scope_mode,
+            daily_codex_enabled=settings.krx_daily_codex_enabled,
             technical_codex_enabled=(
                 stage_id == 'agent_feedback_summaries' and settings.krx_daily_technical_codex_enabled
             ),

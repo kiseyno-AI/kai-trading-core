@@ -39,7 +39,7 @@ Each directory under [runtime_contracts/codex](../runtime_contracts/codex) has i
 | weekly-analyst | Aggregate touch, fill and simulation counts, testable hypotheses |
 | data-integrity-auditor | Daily coverage, finding counts and missing proofs |
 
-Each call runs `codex exec` in a temporary workspace with a fresh home, an ephemeral session, a link to the operator's existing login and read-only sandbox settings. Shell, app, plugin, memory, web and multi-agent features are disabled. The technical summarizer supplies [Codex structured output](https://learn.chatgpt.com/docs/non-interactive-mode) with a temporary JSON schema for nested views and scenarios. The schema participates in the profile hash. Empty lists and nullable fields preserve missing evidence. The runner rejects tool events, incomplete turns and invalid JSON. Core contract checks remain mandatory. The default CLI model can change over time. Record CLI and model versions separately for controlled benchmarks. No long-lived agent service is required.
+Each standalone comparison runs `codex exec` in a temporary workspace with a fresh home, an ephemeral session, a link to the operator's existing login and read-only sandbox settings. Shell, app, plugin, memory, web and multi-agent features are disabled. The technical summarizer supplies [Codex structured output](https://learn.chatgpt.com/docs/non-interactive-mode) with a temporary JSON schema for nested views and scenarios. The schema participates in the profile hash. Empty lists and nullable fields preserve missing evidence. The runner rejects tool events, incomplete turns and invalid JSON. Core contract checks remain mandatory. The default CLI model can change over time. Record CLI and model versions separately for controlled benchmarks. No long-lived agent service is required.
 
 ## Evidence and reproducibility
 
@@ -53,30 +53,50 @@ Compare identical roles and dates. The comparison uses Core-normalized answers o
 
 ## Daily routing
 
-`KRX_DAILY_TECHNICAL_CODEX_ENABLED` defaults to false. When enabled, the scheduled
-PyKRX path and explicit summary stage, including targeted recovery, select Codex
-for pending `technical-summarizer` children only. Other roles retain their usual
-providers. Core still controls eligibility, input cutoff, reuse, validation,
-persistence and completion evidence. The independent `kai-agent` commands and
-their saved answers have no publication authority.
+`KRX_DAILY_CODEX_ENABLED=true` selects Codex for all three KRX summarizers and
+both independent deciders in scheduled PyKRX runs, explicit stages, targeted
+recovery and the pre-open weekly policy rebind. It also selects the three
+[supplementary analysts](SIDE_AGENTS.md) in their own jobs. With this flag
+off, `KRX_DAILY_TECHNICAL_CODEX_ENABLED` still controls the original
+technical-only rollout. Both flags default off. Generic manual gateway calls,
+US jobs, score thresholds, trading authority and order logic are unchanged.
 
-Core dispatches one symbol per ephemeral session using the same versioned role
-profile, with up to three concurrent calls subject to Core's lower parallelism
-setting. The service user needs a working `codex` executable on the runner's
-standard, Homebrew or /usr/local path, and a file-backed login in its Codex home.
-The child receives the projected prompt on stdin and a temporary workspace.
-The prompt and credentials stay out of the failure diagnostics.
+Core dispatches one symbol in a fresh process, with at most three concurrent
+calls subject to Core's lower parallelism setting. Each role has an independent
+failure counter per parent. Authentication, quota and other terminal
+provider errors stop new calls for that role. Three consecutive retryable
+failures in completion order also stop new calls. Active calls can finish.
+Skipped calls have no provider attempt. Check the recorded cause before
+[rollback or targeted recovery](../RUNBOOK.md#daily-krx-agents-with-codex).
+A failure never switches providers automatically. An earlier valid publication
+remains eligible for reuse under the normal evidence rules.
 
-Verify the technical child request's `technical_backend` and the published
-`summary_payload.decision_provenance.runtime_contract` fields `provider=codex_cli`,
-`role=technical-summarizer` and `profile_sha256`. The model label
-`codex-cli/default` describes the invocation. The underlying model identity
-remains unverified. Inspect daily runs in Core. The standalone CLI status only
-counts local comparisons.
+### Confirming a publication
 
-Authentication, quota, startup and other terminal provider errors stop new
-technical calls for that parent. Three consecutive retryable call or response
-failures also stop new calls. Already active calls can finish. Skipped symbols
-are recorded separately without a provider attempt. There is no silent provider
-switch. Fix the cause or follow the [rollback procedure](../RUNBOOK.md#daily-krx-technical-summaries-with-codex)
-before starting targeted recovery in a new parent.
+Inspect `daily_codex_enabled` on the parent and `agent_backend=codex_cli` on
+each new child. Technical children retain the `technical_backend` marker.
+Check the role, provider and profile SHA-256 in
+`summary_payload.decision_provenance.runtime_contract`. CLI comparisons and
+the local status command have no daily publication authority.
+
+Summary calls use ephemeral sessions. Their default-model label carries no
+identity guarantee. Each decider explicitly requests its configured OpenAI
+model using `KRX_CODEX_DECIDER_BINARY` (default `codex`). It keeps the
+single-session registry and rollout in the private temporary home only until
+verification. Core compares the completed turn, model, provider, usage, thread,
+response and final answer with the CLI output, reading committed SQLite WAL
+updates. The identity source `codex_cli_completed_session` records local
+runtime evidence. The server provides no independent model attestation here.
+A missing or incompatible registry, mismatched model, changed profile or
+unverified contract prevents publication. Pin a compatible CLI and retest
+the registry format after upgrades. The runner removes the temporary home
+on return. Never copy session logs into an audit report.
+
+### Scheduled aggregate reviews
+
+The existing weekly and daily integrity schedules invoke the corresponding
+`kai-agent review` commands in the operation examples above with the sealed
+weekly report or exact daily audit file. Confirm one valid result, matching
+role and date, no errors and `advisory_only=true`. A validated cached review
+may be reused. Preserve the deterministic report and its follow-up checks if
+the advisory call fails. Advisory output cannot trigger policy or order changes.

@@ -7,7 +7,7 @@ import pytest
 
 from app.agent_cli import runner
 from app.agent_context import orchestrator as dispatch
-from app.agent_context.technical_codex import DailyTechnicalCodex
+from app.agent_context.daily_codex import DailyCodex
 from tests.test_agent_context_orchestrator import (
     FakeFeedbackService,
     FakeSessionCleanupService,
@@ -35,7 +35,8 @@ def answer(symbol):
     }}]}
 
 
-def test_child_publishes_fresh_cli_results_without_gateway_or_cleanup(monkeypatch):
+@pytest.mark.parametrize('role', ['technical-summarizer', 'eod-summarizer', 'fundamental-summarizer'])
+def test_child_publishes_fresh_cli_results_without_gateway_or_cleanup(monkeypatch, role):
     store = FakeFeedbackService()
     cleanup = FakeSessionCleanupService()
     engine = dispatch.AgentFeedbackOrchestrator()
@@ -54,15 +55,18 @@ def test_child_publishes_fresh_cli_results_without_gateway_or_cleanup(monkeypatc
 
     def send(prompt, **options):
         [item] = json.loads(prompt.split('Assigned batch payload:\n')[1])
-        assert 'request_run_id' not in item and options['schema']['type'] == 'object'
+        assert 'request_run_id' not in item
+        assert (options.get('schema') is not None) == (role == ROLE)
         calls.append(item['symbol'])
-        return answer(item['symbol']), {'input_tokens': 31, 'output_tokens': 7}
+        response = answer(item['symbol'])
+        response['items'][0]['feedback']['role'] = role
+        return response, {'input_tokens': 31, 'output_tokens': 7}
 
     monkeypatch.setattr(runner, 'execute', send)
     with _patch_feedback_eligibility('005930', '000660'):
-        result = engine.dispatch_for_symbols(market_date=DAY, symbols=['005930', '000660'], roles=[ROLE],
+        result = engine.dispatch_for_symbols(market_date=DAY, symbols=['005930', '000660'], roles=[role],
                                              reuse_existing=False, request_run_id='test-child',
-                                             parent_run_id='test-parent', technical_codex=DailyTechnicalCodex())
+                                             parent_run_id='test-parent', daily_codex=DailyCodex(role))
     assert result['summary']['completed'] == 2
     assert sorted(calls) == ['000660', '005930']
     assert not cleanup.targets and not cleanup.deferred_batches and not engine._get_client.called
@@ -76,7 +80,7 @@ def test_child_publishes_fresh_cli_results_without_gateway_or_cleanup(monkeypatc
         assert meta['raw_response']['usage']['input_tokens'] == 31
         assert meta['decision_provenance']['model_identity'] is None
         runtime = meta['decision_provenance']['runtime_contract']
-        assert runtime['provider'] == 'codex_cli' and runtime['profile_sha256']
+        assert runtime['role'] == role and runtime['provider'] == 'codex_cli' and runtime['profile_sha256']
         assert meta['decision_provenance']['prompt_sha256'].startswith('sha256:')
         assert row['feedback']['response_contract_valid'] is True
 
@@ -84,7 +88,7 @@ def test_child_publishes_fresh_cli_results_without_gateway_or_cleanup(monkeypatc
 def test_cli_rejects_cross_role_or_session_and_ambiguous_inputs(monkeypatch):
     send = Mock()
     monkeypatch.setattr(runner, 'execute', send)
-    client = DailyTechnicalCodex()
+    client = DailyCodex(ROLE)
     item = source('005930')
     for spec, items in [(SPEC, [item, item]), (SPEC, [dict(item, market_date='2026-12-11')]),
                         (SPEC, [dict(item, currency='USD')]), (dispatch.DISPATCH_SPECS[0], [item])]:
@@ -96,7 +100,7 @@ def test_cli_rejects_cross_role_or_session_and_ambiguous_inputs(monkeypatch):
 def test_throttle_stops_only_this_parent_and_bad_identity_is_never_published(monkeypatch):
     send = Mock(side_effect=[runner.AgentError('codex_rate_limited'), (answer('005930'), {})])
     monkeypatch.setattr(runner, 'execute', send)
-    client = DailyTechnicalCodex()
+    client = DailyCodex(ROLE)
     with pytest.raises(dispatch.AgentDispatchTerminalError, match='codex_rate_limited') as err:
         client.dispatch_batch(spec=SPEC, market_date=DAY, batch_items=[source('005930')])
     assert err.value.details['attempt_id'] and not err.value.details.get('shared_dispatch_outage')
@@ -107,14 +111,14 @@ def test_throttle_stops_only_this_parent_and_bad_identity_is_never_published(mon
     assert stopped.value.details['stop_reason'] == 'codex_rate_limited'
     assert send.call_count == 1
     with pytest.raises(dispatch.AgentDispatchRetryableError, match='invalid_contract'):
-        DailyTechnicalCodex().dispatch_batch(spec=SPEC, market_date=DAY, batch_items=[source('000660')])
+        DailyCodex(ROLE).dispatch_batch(spec=SPEC, market_date=DAY, batch_items=[source('000660')])
     assert send.call_count == 2
 
 
 def test_bad_responses_bound_calls_but_skipped_symbols_can_recover_in_a_new_parent(monkeypatch):
     send = Mock(side_effect=[({}, {})] * 3 + [(answer('005930'), {})])
     monkeypatch.setattr(runner, 'execute', send)
-    client = DailyTechnicalCodex()
+    client = DailyCodex(ROLE)
     for index, symbol in enumerate(('000050', '000660', '000100')):
         error = dispatch.AgentDispatchRetryableError if index < 2 else dispatch.AgentDispatchTerminalError
         with pytest.raises(error, match='codex_invalid_contract'):
@@ -124,14 +128,48 @@ def test_bad_responses_bound_calls_but_skipped_symbols_can_recover_in_a_new_pare
     assert stopped.value.details['failure_kind'] == 'dispatch_skipped'
     assert 'attempt_id' not in stopped.value.details
     assert send.call_count == 3
-    result = DailyTechnicalCodex().dispatch_batch(spec=SPEC, market_date=DAY, batch_items=[source('005930')])
+    result = DailyCodex(ROLE).dispatch_batch(spec=SPEC, market_date=DAY, batch_items=[source('005930')])
     assert result['decoded'] == answer('005930') and send.call_count == 4
 
 
 @pytest.mark.parametrize(('roles', 'parent'), [([ROLE], None), ([ROLE, 'eod-summarizer'], 'parent')])
 def test_daily_cli_requires_a_technical_only_child(roles, parent):
-    with pytest.raises(ValueError, match='technical-only child run'):
+    with pytest.raises(ValueError, match='matching single-role child'):
         dispatch.AgentFeedbackOrchestrator().dispatch_for_symbols(
             market_date=DAY, symbols=['005930'], roles=roles, parent_run_id=parent,
-            technical_codex=DailyTechnicalCodex(),
+            daily_codex=DailyCodex(ROLE),
         )
+
+
+@pytest.mark.parametrize('role', ['short-term-decider', 'signal-decider'])
+def test_decider_proves_identity_and_profile_before_publication(monkeypatch, role):
+    from app.agent_context.model_identity import (
+        apply_decider_model_identity_fence,
+        expected_decider_model,
+    )
+    from tests.test_agent_cli_contracts import SYMBOL, example
+
+    expected = expected_decider_model(role, settings_obj=dispatch.settings)
+    spec = next(s for s in dispatch.DISPATCH_SPECS if s.role == role)
+    provider, model = expected.split('/')
+    observed = {'provider': provider, 'model': model, 'fingerprint': {'size': 123}}
+    send = Mock(return_value=(example(role), {'input_tokens': 50}, observed))
+    monkeypatch.setattr(runner, 'execute_observed', send)
+    client = DailyCodex(role)
+    result = client.dispatch_batch(spec=spec, market_date=DAY, batch_items=[source(SYMBOL)])
+    assert send.call_args.kwargs['expected_model'] == expected
+    assert result['model_identity'] == result['request_provenance']['model_identity']
+    assert result['response']['model'] == expected
+    runtime = result['request_provenance']['runtime_contract']
+    assert runtime['provider'] == 'codex_cli' and runtime['profile_sha256'] and runtime['verified']
+    assert runtime['role'] == role
+    checked = apply_decider_model_identity_fence(
+        role=role, normalized_feedback={'response_contract_valid': True},
+        model_identity=result['model_identity'], expected_model=expected, runtime_contract=runtime,
+    )
+    assert checked['model_identity']['verified'] and checked['response_contract_valid']
+    assert checked['model_identity']['actual_identity_source'].startswith('codex_')
+    assert not checked['model_identity']['actual_observed_from_response']
+    observed['model'] = 'other'
+    with pytest.raises(dispatch.AgentDispatchTerminalError, match='codex_model_identity_mismatch'):
+        client.dispatch_batch(spec=spec, market_date=DAY, batch_items=[source(SYMBOL)])

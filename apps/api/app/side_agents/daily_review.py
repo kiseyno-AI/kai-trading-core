@@ -17,7 +17,7 @@ from app.agent_context.response_contract import decode_strict_agent_json_object
 from app.agent_context.safe_file import SafeFileReadError, read_bounded_regular_file
 from app.core.settings import settings
 from app.market.session import get_krx_exchange_calendar_day
-from app.side_agents.client import SideAgentClient, SideAgentDispatchError
+from app.side_agents.client import CONTRACTS, SideAgentClient, SideAgentDispatchError, analyst_contract
 from app.side_agents.runner import KST, RETRY_GAP, UnitOutcome, target_market_date
 from app.side_agents.schemas import POSTMORTEM_AGENT, SideAgentValidationError
 from app.side_agents.store import SideAgentStore
@@ -25,7 +25,6 @@ from app.side_agents.store import SideAgentStore
 logger = logging.getLogger(__name__)
 REVIEW = 'daily-review'
 REVIEW_DUE_HHMM = (16, 30)
-CONTRACTS = Path(__file__).resolve().parents[4] / 'runtime_contracts' / 'openclaw' / 'v1'
 MIN_WATCH_OBSERVATIONS = 5
 MAX_EVIDENCE_BYTES = 120_000
 BEGIN = '<!-- BEGIN AUTO-CALIBRATION -->'
@@ -168,15 +167,17 @@ def list_daily_reviews(*, market_date: date | None, limit: int) -> dict[str, Any
 
 
 def _verified_analyst_contract() -> str:
-    canonical = CONTRACTS / POSTMORTEM_AGENT / 'AGENTS.md'
-    live = Path(settings.openclaw_state_dir).expanduser() / f'workspace-{POSTMORTEM_AGENT}' / 'AGENTS.md'
-    expected = read_bounded_regular_file(canonical, max_bytes=64_000).content
-    if read_bounded_regular_file(live, max_bytes=64_000).content != expected:
-        raise SideAgentValidationError('live postmortem contract differs from canonical')
+    expected = analyst_contract(POSTMORTEM_AGENT)
+    if not settings.krx_daily_codex_enabled:
+        live = Path(settings.openclaw_state_dir).expanduser() / f'workspace-{POSTMORTEM_AGENT}' / 'AGENTS.md'
+        if read_bounded_regular_file(live, max_bytes=64_000).content != expected:
+            raise SideAgentValidationError('live postmortem contract differs from canonical')
     return hashlib.sha256(expected).hexdigest()
 
 
 def _require_storage_admission() -> None:
+    if settings.krx_daily_codex_enabled:
+        return
     admission = inspect_openclaw_storage_admission(
         state_dir=settings.openclaw_state_dir, min_free_bytes=settings.openclaw_dispatch_min_free_bytes,
     )
@@ -229,6 +230,7 @@ def _run_review(
 
     record = {
         'market_date': day, 'status': 'running', 'stage': 'evidence', 'attempt': attempts + 1,
+        'provider': 'codex_cli' if settings.krx_daily_codex_enabled else 'openclaw',
         'observed_at': now.isoformat(), 'updated_at': now.isoformat(), 'error': None,
     }
     store.write_result(REVIEW, day, record)
@@ -262,7 +264,7 @@ def _run_review(
             raise SideAgentValidationError('postmortem contract changed during evidence collection')
         error = 'openclaw_storage_admission_blocked'
         _require_storage_admission()
-        error = 'gateway_failed'
+        error = 'codex_dispatch_failed' if record['provider'] == 'codex_cli' else 'gateway_failed'
         raw = (client or SideAgentClient()).call(
             agent=POSTMORTEM_AGENT, task='daily_review', payload=payload, run_id=f'daily-review-{day}-{attempts + 1}',
         )

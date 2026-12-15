@@ -214,3 +214,37 @@ def test_missing_market_relative_record_stays_unavailable_in_the_technical_promp
     prompt = build_prompt(TECH, DAY, SYMBOL, context() | {'market_relative_context': relative})
     [item] = json.loads(prompt.split('Assigned batch payload:\n')[1])
     assert item['market_relative_context'] == relative
+
+
+@pytest.mark.parametrize('role', ['short-term-decider', 'signal-decider'])
+def test_deciders_accept_only_verified_reuse_of_unchanged_fundamentals(role):
+    prior = '2026-12-11'
+    name = 'fundamental-summarizer'
+    summary = {'role': name, 'market_date': prior, 'symbol': SYMBOL}
+    trace = {
+        'agent_name': name, 'market_date': prior, 'feedback_id': 15, 'run_id': 'saved-run',
+        'received_at': '2026-12-11T21:02:00+09:00', 'source': 'persisted_feedback_fingerprint_reuse',
+        'reuse_reason': 'reuse_unchanged_fundamental_inputs', 'input_fingerprint': 'same',
+        'stored_input_fingerprint': 'same',
+    }
+
+    def prompt(upstream=name, evidence=summary, provenance=trace):
+        return build_prompt(role, DAY, SYMBOL, context() | {
+            'upstream_summaries': {upstream: evidence}, 'upstream_traceability': {upstream: provenance},
+        })
+
+    assert prior in prompt()
+    for patch in ({'market_date': '2026-12-10'}, {'agent_name': TECH}, {'source': 'persisted_feedback'},
+                  {'reuse_reason': None}, {'input_fingerprint': 'other'}, {'feedback_id': None},
+                  {'input_fingerprint': '', 'stored_input_fingerprint': ''}):
+        with pytest.raises(ValueError, match='Invalid or oversized'):
+            prompt(provenance=trace | patch)
+    for other in (TECH, 'eod-summarizer'):
+        with pytest.raises(ValueError, match='Invalid or oversized'):
+            prompt(other, summary | {'role': other}, trace | {'agent_name': other})
+    future = {'market_date': '2026-12-15'}
+    with pytest.raises(ValueError, match='Invalid or oversized'):
+        prompt(evidence=summary | future, provenance=trace | future)
+    for field in ('role', 'symbol'):
+        with pytest.raises(ValueError, match='Invalid or oversized'):
+            prompt(evidence={k: v for k, v in summary.items() if k != field})

@@ -1,4 +1,4 @@
-"""Fresh, singleton KRX technical summaries for the daily feedback orchestrator."""
+"""Fresh, singleton KRX role feedback for the daily feedback orchestrator."""
 
 import hashlib
 import threading
@@ -6,17 +6,26 @@ from datetime import UTC, date, datetime
 
 from app.agent_cli import runner
 from app.agent_cli.shadow import digest, profile
+from app.agent_context import codex_contract
 from app.agent_context.logging import make_attempt_id
+from app.agent_context.model_identity import (
+    DECIDER_ROLES,
+    build_observed_model_identity,
+    expected_decider_model,
+)
 from app.agent_context.orchestrator_helpers import correlate_decoded_batch_response
+from app.agent_context.roles import DEFAULT_AGENT_NAMES
 from app.core.settings import settings
 
-ROLE = 'technical-summarizer'
 
+class DailyCodex:
+    """One instance per parent and role. Leave completed rows, retries and persistence to Core."""
 
-class DailyTechnicalCodex:
-    """One instance per parent. Leave completed rows, retries and persistence to Core."""
-
-    def __init__(self) -> None:
+    def __init__(self, role: str) -> None:
+        if role not in DEFAULT_AGENT_NAMES:
+            raise ValueError('invalid daily Codex role')
+        self.role = role
+        self._contract: dict | None = None
         self._lock = threading.Lock()
         self._stop_reason: str | None = None
         self._failures = 0
@@ -28,15 +37,16 @@ class DailyTechnicalCodex:
             AgentDispatchTerminalError,
         )
 
-        if spec.role != ROLE or spec.agent_name != ROLE or len(batch_items) != 1:
+        if spec.role != self.role or spec.agent_name != self.role or len(batch_items) != 1:
             raise AgentDispatchTerminalError('invalid_codex_scope')
         item = batch_items[0]
         symbol = item['symbol']
         dispatch_id = item['dispatch_id']
         diagnostics: dict[str, str | None] = {'provider': 'codex_cli', 'failure_kind': 'dispatch_failed'}
         try:
-            instructions, options = profile(ROLE)
-            prompt = instructions + '\n\n' + build_prompt(ROLE, market_date, symbol, item)
+            instructions, options = profile(self.role)
+            before = codex_contract.snapshot(self.role, instructions, options) if self.role in DECIDER_ROLES else None
+            prompt = instructions + '\n\n' + build_prompt(self.role, market_date, symbol, item)
         except (KeyError, OSError, TypeError, ValueError):
             raise AgentDispatchTerminalError('codex_invalid_input_or_profile', details=diagnostics) from None
 
@@ -46,16 +56,43 @@ class DailyTechnicalCodex:
                     'provider': 'codex_cli', 'failure_kind': 'dispatch_skipped',
                     'stop_reason': self._stop_reason, 'retryable': False,
                 })
+            if self._contract is not None and self._contract != before:
+                raise AgentDispatchTerminalError('codex_contract_changed', details=diagnostics)
+            self._contract = before
         attempt_id = make_attempt_id(dispatch_id=dispatch_id, attempt=1)
         diagnostics['attempt_id'] = attempt_id
         started = datetime.now(UTC)
         budget = min(float(settings.openclaw_agent_batch_timeout_seconds or 300), 300)
+        timeout = min(options['timeout_seconds'], max(1, int(budget) - 5))
+        identity = None
+        runtime = {'provider': 'codex_cli', 'role': self.role, 'profile_sha256': digest([instructions, options])}
+        model = 'codex-cli/default'
         try:
-            output, usage = runner.execute(
-                prompt, timeout=min(options['timeout_seconds'], max(1, int(budget) - 5)),
-                effort=options['reasoning_effort'], schema=options['schema'],
-            )
-            validate_output(ROLE, market_date, symbol, output)
+            if before is None:
+                output, usage = runner.execute(
+                    prompt, timeout=timeout, effort=options['reasoning_effort'], schema=options.get('schema'),
+                )
+            else:
+                expected = expected_decider_model(self.role, settings_obj=settings)
+                if not expected:
+                    raise runner.AgentError('codex_expected_model_invalid')
+                output, usage, observation = runner.execute_observed(
+                    prompt, expected_model=expected, binary=settings.krx_codex_decider_binary,
+                    timeout=timeout, effort=options['reasoning_effort'], schema=options.get('schema'),
+                )
+                identity = build_observed_model_identity(
+                    role=self.role, expected_model=expected, actual_provider=observation['provider'],
+                    actual_model=observation['model'], actual_source_fingerprint=observation['fingerprint'],
+                    actual_identity_source='codex_cli_completed_session',
+                )
+                if not identity or identity['actual_model_ref'] != expected:
+                    raise runner.AgentError('codex_model_identity_mismatch')
+                model = expected
+                try:
+                    runtime = codex_contract.verify(before, codex_contract.snapshot(self.role, instructions, options))
+                except ValueError:
+                    raise runner.AgentError('codex_contract_changed') from None
+            validate_output(self.role, market_date, symbol, output)
         except (runner.AgentError, ValueError, OSError) as exc:
             code = (str(exc) if isinstance(exc, runner.AgentError) else
                     'codex_storage_failed' if isinstance(exc, OSError) else 'codex_invalid_contract')
@@ -73,20 +110,17 @@ class DailyTechnicalCodex:
         )
         with self._lock:
             self._failures = 0
-        # The CLI does not attest the underlying model. Preserve that distinction
-        # and never create an OpenClaw session or trust a previous shadow answer.
         return {
             'decoded': decoded, 'response_correlation': correlation,
             'attempt': 1, 'attempt_id': attempt_id, 'dispatch_id': dispatch_id,
             'request_run_id': item['request_run_id'], 'market_date': market_date.isoformat(),
             'slot': item.get('session_slot'), 'batch_symbols': [symbol], 'session_reuse_mode': 'ephemeral',
             'started_at': started.isoformat(), 'completed_at': datetime.now(UTC).isoformat(),
-            'response': {'model': 'codex-cli/default', 'usage': usage},
+            'model_identity': identity,
+            'response': {'model': model, 'usage': usage},
             'request_provenance': {
                 'prompt_sha256': 'sha256:' + hashlib.sha256(prompt.encode()).hexdigest(),
                 'prompt_chars': len(prompt),
-                'runtime_contract': {
-                    'provider': 'codex_cli', 'role': ROLE, 'profile_sha256': digest([instructions, options]),
-                },
+                'runtime_contract': runtime, 'model_identity': identity,
             },
         }
