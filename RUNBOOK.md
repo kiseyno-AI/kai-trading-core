@@ -335,6 +335,15 @@ terminal suffix carries its validated frozen parent admission membership when
 the native calendar proves its target date has already passed. The original
 feedback retry contract and model reuse settings are retained.
 
+After a decision cycle loses its lease, the summary admission universe
+and the set completed by all three summarizers can have different sizes.
+Core resolves the named upstream run, verifies its cutoff and both sets,
+and validates the admission digest against the full admitted universe.
+Only previously saved decisions with matching child receipts and current
+input evidence can be reused. A completed child may have been persisted
+after the last parent checkpoint. Check each role and symbol before
+counting the outstanding work.
+
 `EOD_AUTO_PYKRX_EXPIRED_CURRENT_ONLY_ADMISSION_ENABLED` defaults to `false` and
 requires product approval before enablement. When enabled, only the live
 PREOPEN/OPEN recovery admission read may classify a closed historical model
@@ -404,6 +413,16 @@ risk, price, quote, account, session, kill-switch and order-authority checks
 remain required. CLOSED daily collection and explicit stage recovery continue
 to use the original rules; no historical failure is erased or marked completed.
 
+The PREOPEN planner checks the decision source separately from recovery status.
+When one live daily decider cohort still blocks every source candidate, the
+scheduler can return `deferred` with `source_decision_cohort_running` before
+taking the source-table locks that would block the decider heartbeat. This
+requires no target-day buy authority and either no plans or only unsubmitted
+BUY rows blocked on that same incomplete cohort. This result carries no
+completion proof and grants no authority. The next tick rechecks the source.
+Existing monitoring, submissions, sells, manual requests, both post-decider
+paths and OPEN refreshes keep their normal verification.
+
 - Core server should stay up 24/7.
 - The API startup path primes the persisted `/market/snapshot` cache once. On KRX trading days, an independent task owned by `background_runner.start/stop` refreshes validated KOSPI/KOSDAQ index evidence every `MARKET_SNAPSHOT_OPEN_DRIVE_REFRESH_INTERVAL_SECONDS` (default 15s) during 08:50–15:31 KST. During OPEN it immediately stages and delivers the resulting scoped Core market authority to Exec. It does not wait for master collection, plan refresh, quantity refresh, daily processing, investor flow or FX. Existing same-session completed master evidence is still required; missing proof blocks buys. The main orchestration loop retains its existing interval and work.
 - Investor flow remains on `MARKET_SNAPSHOT_INVESTOR_FLOW_REFRESH_INTERVAL_SECONDS` (default 300s); FX remains on `MARKET_SNAPSHOT_REFRESH_INTERVAL_SECONDS` (default 3600s). Slow auxiliary completion merges only its own fields and cannot regress newer index observations. Shared index single-flight and durable bucket claims coalesce fast, startup and plan callers. Failed index collection preserves old source times and invalidates index authority until a valid refresh; optional FX/flow failure preserves independently valid index evidence. The 08:50 PREOPEN preparation cannot authorize BUY before same-day regular-session evidence. Source age still uses `MARKET_SNAPSHOT_OPEN_DRIVE_MAX_AGE_SECONDS` (default 360s).
@@ -466,6 +485,8 @@ Before the next KRX open, a delayed daily run rebuilds required DART evidence fo
 An exact inherited summary retry keeps its original point-in-time mode as part of the parent reuse contract, even when the surrounding next-day pipeline uses point-in-time recovery. Source/cutoff/scope validation, current-only collection guards and execution expiry remain in force; this does not authorize replaying unrelated stages.
 
 Recovery selects unresolved stages instead of replaying every later stage. It keeps source-valid feedback reuse enabled, including after prerequisite repair. Generic downstream retry metadata alone cannot reopen completed enrichment or certify completion. `followup_recovery_scope_unavailable` means the stage/symbol repair proof is missing; inspect that proof rather than forcing the full daily process. Published nulls and terminal optional degradation retain their existing meaning.
+
+Automatic recovery discovery charges the normal five-attempt limit only for runs that did not make verified progress. Once the raw count reaches the limit, Core validates the saved stage partitions and checks the source date, EOD ID, recovery run ID, single stage, terminal run status and selected symbols. A completed or partial attempt with verified success or terminal exclusions preserves retry capacity. Invalid evidence receives no credit. The separate one-time continuation and repair checks retain their original raw attempt counts.
 
 If the first momentum read fails before publication, the scheduler can reconstruct pending work from the frozen price membership and verified DART and Piotroski partitions. Both primary progress records must end at the same failed stage with zero work. The linked price rows must match, and any existing factor, signal, feedback or plan output prevents this recovery. Price factors keep their full cohort. Financial factors and later stages advance only on proven inputs. The next unattempted factor or signal may proceed on the next scheduler tick after verified factor progress. Repeat attempts retain their backoff.
 

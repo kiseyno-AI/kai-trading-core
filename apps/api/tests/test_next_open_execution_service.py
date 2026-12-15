@@ -1,6 +1,6 @@
 import copy
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
@@ -30,6 +30,7 @@ from app.db_models import (
     AgentContextFeedbackFailure,
     AgentContextFeedbackRun,
     BrokerOrder,
+    CoreExecBuyAuthorityState,
     CurrentMarketSnapshotCache,
     OrderRequest,
     SignalDeciderDecisionSnapshot,
@@ -3978,6 +3979,149 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
                 for call in self.snapshot_generation_mock.call_args_list
             )
         )
+
+    def _seed_preopen_decider(self) -> str:
+        run_id = f'preopen-{uuid4().hex[:8]}'
+        self.feedback_run_ids.append(run_id)
+        with session_scope() as session:
+            session.add(AgentContextFeedbackRun(
+                run_id=run_id, market_date=self.market_date, status='running', symbols_total=2,
+                request_payload={
+                    'mode': 'daily_retry_cycle_role_sequenced',
+                    'roles': ['short-term-decider', 'signal-decider'],
+                    'symbols': ['005930'],
+                },
+            ))
+        return run_id
+
+    def _seed_blocked_preopen_buy(self) -> int:
+        snapshot_id = self._seed_snapshot(symbol='005930')
+        with session_scope() as session:
+            row = SignalDeciderExecutionPlanItem(
+                decision_snapshot_id=snapshot_id, source_market_date=self.market_date,
+                target_trade_date=self.target_trade_date, account_reference=self.account_reference,
+                policy_version=self.policy_version, symbol='005930', allocation_budget_krw=1500000,
+                client_order_id='planned-005930', execution_status='planned', eligibility_status='blocked',
+                traceability_payload={
+                    'handoff_active': False, 'exec_monitoring_active': False, 'approval_state': 'blocked',
+                },
+                validation_payload={
+                    'handoff': {'exec_monitoring_active': False, 'approval_state': 'blocked'},
+                    'blocking_reasons': [{'code': 'agent_context_incomplete_candidate_set'}],
+                },
+            )
+            session.add(row)
+            session.flush()
+            return row.id
+
+    def test_preopen_waits_for_live_decider_without_blocking_its_heartbeat(self) -> None:
+        service = self._service(state='PREOPEN', server_time='2026-04-30T05:37:00+09:00')
+        run_id = self._seed_preopen_decider()
+        with patch(
+            'app.orders.next_open_execution._lock_dispatch_authority_source_tables',
+            wraps=_lock_dispatch_authority_source_tables,
+        ) as fence:
+            for existing in (False, True):
+                if existing:
+                    self._seed_blocked_preopen_buy()
+                result = service.refresh_plan_if_due(target_trade_date=self.target_trade_date)
+                fence.assert_not_called()
+                self.assertEqual(result['reason'], 'source_decision_cohort_running')
+                self.assertFalse(result['triggered'])
+                self.assertIsNone(result['completion_manifest'])
+            with session_scope() as session:
+                parent = session.query(AgentContextFeedbackRun).filter_by(run_id=run_id).one()
+                parent.status = 'completed'
+                parent.completed_at = datetime.now(UTC)
+            service.refresh_plan_if_due(target_trade_date=self.target_trade_date)
+            fence.assert_called_once()
+
+    def test_preopen_preserves_revalidation_for_live_or_uncertain_plan_rows(self) -> None:
+        service = self._service(state='PREOPEN', server_time='2026-04-30T05:37:00+09:00')
+        self._seed_preopen_decider()
+        row_id = self._seed_blocked_preopen_buy()
+        with session_scope() as session:
+            validation = session.query(SignalDeciderExecutionPlanItem).filter_by(id=row_id).one().validation_payload
+        variants = (
+            {'eligibility_status': 'eligible'},
+            {'eligibility_status': 'monitor_candidate'},
+            {'execution_status': 'dispatch_pending_remote_ack'},
+            {'planned_side': 'sell'},
+            {'first_ready_at': datetime.now(UTC)},
+            {'submitted_at': datetime.now(UTC)},
+            {'submission_payload': {'exec_dispatch': {'dispatch_status': 'accepted'}}},
+            {'traceability_payload': {'handoff_active': True}},
+            {'validation_payload': {'handoff': {'exec_monitoring_active': True}}},
+            {'validation_payload': {**validation, 'blocking_reasons': [{'code': 'signal_decider_wait_conflict_gate'}]}},
+            {'validation_payload': {**validation, 'blocking_reasons': []}},
+        )
+        with patch(
+            'app.orders.next_open_execution._lock_dispatch_authority_source_tables',
+            side_effect=RuntimeError('expected authority check'),
+        ):
+            for fields in variants:
+                with self.subTest(fields=fields):
+                    with session_scope() as session:
+                        row = session.get(SignalDeciderExecutionPlanItem, row_id)
+                        original = {field: getattr(row, field) for field in fields}
+                        for field, value in fields.items():
+                            setattr(row, field, value)
+                    with self.assertRaisesRegex(RuntimeError, 'expected authority check'):
+                        service.refresh_plan_if_due(target_trade_date=self.target_trade_date)
+                    with session_scope() as session:
+                        row = session.get(SignalDeciderExecutionPlanItem, row_id)
+                        for field, value in original.items():
+                            setattr(row, field, value)
+
+    def test_preopen_deferral_excludes_open_manual_final_and_stale_runs(self) -> None:
+        run_id = self._seed_preopen_decider()
+        service = self._service(state='PREOPEN', server_time='2026-04-30T05:37:00+09:00')
+        with patch(
+            'app.orders.next_open_execution._lock_dispatch_authority_source_tables',
+            side_effect=RuntimeError('expected authority check'),
+        ):
+            for trigger in ('manual', 'daily_pipeline_post_decider', 'eod_post_decider'):
+                with self.subTest(trigger=trigger), self.assertRaisesRegex(RuntimeError, 'expected authority check'):
+                    service.refresh_plan_items(target_trade_date=self.target_trade_date, trigger=trigger)
+            with self.assertRaisesRegex(RuntimeError, 'expected authority check'):
+                self._service().refresh_plan_if_due(target_trade_date=self.target_trade_date)
+            with patch(
+                'app.orders.next_open_execution._acquire_plan_refresh_advisory_lock',
+                side_effect=lambda *args, **kwargs: setattr(service, 'market_state_getter', self._service().market_state_getter),
+            ), self.assertRaisesRegex(RuntimeError, 'expected authority check'):
+                service.refresh_plan_if_due(target_trade_date=self.target_trade_date)
+            service = self._service(state='PREOPEN', server_time='2026-04-30T05:37:00+09:00')
+            with session_scope() as session:
+                parent = session.query(AgentContextFeedbackRun).filter_by(run_id=run_id).one()
+                parent.updated_at = datetime.now(UTC) - timedelta(days=3)
+            with self.assertRaisesRegex(RuntimeError, 'expected authority check'):
+                service.refresh_plan_if_due(target_trade_date=self.target_trade_date)
+
+    def test_preopen_preserves_target_session_authority_and_unrelated_candidates(self) -> None:
+        service = self._service(state='PREOPEN', server_time='2026-04-30T05:37:00+09:00')
+        self._seed_preopen_decider()
+        scope = uuid4().hex
+        with session_scope() as session:
+            session.add(CoreExecBuyAuthorityState(
+                scope_key=scope, provider='kis', market='KRX', currency='KRW', runtime_mode='mock',
+                account_reference=self.account_reference, latest_observation_id=scope,
+                latest_delivery_sequence=1, latest_material_fingerprint=scope,
+                latest_action='allow_new_buy', market_date=self.target_trade_date,
+                evaluated_at=datetime.now(UTC), delivery_status='acknowledged',
+            ))
+        with patch(
+            'app.orders.next_open_execution._lock_dispatch_authority_source_tables',
+            side_effect=RuntimeError('expected authority check'),
+        ):
+            try:
+                with self.assertRaisesRegex(RuntimeError, 'expected authority check'):
+                    service.refresh_plan_if_due(target_trade_date=self.target_trade_date)
+            finally:
+                with session_scope() as session:
+                    session.execute(delete(CoreExecBuyAuthorityState).where(CoreExecBuyAuthorityState.scope_key == scope))
+            self._seed_snapshot(symbol='000660')
+            with self.assertRaisesRegex(RuntimeError, 'expected authority check'):
+                service.refresh_plan_if_due(target_trade_date=self.target_trade_date)
 
     def test_scheduler_refresh_reuses_initial_scope_state_before_locked_reread(
         self,
