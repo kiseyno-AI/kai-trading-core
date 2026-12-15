@@ -31,7 +31,7 @@ def snapshot(role: str, instructions: str, options: dict) -> dict:
         if (not all(parts) or '\n'.join(parts) != instructions
                 or set(config) != {'timeout_seconds', 'reasoning_effort'}
                 or type(config['timeout_seconds']) is not int or not 10 <= config['timeout_seconds'] <= 600
-                or config['reasoning_effort'] not in ('low', 'medium', 'high')):
+                or not shadow.valid_effort(role, config['reasoning_effort'])):
             raise ValueError
         schema = shadow.output_schema(role)
         if schema is not None:

@@ -185,7 +185,7 @@ def _execute(prompt: str, binary: str, timeout: int, effort: str, schema: dict |
             from app.agent_cli.session_proof import observe
 
             try:
-                observation = observe(home, stdout, raw, expected_model)
+                observation = observe(home, stdout, raw, expected_model, effort)
             except (ValueError, OSError):
                 raise AgentError('codex_model_unverified') from None
         return output, usage, observation

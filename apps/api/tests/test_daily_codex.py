@@ -147,9 +147,13 @@ def test_decider_proves_identity_and_profile_before_publication(monkeypatch, rol
         apply_decider_model_identity_fence,
         expected_decider_model,
     )
+    from app.core.settings import Settings
     from tests.test_agent_cli_contracts import SYMBOL, example
 
-    expected = expected_decider_model(role, settings_obj=dispatch.settings)
+    active = Settings(krx_daily_codex_enabled=True)
+    monkeypatch.setattr('app.agent_context.daily_codex.settings', active)
+    expected = expected_decider_model(role, settings_obj=active)
+    assert expected == 'openai/gpt-6.3-astra'
     spec = next(s for s in dispatch.DISPATCH_SPECS if s.role == role)
     provider, model = expected.split('/')
     observed = {'provider': provider, 'model': model, 'fingerprint': {'size': 123}}
@@ -158,11 +162,14 @@ def test_decider_proves_identity_and_profile_before_publication(monkeypatch, rol
     client = DailyCodex(role)
     result = client.dispatch_batch(spec=spec, market_date=DAY, batch_items=[source(SYMBOL)])
     assert send.call_args.kwargs['expected_model'] == expected
+    assert send.call_args.kwargs['effort'] == 'ultra'
+    assert send.call_args.kwargs['timeout'] == 295
     assert result['model_identity'] == result['request_provenance']['model_identity']
     assert result['response']['model'] == expected
     runtime = result['request_provenance']['runtime_contract']
     assert runtime['provider'] == 'codex_cli' and runtime['profile_sha256'] and runtime['verified']
     assert runtime['role'] == role
+    assert runtime['reasoning_effort'] == send.call_args.kwargs['effort']
     checked = apply_decider_model_identity_fence(
         role=role, normalized_feedback={'response_contract_valid': True},
         model_identity=result['model_identity'], expected_model=expected, runtime_contract=runtime,
@@ -173,3 +180,32 @@ def test_decider_proves_identity_and_profile_before_publication(monkeypatch, rol
     observed['model'] = 'other'
     with pytest.raises(dispatch.AgentDispatchTerminalError, match='codex_model_identity_mismatch'):
         client.dispatch_batch(spec=spec, market_date=DAY, batch_items=[source(SYMBOL)])
+
+
+@pytest.mark.parametrize('role', ['short-term-decider', 'signal-decider'])
+def test_codex_model_pin_preserves_explicit_per_role_override_and_legacy_default(monkeypatch, role):
+    from app.agent_context.model_identity import expected_decider_model
+    from app.core.settings import Settings
+
+    key = 'OPENCLAW_' + role.upper().replace('-', '_') + '_EXPECTED_MODEL'
+    monkeypatch.delenv(key, raising=False)
+    assert expected_decider_model(role, settings_obj=Settings(krx_daily_codex_enabled=False)) == 'openai/gpt-6.1-sol'
+    monkeypatch.setenv(key, 'openai/explicit')
+    assert expected_decider_model(role, settings_obj=Settings(krx_daily_codex_enabled=True)) == 'openai/explicit'
+    monkeypatch.setenv(key, '')
+    assert expected_decider_model(role, settings_obj=Settings(krx_daily_codex_enabled=True)) is None
+
+
+def test_codex_concurrency_override_only_applies_to_deciders(monkeypatch):
+    from app.core.settings import Settings
+
+    monkeypatch.setattr(dispatch.settings, 'krx_codex_decider_parallel_subtasks', None)
+    assert DailyCodex('signal-decider').parallelism(5) == 3
+    assert DailyCodex('signal-decider').parallelism(1) == 1
+    monkeypatch.setattr(dispatch.settings, 'krx_codex_decider_parallel_subtasks', 2)
+    assert DailyCodex('signal-decider').parallelism(1) == 2
+    assert DailyCodex('short-term-decider').parallelism(1) == 2
+    assert DailyCodex('technical-summarizer').parallelism(1) == 1
+    for invalid in (0, 4):
+        with pytest.raises(ValueError):
+            Settings(krx_codex_decider_parallel_subtasks=invalid)

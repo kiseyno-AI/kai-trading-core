@@ -6953,7 +6953,7 @@ class AgentFeedbackOrchestrator:
         batch_size = 1 if daily_codex is not None else max(1, settings.openclaw_agent_symbol_chunk_size)
         role_parallelism = max(1, settings.openclaw_agent_parallel_subtasks)
         if daily_codex is not None:
-            role_parallelism = min(3, role_parallelism)
+            role_parallelism = daily_codex.parallelism(role_parallelism)
         request_payload = {
             'market_date': normalized_market_date.isoformat(),
             'symbols': list(scoped_dispatch_symbols),

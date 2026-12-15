@@ -39,7 +39,7 @@ Each directory under [runtime_contracts/codex](../runtime_contracts/codex) has i
 | weekly-analyst | Aggregate touch, fill and simulation counts, testable hypotheses |
 | data-integrity-auditor | Daily coverage, finding counts and missing proofs |
 
-Each standalone comparison runs `codex exec` in a temporary workspace with a fresh home, an ephemeral session, a link to the operator's existing login and read-only sandbox settings. Shell, app, plugin, memory, web and multi-agent features are disabled. The technical summarizer supplies [Codex structured output](https://learn.chatgpt.com/docs/non-interactive-mode) with a temporary JSON schema for nested views and scenarios. The schema participates in the profile hash. Empty lists and nullable fields preserve missing evidence. The runner rejects tool events, incomplete turns and invalid JSON. Core contract checks remain mandatory. The default CLI model can change over time. Record CLI and model versions separately for controlled benchmarks. No long-lived agent service is required.
+Each standalone comparison runs `codex exec` in a temporary workspace with a fresh home, a new session, a link to the operator's existing login and read-only sandbox settings. Shell, app, plugin, memory, web and multi-agent features are disabled. The technical summarizer supplies [Codex structured output](https://learn.chatgpt.com/docs/non-interactive-mode) with a temporary JSON schema for nested views and scenarios. The schema participates in the profile hash. Empty lists and nullable fields preserve missing evidence. The runner rejects tool events, incomplete turns and invalid JSON. Core contract checks remain mandatory. For summaries and report reviewers the default CLI model can change over time. Record CLI and model versions separately for controlled benchmarks. No long-lived agent service is required.
 
 ## Evidence and reproducibility
 
@@ -81,13 +81,21 @@ the local status command have no daily publication authority.
 
 Summary calls use ephemeral sessions. Their default-model label carries no
 identity guarantee. Each decider explicitly requests its configured OpenAI
-model using `KRX_CODEX_DECIDER_BINARY` (default `codex`). It keeps the
+model using `KRX_CODEX_DECIDER_BINARY` (service default `codex`). Daily Codex
+and standalone deciders default to `openai/gpt-6.3-astra` with `ultra` effort.
+The standalone launcher prefers the bundled ChatGPT CLI on macOS when no
+binary override is present. It reads the caller's environment. Explicit
+`OPENCLAW_SIGNAL_DECIDER_EXPECTED_MODEL` and
+`OPENCLAW_SHORT_TERM_DECIDER_EXPECTED_MODEL` pins still take priority.
+Model and effort are part of the standalone comparison cache key.
+Each verified call keeps the
 single-session registry and rollout in the private temporary home only until
-verification. Core compares the completed turn, model, provider, usage, thread,
+verification. Core compares the completed turn, model, reasoning effort, provider, usage, thread,
 response and final answer with the CLI output, reading committed SQLite WAL
 updates. The identity source `codex_cli_completed_session` records local
 runtime evidence. The server provides no independent model attestation here.
-A missing or incompatible registry, mismatched model, changed profile or
+The daily runtime contract records `reasoning_effort` only after verification.
+A missing or incompatible registry, mismatched model or effort, changed profile or
 unverified contract prevents publication. Pin a compatible CLI and retest
 the registry format after upgrades. The runner removes the temporary home
 on return. Never copy session logs into an audit report.
