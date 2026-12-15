@@ -213,9 +213,11 @@ def _load(day: date, proof: dict | None):
         bars = {r['symbol']: r for r in rows}
         if len(bars) != len(rows):
             raise ValueError('Ambiguous daily symbols')
-        incident = set(db.scalars(select(Symbol.symbol).join(Bar, Symbol.id == Bar.symbol_id).where(
-            Bar.trade_date == SESSION, Bar.source == 'pykrx', Bar.eod_run_id == 394,
-        )))
+        historical = db.execute(select(Symbol.symbol, Bar.eod_run_id, *(getattr(Bar, k) for k in _FIELDS))
+                                .join(Bar, Symbol.id == Bar.symbol_id).where(
+                                    Bar.trade_date == SESSION, Bar.source == 'pykrx',
+                                )).mappings()
+        incident = {r['symbol'] for r in historical if r['eod_run_id'] == 394 or not valid_daily_ohlcv(r)}
         summaries = db.execute(select(Feedback.id, Feedback.symbol, Feedback.agent_name,
                                       Feedback.run_id, Feedback.context_payload).where(
             Feedback.market_date == day, Feedback.agent_name.in_(_SUMMARIZERS),

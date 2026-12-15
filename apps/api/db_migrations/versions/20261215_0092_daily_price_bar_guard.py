@@ -14,7 +14,7 @@ def upgrade() -> None:
     if op.get_bind().dialect.name != 'postgresql':
         return
     op.execute(sa.text('''
-        CREATE FUNCTION guard_daily_price_bar() RETURNS trigger
+        CREATE OR REPLACE FUNCTION guard_daily_price_bar() RETURNS trigger
         LANGUAGE plpgsql
         SET search_path FROM CURRENT
         AS $guard$
@@ -23,7 +23,10 @@ def upgrade() -> None:
             -- price lineage is a new admission, except for FK ON DELETE SET NULL.
             IF TG_OP = 'INSERT' OR NEW.source IS DISTINCT FROM OLD.source OR
                 (NEW.eod_run_id IS DISTINCT FROM OLD.eod_run_id AND
-                    (NEW.eod_run_id IS NOT NULL OR pg_trigger_depth() = 1)) OR
+                    -- Only the FK cascade sees the parent already removed.
+                    (NEW.eod_run_id IS NOT NULL OR EXISTS (
+                        SELECT 1 FROM eod_collection_runs WHERE id = OLD.eod_run_id
+                    ))) OR
                 (NEW.symbol_id, NEW.trade_date, NEW.open_price, NEW.high_price,
                  NEW.low_price, NEW.close_price, NEW.volume, NEW.turnover)
                 IS DISTINCT FROM
@@ -42,9 +45,9 @@ def upgrade() -> None:
                     RAISE EXCEPTION 'Invalid daily OHLCV' USING ERRCODE = '23514';
                 END IF;
             END IF;
-            IF NEW.source = 'pykrx' AND NEW.eod_run_id IS NOT NULL AND EXISTS (
+            IF lower(btrim(NEW.source)) = 'pykrx' AND NEW.eod_run_id IS NOT NULL AND EXISTS (
                 SELECT 1 FROM eod_collection_runs
-                WHERE id = NEW.eod_run_id AND trigger = 'manual_naver_recovery'
+                WHERE id = NEW.eod_run_id AND lower(btrim(trigger)) = 'manual_naver_recovery'
             ) THEN
                 RAISE EXCEPTION 'Manual Naver recovery cannot claim PyKRX provenance' USING ERRCODE = '23514';
             END IF;
@@ -52,6 +55,7 @@ def upgrade() -> None:
         END;
         $guard$
     '''))
+    op.execute(sa.text('DROP TRIGGER IF EXISTS trg_daily_price_bar_guard ON daily_price_bars'))
     op.execute(sa.text('''
         CREATE TRIGGER trg_daily_price_bar_guard
         BEFORE INSERT OR UPDATE OF symbol_id, trade_date, open_price, high_price,

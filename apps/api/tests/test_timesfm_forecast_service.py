@@ -412,17 +412,25 @@ def test_halted_projection_requires_previous_session_and_strict_cutoff(july_batc
     worker.assert_called_once()
 
 
-def test_historical_decisions_keep_their_original_source_fence(july_batch):
+@pytest.mark.parametrize('run', [None, 393])
+def test_orphaned_or_relabelled_bad_candle_is_not_a_forecast_input(july_batch, run):
     from app.db_models import DailyPriceBar as Bar
 
     instance, histories, worker, connection, _ = july_batch
-    connection.execute(Bar.__table__.update().values(eod_run_id=393))
+    connection.execute(Bar.__table__.update().values(eod_run_id=run))
     connection.commit()
-    legacy = build(instance)
+    assert build(instance)['005930']['reason'] == 'invalid_close_price'
+    worker.assert_not_called()
+
+
+def test_historical_decisions_keep_their_original_source_fence(july_batch, monkeypatch):
+    instance, histories, worker, connection, _ = july_batch
+    # Reproduce the historical reader before it knew about the recovery batch.
+    with monkeypatch.context() as original:
+        original.setattr(service, 'project_closes', lambda *args: None)
+        legacy = build(instance)
     assert legacy['005930']['status'] == 'available'
     assert 98 in worker.call_args.args[0]['series'][0]['values']
-    connection.execute(Bar.__table__.update().values(eod_run_id=394))
-    connection.commit()
     assert instance.validate_evidence(
         market_date=MARKET_DATE, evidence_by_symbol=legacy, knowledge_cutoff_at=CUTOFF,
     ) == {}

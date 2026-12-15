@@ -23148,6 +23148,23 @@ class PykrxBackfillServiceTests(TestCase):
         self.assertEqual(completed_metadata['failed_symbols'], ['472220'])
         self.assertEqual(completed_metadata['downstream_retry_symbols'], [])
 
+    def test_manual_naver_recovery_cannot_impersonate_pykrx_even_on_a_flat_session(self) -> None:
+        service = PykrxBackfillService()
+        for trigger in ('manual_naver_recovery', ' MANUAL_NAVER_RECOVERY '):
+            with (
+                self.subTest(trigger=trigger),
+                patch.object(service, 'load_active_universe', side_effect=AssertionError('loaded universe')),
+                patch.object(service, 'resolve_latest_trade_date', side_effect=AssertionError('resolved date')),
+                patch('app.eod.pykrx_backfill.create_eod_collection_run', side_effect=AssertionError('started run')),
+                patch('app.eod.pykrx_backfill._get_market_ohlcv_by_date', side_effect=AssertionError('fetched')),
+                self.assertRaisesRegex(ValueError, 'Manual Naver recovery'),
+            ):
+                service._run_market_data_pipeline(
+                    start_date='20260723', end_date='20260723', markets=('KOSPI',), trigger=trigger,
+                    refresh_universe=False, mode='daily_auto', selected_stages=('price_collection',),
+                    chain_fundamentals_followup=False,
+                )
+
     def test_bad_ohlcv_recovers_or_stays_symbol_local_in_both_daily_modes(self) -> None:
         service = PykrxBackfillService()
         service.symbol_pause_seconds = 0

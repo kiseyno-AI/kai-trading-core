@@ -1111,7 +1111,11 @@ classifying that condition as a price defect.
 Reject malformed daily OHLCV before publication. Both scheduled and
 explicit daily runs can use the exact-session market frame once per
 market if the direct candle fails. Only unresolved symbols remain in
-price retry debt. A zero-volume suspension with a positive reference
+price retry debt. A multi-date write is atomic for one symbol. Silently
+skipping a broken date would make a partial history look complete.
+Use the symbol and date in the rejection to target the retry. Missing
+KIS chart fields must not be coerced into zero values.
+A zero-volume suspension with a positive reference
 close and zero open, high, low and turnover is valid. Positive volume
 with zero turnover can wait for enrichment but cannot rank as zero
 liquidity. Keep the provider and collection trigger accurate during
@@ -1127,9 +1131,13 @@ only. Check imports and schema parity before restarting Core.
 
 The 2026-07-23 session requires special handling. Run 394 used
 `manual_naver_recovery` despite its PyKRX label. The stored columns
-contained high, low, close, open in that order. The original one-off
-mapper is absent from this repository. Existing bars and decisions are
-historical evidence. Do not rotate them in place.
+contained high, low, close, open in that order. The one-off script
+read the first price as close and multiplied it by volume to estimate
+turnover. Its mapper is absent from Git. The PyKRX runner now rejects
+this unsupported trigger before opening a collection. Even if a run
+is deleted, an invalid candle cannot pass as an unrelated price on
+this date. Existing bars and decisions are historical evidence. Do
+not rotate them in place.
 
 New indicator computations use `load_recent_price_bars_by_symbol`.
 The projected candle requires a complete independent post-close KIS J
@@ -1141,7 +1149,8 @@ bars across a gap. A proof query failure interrupts the computation
 before rankings can be replaced with an empty result. A verified
 post-halt change of reference price starts a new comparable series.
 A no-trade bar carries a close but cannot establish an intraday low
-or true range.
+or true range. ATR needs 14 consecutive ranges between traded
+sessions after a suspension.
 
 Raw quote history and frozen forecast replay retain their original
 source versions. Compare derived results off-line with the original

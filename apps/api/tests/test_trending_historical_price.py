@@ -77,6 +77,16 @@ def test_unproven_incident_never_falls_back_to_raw_prices(july_prices, day):
     assert rank(day) == []
 
 
+def test_orphaned_rotated_bar_is_never_used_for_ranking_and_remains_auditable(july_prices):
+    from app.internal.daily_input_integrity import _load
+
+    july_prices.execute(DailyPriceBar.__table__.update().where(DailyPriceBar.id == 23).values(eod_run_id=None))
+    july_prices.commit()
+    assert rank(23) == []
+    assert rank(24) == []
+    assert '005930' in _load(date(2026, 7, 24), None)[1]
+
+
 def test_no_fallback_to_a_symbols_older_bar_on_the_next_session(july_prices):
     # Another symbol traded on the 23rd, so the global previous session still exists.
     july_prices.execute(DailyPriceBar.__table__.update().where(DailyPriceBar.id == 23).values(symbol_id=8))

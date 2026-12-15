@@ -17,6 +17,7 @@ from app.market_data_store import (
     create_eod_collection_run,
 )
 from app.market.clock import KST, async_get_market_state
+from app.market.daily_bar import daily_bar_integer
 
 
 @dataclass
@@ -193,12 +194,12 @@ class EODService:
             symbol=item.symbol,
             market=item.market,
             business_date=market_date,
-            open_price=int(latest.get('stck_oprc', 0) or 0),
-            high_price=int(latest.get('stck_hgpr', 0) or 0),
-            low_price=int(latest.get('stck_lwpr', 0) or 0),
-            close_price=int(latest.get('stck_clpr', 0) or 0),
-            volume=int(latest.get('acml_vol', 0) or 0),
-            turnover=int(latest.get('acml_tr_pbmn', 0) or 0),
+            open_price=daily_bar_integer(latest.get('stck_oprc')),
+            high_price=daily_bar_integer(latest.get('stck_hgpr')),
+            low_price=daily_bar_integer(latest.get('stck_lwpr')),
+            close_price=daily_bar_integer(latest.get('stck_clpr')),
+            volume=daily_bar_integer(latest.get('acml_vol')),
+            turnover=daily_bar_integer(latest.get('acml_tr_pbmn')),
         )
 
     def persist_snapshot(self, snapshot: dict, *, run_id: int | None = None) -> None:

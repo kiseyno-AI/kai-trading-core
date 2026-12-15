@@ -58,11 +58,13 @@ def _true_ranges(bars: Sequence[dict]) -> list[float]:
     values: list[float] = []
     for index in range(1, len(bars)):
         current = bars[index]
-        previous_close = float(bars[index - 1]['close_price'])
+        previous = bars[index - 1]
+        previous_close = float(previous['close_price'])
         high = float(current['high_price'])
         low = float(current['low_price'])
-        if low <= 0 or high < low:
-            values.clear()  # Restart the contiguous range window after a suspension.
+        if low <= 0 or high < low or not 0 < float(previous['low_price']) <= float(previous['high_price']):
+            # The first resumed session cannot establish a gap from a suspended reference.
+            values.clear()
             continue
         values.append(max(high - low, abs(high - previous_close), abs(low - previous_close)))
     return values

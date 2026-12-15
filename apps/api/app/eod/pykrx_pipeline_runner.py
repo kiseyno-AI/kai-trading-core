@@ -3403,6 +3403,8 @@ def run_market_data_pipeline(
     provider_admission_fence_owned: bool = False,
     owning_pipeline_run_id: int | None = None,
 ) -> dict:
+    if str(trigger).strip().lower() == 'manual_naver_recovery':
+        raise ValueError('Manual Naver recovery cannot run through the PyKRX collector')
     feedback_knowledge_cutoff_at: datetime | None = None
 
     def resolve_feedback_knowledge_cutoff() -> datetime:

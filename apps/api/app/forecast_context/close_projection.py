@@ -8,6 +8,7 @@ from sqlalchemy import and_, select, text
 from sqlalchemy.orm import aliased
 
 from app.market.clock import KST
+from app.market.daily_bar import valid_daily_ohlcv
 from app.market.session import KRX_EXCHANGE_CALENDAR
 
 SESSION = date(2026, 7, 23)
@@ -42,7 +43,8 @@ def _project(symbol: str, row: dict, bar, risk, prior, cutoff: datetime) -> dict
             or any(type(row.get(k)) is not int or row[k] != getattr(bar, k) for k in _FIELDS)):
         return None
     if bar.eod_run_id != 394:
-        return row
+        # ON DELETE SET NULL can remove the run identity, never the price defect.
+        return row if valid_daily_ohlcv(row) else None
     closed = KRX_EXCHANGE_CALENDAR.session_close(SESSION.isoformat())
     if (risk is None or not closed <= bar.captured_at < cutoff
             or not closed <= risk.captured_at < cutoff or risk.captured_at.astimezone(KST).date() != SESSION
