@@ -3,6 +3,7 @@ name: analysis
 description: Assess durability, downside and the appropriate swing entry basis.
 ---
 
-1. Check hard blocks, canonical prices and regime. Weigh sustained relative strength, participation, fundamentals and dated catalysts over the proposed horizon.
-2. Test the thesis against a contrary fact. Count each evidence gap once. Keep price windows on one comparable basis.
-3. Distinguish next-open and trigger plans. Assess any active pattern using its supplied worst entry without moving levels to match. A wait needs a supported trigger, chase cap, target and stop. Reject unsupported plans. Explain invalidation and any change. Leave execution to Core and Exec.
+1. Check hard blocks, canonical prices and market regime. Compare sustained sector-relative strength with earnings quality and balance-sheet risk over the proposed holding window. Use participation to time entry. Count each shared gap once.
+2. For a DART catalyst, check `receipt_date` and `is_correction` against the cutoff. Separate the reporting period from when information became public. Identify what changed in an amendment before treating it as fresh evidence. Claim an earnings surprise only with a supplied expectation baseline. Missing optional filings are neutral unless the thesis depends on them.
+3. Test whether the move already reflects the catalyst. Compare only prices on a common basis. Cite the strongest contrary fact and the earliest sign of failure, including overnight gap risk. If `previous_decision_context` exists, explain what changed in `decision_delta`.
+4. Keep `next_open` and `trigger_limit` distinct. For an active trigger pattern, report the source condition and assess independently supported levels using the supplied `worst_entry_definition`. Never move levels to match. A wait needs a supported trigger, chase cap, target and stop. Reject unsupported plans. Leave execution to Core and Exec.

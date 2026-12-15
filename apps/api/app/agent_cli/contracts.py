@@ -70,7 +70,7 @@ def _check_context(role, market_date, symbol, context):
             or context.get('market_date') != market_date.isoformat()
             or context.get('role', role) != role or context.get('agent_name', role) != role):
         raise ValueError('Stored task identity mismatch')
-    markets = []
+    markets: list[str] = []
     for row in (context, context.get('symbol_day_context', {})):
         if (not isinstance(row, dict) or row.get('symbol', symbol) != symbol
                 or row.get('market_date', market_date.isoformat()) != market_date.isoformat()
@@ -82,6 +82,30 @@ def _check_context(role, market_date, symbol, context):
                 markets.extend(block[k] for k in ('market', 'exchange') if block.get(k) is not None)
     if not markets or any(m not in KRX_EQUITY_MARKETS for m in markets):
         raise ValueError('KRX market evidence required')
+
+
+def _restore_technical_evidence(prepared, item, symbol, day):
+    """Keep the actual comparison values even when Core only emits their field names."""
+    relative = item.get('market_relative_context')
+    if relative is not None:
+        market = relative.get('market')
+        company_market = (item.get('company') or {}).get('market') or item.get('market')
+        has_data = relative.get('relative_strength') is not None or relative.get('breadth') is not None
+        if (relative.get('symbol', symbol) != symbol or relative.get('market_date') not in (day, None)
+                or (has_data and (relative.get('market_date') != day or market is None))
+                or (market is not None and (market not in KRX_EQUITY_MARKETS
+                                            or company_market not in (None, 'KRX', market)))):
+            raise ValueError('Mismatched KRX comparison')
+        prepared['market_relative_context'] = relative
+
+    signal = (item.get('technical_snapshot') or {}).get('signal_payload')
+    if signal is not None:
+        if signal.get('symbol', symbol) != symbol or signal.get('market_date', day) != day:
+            raise ValueError('Mismatched technical signal')
+        # The full signal also repeats price history. Restore only the level inputs.
+        levels = {k: signal[k] for k in ('range', 'moving_averages') if k in signal}
+        if levels:
+            prepared.setdefault('technical_snapshot', {}).setdefault('signal_payload', {}).update(levels)
 
 
 def build_prompt(role: str, market_date: date, symbol: str, context: dict) -> str:
@@ -120,6 +144,8 @@ def build_prompt(role: str, market_date: date, symbol: str, context: dict) -> st
                 'Use Korean for all prose. Replace all illustrative values with your analysis.\n'
                 f'JSON example:\n{json.dumps(example, ensure_ascii=False)}\n\nMarket date: {market_date.isoformat()}'
             )
+        if role == 'technical-summarizer':
+            _restore_technical_evidence(prepared, item, symbol, market_date.isoformat())
         blocks = item.get('decider_data_quality_context', {}).get('blocks', {})
         scores = blocks.get('factor_score_coverage', {}).get('required_scores', {})
         if scores:

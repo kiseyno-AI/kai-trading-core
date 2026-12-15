@@ -1,0 +1,137 @@
+import json
+from datetime import date
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from app.agent_cli import runner
+from app.agent_context import orchestrator as dispatch
+from app.agent_context.technical_codex import DailyTechnicalCodex
+from tests.test_agent_context_orchestrator import (
+    FakeFeedbackService,
+    FakeSessionCleanupService,
+    RecordingFailureService,
+    RecordingRunStateService,
+    RuntimeFeedbackStateStore,
+    _feedback_prerequisites,
+    _patch_feedback_eligibility,
+)
+
+ROLE = 'technical-summarizer'
+SPEC = next(s for s in dispatch.DISPATCH_SPECS if s.role == ROLE)
+DAY = date(2026, 12, 14)
+
+
+def source(symbol):
+    return {'symbol': symbol, 'market_date': DAY.isoformat(), 'company': {'market': 'KOSPI'},
+                'request_run_id': 'run', 'dispatch_id': 'task', 'session_slot': 1}
+
+
+def answer(symbol):
+    return {'items': [{'symbol': symbol, 'feedback': {
+        'role': ROLE, 'market_date': DAY.isoformat(), 'symbol': symbol, 'summary': '추세 유지', 'details': {},
+        'confidence': 0.51, 'risk_flags': [], 'improvement_notes': [],
+    }}]}
+
+
+def test_child_publishes_fresh_cli_results_without_gateway_or_cleanup(monkeypatch):
+    store = FakeFeedbackService()
+    cleanup = FakeSessionCleanupService()
+    engine = dispatch.AgentFeedbackOrchestrator()
+    monkeypatch.setattr(engine, '_get_client', Mock(side_effect=AssertionError('called OpenClaw')))
+    monkeypatch.setattr(dispatch.settings, 'openclaw_agent_symbol_chunk_size', 20)
+    monkeypatch.setattr(dispatch, 'runtime_feedback_state_store', RuntimeFeedbackStateStore())
+    monkeypatch.setattr(dispatch, 'agent_context_feedback_run_state_service', RecordingRunStateService())
+    monkeypatch.setattr(dispatch, 'agent_context_feedback_service', store)
+    monkeypatch.setattr(dispatch, 'agent_context_feedback_failure_service', RecordingFailureService())
+    monkeypatch.setattr(dispatch, 'agent_feedback_session_cleanup_service', cleanup)
+    monkeypatch.setattr(dispatch.agent_feedback_prerequisite_service, 'inspect_feedback_prerequisites',
+                        lambda **kw: _feedback_prerequisites())
+    monkeypatch.setattr(dispatch, 'agent_context_read_service', SimpleNamespace(
+        get_symbol_day_context=lambda **kw: {'items': [source(s) for s in kw['symbols']]}))
+    calls = []
+
+    def send(prompt, **options):
+        [item] = json.loads(prompt.split('Assigned batch payload:\n')[1])
+        assert 'request_run_id' not in item and options['schema']['type'] == 'object'
+        calls.append(item['symbol'])
+        return answer(item['symbol']), {'input_tokens': 31, 'output_tokens': 7}
+
+    monkeypatch.setattr(runner, 'execute', send)
+    with _patch_feedback_eligibility('005930', '000660'):
+        result = engine.dispatch_for_symbols(market_date=DAY, symbols=['005930', '000660'], roles=[ROLE],
+                                             reuse_existing=False, request_run_id='test-child',
+                                             parent_run_id='test-parent', technical_codex=DailyTechnicalCodex())
+    assert result['summary']['completed'] == 2
+    assert sorted(calls) == ['000660', '005930']
+    assert not cleanup.targets and not cleanup.deferred_batches and not engine._get_client.called
+    published = [row for batch in store.bulk_calls for row in batch]
+    assert len(published) == 2
+    for row in published:
+        meta = row['summary']
+        assert meta['model'] == 'codex-cli/default' and meta['session_key'] is None
+        assert meta['request_run_id'] == 'test-child' and meta['batch_symbols'] == [row['symbol']]
+        assert meta['response_correlation']['attribution_status'] == 'matched'
+        assert meta['raw_response']['usage']['input_tokens'] == 31
+        assert meta['decision_provenance']['model_identity'] is None
+        runtime = meta['decision_provenance']['runtime_contract']
+        assert runtime['provider'] == 'codex_cli' and runtime['profile_sha256']
+        assert meta['decision_provenance']['prompt_sha256'].startswith('sha256:')
+        assert row['feedback']['response_contract_valid'] is True
+
+
+def test_cli_rejects_cross_role_or_session_and_ambiguous_inputs(monkeypatch):
+    send = Mock()
+    monkeypatch.setattr(runner, 'execute', send)
+    client = DailyTechnicalCodex()
+    item = source('005930')
+    for spec, items in [(SPEC, [item, item]), (SPEC, [dict(item, market_date='2026-12-11')]),
+                        (SPEC, [dict(item, currency='USD')]), (dispatch.DISPATCH_SPECS[0], [item])]:
+        with pytest.raises(dispatch.AgentDispatchTerminalError):
+            client.dispatch_batch(spec=spec, market_date=DAY, batch_items=items)
+    assert not send.called
+
+
+def test_throttle_stops_only_this_parent_and_bad_identity_is_never_published(monkeypatch):
+    send = Mock(side_effect=[runner.AgentError('codex_rate_limited'), (answer('005930'), {})])
+    monkeypatch.setattr(runner, 'execute', send)
+    client = DailyTechnicalCodex()
+    with pytest.raises(dispatch.AgentDispatchTerminalError, match='codex_rate_limited') as err:
+        client.dispatch_batch(spec=SPEC, market_date=DAY, batch_items=[source('005930')])
+    assert err.value.details['attempt_id'] and not err.value.details.get('shared_dispatch_outage')
+    with pytest.raises(dispatch.AgentDispatchTerminalError, match='codex_dispatch_skipped') as stopped:
+        client.dispatch_batch(spec=SPEC, market_date=DAY, batch_items=[source('000660')])
+    assert 'attempt_id' not in stopped.value.details
+    assert stopped.value.details['failure_kind'] == 'dispatch_skipped'
+    assert stopped.value.details['stop_reason'] == 'codex_rate_limited'
+    assert send.call_count == 1
+    with pytest.raises(dispatch.AgentDispatchRetryableError, match='invalid_contract'):
+        DailyTechnicalCodex().dispatch_batch(spec=SPEC, market_date=DAY, batch_items=[source('000660')])
+    assert send.call_count == 2
+
+
+def test_bad_responses_bound_calls_but_skipped_symbols_can_recover_in_a_new_parent(monkeypatch):
+    send = Mock(side_effect=[({}, {})] * 3 + [(answer('005930'), {})])
+    monkeypatch.setattr(runner, 'execute', send)
+    client = DailyTechnicalCodex()
+    for index, symbol in enumerate(('000050', '000660', '000100')):
+        error = dispatch.AgentDispatchRetryableError if index < 2 else dispatch.AgentDispatchTerminalError
+        with pytest.raises(error, match='codex_invalid_contract'):
+            client.dispatch_batch(spec=SPEC, market_date=DAY, batch_items=[source(symbol)])
+    with pytest.raises(dispatch.AgentDispatchTerminalError, match='codex_dispatch_skipped') as stopped:
+        client.dispatch_batch(spec=SPEC, market_date=DAY, batch_items=[source('005930')])
+    assert stopped.value.details['failure_kind'] == 'dispatch_skipped'
+    assert 'attempt_id' not in stopped.value.details
+    assert send.call_count == 3
+    result = DailyTechnicalCodex().dispatch_batch(spec=SPEC, market_date=DAY, batch_items=[source('005930')])
+    assert result['decoded'] == answer('005930') and send.call_count == 4
+
+
+@pytest.mark.parametrize(('roles', 'parent'), [([ROLE], None), ([ROLE, 'eod-summarizer'], 'parent')])
+def test_daily_cli_requires_a_technical_only_child(roles, parent):
+    with pytest.raises(ValueError, match='technical-only child run'):
+        dispatch.AgentFeedbackOrchestrator().dispatch_for_symbols(
+            market_date=DAY, symbols=['005930'], roles=roles, parent_run_id=parent,
+            technical_codex=DailyTechnicalCodex(),
+        )

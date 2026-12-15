@@ -14,6 +14,9 @@ class FeedbackFailureKind(str, Enum):
     DEPENDENCY_UPSTREAM_CHANGED_DURING_DISPATCH = (
         'dependency_upstream_changed_during_dispatch'
     )
+    CODEX_RATE_LIMITED = 'codex_rate_limited'
+    CODEX_DISPATCH_SKIPPED = 'codex_dispatch_skipped'
+    CODEX_DISPATCH_FAILED = 'codex_dispatch_failed'
     OPENCLAW_AUTH_MISSING = 'openclaw_auth_missing'
     OPENCLAW_AUTH_REJECTED = 'openclaw_auth_rejected'
     OPENCLAW_PROVIDER_RATE_LIMITED = 'openclaw_provider_rate_limited'
@@ -49,6 +52,7 @@ class FeedbackFailureStatus(str, Enum):
     RESPONSE_ASSISTANT_NON_JSON = 'response/assistant-non-json'
     RESPONSE_CONTRACT = 'response/contract'
     DISPATCH_INCOMPLETE = 'dispatch/incomplete'
+    DISPATCH_SKIPPED = 'dispatch/skipped'
     DISPATCH_ERROR = 'dispatch/error'
 
 
@@ -157,6 +161,40 @@ def classify_feedback_failure(
     context_payload = context if isinstance(context, Mapping) else {}
     summary_payload = summary if isinstance(summary, Mapping) else {}
     status_codes = set(_status_code_values(summary_payload, context_payload))
+
+    # Grouped reads only have the stored kind. New CLI failures share the
+    # generic dispatch kind until the provider is identified here.
+    diagnostics = context_payload.get('dispatch_diagnostics')
+    if isinstance(diagnostics, Mapping) and diagnostics.get('provider') == 'codex_cli':
+        if failure_kind == 'dispatch_skipped':
+            failure_kind = FeedbackFailureKind.CODEX_DISPATCH_SKIPPED.value
+        elif failure_kind == FeedbackFailureKind.DISPATCH_FAILED.value:
+            failure_kind = (
+                FeedbackFailureKind.CODEX_RATE_LIMITED.value
+                if 'codex_rate_limited' in haystack
+                else FeedbackFailureKind.CODEX_DISPATCH_FAILED.value
+            )
+    if failure_kind == FeedbackFailureKind.CODEX_DISPATCH_SKIPPED.value:
+        return FeedbackFailureClassification(
+            failure_kind=FeedbackFailureKind.CODEX_DISPATCH_SKIPPED.value,
+            failure_status=FeedbackFailureStatus.DISPATCH_SKIPPED.value,
+            failure_category='dispatch',
+            reason='Codex CLI dispatch was skipped after an earlier failure',
+        )
+    if failure_kind == FeedbackFailureKind.CODEX_RATE_LIMITED.value:
+        return FeedbackFailureClassification(
+            failure_kind=FeedbackFailureKind.CODEX_RATE_LIMITED.value,
+            failure_status=FeedbackFailureStatus.PROVIDER_RATE_LIMIT.value,
+            failure_category='provider',
+            reason='Codex CLI rate limit prevented feedback dispatch',
+        )
+    if failure_kind == FeedbackFailureKind.CODEX_DISPATCH_FAILED.value:
+        return FeedbackFailureClassification(
+            failure_kind=FeedbackFailureKind.CODEX_DISPATCH_FAILED.value,
+            failure_status=FeedbackFailureStatus.DISPATCH_ERROR.value,
+            failure_category='dispatch',
+            reason='Codex CLI feedback dispatch failed',
+        )
 
     if 'openclaw_storage_admission_blocked' in haystack:
         return FeedbackFailureClassification(

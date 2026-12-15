@@ -168,3 +168,49 @@ def test_rejects_decider_with_mixed_traceability(role):
     output['items'][0]['feedback']['details']['traceability']['market_date'] = '2026-12-15'
     with pytest.raises(ValueError, match='Invalid KRX agent output'):
         validate_output(role, DAY, SYMBOL, output)
+
+
+def test_compressed_technical_prompt_keeps_the_inputs_used_to_confirm_a_breakout(monkeypatch):
+    monkeypatch.setattr(settings, 'openclaw_agent_max_prompt_chars', 35000)
+    relative = {
+        'market': 'KOSDAQ', 'market_date': DAY.isoformat(), 'status': 'available',
+        'relative_strength': {'return_percentile': 0.0, 'volume_percentile': None, 'return_population': 934},
+        'breadth': {'up_count': 550, 'flat_count': 63, 'down_count': 321},
+        'freshness_provenance': {'freshness_status': 'fresh'},
+    }
+    signal = {
+        'symbol': SYMBOL, 'market_date': DAY.isoformat(),
+        'range': {'prior_20d_high': 8230, 'prior_20d_low': None, 'breakout_20d': False},
+        'moving_averages': {'ma_20': 7750, 'ma_50': 7734.6},
+    }
+    data = context() | {
+        'noise': 'x' * 90000,
+        'market_relative_context': relative | {'provider_account_id': 'private1'},
+        'technical_snapshot': {'signal_payload': signal | {'price_bar_context': {'noise': 'x' * 90000}}},
+    }
+    prompt = build_prompt(TECH, DAY, SYMBOL, data)
+    [item] = json.loads(prompt.split('Assigned batch payload:\n')[1])
+    assert item['market_relative_context'] == relative
+    nested = item['technical_snapshot']['signal_payload']
+    assert nested['range'] == signal['range']
+    assert nested['moving_averages'] == signal['moving_averages']
+    assert 'private1' not in prompt and len(prompt) <= 35000
+
+
+@pytest.mark.parametrize('changes', [
+    {'market_relative_context': {'market_date': '2026-12-11'}},
+    {'market_relative_context': {'market': 'KOSPI'}},
+    {'technical_snapshot': {'signal_payload': {'symbol': '005930'}}},
+    {'technical_snapshot': {'signal_payload': {'market_date': '2026-12-11'}}},
+])
+def test_technical_prompt_rejects_mismatched_relative_and_range_evidence(changes):
+    with pytest.raises(ValueError, match='Invalid or oversized KRX context'):
+        build_prompt(TECH, DAY, SYMBOL, context() | changes)
+
+
+def test_missing_market_relative_record_stays_unavailable_in_the_technical_prompt():
+    relative = {'status': 'unavailable', 'market_date': None, 'market': None, 'breadth': None,
+                'relative_strength': None, 'missing_fields': ['breadth', 'relative_strength']}
+    prompt = build_prompt(TECH, DAY, SYMBOL, context() | {'market_relative_context': relative})
+    [item] = json.loads(prompt.split('Assigned batch payload:\n')[1])
+    assert item['market_relative_context'] == relative

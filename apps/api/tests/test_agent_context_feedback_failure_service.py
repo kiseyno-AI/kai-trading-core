@@ -1,5 +1,5 @@
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -8,6 +8,7 @@ from sqlalchemy.orm.exc import DetachedInstanceError
 
 from app.agent_context.feedback_failure_service import AgentContextFeedbackFailureService
 from app.agent_context.feedback_failure_taxonomy import FeedbackFailureKind, classify_feedback_failure
+from app.db import SessionLocal
 
 
 class DetachingRow(dict):
@@ -60,6 +61,37 @@ class FakeRowsSession:
 
 
 class AgentContextFeedbackFailureServiceTests(unittest.TestCase):
+    def test_codex_failures_keep_their_provider_when_persisted_and_grouped(self):
+        service = AgentContextFeedbackFailureService()
+        scope = {'market_date': '2026-12-14', 'agent_name': 'technical-summarizer', 'run_id': 'codex-child'}
+        # Both service calls share one transaction, rolled back when the session closes.
+        with SessionLocal() as session, patch(
+            'app.agent_context.feedback_failure_service.session_scope', return_value=nullcontext(session)
+        ):
+            for symbol, raw_kind, code, retryable, expected in (
+                ('005930', 'dispatch_failed', 'codex_rate_limited', False, 'codex_rate_limited'),
+                ('000660', 'dispatch_skipped', 'codex_dispatch_skipped', False, 'codex_dispatch_skipped'),
+                ('000050', 'dispatch_failed', 'codex_timeout', True, 'codex_dispatch_failed'),
+            ):
+                diagnostics = {'provider': 'codex_cli', 'failure_kind': raw_kind, 'retryable': retryable}
+                if raw_kind == 'dispatch_skipped':
+                    diagnostics['stop_reason'] = 'codex_rate_limited'
+                exception = 'AgentDispatchRetryableError' if retryable else 'AgentDispatchTerminalError'
+                row = service.record_failure(
+                    **scope, symbol=symbol, failure_kind=raw_kind, retryable=retryable,
+                    summary={'error': f'{exception}: {code}'}, context={'dispatch_diagnostics': diagnostics},
+                )
+                self.assertEqual(row['failure_kind'], expected)
+                self.assertEqual(row['summary']['raw_failure_kind'], raw_kind)
+                self.assertEqual(row['retryable'], retryable)
+            groups = {g['failure_kind']: g for g in service.get_grouped_summary(**scope)['groups']}
+            self.assertEqual(groups['codex_rate_limited']['failure_status'], 'provider/rate-limit')
+            self.assertEqual(groups['codex_dispatch_skipped']['failure_status'], 'dispatch/skipped')
+            self.assertEqual(groups['codex_dispatch_failed']['failure_status'], 'dispatch/error')
+            self.assertEqual(groups['codex_dispatch_failed']['retryable_count'], 1)
+            for group in groups.values():
+                self.assertIn('Codex', group['reason'])
+
     def test_classification_preserves_stored_failure_kinds(self):
         for failure_kind in FeedbackFailureKind:
             with self.subTest(failure_kind=failure_kind.value):
