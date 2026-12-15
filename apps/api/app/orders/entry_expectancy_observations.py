@@ -56,7 +56,7 @@ def _known_at(snapshot: Any) -> datetime | None:
 
 
 def _load_inputs(*, start_date: date, end_date: date, as_of: datetime) -> dict:
-    from sqlalchemy import func, select, text
+    from sqlalchemy import func, select, text, true
 
     from app.db import IsolatedSessionLocal
     from app.db_models import DailyPriceBar, SignalDeciderDecisionSnapshot, Symbol
@@ -67,8 +67,13 @@ def _load_inputs(*, start_date: date, end_date: date, as_of: datetime) -> dict:
         session.execute(text('SET LOCAL statement_timeout = 5000'))
         session.execute(text('SET LOCAL lock_timeout = 1000'))
         snapshot = SignalDeciderDecisionSnapshot
-        symbol_day = snapshot.request_payload['symbol_day_context']
-        snapshots = session.execute(select(
+        # OFFSET 0 prevents PostgreSQL from inlining the projection and
+        # decompressing the original request separately for each market claim.
+        context = select(
+            snapshot.request_payload['symbol_day_context'].label('payload')
+        ).correlate(snapshot).offset(0).lateral('symbol_day')
+        symbol_day = context.c.payload
+        statement = select(
             snapshot.id, snapshot.agent_name, snapshot.agent_version, snapshot.policy_version,
             snapshot.market_date, snapshot.symbol, snapshot.next_day_open_action,
             snapshot.decision_action, snapshot.entry_price_basis, snapshot.target_price,
@@ -77,13 +82,16 @@ def _load_inputs(*, start_date: date, end_date: date, as_of: datetime) -> dict:
             snapshot.response_payload, snapshot.traceability_payload,
             symbol_day['market'].as_string().label('symbol_day_market_claim'),
             symbol_day['company']['market'].as_string().label('company_market_claim'),
-        ).where(
+        ).select_from(snapshot).join(context, true()).where(
             snapshot.market_date.between(start_date, end_date),
             snapshot.agent_name.in_({'signal-decider', 'short-term-decider'}),
             snapshot.next_day_open_action == 'wait',
             snapshot.created_at <= as_of,
             func.coalesce(snapshot.feedback_received_at, snapshot.created_at) <= as_of,
-        )).all()
+        ).execution_options(yield_per=128)
+        # Fetch bounded batches through one cursor. Do not publish a partial
+        # population if a later fetch fails.
+        snapshots = list(session.execute(statement))
         names = {row.symbol for row in snapshots}
         bar = DailyPriceBar
         bars = session.execute(select(
