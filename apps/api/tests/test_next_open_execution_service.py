@@ -9646,6 +9646,36 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(key, state['evidenced_scope_keys'])
         self.assertEqual(state['selected_by_key'][key].id, snapshot_id)
         self.assertEqual(state['authoritative_run_id_by_key'][key], current_id)
+        for case in (
+            'missing_receipt', 'conflicting_receipt', 'before_child_start',
+            'child_mode_changed', 'retry_mode_changed', 'null_mode',
+        ):
+            with self.subTest(case=case), session_scope() as session:
+                child = session.query(AgentContextFeedbackRun).filter_by(run_id=child_id).one()
+                current = session.query(AgentContextFeedbackRun).filter_by(run_id=current_id).one()
+                if case == 'missing_receipt':
+                    snapshot = session.get(SignalDeciderDecisionSnapshot, snapshot_id)
+                    snapshot.created_at = observed
+                    snapshot.feedback_received_at = None
+                elif case == 'conflicting_receipt':
+                    summary = copy.deepcopy(current.summary_payload)
+                    receipt = summary['reused_feedback_evidence_by_role'][role][symbol]
+                    receipt['feedback_received_at'] = (observed - timedelta(seconds=1)).isoformat()
+                    current.summary_payload = summary
+                elif case == 'before_child_start':
+                    child.started_at = observed + timedelta(seconds=1)
+                else:
+                    changed = current if case == 'retry_mode_changed' else child
+                    changed.request_payload = {
+                        **changed.request_payload,
+                        'point_in_time_recovery': None if case == 'null_mode' else True,
+                    }
+                session.flush()
+                altered = self._service()._load_latest_decider_scope_state(
+                    source_market_date=self.market_date, _session=session,
+                )
+                session.rollback()
+                self.assertIsNone(altered['selected_by_key'][key])
         with session_scope() as session:
             child = session.query(AgentContextFeedbackRun).filter_by(run_id=child_id).one()
             child.completed_at = ended + timedelta(seconds=1)

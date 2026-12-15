@@ -50,6 +50,25 @@ def _utc_datetime(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def lease_loss_child_receipt_matches(
+    *, parent: Mapping[str, Any], child: Mapping[str, Any],
+    observed_at: Any, received_at: Any, resumed_at: datetime,
+) -> bool:
+    """Only a decision already saved by a finished child can survive lease loss."""
+    started = _utc_datetime(parent.get('started_at'))
+    child_started = _utc_datetime(child.get('started_at'))
+    observed = _utc_datetime(observed_at)
+    finished = _utc_datetime(child.get('completed_at'))
+    ended = _utc_datetime(parent.get('completed_at'))
+    resumed = _utc_datetime(resumed_at)
+    return (
+        started is not None and child_started is not None and observed is not None
+        and finished is not None and ended is not None and resumed is not None
+        and observed == _utc_datetime(received_at)
+        and started <= child_started <= observed <= finished <= ended <= resumed
+    )
+
+
 def _integer(value: Any) -> int | None:
     if isinstance(value, bool):
         return None

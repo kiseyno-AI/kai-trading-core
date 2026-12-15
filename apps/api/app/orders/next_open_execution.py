@@ -30,6 +30,7 @@ from app.agent_context.decision_input_quality import (
 )
 from app.agent_context.eligibility import AGENT_FEEDBACK_SCOPE_REQUESTED
 from app.agent_context.feedback_failure_taxonomy import build_failure_groups
+from app.agent_context.lease_loss_evidence import lease_loss_child_receipt_matches
 from app.agent_context.orchestrator import agent_feedback_orchestrator
 from app.agent_context.retry_service import lease_loss_parent_is_reusable
 from app.agent_context.roles import (
@@ -433,7 +434,6 @@ def _load_projected_decider_feedback_runs(
         'requested_symbols',
         'symbols',
         'parent_run_id',
-        'reuse_existing',
         'force_recompute',
         'child_run_lineage',
         'feedback_scope_mode',
@@ -474,6 +474,7 @@ def _load_projected_decider_feedback_runs(
             if key in payload and payload[key] is not None
         }
 
+    rows_by_run_id = {row['run_id']: row for row in rows}
     projected_runs: list[dict[str, Any]] = []
     for row in rows:
         raw_request = (
@@ -494,13 +495,10 @@ def _load_projected_decider_feedback_runs(
             raw_summary_request = {}
 
         projected_request = projected_fields(raw_request, request_fields)
-        if (
-            'reuse_existing' in raw_request
-            and 'reuse_existing' not in projected_request
-        ):
-            # Preserve explicit JSON null.  Omitting the key would incorrectly
-            # activate payload.get('reuse_existing', True)'s legacy default.
-            projected_request['reuse_existing'] = None
+        # Only an absent flag can take its legacy default. Keep explicit nulls.
+        for flag in ('reuse_existing', 'point_in_time_recovery'):
+            if flag in raw_request:
+                projected_request[flag] = raw_request[flag]
         projected_summary = projected_fields(raw_summary, summary_fields)
         projected_progress = projected_fields(raw_progress, progress_fields)
         projected_summary_request = projected_fields(
@@ -526,7 +524,9 @@ def _load_projected_decider_feedback_runs(
                     row['status'] == 'abandoned'
                     and raw_request.get('mode') == DAILY_RETRY_CYCLE_MODE
                     and isinstance(raw_summary.get('admission_lease_loss'), dict)
-                    and lease_loss_parent_is_reusable(row, market_date=market_date, rows=rows)
+                    and lease_loss_parent_is_reusable(
+                        row, market_date=market_date, rows_by_run_id=rows_by_run_id,
+                    )
                 ),
                 'started_at': row['started_at'],
                 'completed_at': row['completed_at'],
@@ -7499,6 +7499,7 @@ class SignalDeciderNextOpenExecutionService:
             *,
             parent: dict[str, Any],
             reusing_parent: dict[str, Any],
+            receipt: dict[str, Any],
             key: tuple[str, str],
             visited_parent_ids: frozenset[str] = frozenset(),
         ) -> SignalDeciderDecisionSnapshot | None:
@@ -7516,7 +7517,7 @@ class SignalDeciderNextOpenExecutionService:
                 # the same summary cohort can attest an already saved child.
                 prior = request_payload(parent)
                 current = request_payload(reusing_parent)
-                ended = comparable_datetime(parent.get('completed_at'))
+                input_mode = prior.get('point_in_time_recovery', False)
                 resumed = comparable_datetime(reusing_parent.get('started_at'))
                 if not (
                     parent.get('verified_lease_loss') is True
@@ -7526,7 +7527,9 @@ class SignalDeciderNextOpenExecutionService:
                     and prior['source_summary_run_id'] == current.get('source_summary_run_id')
                     and prior.get('scope_authority') == current.get('scope_authority')
                     and prior.get('role_symbol_scopes') == current.get('role_symbol_scopes')
-                    and ended is not None and resumed is not None and ended <= resumed
+                    and type(input_mode) is bool
+                    and current.get('point_in_time_recovery', False) is input_mode
+                    and resumed is not None
                 ):
                     return None
             elif normalized_run_status(parent) not in {
@@ -7554,12 +7557,16 @@ class SignalDeciderNextOpenExecutionService:
                     return None
                 direct_snapshot = snapshots_by_run_key.get((run_id, key))
                 if lease_lost:
-                    finished = comparable_datetime(run.get('completed_at'))
-                    observed = snapshot_observed_at(direct_snapshot) if direct_snapshot is not None else None
+                    if direct_snapshot is None:
+                        return None
+                    # A versioned child receipt cannot use the legacy created_at fallback.
                     if (
                         normalized_run_status(run) not in {'completed', 'completed_with_failures', 'partial'}
-                        or finished is None or observed is None or ended is None
-                        or not parent_started_at <= observed <= finished <= ended
+                        or payload.get('point_in_time_recovery', False) is not input_mode
+                        or not lease_loss_child_receipt_matches(
+                            parent=parent, child=run, observed_at=direct_snapshot.feedback_received_at,
+                            received_at=receipt.get('feedback_received_at'), resumed_at=resumed,
+                        )
                     ):
                         return None
                     return direct_snapshot
@@ -7586,6 +7593,7 @@ class SignalDeciderNextOpenExecutionService:
                 prior_selected = strict_parent_selected_snapshot(
                     parent=prior_parent,
                     reusing_parent=parent,
+                    receipt=evidence,
                     key=key,
                     visited_parent_ids=next_visited,
                 )
@@ -7626,6 +7634,7 @@ class SignalDeciderNextOpenExecutionService:
                     prior_selected = strict_parent_selected_snapshot(
                         parent=prior_parent,
                         reusing_parent=strict_parent,
+                        receipt=evidence,
                         key=key,
                     )
                     if prior_selected is None or prior_selected.id != selected.id:
