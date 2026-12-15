@@ -335,6 +335,15 @@ terminal suffix carries its validated frozen parent admission membership when
 the native calendar proves its target date has already passed. The original
 feedback retry contract and model reuse settings are retained.
 
+After a decision cycle loses its lease, the summary admission universe
+and the set completed by all three summarizers can have different sizes.
+Core resolves the named upstream run, verifies its cutoff and both sets,
+and validates the admission digest against the full admitted universe.
+Only previously saved decisions with matching child receipts and current
+input evidence can be reused. A completed child may have been persisted
+after the last parent checkpoint. Check each role and symbol before
+counting the outstanding work.
+
 `EOD_AUTO_PYKRX_EXPIRED_CURRENT_ONLY_ADMISSION_ENABLED` defaults to `false` and
 requires product approval before enablement. When enabled, only the live
 PREOPEN/OPEN recovery admission read may classify a closed historical model
