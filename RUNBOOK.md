@@ -335,6 +335,15 @@ terminal suffix carries its validated frozen parent admission membership when
 the native calendar proves its target date has already passed. The original
 feedback retry contract and model reuse settings are retained.
 
+For a previous-session PREOPEN recovery after an interrupted decision batch,
+check the new pipeline's `interrupted_decider_pipeline_run_id`. The scheduler
+retains all three terminal stages so the EOD recovery marker can still be
+validated. The summary stage reuses the original completed run and proof.
+Only the decision calls inherit the original feedback input mode and cutoff.
+The pipeline keeps its prior-session gates, membership and provider lock.
+If any required evidence differs, investigate before trying again. A forced
+rerun could replace the original cohort.
+
 After a decision cycle loses its lease, the summary admission universe
 and the set completed by all three summarizers can have different sizes.
 Core resolves the named upstream run, verifies its cutoff and both sets,

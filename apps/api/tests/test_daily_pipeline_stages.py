@@ -11699,6 +11699,89 @@ class DailyPipelineStageServiceTests(unittest.TestCase):
             ]
         )
 
+    def test_preopen_lease_resume_keeps_summary_and_original_decider_mode(self) -> None:
+        from app.agent_context.retry_service import FeedbackRetryCycleConfig
+        from app.agent_context.run_modes import (
+            FEEDBACK_SCOPE_MODE_BROAD_FEEDBACK_UNIVERSE as broad,
+        )
+
+        cutoff = datetime.fromisoformat("2026-10-26T14:50:00+00:00")
+        symbols = ['000660', '005930']
+        roles = list(SUMMARIZER_AGENT_NAMES)
+        summary = _FakeFeedbackRetryService().run_retry_cycles(config=FeedbackRetryCycleConfig(
+            market_date=date(2026, 10, 26), symbols=tuple(symbols), roles=tuple(roles),
+            feedback_scope_mode=broad, knowledge_cutoff_at=cutoff,
+        ))
+        feedback = _FakeFeedbackRetryService()
+        service = DailyPipelineStageService(feedback_retry_service=feedback)
+        proof = service._build_feedback_completion_scope_proof(summary, invocation_symbols=symbols)
+        self.assertIsNotNone(proof)
+        summary['progress']['summary'].pop('role_symbol_scopes')
+        stages = ['agent_feedback_summaries', 'signal_decider', 'next_open_execution_plan']
+        metadata = {"symbols": symbols, "fs_div": 'CFS', "resolved_stages": stages,
+                        "reused_eod_collection_run_id": 581, "force": False,
+                        "reuse_existing_feedback": True, "point_in_time_recovery": False}
+        error = 'feedback retry lease ownership lost for abandoned at before_parent_finalization: heartbeat_refresh_grace_exceeded'
+        prior = {"id": 726, "trigger": 'auto_eod_followup_resume', "market_date": '2026-10-26',
+                     "status": 'failed', "current_stage": 'signal_decider', "error_message": error,
+                     "run_metadata": metadata, "stages": {
+                         stages[0]: {"status": 'completed', "source_run_ids": {'run_id': summary['run_id']},
+                                         "details": {'completion_scope_proof': proof, 'result_summary': summary}},
+                         stages[1]: {"status": 'failed', "error_message": error,
+                                         "source_run_ids": {'agent_feedback_run_id': 'abandoned'}},
+                     }}
+        resolution = {"ready": True, "knowledge_cutoff_at": cutoff, "source_run_id": summary['run_id'],
+                          "feedback_scope_mode": broad, "requested_symbols": symbols,
+                          "completed_scope_proof": {"schema_version": 'completed_summarizer_intersection_v1',
+                                                     "completed_symbols": symbols, "admitted_symbols": symbols}}
+        request = {"market_date": '2026-10-26', "stages": stages, "symbols": symbols,
+                       "resume_from_stage": stages[0], "trigger": 'auto_eod_followup_resume',
+                       "reused_eod_collection_run_id": 581, "point_in_time_recovery": True,
+                       "provider_admission_fence_owned": True, "force": False, "reuse_existing_feedback": True,
+                       "interrupted_decider_pipeline_run_id": 726}
+        module = 'app.eod.daily_pipeline_stages.'
+        scopes = {role: list(symbols) for role in DECISION_SUPPORT_AGENT_NAMES}
+        child = {"request_payload": {
+            "point_in_time_recovery": False, "source_summary_run_id": summary['run_id'],
+            "role_symbol_scopes": scopes, "prepared_decider_role_symbol_scopes": scopes,
+        }}
+        with (
+            patch(module + 'get_market_state', return_value=MagicMock(
+                state='PREOPEN', server_time='2026-10-27T07:15:00+09:00')),
+            patch('app.orders.next_open_execution.normalize_next_open_target_trade_date',
+                  return_value=date(2026, 10, 27)),
+            patch('app.orders.next_open_execution.signal_decider_next_open_execution_service.refresh_plan_items',
+                  return_value={'status': 'completed'}),
+            patch.object(self.run_state_service, 'get_latest_run_for_context', create=True, return_value=prior),
+            patch(module + 'resolve_latest_completed_summary_knowledge_cutoff', return_value=resolution),
+            patch('app.agent_context.run_state_service.agent_context_feedback_run_state_service.get_run',
+                  return_value=child),
+            patch('app.agent_context.lease_loss_evidence.terminal_feedback_completed_run_evidence_error',
+                  return_value=None),
+            patch('app.agent_context.lease_loss_evidence.terminal_feedback_lease_loss_evidence_error',
+                  return_value=None) as validate,
+        ):
+            result = service.run(**request)
+            self.assertEqual(len(feedback.calls), 1)
+            config = feedback.calls[0]['config']
+            self.assertEqual(tuple(config.roles), tuple(DECISION_SUPPORT_AGENT_NAMES))
+            self.assertEqual(config.knowledge_cutoff_at, cutoff)
+            self.assertFalse(config.point_in_time_recovery)
+            self.assertTrue(self.run_state_service.runs[-1]['run_metadata']['point_in_time_recovery'])
+            self.assertEqual(config.source_summary_run_id, summary['run_id'])
+            self.assertTrue(result['stages'][stages[0]]['result']['resumed_from_persisted_stage'])
+            child['request_payload']['role_symbol_scopes'] = {role: symbols[:1] for role in scopes}
+            with self.assertRaises(ValueError):
+                service.run(**request)
+            child['request_payload']['role_symbol_scopes'] = scopes
+            validate.return_value = 'scope_authority'
+            with self.assertRaises(ValueError):
+                service.run(**request)
+            with self.assertRaises(ValueError):
+                service.run(**dict(request, interrupted_decider_pipeline_run_id=999))
+            self.assertEqual(len(feedback.calls), 1)
+            self.assertEqual(len(self.run_state_service.runs), 1)
+
     def test_exact_auto_pitr_recovery_starts_during_preopen(
         self,
     ) -> None:

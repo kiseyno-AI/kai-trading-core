@@ -31,6 +31,7 @@ from app.agent_context.decision_input_quality import (
 from app.agent_context.eligibility import AGENT_FEEDBACK_SCOPE_REQUESTED
 from app.agent_context.feedback_failure_taxonomy import build_failure_groups
 from app.agent_context.orchestrator import agent_feedback_orchestrator
+from app.agent_context.retry_service import lease_loss_parent_is_reusable
 from app.agent_context.roles import (
     DECISION_SUPPORT_AGENT_NAMES,
     SHORT_TERM_DECIDER_AGENT_NAME,
@@ -441,6 +442,7 @@ def _load_projected_decider_feedback_runs(
         'admission_knowledge_cutoff_at',
         'idempotency_key',
         'scope_authority',
+        'source_summary_run_id',
         'source_context_overlay_event_ids',
     )
     summary_fields = (
@@ -520,6 +522,12 @@ def _load_projected_decider_feedback_runs(
                 'failed_count': row['failed_count'],
                 'request_payload': projected_request,
                 'summary_payload': projected_summary,
+                'verified_lease_loss': (
+                    row['status'] == 'abandoned'
+                    and raw_request.get('mode') == DAILY_RETRY_CYCLE_MODE
+                    and isinstance(raw_summary.get('admission_lease_loss'), dict)
+                    and lease_loss_parent_is_reusable(row, market_date=market_date, rows=rows)
+                ),
                 'started_at': row['started_at'],
                 'completed_at': row['completed_at'],
                 'created_at': row['created_at'],
@@ -7490,6 +7498,7 @@ class SignalDeciderNextOpenExecutionService:
         def strict_parent_selected_snapshot(
             *,
             parent: dict[str, Any],
+            reusing_parent: dict[str, Any],
             key: tuple[str, str],
             visited_parent_ids: frozenset[str] = frozenset(),
         ) -> SignalDeciderDecisionSnapshot | None:
@@ -7500,6 +7509,29 @@ class SignalDeciderNextOpenExecutionService:
                 or parent_run_id in visited_parent_ids
                 or parent_started_at is None
             ):
+                return None
+            lease_lost = normalized_run_status(parent) == 'abandoned'
+            if lease_lost:
+                # A lost lease never grants authority. Only an exact retry of
+                # the same summary cohort can attest an already saved child.
+                prior = request_payload(parent)
+                current = request_payload(reusing_parent)
+                ended = comparable_datetime(parent.get('completed_at'))
+                resumed = comparable_datetime(reusing_parent.get('started_at'))
+                if not (
+                    parent.get('verified_lease_loss') is True
+                    and has_strict_child_lineage(parent)
+                    and scope_authority_state(reusing_parent) == 'valid'
+                    and prior.get('source_summary_run_id')
+                    and prior['source_summary_run_id'] == current.get('source_summary_run_id')
+                    and prior.get('scope_authority') == current.get('scope_authority')
+                    and prior.get('role_symbol_scopes') == current.get('role_symbol_scopes')
+                    and ended is not None and resumed is not None and ended <= resumed
+                ):
+                    return None
+            elif normalized_run_status(parent) not in {
+                'completed', 'completed_with_failures', 'partial', 'failed',
+            }:
                 return None
             next_visited = visited_parent_ids | {parent_run_id}
             for run in run_snapshots:
@@ -7521,6 +7553,16 @@ class SignalDeciderNextOpenExecutionService:
                 if key in failed_scope_keys_for_run(run):
                     return None
                 direct_snapshot = snapshots_by_run_key.get((run_id, key))
+                if lease_lost:
+                    finished = comparable_datetime(run.get('completed_at'))
+                    observed = snapshot_observed_at(direct_snapshot) if direct_snapshot is not None else None
+                    if (
+                        normalized_run_status(run) not in {'completed', 'completed_with_failures', 'partial'}
+                        or finished is None or observed is None or ended is None
+                        or not parent_started_at <= observed <= finished <= ended
+                    ):
+                        return None
+                    return direct_snapshot
                 if direct_snapshot is not None:
                     return direct_snapshot
                 if key not in reused_scope_keys_for_run(run):
@@ -7541,15 +7583,9 @@ class SignalDeciderNextOpenExecutionService:
                 )
                 if prior_parent is None:
                     return reused
-                if normalized_run_status(prior_parent) not in {
-                    'completed',
-                    'completed_with_failures',
-                    'partial',
-                    'failed',
-                }:
-                    return None
                 prior_selected = strict_parent_selected_snapshot(
                     parent=prior_parent,
+                    reusing_parent=parent,
                     key=key,
                     visited_parent_ids=next_visited,
                 )
@@ -7587,15 +7623,9 @@ class SignalDeciderNextOpenExecutionService:
                     key=key,
                 )
                 if prior_parent is not None:
-                    if normalized_run_status(prior_parent) not in {
-                        'completed',
-                        'completed_with_failures',
-                        'partial',
-                        'failed',
-                    }:
-                        return None
                     prior_selected = strict_parent_selected_snapshot(
                         parent=prior_parent,
+                        reusing_parent=strict_parent,
                         key=key,
                     )
                     if prior_selected is None or prior_selected.id != selected.id:

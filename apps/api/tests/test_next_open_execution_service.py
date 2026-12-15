@@ -42,7 +42,7 @@ from app.market.clock import MarketState
 from app.agent_context.signal_decider_loop_service import (
     SignalDeciderLoopRepository,
 )
-from app.agent_context.roles import DECISION_SUPPORT_AGENT_NAMES
+from app.agent_context.roles import DECISION_SUPPORT_AGENT_NAMES, SUMMARIZER_AGENT_NAMES
 from app.agent_context.decision_input_quality import (
     build_decision_input_quality_envelope,
 )
@@ -9541,6 +9541,121 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
             ('005930', 'signal-decider'),
             state['evidenced_scope_keys'],
         )
+
+    def test_next_open_reuses_only_verified_child_of_lease_lost_parent(self) -> None:
+        symbol = '005930'
+        role = 'signal-decider'
+        key = (symbol, role)
+        roles = list(DECISION_SUPPORT_AGENT_NAMES)
+        summary_id, prior_id, child_id, current_id = [uuid4().hex for _ in range(4)]
+        started = datetime(2026, 4, 29, 4, tzinfo=UTC)
+        cutoff = (started - timedelta(hours=1)).isoformat()
+        observed = started + timedelta(minutes=15)
+        ended = started + timedelta(minutes=20)
+        admitted = ['000660', symbol]
+        scopes = {name: [symbol] for name in roles}
+        authority = {
+            'schema_version': 'agent_feedback_scope_authority_v1',
+            'kind': 'completed_summary_intersection_authoritative_cohort',
+            'source_summary_run_id': summary_id,
+            'source_feedback_scope_mode': 'broad_feedback_universe',
+            'decision_feedback_scope_mode': 'decider_scope_fast_path',
+            'knowledge_cutoff_at': cutoff, 'fs_div': 'CFS',
+            'completed_symbols': [symbol],
+            'completed_scope_proof': {
+                'schema_version': 'completed_summarizer_intersection_v1',
+                'completed_symbols': [symbol], 'admitted_symbols': admitted,
+            },
+            'admitted_symbol_count': len(admitted),
+            'admitted_symbols_sha256': hashlib.sha256('\n'.join(admitted).encode()).hexdigest(),
+        }
+        mode = 'daily_retry_cycle_role_sequenced'
+        self._seed_feedback_run(
+            run_id=summary_id, symbols=admitted, roles=list(SUMMARIZER_AGENT_NAMES),
+            role_symbol_scopes={name: admitted if name == 'eod-summarizer' else [symbol]
+                                for name in SUMMARIZER_AGENT_NAMES},
+            mode=mode, symbols_total=4, completed_count=4,
+            started_at=started - timedelta(minutes=10),
+        )
+        self._seed_feedback_run(
+            run_id=prior_id, symbols=[symbol], roles=roles, started_at=started,
+            mode=mode, child_run_lineage=True, scope_authority=authority,
+            status='abandoned', symbols_total=2, completed_count=0, failed_count=2,
+        )
+        self._seed_feedback_run(
+            run_id=child_id, symbols=[symbol], roles=[role], parent_run_id=prior_id,
+            started_at=started + timedelta(minutes=5),
+        )
+        snapshot_id = self._seed_snapshot(
+            symbol=symbol, decision_run_id=child_id, feedback_received_at=observed,
+        )
+        self._seed_feedback_run(
+            run_id=current_id, symbols=[symbol], roles=roles, started_at=started + timedelta(hours=1),
+            mode=mode, child_run_lineage=True, scope_authority=authority,
+            symbols_total=2, completed_count=2, reused_symbols_by_role={role: [symbol]},
+            reused_feedback_evidence_by_role=self._reuse_evidence(
+                symbol=symbol, feedback_run_id=child_id,
+                feedback_received_at=observed, decision_snapshot_id=snapshot_id,
+            ),
+        )
+        with session_scope() as session:
+            rows = {row.run_id: row for row in session.query(AgentContextFeedbackRun).filter(
+                AgentContextFeedbackRun.run_id.in_(self.feedback_run_ids)
+            )}
+            summary = rows[summary_id]
+            summary.request_payload = {
+                **summary.request_payload, 'request_run_id': summary_id,
+                'feedback_scope_mode': 'broad_feedback_universe', 'fs_div': 'CFS',
+                'knowledge_cutoff_at': cutoff, 'admission_knowledge_cutoff_at': cutoff,
+                'prepared_decider_role_symbol_scopes': scopes,
+            }
+            prior = rows[prior_id]
+            prior.completed_at = ended
+            prior.request_payload = {
+                **prior.request_payload, 'market_date': self.market_date.isoformat(),
+                'request_run_id': prior_id, 'source_summary_run_id': summary_id,
+                'requested_knowledge_cutoff_at': cutoff, 'admission_scope_by_role': scopes,
+                'role_symbol_counts': {name: 1 for name in roles},
+                'retry_admission': {
+                    'schema_version': 'agent_feedback_retry_admission_v1',
+                    'claimed_at': started.isoformat(), 'owner_token_hash': 'a' * 64,
+                },
+            }
+            prior.summary_payload = {'admission_lease_loss': {
+                'schema_version': 'agent_feedback_retry_admission_lease_loss_v1',
+                'reason': 'heartbeat_refresh_grace_exceeded',
+                'stage': 'before_checkpoint:role_batch_completed',
+                'detected_at': ended.isoformat(), 'owner_token_fingerprint': 'a' * 16,
+            }}
+            rows[child_id].completed_at = observed + timedelta(seconds=1)
+            current = rows[current_id]
+            current.request_payload = {**current.request_payload, 'source_summary_run_id': summary_id}
+
+        def selection():
+            return self._service()._load_latest_decider_scope_state(source_market_date=self.market_date)
+
+        state = selection()
+        self.assertIn(key, state['evidenced_scope_keys'])
+        self.assertEqual(state['selected_by_key'][key].id, snapshot_id)
+        self.assertEqual(state['authoritative_run_id_by_key'][key], current_id)
+        with session_scope() as session:
+            child = session.query(AgentContextFeedbackRun).filter_by(run_id=child_id).one()
+            child.completed_at = ended + timedelta(seconds=1)
+        self.assertIsNone(selection()['selected_by_key'][key])
+        with session_scope() as session:
+            child = session.query(AgentContextFeedbackRun).filter_by(run_id=child_id).one()
+            child.completed_at = observed + timedelta(seconds=1)
+            current = session.query(AgentContextFeedbackRun).filter_by(run_id=current_id).one()
+            current.request_payload = {**current.request_payload, 'source_summary_run_id': 'other-summary'}
+        self.assertIsNone(selection()['selected_by_key'][key])
+        with session_scope() as session:
+            current = session.query(AgentContextFeedbackRun).filter_by(run_id=current_id).one()
+            current.request_payload = {**current.request_payload, 'source_summary_run_id': summary_id}
+            prior = session.query(AgentContextFeedbackRun).filter_by(run_id=prior_id).one()
+            prior.summary_payload = {'admission_lease_loss': {
+                **prior.summary_payload['admission_lease_loss'], 'owner_token_fingerprint': 'b' * 16,
+            }}
+        self.assertIsNone(selection()['selected_by_key'][key])
 
     def test_latest_snapshot_selection_reuses_prior_parent_child_snapshot(self) -> None:
         parent_a = f'parent-a-{uuid4().hex[:10]}'
