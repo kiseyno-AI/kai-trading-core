@@ -4017,9 +4017,17 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
     def test_preopen_waits_for_live_decider_without_blocking_its_heartbeat(self) -> None:
         service = self._service(state='PREOPEN', server_time='2026-04-30T05:37:00+09:00')
         run_id = self._seed_preopen_decider()
+        acquired = MagicMock()
+
+        def track_acquisition(session):
+            # NOWAIT can retry during a concurrent write. Only a successful
+            # lock counts as entering the protected generation check.
+            _lock_dispatch_authority_source_tables(session)
+            acquired()
+
         with patch(
             'app.orders.next_open_execution._lock_dispatch_authority_source_tables',
-            wraps=_lock_dispatch_authority_source_tables,
+            side_effect=track_acquisition,
         ) as fence:
             for existing in (False, True):
                 if existing:
@@ -4034,7 +4042,7 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
                 parent.status = 'completed'
                 parent.completed_at = datetime.now(UTC)
             service.refresh_plan_if_due(target_trade_date=self.target_trade_date)
-            fence.assert_called_once()
+            acquired.assert_called_once()
 
     def test_preopen_preserves_revalidation_for_live_or_uncertain_plan_rows(self) -> None:
         service = self._service(state='PREOPEN', server_time='2026-04-30T05:37:00+09:00')
