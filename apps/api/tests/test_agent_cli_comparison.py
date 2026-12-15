@@ -66,3 +66,28 @@ def test_agreement_uses_only_fields_present_on_both_sides():
     assert report['confidence'] == {'paired': 1, 'mean_absolute_gap': 0.0}
     assert report['risk_flags'] == {'paired': 1, 'codex': 0, 'baseline': 0}
     assert report['preferred_action'] == {'paired': 1, 'agreed': 1}
+
+
+def test_technical_review_highlights_overconfidence_and_scenario_coverage_without_rewriting():
+    def observation(confidence, view):
+        return dict(role='technical-summarizer', confidence=confidence, details={'house_view': view})
+
+    def view(*weights):
+        return dict(extension='high', invalidation='private', scenarios=[
+            {'probability_pct': w} for w in weights
+        ])
+
+    records = [
+        dict(status='ok', feedback=observation(0.64, view(50, 40)), baseline=observation(0.60, view(40, 60))),
+        dict(status='ok', feedback=observation(0.54, view(60, 40)), baseline=observation(0.9, None)),
+        dict(status='ok', feedback=observation(0.5, view(True, 99)), baseline=observation(0.9, 'missing')),
+    ]
+    report = summarize(records)
+    assert report['technical_review']['codex'] == {
+        'observations': 3, 'house_views': 3, 'invalidations': 3, 'balanced_scenario_weights': 1,
+        'high_extension': 3, 'above_extension_cap': 1,
+    }
+    before = report['technical_review']['baseline']
+    assert before['above_extension_cap'] == 0 and before['house_views'] == before['balanced_scenario_weights'] == 1
+    assert records[0]['feedback']['confidence'] == 0.64 and 'private' not in json.dumps(report)
+    assert 'technical_review' not in summarize([{'status': 'ok', 'feedback': {'role': 'signal-decider'}}])
