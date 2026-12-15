@@ -418,11 +418,15 @@ class PykrxRiskFilterService:
                 'rule': liquidity_rule.to_metadata(),
             }
 
-        if len(bars) < liquidity_rule.lookback_days:
+        missing_turnover = any(
+            bar.get('turnover') is None or (bar['turnover'] == 0 and bar['volume'] > 0)
+            for bar in bars
+        )
+        if len(bars) < liquidity_rule.lookback_days or missing_turnover:
             return {
                 'available': False,
                 'is_low_liquidity': None,
-                'reason': 'insufficient_history',
+                'reason': 'missing_turnover' if missing_turnover else 'insufficient_history',
                 'avg_trading_value_20d': None,
                 'liquidity_rank': None,
                 'liquidity_percentile': None,

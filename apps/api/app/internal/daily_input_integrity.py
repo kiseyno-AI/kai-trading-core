@@ -7,6 +7,7 @@ from datetime import date
 
 from app.agent_context.roles import SUMMARIZER_AGENT_NAMES as _SUMMARIZERS
 from app.core.numbers import finite_float
+from app.market.daily_bar import valid_daily_ohlcv
 from app.signals.signal_feature_readiness import classify_signal_feature_readiness
 
 
@@ -14,16 +15,7 @@ _FIELDS = ('open_price', 'high_price', 'low_price', 'close_price', 'volume', 'tu
 
 
 def _valid_bar(row: dict) -> bool:
-    values = [finite_float(row.get(k)) for k in _FIELDS]
-    if None in values:
-        return False
-    opening, high, low, close, volume, turnover = values
-    if close <= 0 or volume < 0 or turnover < 0:
-        return False
-    if volume == turnover == opening == high == low == 0:
-        return True  # KRX no-trade representation with a positive reference close
-    return (0 < low <= min(opening, close) <= max(opening, close) <= high
-            and (volume == 0) == (turnover == 0))
+    return valid_daily_ohlcv(row) and (row['volume'] == 0) == (row['turnover'] == 0)
 
 
 def _context_issues(context, bar, symbol, day):

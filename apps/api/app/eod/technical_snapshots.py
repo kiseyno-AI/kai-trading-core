@@ -61,6 +61,9 @@ def _true_ranges(bars: Sequence[dict]) -> list[float]:
         previous_close = float(bars[index - 1]['close_price'])
         high = float(current['high_price'])
         low = float(current['low_price'])
+        if low <= 0 or high < low:
+            values.clear()  # Restart the contiguous range window after a suspension.
+            continue
         values.append(max(high - low, abs(high - previous_close), abs(low - previous_close)))
     return values
 
@@ -142,6 +145,8 @@ class DailyTechnicalSnapshotService:
         volume_ratio_20d = _round((volumes[-1] / average_volume_20d) if average_volume_20d not in (None, 0) else None)
 
         trailing_20 = bars[-21:-1] if len(bars) >= 21 else []
+        if any(float(item['low_price']) <= 0 or item['high_price'] < item['low_price'] for item in trailing_20):
+            trailing_20 = []
         prior_high_20 = max((float(item['high_price']) for item in trailing_20), default=None)
         prior_low_20 = min((float(item['low_price']) for item in trailing_20), default=None)
         close_price = int(latest['close_price'])
@@ -289,6 +294,7 @@ class DailyTechnicalSnapshotService:
                 symbol,
                 end_date=market_date,
                 limit=self.history_window,
+                for_derived=True,
             )
             try:
                 snapshot = self.compute_snapshot(symbol=symbol, market_date=market_date, bars=bars, source=source)

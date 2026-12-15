@@ -60,6 +60,16 @@ def _history(
 
 
 class PykrxRiskFilterServiceTests(unittest.TestCase):
+    def test_missing_turnover_is_not_a_zero_trade_or_a_liquidity_rank(self):
+        for volume in (0, 100):
+            bar = _bar('2026-12-14', turnover=0, volume=volume)
+            result = PykrxRiskFilterService()._build_low_liquidity_payload(
+                bars=[bar], current_bar=bar, market_date_iso='2026-12-14',
+                liquidity_rule=LowLiquidityRuleConfig(lookback_days=1),
+            )
+            self.assertEqual(result['available'], volume == 0)
+            self.assertEqual(result['avg_trading_value_20d'], 0.0 if not volume else None)
+
     def test_inspect_flags_halt_like_heuristic_and_preserves_audit_evidence(self) -> None:
         service = PykrxRiskFilterService()
         market_date = date(2026, 4, 23)

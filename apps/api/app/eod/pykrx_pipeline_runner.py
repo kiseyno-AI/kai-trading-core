@@ -51,6 +51,7 @@ from app.eod.scope_outcomes import (
 )
 from app.eod.stage_heartbeat import PeriodicStageHeartbeat
 from app.market.clock import get_market_state
+from app.market.daily_bar import daily_bar_integer, valid_daily_ohlcv
 from app.market.session import previous_krx_trading_date
 from app.market.symbol_codes import normalize_krx_short_code
 from app.market_data_store import (
@@ -2913,27 +2914,10 @@ def _frame_value(frame: Any, symbol: str, column: str) -> Any:
 
 
 def _to_int_or_none(value: Any) -> int | None:
-    if value is None:
-        return None
     try:
-        if hasattr(value, 'item'):
-            value = value.item()
-        converted = int(value)
-    except (TypeError, ValueError):
+        return daily_bar_integer(value) or None
+    except ValueError:
         return None
-    return converted if converted > 0 else None
-
-
-def _to_nonnegative_int_or_none(value: Any) -> int | None:
-    if value is None:
-        return None
-    try:
-        if hasattr(value, 'item'):
-            value = value.item()
-        converted = int(value)
-    except (TypeError, ValueError):
-        return None
-    return converted if converted >= 0 else None
 
 
 def _exact_daily_bars(
@@ -2941,20 +2925,11 @@ def _exact_daily_bars(
     *,
     market_date: str,
 ) -> list[dict[str, Any]]:
-    """Keep only a usable canonical close for the requested market date."""
-
-    exact: list[dict[str, Any]] = []
-    for raw_bar in bars:
-        trade_date = str(raw_bar.get('trade_date') or '').strip()
-        if trade_date != market_date:
-            continue
-        close_price = _to_int_or_none(raw_bar.get('close_price'))
-        if close_price is None:
-            continue
-        bar = dict(raw_bar)
-        bar['close_price'] = close_price
-        exact.append(bar)
-    return exact
+    """Only a usable full candle can bypass the same-session market fallback."""
+    return [
+        dict(row) for row in bars
+        if str(row.get('trade_date') or '').strip() == market_date and valid_daily_ohlcv(row)
+    ]
 
 
 def _bar_from_exact_market_frame(
@@ -2965,23 +2940,19 @@ def _bar_from_exact_market_frame(
 ) -> dict[str, Any] | None:
     """Build one exact-date bar from PyKRX's market-wide ticker frame."""
 
-    open_price = _to_nonnegative_int_or_none(_frame_value(frame, symbol, '시가'))
-    high_price = _to_nonnegative_int_or_none(_frame_value(frame, symbol, '고가'))
-    low_price = _to_nonnegative_int_or_none(_frame_value(frame, symbol, '저가'))
-    close_price = _to_int_or_none(_frame_value(frame, symbol, '종가'))
-    volume = _to_nonnegative_int_or_none(_frame_value(frame, symbol, '거래량'))
-    turnover = _to_nonnegative_int_or_none(_frame_value(frame, symbol, '거래대금'))
-    if None in (open_price, high_price, low_price, close_price, volume, turnover):
+    try:
+        bar = {
+            'trade_date': date.fromisoformat(market_date),
+            'open_price': daily_bar_integer(_frame_value(frame, symbol, '시가')),
+            'high_price': daily_bar_integer(_frame_value(frame, symbol, '고가')),
+            'low_price': daily_bar_integer(_frame_value(frame, symbol, '저가')),
+            'close_price': daily_bar_integer(_frame_value(frame, symbol, '종가')),
+            'volume': daily_bar_integer(_frame_value(frame, symbol, '거래량')),
+            'turnover': daily_bar_integer(_frame_value(frame, symbol, '거래대금')),
+        }
+    except ValueError:
         return None
-    return {
-        'trade_date': date.fromisoformat(market_date),
-        'open_price': open_price,
-        'high_price': high_price,
-        'low_price': low_price,
-        'close_price': close_price,
-        'volume': volume,
-        'turnover': turnover,
-    }
+    return bar if valid_daily_ohlcv(bar) else None
 
 
 def _summarize_turnover_coverage(counters: Mapping[str, Any]) -> dict[str, Any]:

@@ -515,7 +515,7 @@ def build_daily_momentum_factor_rows(
                     'table': 'daily_price_bars',
                     'field': 'close_price',
                     'stored_sources': price_sources,
-                    'series_note': 'Uses stored daily_price_bars close series as-is.',
+                    'series_note': 'Uses daily_price_bars closes with evidence-verified corrections where indicated by source.',
                 },
                 'history_requirements': {
                     'bars_available': len(bars),

@@ -51,7 +51,7 @@ def configured(monkeypatch):
     histories = {'005930': price_bars()}
     loader = Mock(side_effect=lambda **_: deepcopy(histories))
     worker = Mock(side_effect=worker_response)
-    monkeypatch.setattr(service, 'load_recent_price_bars_by_symbol', loader)
+    monkeypatch.setattr(service, 'load_stored_price_bars_by_symbol', loader)
     monkeypatch.setattr(service, '_run_worker', worker)
     return service.TimesFMForecastService(), histories, loader, worker
 
@@ -479,3 +479,182 @@ def test_projection_uses_only_evidence_matching_the_dispatch_cutoff(july_batch):
             market_date=MARKET_DATE, evidence_by_symbol=evidence, knowledge_cutoff_at=CUTOFF,
         ) == {'000660': 'forecast_cutoff_mismatch'}
     assert worker.call_count == 2
+
+
+def test_factors_and_technical_inputs_share_proven_ohlc_without_rewriting_source(july_batch):
+    from app import market_data_store as store
+    from app.eod.technical_snapshots import DailyTechnicalSnapshotService
+    from app.forecast_context.close_projection import SESSION, SOURCE
+    from app.signals.low_risk_factor import build_close_series_from_bars
+    from app.signals.beta_factor import build_simple_return_series_from_bars
+    from app.db_models import DailyPriceBar as Bar
+    from datetime import datetime
+
+    _, _, _, connection, _ = july_batch
+    connection.execute(Bar.__table__.insert().values(
+        id=10, symbol_id=7, trade_date=date(2026, 7, 24), source='pykrx', close_price=103,
+        open_price=102, high_price=104, low_price=100, volume=100, turnover=10300,
+        captured_at=datetime.fromisoformat('2026-07-24T20:00:00+09:00'),
+    ))
+    connection.commit()
+    rows = store.load_recent_price_bars_by_symbol(
+        market_date='2026-07-24', symbols=['005930'], history_days=121,
+    )['005930']
+    assert [rows[1][k] for k in ('open_price', 'high_price', 'low_price', 'close_price')] == [98, 106, 96, 101]
+    assert rows[1]['turnover'] == 25000 and rows[1]['source'] == SOURCE
+    assert build_close_series_from_bars(rows) == [101.0, 103.0]
+    assert build_simple_return_series_from_bars(rows) == {'2026-07-24': round(103 / 101 - 1, 6)}
+    one = store.load_recent_price_bars_by_symbol(
+        market_date=SESSION, symbols=['005930', *[str(i) for i in range(101)]], history_days=1,
+    )['005930']
+    assert one == rows[1:]
+    raw = store.load_daily_bars_for_symbol('005930', end_date=SESSION)
+    assert raw[0]['close_price'] == 98 and raw[0]['turnover'] == 24500
+    with pytest.MonkeyPatch.context() as patch:
+        from app.eod import technical_snapshots as technical
+        write = Mock(return_value={'successful_symbols': ['005930'], 'scope_finalization': {}})
+        patch.setattr(technical, 'replace_daily_technical_snapshots_exact_scope', write)
+        DailyTechnicalSnapshotService().rebuild_for_market_date(market_date=SESSION.isoformat(), symbols=['005930'])
+        assert write.call_args.kwargs['rows'][0]['close_price'] == 101
+
+
+def test_unproven_price_stops_the_history_without_stitching_across_a_gap(july_batch):
+    from app import market_data_store as store
+    from app.db_models import DailyMarketRiskSnapshot as Risk, DailyPriceBar as Bar
+    from datetime import datetime
+
+    _, _, _, connection, payload = july_batch
+    for ordinal, day in enumerate((22, 24), 10):
+        connection.execute(Bar.__table__.insert().values(
+            id=ordinal, symbol_id=7, trade_date=date(2026, 7, day), source='pykrx', close_price=100,
+            captured_at=datetime.fromisoformat(f'2026-07-{day}T18:00:00+09:00'),
+        ))
+    payload['raw']['stck_prpr'] = '999'
+    connection.execute(Risk.__table__.update().values(snapshot_payload=payload))
+    connection.commit()
+    bars = store.load_recent_price_bars_by_symbol(
+        market_date='2026-07-24', symbols=['005930'], history_days=121,
+    )['005930']
+    assert [r['trade_date'] for r in bars] == ['2026-07-24']
+
+
+def test_different_volume_never_invents_regular_session_turnover(july_batch):
+    from datetime import datetime
+    from app import market_data_store as store
+    from app.db_models import DailyMarketRiskSnapshot as Risk
+    from app.signals.pykrx_risk_filters import LowLiquidityRuleConfig, PykrxRiskFilterService
+
+    _, _, _, connection, payload = july_batch
+    payload['raw']['acml_vol'] = '251'
+    connection.execute(Risk.__table__.update().values(
+        snapshot_payload=payload, updated_at=datetime.fromisoformat('2026-07-24T03:00:00+09:00'),
+    ))
+    connection.commit()
+    rows = store.load_recent_price_bars_by_symbol(
+        market_date='2026-07-23', symbols=['005930'], history_days=1,
+    )['005930']
+    assert rows[0]['turnover'] is None
+    assert rows[0]['close_price'] == 101
+    result = PykrxRiskFilterService()._build_low_liquidity_payload(
+        bars=rows, current_bar=rows[0], market_date_iso='2026-07-23', liquidity_rule=LowLiquidityRuleConfig(lookback_days=1),
+    )
+    assert result['available'] is False and result['reason'] == 'missing_turnover'
+
+
+def test_a_zero_reference_close_outside_july_cannot_become_a_return(july_batch):
+    from datetime import datetime
+    from app import market_data_store as store
+    from app.db_models import DailyPriceBar as Bar
+    from app.signals.momentum_factor import build_daily_momentum_factor_rows
+
+    _, _, _, connection, _ = july_batch
+    for number, day in enumerate((21, 24, 25, 26, 27, 28)):
+        connection.execute(Bar.__table__.insert().values(
+            id=20 + number, symbol_id=7, trade_date=date(2026, 8, day), source='pykrx',
+            open_price=0, high_price=0, low_price=0, volume=0, turnover=0,
+            close_price=0 if number == 0 else 100,
+            captured_at=datetime.fromisoformat('2026-08-30T18:00:00+09:00'),
+        ))
+    connection.commit()
+    observations = store.load_recent_price_bars_by_symbol(
+        market_date='2026-08-28', symbols=['005930'], history_days=121,
+    )
+    assert len(observations['005930']) == 5
+    [item] = build_daily_momentum_factor_rows(market_date='2026-08-28', price_histories=observations)
+    assert item['return_5d'] is None
+
+
+@pytest.mark.parametrize('observed_at', ['2026-07-28T18:00:00+09:00', '2026-07-28T08:01:00+09:00'])
+def test_a_proven_new_reference_price_after_a_halt_never_looks_like_a_gain(july_batch, monkeypatch, observed_at):
+    from datetime import datetime
+    from app import market_data_store as store
+    from app.db_models import DailyMarketRiskSnapshot as Risk, DailyPriceBar as Bar
+
+    instance, histories, _, connection, _ = july_batch
+    suspension = dict(open_price=0, high_price=0, low_price=0, close_price=100, volume=0, turnover=0)
+    resumed = dict(open_price=990, high_price=1040, low_price=940, close_price=960, volume=100, turnover=97000)
+    for day, prices in ((27, suspension), (28, resumed)):
+        captured = f'2026-07-{day}T18:00:00+09:00'
+        row = next(r for r in histories['005930'] if r['trade_date'] == captured[:10])
+        row.update(**prices, captured_at=captured)
+        connection.execute(Bar.__table__.insert().values(
+            **prices, id=day, symbol_id=7, trade_date=date(2026, 7, day), source='pykrx',
+            captured_at=datetime.fromisoformat(captured),
+        ))
+    stamp = datetime.fromisoformat(captured)
+    raw = dict(trht_yn='N', stck_prdy_clpr='100', stck_sdpr='1000', stck_prpr='960')
+    connection.execute(Risk.__table__.insert().values(
+        id=11, symbol_id=7, created_at=stamp, updated_at=stamp, market_date=stamp.date(), is_trade_halted=False,
+        captured_at=datetime.fromisoformat(observed_at), snapshot_payload=dict(feature_version='kis_quote2_snapshot_v1', market_code='J',
+                                                source_endpoint='inquire-price-2', raw=raw),
+    ))
+    connection.commit()
+    assert len(store.load_recent_price_bars_by_symbol(
+        market_date='2026-07-28', symbols=['005930'], history_days=120,
+    )['005930']) == 1
+    assert build(instance)['005930']['reason'] == 'insufficient_price_history'
+    monkeypatch.setattr(settings, 'timesfm_min_context_length', 32)
+    trimmed = build(instance)
+    assert trimmed['005930']['input_start_date'] == '2026-07-28'
+    assert instance.validate_evidence(
+        market_date=MARKET_DATE, evidence_by_symbol=trimmed, knowledge_cutoff_at=CUTOFF,
+    ) == {}
+    connection.execute(Risk.__table__.update().where(Risk.id == 11).values(
+        updated_at=datetime.fromisoformat(CUTOFF),
+    ))
+    connection.commit()
+    assert build(instance)['005930']['status'] == 'available'
+
+
+def test_resume_after_projected_halt_replays_the_same_window(july_batch, monkeypatch):
+    from datetime import datetime
+    from app.db_models import DailyMarketRiskSnapshot as Risk, DailyPriceBar as Bar
+
+    instance, histories, _, connection, payload = july_batch
+    halt = dict(open_price=0, high_price=0, low_price=100, close_price=0, volume=0, turnover=0)
+    by_date = {row['trade_date']: row for row in histories['005930']}
+    by_date['2026-07-23'].update(halt)
+    connection.execute(Bar.__table__.update().values(**halt))
+    connection.execute(Bar.__table__.insert().values(
+        id=10, symbol_id=7, trade_date=date(2026, 7, 22), source='pykrx', close_price=100,
+        captured_at=datetime.fromisoformat('2026-07-22T18:00:00+09:00'),
+    ))
+    payload['raw'].update(trht_yn='Y', stck_prpr='100', stck_hgpr='0', stck_lwpr='0', stck_oprc='0',
+                          acml_vol='0', acml_tr_pbmn='0')
+    connection.execute(Risk.__table__.update().values(
+        is_trade_halted=True, snapshot_payload=payload, updated_at=datetime.fromisoformat('2026-07-24T03:00:00+09:00'),
+    ))
+    stamp = datetime.fromisoformat('2026-07-24T18:00:00+09:00')
+    by_date['2026-07-24'].update(close_price=960, volume=100, captured_at=stamp.isoformat())
+    raw = dict(trht_yn='N', stck_prdy_clpr='100', stck_sdpr='1000', stck_prpr='960')
+    connection.execute(Risk.__table__.insert().values(
+        id=11, symbol_id=7, created_at=stamp, updated_at=stamp, market_date=stamp.date(), is_trade_halted=False,
+        captured_at=stamp, snapshot_payload=dict(payload, raw=raw),
+    ))
+    connection.commit()
+    monkeypatch.setattr(settings, 'timesfm_min_context_length', 32)
+    trimmed = build(instance)
+    assert trimmed['005930']['input_start_date'] == '2026-07-24'
+    assert instance.validate_evidence(
+        market_date=MARKET_DATE, evidence_by_symbol=trimmed, knowledge_cutoff_at=CUTOFF,
+    ) == {}

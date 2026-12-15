@@ -64,6 +64,7 @@ from app.eod.market_membership import (
     validate_market_membership_snapshot,
 )
 from app.market.clock import MarketState
+from app.market.daily_bar import valid_daily_ohlcv
 from app.market.symbol_codes import normalize_krx_short_code
 from app.repositories.eod_run_repository import (
     advisory_eod_collection_lock,
@@ -815,6 +816,8 @@ def persist_market_status_snapshot(state: MarketState, *, source: str = 'api') -
 
 
 def persist_daily_price_bar(snapshot: dict, *, run_id: int | None = None) -> None:
+    if not valid_daily_ohlcv(snapshot):
+        raise ValueError('Invalid daily OHLCV snapshot')
     with session_scope() as session:
         symbol = _get_symbol(session, snapshot['symbol'])
         if symbol is None:
@@ -890,6 +893,9 @@ def persist_daily_price_bars(
 ) -> int:
     if not bars:
         return 0
+    for bar in bars:
+        if not valid_daily_ohlcv(bar):
+            raise ValueError(f"Invalid daily OHLCV for {symbol} on {bar.get('trade_date')}")
 
     refreshed_at = _utcnow()
     with session_scope() as session:
@@ -1474,7 +1480,13 @@ def load_daily_bars_for_symbol(
     *,
     end_date: str | date,
     limit: int = 60,
+    for_derived: bool = False,
 ) -> list[dict]:
+    if for_derived:
+        newest_first = load_recent_price_bars_by_symbol(
+            market_date=end_date, symbols=[symbol], history_days=limit,
+        )
+        return list(reversed(newest_first.get(symbol, [])))
     with session_scope() as session:
         symbol_id = session.execute(select(Symbol.id).where(Symbol.symbol == symbol).limit(1)).scalar_one_or_none()
         if symbol_id is None:
@@ -1661,6 +1673,31 @@ def load_recent_price_bars_by_symbol(
     symbols: list[str],
     history_days: int = 2,
 ) -> dict[str, list[dict]]:
+    """Indicator inputs. Forecast validation separately chooses its original source version."""
+    from app.forecast_context.close_projection import project_derived_history
+    from app.market.price_basis import trim_reference_resets
+
+    grouped = load_stored_price_bars_by_symbol(
+        market_date=market_date, symbols=symbols, history_days=history_days,
+    )
+    if grouped:
+        project_derived_history(grouped, _normalize_trade_date(market_date))
+        # Preserve recent windows without manufacturing a return across a legacy zero close.
+        for bars in grouped.values():
+            for index, bar in enumerate(bars):
+                if not bar['close_price'] or bar['close_price'] < 0:
+                    del bars[index:]
+                    break
+        trim_reference_resets(grouped, list(grouped), _utcnow())
+    return grouped
+
+
+def load_stored_price_bars_by_symbol(
+    *,
+    market_date: str | date,
+    symbols: list[str],
+    history_days: int = 2,
+) -> dict[str, list[dict]]:
     if history_days <= 0 or not symbols:
         return {}
 
@@ -1763,6 +1800,20 @@ def load_recent_price_bars_by_symbol(
     return grouped
 
 
+def _incomparable_resumptions(market_date: date, prior_dates: dict[str, date]) -> set[str]:
+    """Recheck only possible halt resumptions through the shared price-basis guard."""
+    if not prior_dates:
+        return set()
+    histories = load_recent_price_bars_by_symbol(
+        market_date=market_date, symbols=list(prior_dates), history_days=2,
+    )
+    return {
+        symbol for symbol, prior_date in prior_dates.items()
+        if [bar['trade_date'] for bar in histories.get(symbol, [])]
+        != [market_date.isoformat(), prior_date.isoformat()]
+    }
+
+
 def load_daily_market_relative_contexts(
     *,
     market_date: str | date,
@@ -1770,6 +1821,8 @@ def load_daily_market_relative_contexts(
     markets: Sequence[str] | None = None,
     statement_timeout_ms: int | None = None,
 ) -> list[dict]:
+    from app.forecast_context.close_projection import SESSION
+
     normalized_symbols = list(dict.fromkeys(symbols))
     if not normalized_symbols:
         return []
@@ -1808,27 +1861,44 @@ def load_daily_market_relative_contexts(
             )
         ).all()
 
+    # The SQL window contains both market sessions for all peers, not just requested names.
+    incident_symbols = [row._mapping['symbol'] for row in rows if row._mapping['trade_date'] == SESSION]
+    verified = load_recent_price_bars_by_symbol(
+        market_date=SESSION, symbols=incident_symbols, history_days=1,
+    ) if incident_symbols else {}
     history_by_symbol: dict[str, list[dict[str, Any]]] = {}
     market_by_symbol: dict[str, str] = {}
     for row in rows:
         mapping = row._mapping
         symbol = str(mapping['symbol'])
         market_by_symbol.setdefault(symbol, str(mapping['market']))
+        prices = mapping
+        if mapping['trade_date'] == SESSION:
+            bars = verified.get(symbol)
+            if not bars or bars[0]['trade_date'] != SESSION.isoformat():
+                continue
+            prices = bars[0]
+        if not prices['close_price'] or prices['close_price'] < 0:
+            continue
         history_by_symbol.setdefault(symbol, []).append(
             {
                 'trade_date': mapping['trade_date'],
-                'close_price': int(mapping['close_price']) if mapping['close_price'] is not None else None,
-                'volume': int(mapping['volume']) if mapping['volume'] is not None else None,
+                'close_price': int(prices['close_price']),
+                'volume': int(prices['volume']) if prices['volume'] is not None else None,
             }
         )
 
+    excluded = _incomparable_resumptions(normalized_market_date, {
+        symbol: bars[1]['trade_date'] for symbol, bars in history_by_symbol.items()
+        if len(bars) == 2 and bars[1]['volume'] == 0 and (bars[0]['volume'] or 0) > 0
+    })
     market_entries: dict[str, list[dict[str, Any]]] = {}
     requested_entry_by_symbol: dict[str, dict[str, Any]] = {}
     for symbol, bars in history_by_symbol.items():
         if not bars or bars[0].get('trade_date') != normalized_market_date:
             continue
         current = bars[0]
-        previous = bars[1] if len(bars) > 1 else None
+        previous = bars[1] if len(bars) > 1 and symbol not in excluded else None
         previous_close = previous.get('close_price') if previous else None
         close_price = current.get('close_price')
         volume = current.get('volume')
@@ -3010,6 +3080,10 @@ def _load_trending_stocks_from_daily_price_bars(
     markets: list[str] | None,
     symbols: Sequence[str] | None = None,
 ) -> list[dict]:
+    from types import SimpleNamespace
+
+    from app.forecast_context.close_projection import SESSION
+
     previous_bar = aliased(DailyPriceBar)
     with session_scope() as session:
         previous_trade_date = session.execute(
@@ -3018,11 +3092,12 @@ def _load_trending_stocks_from_daily_price_bars(
         if previous_trade_date is None:
             return []
         previous_rows = session.execute(
-            select(DailyPriceBar.symbol_id, DailyPriceBar.close_price)
+            select(DailyPriceBar.symbol_id, DailyPriceBar.close_price, DailyPriceBar.volume)
             .where(DailyPriceBar.trade_date == previous_trade_date)
             .where(DailyPriceBar.close_price.isnot(None))
         ).all()
-        previous_closes = {symbol_id: close_price for symbol_id, close_price in previous_rows}
+        previous_closes = {row.symbol_id: row.close_price for row in previous_rows}
+        stopped_ids = {row.symbol_id for row in previous_rows if row.volume == 0}
         if not previous_closes:
             return []
 
@@ -3081,10 +3156,35 @@ def _load_trending_stocks_from_daily_price_bars(
             stmt = stmt.where(Symbol.market.in_(markets))
         rows = session.execute(stmt).all()
 
+        # The ranking query selects raw columns directly, bypassing historical bar validation.
+        historical = None
+        if SESSION in (normalized_market_date, previous_trade_date):
+            historical = load_recent_price_bars_by_symbol(
+                market_date=SESSION, symbols=[row.symbol for row in rows], history_days=1,
+            )
+        excluded = _incomparable_resumptions(normalized_market_date, {
+            row.symbol: previous_trade_date for row in rows
+            if row.symbol_id in stopped_ids and (row.volume or 0) > 0
+        })
         items: list[dict] = []
         for row in rows:
             previous_close_price = previous_closes.get(row.symbol_id)
-            if previous_close_price in (None, 0) or row.close_price is None:
+            if historical is not None:
+                bars = historical.get(row.symbol)
+                if not bars or bars[0]['trade_date'] != SESSION.isoformat():
+                    continue
+                bar = bars[0]
+                if previous_trade_date == SESSION:
+                    previous_close_price = bar['close_price']
+                else:
+                    row = SimpleNamespace(**{
+                        **row._mapping,
+                        **{k: bar[k] for k in ('open_price', 'high_price', 'low_price', 'close_price', 'volume', 'turnover')},
+                        'price_source': bar['source'],
+                        'price_captured_at': datetime.fromisoformat(bar['captured_at']) if bar['captured_at'] else None,
+                    })
+            if (row.symbol in excluded or previous_close_price is None
+                    or previous_close_price <= 0 or (row.close_price or 0) <= 0):
                 continue
             change_value = row.close_price - previous_close_price
             metric_value = _round_float((Decimal(change_value) / Decimal(previous_close_price)) * Decimal(100))
@@ -3109,7 +3209,7 @@ def _load_trending_stocks_from_daily_price_bars(
                         'change': int(change_value),
                         'change_pct': metric_value,
                         'volume': int(row.volume),
-                        'turnover': int(row.turnover),
+                        'turnover': int(row.turnover) if row.turnover is not None else None,
                         'source': row.price_source,
                         'captured_at': row.price_captured_at.isoformat() if row.price_captured_at else None,
                     },
