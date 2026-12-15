@@ -17,7 +17,7 @@ def price_bars(count=128):
     sessions = service.KRX_EXCHANGE_CALENDAR.sessions_in_range('2025-01-01', MARKET_DATE.isoformat())[-count:]
     return [
         {'trade_date': session.date().isoformat(), 'close_price': 100,
-         'captured_at': '2026-11-06T12:00:00+00:00', 'source': 'pykrx'}
+         'captured_at': '2026-11-06T12:00:00+00:00', 'source': 'fixture'}
         for session in reversed(sessions)
     ]
 
@@ -320,3 +320,162 @@ def test_worker_wrong_model_identity_is_rejected(monkeypatch):
     monkeypatch.setattr(service.subprocess, 'run', Mock(return_value=subprocess.CompletedProcess([], 0, service.json.dumps(response), '')))
     with pytest.raises(service.ForecastUnavailable, match='worker_model_identity_mismatch'):
         service._run_worker({})
+
+
+@pytest.fixture
+def july_batch(configured, monkeypatch):
+    from datetime import datetime
+    from sqlalchemy.orm import sessionmaker
+    from app import db
+    from app.db_models import DailyMarketRiskSnapshot as Risk, DailyPriceBar as Bar, Symbol
+
+    instance, histories, _, worker = configured
+    with db.isolated_engine.connect() as connection:
+        for table in (Symbol.__tablename__, Bar.__tablename__, Risk.__tablename__):
+            connection.exec_driver_sql(f'CREATE TEMP TABLE {table} AS SELECT * FROM {table} WITH NO DATA')
+        monkeypatch.setattr(db, 'SessionLocal', sessionmaker(bind=connection))
+        connection.execute(Symbol.__table__.insert().values(id=7, symbol='005930', market='KOSPI', name_ko='fixture'))
+        bar = dict(open_price=106, high_price=96, low_price=101, close_price=98, volume=250, turnover=24500)
+        captured = '2026-07-24T03:00:00+09:00'
+        historical = next(r for r in histories['005930'] if r['trade_date'] == '2026-07-23')
+        historical.update(**bar, captured_at=captured, source='pykrx')
+        connection.execute(Bar.__table__.insert().values(
+            **bar, id=8, symbol_id=7, trade_date=date(2026, 7, 23), eod_run_id=394, source='pykrx',
+            captured_at=datetime.fromisoformat(captured),
+        ))
+        raw = dict(trht_yn='N', stck_prpr='101', stck_oprc='98', stck_hgpr='106', stck_lwpr='96',
+                   acml_vol='250', acml_tr_pbmn='25000', stck_prdy_clpr='100')
+        payload = dict(feature_version='kis_quote2_snapshot_v1', market_code='J', source_endpoint='inquire-price-2',
+                       raw=raw)
+        connection.execute(Risk.__table__.insert().values(
+            id=9, symbol_id=7, created_at=datetime.fromisoformat(captured), updated_at=datetime.fromisoformat(captured),
+            market_date=date(2026, 7, 23), snapshot_payload=payload, is_trade_halted=False,
+            captured_at=datetime.fromisoformat('2026-07-23T18:59:20+09:00'),
+        ))
+        connection.commit()
+        yield instance, histories, worker, connection, payload
+
+
+def test_forecast_uses_only_corroborated_close_from_rotated_historical_batch(july_batch):
+    from datetime import datetime
+    from app.db_models import DailyMarketRiskSnapshot as Risk
+    instance, histories, worker, connection, payload = july_batch
+    evidence = build(instance)
+    assert evidence['005930']['status'] == 'available'
+    assert 'pykrx_20260723_ohlc_kis_verified_v1' in evidence['005930']['input_sources']
+    assert 101 in worker.call_args.args[0]['series'][0]['values']
+    assert instance.validate_evidence(
+        market_date=MARKET_DATE, evidence_by_symbol=evidence, knowledge_cutoff_at=CUTOFF,
+    ) == {}
+    payload['raw']['stck_hgpr'] = '107'
+    connection.execute(Risk.__table__.update().values(
+        snapshot_payload=payload, updated_at=datetime.fromisoformat('2026-07-24T03:00:00+09:00'),
+    ))
+    connection.commit()
+    assert build(instance)['005930']['status'] == 'unavailable'
+    assert instance.validate_evidence(
+        market_date=MARKET_DATE, evidence_by_symbol=evidence, knowledge_cutoff_at=CUTOFF,
+    ) == {'005930': 'forecast_source_unavailable'}
+    worker.assert_called_once()
+
+
+def test_halted_projection_requires_previous_session_and_strict_cutoff(july_batch):
+    from datetime import datetime
+    from app.db_models import DailyMarketRiskSnapshot as Risk, DailyPriceBar as Bar
+
+    instance, histories, worker, connection, payload = july_batch
+    halted = dict(open_price=0, high_price=0, low_price=100, close_price=0, volume=0, turnover=0)
+    next(r for r in histories['005930'] if r['trade_date'] == '2026-07-23').update(halted)
+    connection.execute(Bar.__table__.update().values(**halted))
+    payload['raw'].update(trht_yn='Y', stck_prpr='100', stck_hgpr='0', stck_lwpr='0', stck_oprc='0',
+                          acml_vol='0', acml_tr_pbmn='0')
+    connection.execute(Risk.__table__.update().values(
+        is_trade_halted=True, snapshot_payload=payload, updated_at=datetime.fromisoformat('2026-07-24T03:00:00+09:00'),
+    ))
+    connection.commit()
+    assert build(instance)['005930']['reason'] == 'invalid_close_price'
+    connection.execute(Bar.__table__.insert().values(
+        id=10, symbol_id=7, trade_date=date(2026, 7, 22), source='pykrx', close_price=100,
+        captured_at=datetime.fromisoformat('2026-07-22T12:00:00+09:00'),
+    ))
+    connection.commit()
+    evidence = build(instance)
+    assert evidence['005930']['status'] == 'available'
+    assert worker.call_args.args[0]['series'][0]['values'] == [100] * 128
+    assert instance.validate_evidence(
+        market_date=MARKET_DATE, evidence_by_symbol=evidence, knowledge_cutoff_at=CUTOFF,
+    ) == {}
+    for changes in ({'close_price': 101}, {'close_price': 100, 'captured_at': datetime.fromisoformat(CUTOFF)}):
+        connection.execute(Bar.__table__.update().where(Bar.id == 10).values(**changes))
+        connection.commit()
+        assert build(instance)['005930']['reason'] == 'invalid_close_price'
+    worker.assert_called_once()
+
+
+def test_historical_decisions_keep_their_original_source_fence(july_batch):
+    from app.db_models import DailyPriceBar as Bar
+
+    instance, histories, worker, connection, _ = july_batch
+    connection.execute(Bar.__table__.update().values(eod_run_id=393))
+    connection.commit()
+    legacy = build(instance)
+    assert legacy['005930']['status'] == 'available'
+    assert 98 in worker.call_args.args[0]['series'][0]['values']
+    connection.execute(Bar.__table__.update().values(eod_run_id=394))
+    connection.commit()
+    assert instance.validate_evidence(
+        market_date=MARKET_DATE, evidence_by_symbol=legacy, knowledge_cutoff_at=CUTOFF,
+    ) == {}
+    assert build(instance)['005930']['input_fingerprint'] != legacy['005930']['input_fingerprint']
+    assert worker.call_count == 2
+
+
+@pytest.mark.parametrize('field, value', [
+    ('market_code', 'NX'), ('source_endpoint', 'inquire-price'), ('source', 'unknown'), ('is_trade_halted', True),
+    ('captured_at', '2026-07-23T12:00:00+09:00'), ('updated_at', CUTOFF),
+    ('stck_prpr', '100'), ('stck_oprc', '99'), ('stck_lwpr', '97'), ('acml_vol', '0'),
+    ('stck_shrn_iscd', '000660'), ('stck_bsop_date', '20260722'),
+])
+def test_uncorroborated_rotation_cannot_affect_healthy_neighbors(july_batch, field, value):
+    from datetime import datetime
+    from app.db_models import DailyMarketRiskSnapshot as Risk
+
+    instance, histories, worker, connection, payload = july_batch
+    histories['000660'] = price_bars()
+    if hasattr(Risk, field):
+        update = {field: datetime.fromisoformat(value) if field.endswith('_at') else value}
+    else:
+        payload['raw'][field] = value
+        update = {'snapshot_payload': payload}
+    update.setdefault('updated_at', datetime.fromisoformat('2026-07-24T03:00:00+09:00'))
+    connection.execute(Risk.__table__.update().values(**update))
+    connection.commit()
+    result = build(instance, ['005930', '000660'])
+    assert result['005930']['status'] == 'unavailable'
+    assert result['000660']['status'] == 'available'
+    assert [row['symbol'] for row in worker.call_args.args[0]['series']] == ['000660']
+
+
+def test_malformed_source_list_cannot_break_neighbor_revalidation(configured):
+    instance, histories, _, _ = configured
+    histories['000660'] = price_bars()
+    evidence = build(instance, ['005930', '000660'])
+    bad = evidence['000660']
+    bad['input_sources'] = None
+    bad.pop('evidence_fingerprint')
+    bad['evidence_fingerprint'] = service._fingerprint(bad)
+    assert instance.validate_evidence(
+        market_date=MARKET_DATE, evidence_by_symbol=evidence, knowledge_cutoff_at=CUTOFF,
+    ) == {'000660': 'invalid_forecast_evidence'}
+
+
+def test_projection_uses_only_evidence_matching_the_dispatch_cutoff(july_batch):
+    instance, histories, worker, _, _ = july_batch
+    histories['000660'] = price_bars()
+    earlier = build(instance, ['000660'], cutoff='2026-11-06T13:59:59+00:00')
+    projected = build(instance)
+    for evidence in (earlier | projected, projected | earlier):
+        assert instance.validate_evidence(
+            market_date=MARKET_DATE, evidence_by_symbol=evidence, knowledge_cutoff_at=CUTOFF,
+        ) == {'000660': 'forecast_cutoff_mismatch'}
+    assert worker.call_count == 2

@@ -48,7 +48,7 @@ def persisted_forecasts(monkeypatch):
             'trade_date': session.date().isoformat(),
             'close_price': 100,
             'captured_at': '2026-11-06T12:00:00+00:00',
-            'source': 'pykrx',
+            'source': 'fixture',
         }
         for session in sessions
     ]

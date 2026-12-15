@@ -4935,6 +4935,17 @@ class AgentContextReadServiceTests(unittest.TestCase):
             for index, symbol in enumerate(symbols, start=1)
         ]
 
+        # Complete row coverage can include an unscored value row and a legitimate zero score.
+        load_unified_value_mock.return_value[0].update(
+            unified_value_status='insufficient_components', components_used=4, unified_value_score=None,
+            unified_value_percentile=None, unified_value_rank=None, fcf_yield=None, fcf_yield_status='missing',
+        )
+        load_quality_mock.return_value[0].update(
+            quality_status='scored_partial', components_used=5, is_quality_score_complete=False,
+            quality_score=0.0, accruals_ratio=None, accruals_ratio_status='missing',
+        )
+        load_quality_mock.return_value[1]['quality_score'] = 'NaN'
+
         class EmptyFundamentalsRepository:
             def list_stored_fundamentals_summary(
                 self,
@@ -4971,6 +4982,19 @@ class AgentContextReadServiceTests(unittest.TestCase):
                 fs_div='CFS',
                 disclosures_limit=3,
             )
+
+        factor_block = result['items'][0]['decider_data_quality_context']['blocks']['factor_score_coverage']
+        value = factor_block['required_scores']['unified_value']
+        self.assertEqual(value['status'], 'partial')
+        self.assertFalse(value['score_available'])
+        self.assertEqual(factor_block['status'], 'partial')
+        quality = factor_block['required_scores']['quality']
+        self.assertEqual(quality['source_status'], 'partial')
+        self.assertEqual(quality['status'], 'available')
+        self.assertTrue(quality['score_available'])
+        second_block = result['items'][1]['decider_data_quality_context']['blocks']['factor_score_coverage']
+        self.assertEqual(second_block['required_scores']['quality']['status'], 'partial')
+        self.assertFalse(second_block['required_scores']['quality']['score_available'])
 
         coverage = result['summary']['context_completeness']
         self.assertEqual(coverage['factor_rows']['value']['present_rows'], 76)
