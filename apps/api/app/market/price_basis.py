@@ -2,7 +2,7 @@
 
 from datetime import date, datetime, timezone
 
-from sqlalchemy import select, text, tuple_
+from sqlalchemy import Date, String, select, text
 
 from app.market.clock import KST
 from app.market.session import KRX_EXCHANGE_CALENDAR
@@ -29,12 +29,19 @@ def trim_reference_resets(histories: dict, symbols: list[str], cutoff: datetime)
     if not candidates:
         return
 
+    # A tuple IN across two tables expands to an OR per pair. Join the pairs
+    # as rows so PostgreSQL can use the (symbol_id, market_date) index.
+    codes, days = zip(*candidates)
+    pairs = text(
+        'SELECT * FROM unnest(CAST(:codes AS text[]), CAST(:days AS date[])) AS pair(symbol, market_date)'
+    ).bindparams(codes=list(codes), days=list(days)).columns(symbol=String, market_date=Date).subquery()
     with SessionLocal() as db:
         db.execute(text('SET TRANSACTION READ ONLY'))
         db.execute(text("SET LOCAL statement_timeout = '5s'"))
         db.execute(text("SET LOCAL lock_timeout = '1s'"))
-        rows = db.execute(select(Symbol.symbol, Risk).join(Risk, Risk.symbol_id == Symbol.id).where(
-            tuple_(Symbol.symbol, Risk.market_date).in_(list(candidates)),
+        rows = db.execute(select(Symbol.symbol, Risk).select_from(pairs).join(
+            Symbol, Symbol.symbol == pairs.c.symbol,
+        ).join(Risk, (Risk.symbol_id == Symbol.id) & (Risk.market_date == pairs.c.market_date)).where(
             Risk.source == 'kis_quote2_snapshot_v1', Risk.source_endpoint == 'inquire-price-2',
             Risk.market_code == 'J', Risk.is_trade_halted.is_(False),
             Risk.captured_at < cutoff, Risk.updated_at < cutoff, Risk.created_at < cutoff,
