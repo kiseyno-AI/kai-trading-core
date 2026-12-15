@@ -31,6 +31,7 @@ from app.agent_context.feedback_failure_taxonomy import FeedbackFailureKind
 from app.agent_context.lease_loss_evidence import (
     RETRY_ADMISSION_LEASE_LOSS_SCHEMA_VERSION,
     RETRY_ADMISSION_SCHEMA_VERSION,
+    lease_loss_child_receipt_matches,
     terminal_feedback_lease_loss_evidence_error,
 )
 from app.agent_context.orchestrator_helpers import (
@@ -1280,6 +1281,22 @@ def resolve_latest_completed_summary_knowledge_cutoff(
         latest_run = agent_context_feedback_run_state_service.find_latest_run(
             **latest_run_kwargs
         )
+    return _completed_summary_cutoff_from_row(
+        latest_run, normalized_market_date=normalized_market_date,
+        normalized_scope_mode=normalized_scope_mode, normalized_fs_div=normalized_fs_div,
+        normalized_source_run_id=normalized_source_run_id,
+        normalized_requested_symbols=normalized_requested_symbols, now=now,
+    )
+
+
+def _completed_summary_cutoff_from_row(
+    latest_run: dict[str, Any] | None, *, normalized_market_date: date,
+    normalized_scope_mode: str, normalized_fs_div: str | None,
+    normalized_source_run_id: str | None,
+    normalized_requested_symbols: list[str] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Validate a summary from the caller's own read, including under a plan lock."""
     resolved_source_run_id = normalized_source_run_id
     if resolved_source_run_id is None and isinstance(latest_run, dict):
         resolved_source_run_id = str(
@@ -3063,11 +3080,11 @@ def _prepared_summary_decider_scopes(
 
 
 def lease_loss_parent_is_reusable(
-    row: Mapping[str, Any], *, market_date: date, rows: Sequence[Mapping[str, Any]],
+    row: Mapping[str, Any], *, market_date: date, rows_by_run_id: Mapping[str, Mapping[str, Any]],
 ) -> bool:
     """Verify the original admission and the exact upstream summary before reusing a child."""
     payload = row.get('request_payload')
-    if not isinstance(payload, dict):
+    if row.get('status') != 'abandoned' or not isinstance(payload, dict):
         return False
     raw_cutoff = payload.get('knowledge_cutoff_at')
     try:
@@ -3081,16 +3098,18 @@ def lease_loss_parent_is_reusable(
         )
     except (TypeError, ValueError):
         return False
-    if knowledge_cutoff_at is None or row.get('status') != 'abandoned':
+    if knowledge_cutoff_at is None:
         return False
     symbols = payload.get('requested_symbols')
     authority = payload.get('scope_authority')
     proof = None
     source_id = None
-    if (
-        isinstance(authority, Mapping)
-        and authority.get('source_feedback_scope_mode') == FEEDBACK_SCOPE_MODE_BROAD_FEEDBACK_UNIVERSE
-    ):
+    if isinstance(authority, Mapping):
+        source_mode = authority.get('source_feedback_scope_mode')
+        if source_mode not in (
+            FEEDBACK_SCOPE_MODE_BROAD_FEEDBACK_UNIVERSE, FEEDBACK_SCOPE_MODE_DECIDER_SCOPE_FAST_PATH,
+        ):
+            return False
         # The parent requested the intersection. Its digest covers the
         # original admission, which must come from the exact summary run.
         source_id = payload.get('source_summary_run_id')
@@ -3100,8 +3119,11 @@ def lease_loss_parent_is_reusable(
             or source_id != authority.get('source_summary_run_id')
         ):
             return False
-        source = next((r for r in rows if r['run_id'] == source_id), None)
-        if not source or not isinstance(symbols, list):
+        source = rows_by_run_id.get(source_id)
+        if not source or not isinstance(source.get('request_payload'), Mapping) or not isinstance(symbols, list):
+            return False
+        mode = payload.get('point_in_time_recovery', False)
+        if type(mode) is not bool or not _request_payload_matches_point_in_time_recovery(source['request_payload'], mode):
             return False
         try:
             _, frozen, _ = _prepared_summary_decider_scopes(source['request_payload'])
@@ -3114,11 +3136,9 @@ def lease_loss_parent_is_reusable(
                 not set(scope).issubset(frozen[role]) for role, scope in selected.items()
             ):
                 return False
-            proof = resolve_latest_completed_summary_knowledge_cutoff(
-                market_date=market_date,
-                feedback_scope_mode=FEEDBACK_SCOPE_MODE_BROAD_FEEDBACK_UNIVERSE,
-                source_run_id=source_id,
-                fs_div=payload.get('fs_div'),
+            proof = _completed_summary_cutoff_from_row(
+                dict(source), normalized_market_date=market_date, normalized_scope_mode=source_mode,
+                normalized_source_run_id=source_id, normalized_fs_div=_normalize_feedback_fs_div(payload.get('fs_div')),
             )
         except (TypeError, ValueError):
             return False
@@ -3926,6 +3946,7 @@ class AgentFeedbackRetryService:
         current_parent_started_at: datetime,
         required_prior_parent_run_id: str | None = None,
         point_in_time_recovery: bool = False,
+        reuse_decisions: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> tuple[
         dict[tuple[str, str], tuple[str, str]],
         dict[str, str | None],
@@ -3996,13 +4017,8 @@ class AgentFeedbackRetryService:
                     }
                 )
 
-        mode_matches_by_run_id = {
-            str(row['run_id'] or '').strip(): bool(
-                row['point_in_time_recovery_matches']
-            )
-            for row in rows
-            if str(row['run_id'] or '').strip()
-        }
+        rows_by_run_id = {row['run_id'].strip(): row for row in rows if row['run_id'].strip()}
+        current_payload = rows_by_run_id.get(current_parent_run_id, {}).get('request_payload', {})
 
         def scopes_for_payload(payload: dict[str, Any]) -> dict[str, list[str]]:
             scopes: dict[str, list[str]] = {}
@@ -4040,14 +4056,7 @@ class AgentFeedbackRetryService:
             tuple[str, str, str],
             dict[str, Any],
         ] = {}
-        current_parent_row_id = next(
-            (
-                int(row['id'])
-                for row in rows
-                if str(row['run_id'] or '').strip() == current_parent_run_id
-            ),
-            None,
-        )
+        current_parent_row_id = rows_by_run_id.get(current_parent_run_id, {}).get('id')
 
         def failed_scope_keys_for_run(
             *,
@@ -4156,8 +4165,7 @@ class AgentFeedbackRetryService:
                 row_mode_matches
                 and (
                     child_parent_run_id is None
-                    or mode_matches_by_run_id.get(child_parent_run_id)
-                    is True
+                    or rows_by_run_id.get(child_parent_run_id, {}).get('point_in_time_recovery_matches') is True
                 )
             )
             if lineage_mode_matches:
@@ -4227,11 +4235,21 @@ class AgentFeedbackRetryService:
                 scopes=scopes,
             )
             lease_loss_parent_reusable = lease_loss_parent_is_reusable(
-                row, market_date=market_date, rows=rows,
+                row, market_date=market_date, rows_by_run_id=rows_by_run_id,
             )
-            invalid_authority = (
-                status == 'abandoned' and 'scope_authority' in payload and not lease_loss_parent_reusable
+            versioned_loss = status == 'abandoned' and (
+                'scope_authority' in payload or 'scope_authority' in current_payload
             )
+            if versioned_loss:
+                lease_loss_parent_reusable = (
+                    lease_loss_parent_reusable
+                    and _request_payload_matches_point_in_time_recovery(current_payload, point_in_time_recovery)
+                    and all(
+                        payload.get(field) == current_payload.get(field)
+                        for field in ('source_summary_run_id', 'scope_authority', 'role_symbol_scopes')
+                    )
+                )
+            invalid_authority = versioned_loss and not lease_loss_parent_reusable
             # A pinned ID cannot override a failed authority check. An unpinned
             # lookup must retain this parent as a barrier to older receipts.
             if invalid_authority:
@@ -4254,6 +4272,20 @@ class AgentFeedbackRetryService:
             for role, scoped_symbols in scopes.items():
                 for symbol in scoped_symbols:
                     key = (symbol, role)
+                    child_key = (run_id, symbol, role)
+                    prior_child = latest_child_by_parent_key.get(child_key)
+                    if versioned_loss and prior_child is not None:
+                        # An invalid newest child must still shadow any older success,
+                        # including for a pinned retry. Planning checks the same receipt.
+                        child_id, _ = prior_child
+                        decision = (reuse_decisions or {}).get(symbol, {}).get(role)
+                        if not lease_loss_child_receipt_matches(
+                            parent=row, child=rows_by_run_id.get(child_id, {}),
+                            observed_at=getattr(decision, 'latest_decision_snapshot_observed_at', None),
+                            received_at=getattr(decision, 'latest_feedback_received_at', None),
+                            resumed_at=parent_started_at,
+                        ):
+                            latest_child_by_parent_key[child_key] = (child_id, 'unverified_lease_receipt')
                     if (
                         key in reused_parent_evidence_by_key
                         and (run_id, symbol, role)
@@ -4531,6 +4563,7 @@ class AgentFeedbackRetryService:
                 current_parent_started_at=normalized_parent_started_at,
                 required_prior_parent_run_id=reuse_parent_run_id,
                 point_in_time_recovery=point_in_time_recovery,
+                reuse_decisions=reuse_decisions,
             )
 
         def decision_is_reusable(symbol: str, role: str) -> bool:

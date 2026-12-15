@@ -268,3 +268,41 @@ def test_non_session_source_date_remains_an_explicit_unknown_cohort():
 
     assert result['observations'][0]['outcome'] == 'censored'
     assert result['observations'][0]['censored_reason'] == 'non_session_source_day'
+
+
+def test_historical_snapshot_read_streams_both_market_claims_in_one_pass(monkeypatch):
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    from app import db
+    from app.orders.entry_expectancy_observations import _load_inputs
+
+    with db.isolated_engine.connect() as connection:
+        table = 'signal_decider_decision_snapshots'
+        connection.exec_driver_sql(f'CREATE TEMP TABLE {table} AS SELECT * FROM {table} WITH NO DATA')
+        connection.exec_driver_sql(f"""
+            INSERT INTO {table}
+                (id, market_date, symbol, agent_name, next_day_open_action, created_at, request_payload)
+            SELECT n, '2026-11-09', '005930', 'signal-decider', 'wait', '2026-11-09 19:00+09',
+                   CASE WHEN n = 130 THEN NULL ELSE json_build_object('symbol_day_context', json_build_object(
+                       'market', 'KOSPI', 'company', json_build_object('market', CASE WHEN n = 129
+                           THEN 'KOSDAQ' ELSE 'KRX' END))) END
+            FROM generate_series(1, 130) n
+        """)
+        connection.commit()
+        calls = []
+
+        @event.listens_for(connection, 'before_cursor_execute')
+        def record(_conn, cursor, statement, _params, _context, _many):
+            if table in statement:
+                calls.append((bool(getattr(cursor, 'name', None)), statement.count(f'{table}.request_payload')))
+
+        monkeypatch.setattr(db, 'IsolatedSessionLocal', lambda: Session(bind=connection))
+        rows = _load_inputs(start_date=date(2026, 11, 9), end_date=date(2026, 11, 10),
+                            as_of=datetime(2026, 11, 10, 8, tzinfo=KST))['snapshots']
+        claims = {r.id: (r.symbol_day_market_claim, r.company_market_claim) for r in rows}
+        assert len(rows) == len(claims) == 130
+        assert all(claims[i] == ('KOSPI', 'KRX') for i in range(1, 129))
+        assert claims[129] == ('KOSPI', 'KOSDAQ')
+        assert claims[130] == (None, None)
+        assert calls == [(True, 1)]

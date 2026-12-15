@@ -350,8 +350,12 @@ Core resolves the named upstream run, verifies its cutoff and both sets,
 and validates the admission digest against the full admitted universe.
 Only previously saved decisions with matching child receipts and current
 input evidence can be reused. A completed child may have been persisted
-after the last parent checkpoint. Check each role and symbol before
-counting the outstanding work.
+after the last parent checkpoint. For a versioned interrupted decision,
+the child must have started, received that exact decision, and finished
+before or at lease loss. Both recovery and planning check the same
+receipt window, original summary, role assignments and input mode.
+A missing receipt cannot be replaced by the snapshot creation time.
+Check each role and symbol before counting the outstanding work.
 
 `EOD_AUTO_PYKRX_EXPIRED_CURRENT_ONLY_ADMISSION_ENABLED` defaults to `false` and
 requires product approval before enablement. When enabled, only the live
