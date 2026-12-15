@@ -59,8 +59,14 @@ def verified_audits(doc: dict, week_start: date) -> list[dict]:
 
 
 def save_review(report: dict, directory: Path) -> Path:
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = directory / (date.fromisoformat(report['week_start']).isoformat() + '.json')
+    return save_artifact(report, path)
+
+
+def save_artifact(report: dict, path: Path) -> Path:
+    """Publish by exclusive hard link. A concurrent writer can only reuse identical evidence."""
+    directory = path.parent
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     document = dict(report, content_sha256=_digest(report))
     fd, tmp = tempfile.mkstemp(dir=directory, prefix='.weekly-')
     try:

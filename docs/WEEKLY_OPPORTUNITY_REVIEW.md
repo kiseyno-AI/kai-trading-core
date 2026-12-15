@@ -73,3 +73,74 @@ retries reuse the first report. Keep earlier evidence when investigating revisio
 - The report always denies promotion. Review coverage first. Freeze candidate
   rules before observing later weeks, purge overlapping outcomes, preserve failed
   trials, and require separate validation before any strategy or contract change.
+
+## Prospective WAIT experiment
+
+The separate shadow command freezes one question before observing outcomes.
+Would removing signal-decider WAITs with the initial reason
+`extended_entry_price` improve the Core preopen monitor simulation? Short-term
+entries, even on the same symbol, stay in both arms. A decision needs to be
+known after registration. The first cohort starts on the next KST Monday.
+Historical reviews cannot enter the trial.
+
+Run from Core apps/api on a trusted host. Use the same reviewed revision,
+a private trial directory and the same OpenClaw workspaces throughout.
+Keep the trial SHA-256 printed by registration separately as PIN.
+The CLI uses the system clock. It accepts no historical capture time.
+
+```sh
+umask 077
+python -m app.internal.weekly_forward_trial register \
+  --root "$TRIAL" --agent-root "$HOME/.openclaw"
+python -m app.internal.weekly_forward_trial capture \
+  --root "$TRIAL" --pin "$PIN" --agent-root "$HOME/.openclaw"
+python -m app.internal.weekly_forward_trial assess \
+  --root "$TRIAL" --pin "$PIN" --review "$PRIVATE_REPORT_DIR/$MONDAY.json" \
+  --watch-root "$CORE_ROOT/apps/api/var/decider-evaluation-refresh/watch-audit"
+python -m app.internal.weekly_forward_trial status --root "$TRIAL" --pin "$PIN"
+```
+
+- Register once. Schedule capture once per KRX day within two hours before
+  exchange open. Both ends of the bounded read-only transaction must be
+  inside that window. On retries the first valid snapshot wins. Missing,
+  late and ambiguous inputs cannot be reconstructed from closing plan state.
+  The manifest binds the entry policy version, policy fingerprint, both
+  workspace AGENTS.md hashes, cash and rule thresholds. The hashes cover
+  those files, not the entire deployed model or every invocation.
+- Assess consecutive Monday cohorts after the weekly review, earliest
+  Saturday 09:00 KST. Retain contract.json, preopen/ and weeks/ outside Git.
+  Identical retries reuse sealed reports. Report hashes, session digests,
+  chained parents and decision IDs protect against accidental revisions,
+  week gaps and repeated observations. Keep private backups. Hashes require
+  trusted local storage and do not authenticate the source.
+- Start each week flat with KRW 10 million in each arm. Share available cash
+  and quote depth across roles within an arm. Require entry and exit
+  verification and a frozen or stored plan quantity. A complete untouched
+  watch adds no trade. A changed week needs an executable exclusion.
+  Only removing all proven entries leaves an all-cash candidate at 0%.
+  Insufficient cash, shared size conflicts, reference sizes, missing
+  evidence or unclosed exposure hold review. Do not skip such weeks.
+  An incomplete week restarts the review window from zero while retaining
+  the full risk history. A new eight-week sample must accumulate. Require
+  ledger enrollment within one minute of the open. Count a pending watch
+  as untouched only with an observed ask in the final 15 minutes. This
+  coverage check cannot prove uninterrupted streaming.
+- The research defaults require eight changed weeks. In both ordinary
+  and +100 bp round-trip cost runs require positive cumulative candidate
+  P&L and at least 0.05 percentage points mean weekly advantage on changed
+  weeks even after dropping the best difference. This sensitivity check
+  supplies no statistical guarantee. The strongest result is
+  `ready_for_review`. Every state retains the baseline and denies promotion.
+- Stop the shadow candidate on contract drift, a single weekly lag of
+  1 percentage point or a drawdown of 3% of the initial simulated cash
+  from peak cumulative P&L at weekly closes, including stressed runs.
+  These fixed-notional limits are research defaults. A stop is terminal
+  for that experiment, including after review readiness. Inspect the
+  evidence before registering any replacement.
+
+The frozen preopen cohort can differ from later intraday eligibility.
+Late decisions, actual Exec veto timing, reservations, existing holdings,
+account constraints and broker fills are outside the paired model.
+Do not use a positive result as authority to order, merge, install an
+agent, activate a policy or restore a retired version. A capture, assessment
+or integrity failure leaves live Core, Exec and protective sells unchanged.
