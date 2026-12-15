@@ -49,15 +49,20 @@ def capture_plans(*, day: date) -> list[dict]:
 
     counts = Counter(row.id for row in rows)
     result = []
+    marked: set[int] = set()
     for row in rows:
-        if counts[row.id] != 1:
-            continue
         watch = watch_from_snapshot(row, market_date=day)
         if watch is None:
             continue
         identity = dict(decision_snapshot_id=str(watch.decision_snapshot_id), decision_agent_name=watch.decision_agent_name,
                         symbol=watch.symbol, market_date=day.isoformat(), source_market_date=watch.source_market_date)
         _identity(identity)
+        if counts[row.id] != 1:
+            if row.id not in marked:
+                result.append(dict(identity, observed_at=_aware(watch.observed_at).isoformat(),
+                                   ambiguous_plan_count=counts[row.id]))
+                marked.add(row.id)
+            continue
         plan = _plan_snapshot([dict(row._mapping, source_market_date=watch.source_market_date)], identity)
         if plan is None:
             continue

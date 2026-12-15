@@ -10,10 +10,14 @@ from app.market.session import KRX_EXCHANGE_CALENDAR, get_krx_exchange_calendar_
 from app.orders.entry_pattern_entry_score import ENTRY_SELECTION_POLICY_FINGERPRINT, ENTRY_SELECTION_POLICY_VERSION
 
 
+class TrialError(ValueError):
+    """Fixed diagnostic text safe for the private scheduler."""
+
+
 def protocol(now: datetime, agent_hash: str) -> dict:
     now = _aware(now)
     if not re.fullmatch('[0-9a-f]{64}', agent_hash):
-        raise ValueError('Expected agent contract digest')
+        raise TrialError('Expected agent contract digest')
     return {
         'schema': 'krx_wait_forward_v1', 'authority': 'offline_research_only', 'promotion_allowed': False,
         'registered_at': now.isoformat(), 'first_week': (now.date() + timedelta(days=7 - now.weekday())).isoformat(),
@@ -53,17 +57,19 @@ def compare(contract: dict, report: dict, sessions: list[dict], snapshots: dict[
             or not all(re.fullmatch('[a-f0-9]{64}', sources[k])
                        for k in ('exec', 'monitor_learning', 'audit_export', 'audits', 'plans'))
             or [s['market_date'] for s in sessions] != days):
-        raise ValueError('Mismatched weekly review')
+        raise TrialError('Mismatched weekly review')
     watches, ledger = _cohort(sessions, week)
     result: dict = dict(pair=None, removed_ids=[], cohort_ids=[], reason=None)
     registered = _aware(contract['registered_at'])
     cases = {c['decision_snapshot_id']: c for c in report['cases']}
     if len(cases) != len(report['cases']) or set(cases) != watches.keys() | ledger.keys():
-        raise ValueError('Mismatched review cases')
+        raise TrialError('Mismatched review cases')
     for snapshot in snapshots.values():
         if snapshot['agent_contract_sha256'] != contract['agent_contract_sha256']:
             return dict(result, reason='contract_drift')
         for plan in snapshot['plans']:
+            if plan.get('ambiguous_plan_count'):
+                continue
             if (_aware(plan['observed_at']) > registered and any(
                     plan[k] is not None and plan[k] != contract[k] for k in ('policy', 'policy_fingerprint'))):
                 return dict(result, reason='contract_drift')
@@ -78,13 +84,15 @@ def compare(contract: dict, report: dict, sessions: list[dict], snapshots: dict[
         for plan in snapshot['plans']:
             key, role, symbol = _identity(plan)
             if key in seen or plan['market_date'] != day or plan['source_market_date'] >= day:
-                raise ValueError('Conflicting preopen decision')
+                raise TrialError('Conflicting preopen decision')
             seen.add(key)
             observed = _aware(plan['observed_at'])
             if observed <= registered:
                 continue
+            if plan.get('ambiguous_plan_count'):
+                return dict(result, reason='ambiguous_plan')
             if not observed <= _aware(plan['as_of']) <= cutoff:
-                raise ValueError('Unproven plan timestamp')
+                raise TrialError('Unproven plan timestamp')
             if plan['eligibility'] == 'blocked':
                 continue
             if (plan['eligibility'] != 'monitor_candidate' or plan['blocking_codes'] != []
@@ -103,13 +111,13 @@ def compare(contract: dict, report: dict, sessions: list[dict], snapshots: dict[
             final = case['plan']
             if (_identity(case) != (key, role, symbol) or case['market_date'] != day
                     or (final and final['decision_fingerprint'] != plan['decision_fingerprint'])):
-                raise ValueError('Changed decision')
+                raise TrialError('Changed decision')
             for source in (row, watch):
                 if (_identity(source) != (key, role, symbol) or source['market_date'] != day
                         or source['source_market_date'] != plan['source_market_date']
                         or _aware(source['observed_at']) != observed
                         or _aware(source['tracking_started_at']) < observed):
-                    raise ValueError('Observation mismatch')
+                    raise TrialError('Observation mismatch')
             latest = KRX_EXCHANGE_CALENDAR.session_open(day) + timedelta(seconds=contract['max_start_delay_s'])
             if _aware(row['tracking_started_at']) > latest:
                 return dict(result, reason='late_tracking')

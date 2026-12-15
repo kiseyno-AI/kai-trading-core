@@ -8,7 +8,7 @@ from pathlib import Path
 
 from app.agent_context.model_identity import DECIDER_ROLES
 from app.analytics.monitor_learning import _aware, _digest
-from app.analytics.weekly_forward_trial import compare, protocol, session_dates, verdict
+from app.analytics.weekly_forward_trial import TrialError, compare, protocol, session_dates, verdict
 from app.internal.weekly_opportunity_review import _read, load_sessions, save_artifact, save_review
 from app.market.session import KRX_EXCHANGE_CALENDAR, get_krx_exchange_calendar_day
 from app.market.clock import KST
@@ -17,7 +17,7 @@ from app.market.clock import KST
 def _verified(doc: dict) -> dict:
     body = dict(doc)
     if body.pop('content_sha256') != _digest(body):
-        raise ValueError('Changed forward evidence')
+        raise TrialError('Changed forward evidence')
     return body
 
 
@@ -35,14 +35,14 @@ class ForwardTrial:
         if pin != _digest(self.contract) or self.contract != protocol(
             datetime.fromisoformat(self.contract['registered_at']), self.contract['agent_contract_sha256']
         ):
-            raise ValueError('Forward protocol mismatch')
+            raise TrialError('Forward protocol mismatch')
 
     def _snapshot(self, day: date) -> dict:
         doc = _verified(_read(self.root / 'preopen' / f'{day}.json'))
         captured = _aware(doc['captured_at'])
         if (doc['trial'] != self.pin or captured.date() != day
                 or not self._in_window(captured)):
-            raise ValueError('Wrong preopen snapshot')
+            raise TrialError('Wrong preopen snapshot')
         return doc
 
     @staticmethod
@@ -58,7 +58,7 @@ class ForwardTrial:
         if not get_krx_exchange_calendar_day(day).is_open:
             return 'closed'
         if not self._in_window(started):
-            raise ValueError('Outside preopen window')
+            raise TrialError('Outside preopen window')
         if self.status()['state'] == 'rolled_back':
             return 'stopped'
         path = self.root / 'preopen' / f'{day}.json'
@@ -68,7 +68,7 @@ class ForwardTrial:
         plans = query(day=day)
         captured = _aware(clock())
         if captured < started or captured.date() != day or not self._in_window(captured):
-            raise ValueError('Missed preopen cutoff')
+            raise TrialError('Missed preopen cutoff')
         save_artifact(dict(trial=self.pin, captured_at=captured.isoformat(),
                            agent_contract_sha256=agent_hash, plans=plans), path)
         return 'captured'
@@ -82,7 +82,7 @@ class ForwardTrial:
             item = _verified(_read(path))
             if (path.name != f'{week}.json' or item['week_start'] != week.isoformat()
                     or item['parent_sha256'] != parent or seen.intersection(item['cohort_ids'])):
-                raise ValueError('Broken trial history')
+                raise TrialError('Broken trial history')
             seen.update(item['cohort_ids'])
             history.append(item)
             parent = _digest(item)
@@ -93,7 +93,7 @@ class ForwardTrial:
         history = self._history()
         stop = self.root / 'stop.json'
         if stop.exists() and (not history or _verified(_read(stop)) != history[-1]):
-            raise ValueError('Lost terminal evidence')
+            raise TrialError('Lost terminal evidence')
         return dict(verdict(self.contract, history), latest=history[-1] if history else None,
                     trial=self.pin, next_week=(date.fromisoformat(self.contract['first_week'])
                                               + timedelta(weeks=len(history))).isoformat())
@@ -106,14 +106,14 @@ class ForwardTrial:
         index = (week - first).days // 7
         if (week.weekday() or not 0 <= index <= len(history)
                 or _aware(now) < datetime.combine(week + timedelta(days=5), time(9), KST)):
-            raise ValueError('Expected next completed forward week')
+            raise TrialError('Expected next completed forward week')
         if verdict(self.contract, history[:index])['state'] == 'rolled_back':
-            raise ValueError('Shadow trial has stopped')
+            raise TrialError('Shadow trial has stopped')
         snapshots = {day.isoformat(): self._snapshot(day) for day in session_dates(week)
                      if (self.root / 'preopen' / f'{day}.json').exists()}
         row = compare(self.contract, report, sessions, snapshots)
         if any(set(r['cohort_ids']).intersection(row['cohort_ids']) for r in history[:index]):
-            raise ValueError('Reused decision')
+            raise TrialError('Reused decision')
         record = dict(row, week_start=week.isoformat(), report_sha256=_digest(report),
                       preopen_sha256=_digest(snapshots),
                       parent_sha256=_digest(history[index - 1]) if index else self.pin)
@@ -160,6 +160,8 @@ def main(argv=None) -> None:
         else:
             output = trial.status()
         print(json.dumps(output, sort_keys=True, allow_nan=False))
+    except TrialError as exc:
+        parser.exit(1, f'Forward trial failed ({args.command}). {exc}. Keep the baseline.\n')
     except Exception as exc:
         parser.exit(1, f'Forward trial failed ({type(exc).__name__}). Keep the baseline and verify evidence.\n')
 

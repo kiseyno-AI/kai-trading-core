@@ -70,7 +70,9 @@ def test_wait_watch_scope_excludes_conflicting_accounts_and_preserves_independen
     insert_plan(18, source_market_date=date(2026, 12, 3))
     insert_plan(19, broker_name='other')
     plans = capture_plans(day=DAY)
-    assert [(row['decision_snapshot_id'], row['decision_agent_name']) for row in plans] == [
+    assert plans[1]['ambiguous_plan_count'] == 2 and plans[1]['decision_snapshot_id'] == '11'
+    assert 'eligibility' not in plans[1]
+    assert [(row['decision_snapshot_id'], row['decision_agent_name']) for row in plans if 'eligibility' in row] == [
         ('10', 'signal-decider'), ('12', 'short-term-decider'),
     ]
     assert plans[0]['eligibility'] == 'blocked'

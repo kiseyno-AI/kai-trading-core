@@ -64,6 +64,7 @@ def save_review(report: dict, directory: Path) -> Path:
 
 
 def save_artifact(report: dict, path: Path) -> Path:
+    """Publish by exclusive hard link. A concurrent writer can only reuse identical evidence."""
     directory = path.parent
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     document = dict(report, content_sha256=_digest(report))

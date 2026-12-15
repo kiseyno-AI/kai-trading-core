@@ -133,6 +133,7 @@ def test_stop_is_latched_even_after_ready_and_later_wins(bad, reason):
 
 
 @pytest.mark.parametrize('change, expected', [
+    (lambda p, r: p.update(ambiguous_plan_count=2), 'hold'),
     (lambda p, r: p.update(policy_fingerprint='c'*64), 'rolled_back'),
     (lambda p, r: p.update(policy='changed'), 'rolled_back'),
     (lambda p, r: p.update(eligibility='blocked'), 'collecting'),
@@ -234,3 +235,44 @@ def test_missing_terminal_week_cannot_resurrect_the_experiment(tmp_path):
     (tmp_path/'weeks'/'2026-12-07.json').unlink()
     with pytest.raises(ValueError):
         ForwardTrial(tmp_path, trial.pin).status()
+
+
+def test_competing_preopen_writers_cannot_overwrite_winner(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    trial = ForwardTrial.register(tmp_path, now=NOW, agent_hash=AGENTS)
+    start = datetime(2026, 12, 7, 8, 30, tzinfo=KST)
+    barrier = Barrier(2)
+
+    def write(i):
+        def query(**_):
+            barrier.wait(timeout=5)
+            return [{'writer': i}]
+        try:
+            return trial.capture(clock=lambda: start, agent_hash=AGENTS, query=query)
+        except ValueError:
+            return 'conflict'
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(write, [1, 2])) == ['captured', 'conflict']
+    assert trial.capture(clock=lambda: start, agent_hash=AGENTS, query=lambda **_: pytest.fail()) == 'reused'
+
+
+def test_interrupted_stop_only_accepts_exact_retry(tmp_path, monkeypatch):
+    from app.internal import weekly_forward_trial as cli
+
+    trial, report, sessions = sample(tmp_path, agent='d'*64)
+    with monkeypatch.context() as m:
+        def fail(*_):
+            raise OSError('interrupted')
+        m.setattr(cli, 'save_review', fail)
+        with pytest.raises(OSError):
+            trial.assess(report, sessions, now=SAT)
+    with pytest.raises(ValueError):
+        trial.status()
+    other = {k: v for k, v in report.items() if k != 'content_sha256'}
+    other['changed'] = True
+    with pytest.raises(ValueError):
+        trial.assess(dict(other, content_sha256=_digest(other)), sessions, now=SAT)
+    assert trial.assess(report, sessions, now=SAT)['state'] == 'rolled_back'
