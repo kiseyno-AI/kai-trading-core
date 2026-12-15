@@ -75,7 +75,7 @@ def _trip(row: dict, week_start: date, score_field: str) -> _Trip | str:
         return 'invalid_identity'
     week_end = week_start + timedelta(days=4)
     try:
-        enrolled = date.fromisoformat(row.get('market_date'))
+        enrolled = date.fromisoformat(row.get('market_date', ''))
     except (TypeError, ValueError):
         return 'invalid_time'
     if row['market_date'] != enrolled.isoformat():
@@ -87,8 +87,10 @@ def _trip(row: dict, week_start: date, score_field: str) -> _Trip | str:
     if row.get('status') not in ('target_exited', 'stop_exited'):
         return 'not_closed'
     entry, exit_quote = row.get('entry'), row.get('exit')
+    if not isinstance(entry, dict) or not isinstance(exit_quote, dict):
+        return 'unverified_liquidity'
     for event, side in ((entry, 'ask'), (exit_quote, 'bid')):
-        if (not isinstance(event, dict) or event.get('kind') != side or event.get('liquidity_verified') is not True
+        if (event.get('kind') != side or event.get('liquidity_verified') is not True
                 or event.get('execution_model') != f'top_{side}_simulation'):
             return 'unverified_liquidity'
         if type(event.get('size')) is not int or event['size'] <= 0:
@@ -145,7 +147,7 @@ def exclusion_reason(row: dict, *, week_start: date, score_field: str = 'confide
 
 def _scenario(trips: list[_Trip], scenario: str, baseline: Decimal, challenger: Decimal, cash: int) -> dict:
     events = []
-    blocked = Counter()
+    blocked: Counter[str] = Counter()
     for trip in trips:
         threshold = challenger if scenario == trip.role else baseline
         if scenario == _HINDSIGHT:
@@ -164,8 +166,8 @@ def _scenario(trips: list[_Trip], scenario: str, baseline: Decimal, challenger: 
         events.append((trip.bid.received, True, trip.key, trip))
 
     balance = Decimal(cash)
-    held = set()
-    consumed = Counter()
+    held: set[int] = set()
+    consumed: Counter[tuple[str, bool, datetime]] = Counter()
     executed = 0
     for _, is_exit, key, trip in sorted(events):
         if is_exit and key not in held:
@@ -209,7 +211,7 @@ def replay_week(
     challenger = max(Decimal(0), baseline - Decimal('0.5'))
     ids = Counter(row['decision_snapshot_id'] for row in paper_trades if type(row.get('decision_snapshot_id')) is int)
     trips = []
-    excluded = Counter()
+    excluded: Counter[str] = Counter()
     for row in paper_trades:
         result = _trip(row, week_start, score_field)
         if isinstance(result, str):

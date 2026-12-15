@@ -98,7 +98,7 @@ def review_cases(*, week_start: date, sessions: list[dict], execution: dict, pla
     for key in sorted(watches.keys() | ledger.keys(), key=int):
         paper = ledger.get(key)
         watch = watches.get(key)
-        row = paper or watch
+        row = paper if paper is not None else watches[key]
         identity = _identity(row)
         _, role, symbol = identity
         day = row['market_date']
@@ -128,8 +128,10 @@ def review_cases(*, week_start: date, sessions: list[dict], execution: dict, pla
     return cases
 
 
-def _cohort(sessions: list[dict], week_start: date) -> tuple[dict, dict]:
-    watches, ledger, identities = {}, {}, {}
+def _cohort(sessions: list[dict], week_start: date) -> tuple[dict[str, dict], dict[str, dict]]:
+    watches: dict[str, dict] = {}
+    ledger: dict[str, dict] = {}
+    identities: dict[str, tuple[tuple[str, str, str], str]] = {}
     for session in sorted(sessions, key=lambda s: s['market_date']):
         day = date.fromisoformat(session['market_date'])
         if not week_start <= day <= week_start + timedelta(days=4):
@@ -167,8 +169,9 @@ def _paper_result(row: dict | None, week_start: date) -> tuple[str, float | None
 
 
 def _summary(cases: list[dict]) -> dict:
-    retrospective = defaultdict(Counter)
-    events, decisions = Counter(), Counter()
+    retrospective: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    events: Counter[str] = Counter()
+    decisions: Counter[str] = Counter()
     for case in cases:
         plan = case['plan'] or {}
         tags = {'plan:' + code for code in plan.get('blocking_codes', [])}

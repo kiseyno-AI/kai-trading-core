@@ -73,7 +73,7 @@ def _complete(row: dict, *, closed: bool = False) -> bool:
     try:
         for key in ('source_market_date', 'target_market_date'):
             value = row.get(prefix + key)
-            if date.fromisoformat(value).isoformat() != value:
+            if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
                 return False
     except (TypeError, ValueError):
         return False
@@ -168,7 +168,8 @@ def _attribute(doc: dict, start: datetime, end: datetime) -> dict:
     for rows, key in ((orders, 'submitted_at'), (fills, 'filled_at')):
         if any(not start <= _instant(row[key]) < end for row in rows.values()):
             raise ValueError('Exec row outside the requested week')
-    by_decision, decisions_by_order = {}, {}
+    by_decision: dict[str, dict] = {}
+    decisions_by_order: dict[str, dict] = {}
     missing_fills = False
     for fill in fills.values():
         key = fill['broker_order_pk']
