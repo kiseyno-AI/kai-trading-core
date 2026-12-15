@@ -55,6 +55,7 @@ def _directory(role, day):
 
 def _history(role, day):
     directory = _directory(role, day)
+    profile_hash = shadow.digest(shadow.profile(role))
     records = []
     for path in directory.glob('*.json'):
         try:
@@ -66,6 +67,7 @@ def _history(role, day):
                 raise ValueError
             fields = ('started_at', 'symbol', 'status', 'error', 'elapsed_ms', 'usage')
             record = {key: data.get(key) for key in fields}
+            record['current_profile'] = data.get('profile_sha256') == profile_hash
         except (KeyError, ValueError, OSError, RecursionError):
             record = {'status': 'unreadable'}
         records.append(dict(record, file=path.name))
@@ -79,6 +81,7 @@ def _history(role, day):
                 active += 1
     counts = Counter(row['status'] for row in records)
     info = dict(market_date=directory.name if directory.name != role else None, active=active,
+                current_profile_ok=sum(r['status'] == 'ok' and r['current_profile'] for r in records),
                 ok=counts['ok'], error=counts['error'], unreadable=counts['unreadable'], directory=str(directory))
     return info, records
 
@@ -173,6 +176,8 @@ def main(argv=None):
         result = _command(args)
     except AgentError as exc:
         result = {'error': str(exc)}
+    except ValueError:
+        result = {'error': 'invalid_local_configuration'}
     except OSError:
         result = {'error': 'local_storage_unavailable'}
     print(json.dumps(dict(result, shadow_only=True), ensure_ascii=False, allow_nan=False, indent=2))

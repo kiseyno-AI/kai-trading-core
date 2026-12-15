@@ -87,3 +87,35 @@ def test_concurrent_requests_cannot_launch_the_same_observation_twice(tmp_path, 
         results = list(pool.map(request, range(2)))
     assert len(sent) == 1 and sum(r['cached'] for r in results) == 1
     assert all(r['status'] == 'ok' for r in results)
+
+
+@pytest.mark.parametrize('role', shadow.ROLES)
+def test_profile_includes_only_the_matching_canonical_analyst_contract(role):
+    from app.agent_context.roles import DEFAULT_AGENT_NAMES
+
+    prompt, _ = shadow.profile(role)
+    for name in DEFAULT_AGENT_NAMES:
+        canonical = shadow.ROLE_ROOT.parent / 'openclaw' / 'v1' / name / 'AGENTS.md'
+        assert (canonical.read_text(encoding='utf-8').strip() in prompt) == (name == role)
+
+
+def test_canonical_contract_changes_prevent_stale_reuse(tmp_path, monkeypatch):
+    import shutil
+
+    root = tmp_path / 'contracts'
+    shutil.copytree(shadow.ROLE_ROOT / ROLE, root / 'codex' / ROLE)
+    canonical = root / 'openclaw' / 'v1' / ROLE / 'AGENTS.md'
+    canonical.parent.mkdir(parents=True)
+    monkeypatch.setattr(shadow, 'ROLE_ROOT', root / 'codex')
+    monkeypatch.setattr(shadow, 'execute', lambda *args, **kw: (answer('005930'), {}))
+
+    def request(cached_only=False):
+        return shadow.observe(tmp_path, ROLE, DAY, '005930', fixture_row(), dry_run=False, cached_only=cached_only)
+
+    with pytest.raises(FileNotFoundError):
+        request()
+    canonical.write_text('Calibration A')
+    assert request()['status'] == 'ok'
+    assert request(True)['cached']
+    canonical.write_text('Calibration B')
+    assert request(True)['error'] == 'cache_miss'

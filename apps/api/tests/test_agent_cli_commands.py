@@ -59,9 +59,10 @@ def test_private_observations_can_be_compared_offline(capsys, isolated, tmp_path
     assert first['shadow_only'] and len(isolated) == 2
     assert invoke(capsys, ARGS + ['--cached-only'])['cached'] == 2
     assert invoke(capsys, ARGS)['cached'] == 2 and len(isolated) == 2
-    assert invoke(capsys, ['status', ROLE])['roles'][ROLE]['ok'] == 2
+    info = invoke(capsys, ['status', ROLE])['roles'][ROLE]
+    assert info['ok'] == info['current_profile_ok'] == 2
     logs = invoke(capsys, ['logs', ROLE, '--date', DAY, '--limit', '1'])['records']
-    assert len(logs) == 1 and logs[0]['status'] == 'ok'
+    assert len(logs) == 1 and logs[0]['status'] == 'ok' and logs[0]['current_profile']
     assert (tmp_path / ROLE / DAY / logs[0]['file']).is_file()
     assert list((tmp_path / 'reports' / ROLE / DAY).glob('*.json'))
     target = tmp_path / ROLE / DAY / logs[0]['file']

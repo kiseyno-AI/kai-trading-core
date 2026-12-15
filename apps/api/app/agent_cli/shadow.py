@@ -25,7 +25,14 @@ def profile(role: str) -> tuple[str, dict]:
         raise ValueError('unknown role')
     root = ROLE_ROOT / role
     files = ('AGENTS.md', 'MEMORY.md', 'skills/analysis/SKILL.md')
-    text = '\n'.join((root / name).read_text(encoding='utf-8').strip() for name in files)
+    sources = [root / name for name in files]
+    if role in DEFAULT_AGENT_NAMES:
+        # Reuse this analyst's complete calibration and output rules across runtimes.
+        sources.append(ROLE_ROOT.parent / 'openclaw' / 'v1' / role / 'AGENTS.md')
+    instructions = [path.read_text(encoding='utf-8').strip() for path in sources]
+    if not all(instructions):
+        raise ValueError('empty role instructions')
+    text = '\n'.join(instructions)
     config = tomllib.loads((root / 'config.toml').read_text(encoding='utf-8'))
     if (set(config) != {'timeout_seconds', 'reasoning_effort'}
             or type(config['timeout_seconds']) is not int or not 10 <= config['timeout_seconds'] <= 600
