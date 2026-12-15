@@ -262,14 +262,20 @@ def test_one_reused_symbol_and_one_new_child_share_the_proven_role_scope(stored,
         _completed_feedback_result(symbols=symbols, cutoff_at=CUTOFF), invocation_symbols=None)
     stored.execute(Stage.__table__.update().where(Stage.stage_id == 'agent_feedback_summaries')
                    .values(details={'completion_scope_proof': proof}))
+    # A provider transition during recovery must preserve proven prior work.
     _prior_child(stored, TECH, symbols=ranked_symbols)
+    stored.execute(Feedback.__table__.update().where(Feedback.agent_name == TECH)
+                   .values(summary_payload={'model': 'openclaw/legacy'}))
     stored.execute(Run.__table__.insert().values(
         id=11, run_id='new', market_date=DAY, status='completed', completed_at=CUTOFF,
-        request_payload=dict(parent_run_id='summary-run', knowledge_cutoff_at=CUTOFF.isoformat())))
+        request_payload={'parent_run_id': 'summary-run', 'knowledge_cutoff_at': CUTOFF.isoformat(),
+                         'technical_backend': 'codex_cli'}))
     keys = dict(role=TECH, symbol='000002', market_date=DAY.isoformat())
     stored.execute(Feedback.__table__.insert().values(
         id=11, market_date=DAY, agent_name=TECH, symbol='000002', run_id='new',
         context_payload=dict(**keys, request_run_id='new'),
+        summary_payload={'model': 'codex-cli/default',
+                         'decision_provenance': {'runtime_contract': {'provider': 'codex_cli'}}},
         feedback_payload=dict(**keys, response_contract_valid=True)))
     stored.commit()
     rows = load_cohort(TECH, DAY)

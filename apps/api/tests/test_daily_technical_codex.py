@@ -126,3 +126,12 @@ def test_bad_responses_bound_calls_but_skipped_symbols_can_recover_in_a_new_pare
     assert send.call_count == 3
     result = DailyTechnicalCodex().dispatch_batch(spec=SPEC, market_date=DAY, batch_items=[source('005930')])
     assert result['decoded'] == answer('005930') and send.call_count == 4
+
+
+@pytest.mark.parametrize(('roles', 'parent'), [([ROLE], None), ([ROLE, 'eod-summarizer'], 'parent')])
+def test_daily_cli_requires_a_technical_only_child(roles, parent):
+    with pytest.raises(ValueError, match='technical-only child run'):
+        dispatch.AgentFeedbackOrchestrator().dispatch_for_symbols(
+            market_date=DAY, symbols=['005930'], roles=roles, parent_run_id=parent,
+            technical_codex=DailyTechnicalCodex(),
+        )
