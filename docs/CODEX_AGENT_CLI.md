@@ -39,7 +39,7 @@ Each directory under [runtime_contracts/codex](../runtime_contracts/codex) has i
 | weekly-analyst | Aggregate touch, fill and simulation counts, testable hypotheses |
 | data-integrity-auditor | Daily coverage, finding counts and missing proofs |
 
-Each call runs `codex exec` in a temporary workspace with a fresh home, an ephemeral session, a link to the operator's existing login and read-only sandbox settings. Shell, app, plugin, memory, web and multi-agent features are disabled. The runner rejects tool events, incomplete turns and invalid JSON. The default CLI model can change over time. Record CLI and model versions separately for controlled benchmarks. No long-lived agent service is required.
+Each call runs `codex exec` in a temporary workspace with a fresh home, an ephemeral session, a link to the operator's existing login and read-only sandbox settings. Shell, app, plugin, memory, web and multi-agent features are disabled. The technical summarizer supplies [Codex structured output](https://learn.chatgpt.com/docs/non-interactive-mode) with a temporary JSON schema for nested views and scenarios. The schema participates in the profile hash. Empty lists and nullable fields preserve missing evidence. The runner rejects tool events, incomplete turns and invalid JSON. Core contract checks remain mandatory. The default CLI model can change over time. Record CLI and model versions separately for controlled benchmarks. No long-lived agent service is required.
 
 ## Evidence and reproducibility
 

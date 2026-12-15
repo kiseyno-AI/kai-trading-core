@@ -130,3 +130,35 @@ def test_missing_login_stops_before_process_launch(tmp_path, monkeypatch):
 def test_reject_oversized_answer_even_if_valid_json(fake_cli):
     with pytest.raises(AgentError, match='^codex_invalid_output$'):
         fake_cli(_DONE, answer='{"text":"' + 'x' * 256_000 + '"}')
+
+
+def test_technical_schema_is_given_to_codex_outside_prompt_and_removed_after_turn(tmp_path, monkeypatch):
+    from app.agent_cli.runner import output_schema
+
+    schema = output_schema('technical-summarizer')
+    assert schema and output_schema('signal-decider') is None
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path))
+    (tmp_path / 'auth.json').write_text('fixture')
+    binary = tmp_path / 'codex'
+    binary.write_text(f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+schema_path = Path(sys.argv[sys.argv.index('--output-schema') + 1])
+schema = json.loads(schema_path.read_text())
+def check(field):
+    if field.get('type') == 'object':
+        assert field['additionalProperties'] is False
+        assert set(field['properties']) == set(field['required'])
+        for sub in field['properties'].values():
+            check(sub)
+    if field.get('type') == 'array':
+        check(field['items'])
+check(schema)
+assert 'scenarios' in json.dumps(schema) and 'private' not in json.dumps(schema)
+assert sys.stdin.read() == 'private'
+Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(json.dumps(dict(file=str(schema_path))))
+print('{{"type":"turn.completed"}}')
+""")
+    binary.chmod(0o700)
+    result, _ = execute('private', binary=str(binary), schema=schema)
+    assert not Path(result['file']).exists()

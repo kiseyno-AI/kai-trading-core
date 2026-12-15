@@ -69,7 +69,33 @@ def _turn_usage(stdout: bytes) -> dict:
     return usage
 
 
-def execute(prompt: str, *, binary: str = 'codex', timeout: int = 180, effort: str = 'low') -> tuple[dict, dict]:
+def output_schema(role: str) -> dict | None:
+    """Constrain the nested technical reply. Keep unsupported levels and scenarios empty."""
+    if role != 'technical-summarizer':
+        return None
+
+    def obj(**fields):
+        return dict(type='object', properties=fields, required=list(fields), additionalProperties=False)
+
+    def array(field):
+        return dict(type='array', items=field)
+
+    text = {'type': 'string'}
+    number = {'type': 'number'}
+    scenario = obj(name=text, probability_pct=number, target=text, invalidation=text, supporting_facts=array(text))
+    view = obj(trend_state=text, direction={'type': 'string', 'enum': ['up', 'down', 'neutral']},
+               horizon_sessions={'type': ['integer', 'null']}, bull_case=text, bear_case=text,
+               invalidation=text, key_levels=obj(support=array(number), resistance=array(number), basis=text),
+               reward_risk=text, extension={'type': ['string', 'null'], 'enum': ['none', 'mild', 'high', None]},
+               scenarios=array(scenario))
+    feedback = obj(role={'type': 'string', 'enum': [role]}, symbol=text, market_date=text, summary=text,
+                   confidence=number, risk_flags=array(text), details=obj(evidence=text, house_view=view),
+                   improvement_notes=array(text))
+    return obj(items=array(obj(symbol=text, feedback=feedback)))
+
+
+def execute(prompt: str, *, binary: str = 'codex', timeout: int = 180, effort: str = 'low',
+            schema: dict | None = None) -> tuple[dict, dict]:
     auth = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex') / 'auth.json'
     if not auth.is_file():
         raise AgentError('codex_file_login_required')
@@ -88,6 +114,10 @@ def execute(prompt: str, *, binary: str = 'codex', timeout: int = 180, effort: s
         for feature in ('apps', 'computer_use', 'hooks', 'memories', 'multi_agent', 'plugins',
                         'shell_tool', 'shell_snapshot', 'unified_exec'):
             args.extend(['--disable', feature])
+        if schema is not None:
+            schema_file = root / 'output-schema.json'
+            schema_file.write_text(json.dumps(schema, allow_nan=False), encoding='utf-8')
+            args.extend(['--output-schema', str(schema_file)])
         args.extend(['--output-last-message', str(answer), '-'])
         env = {'PATH': os.defpath + ':/opt/homebrew/bin:/usr/local/bin', 'HOME': str(root),
                'CODEX_HOME': str(home), 'LANG': 'en_US.UTF-8', 'TMPDIR': str(root)}

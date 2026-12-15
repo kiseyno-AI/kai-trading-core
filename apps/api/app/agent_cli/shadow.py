@@ -12,7 +12,7 @@ import tempfile
 import time
 import tomllib
 
-from app.agent_cli.runner import AgentError, execute, strict_json
+from app.agent_cli.runner import AgentError, execute, output_schema, strict_json
 from app.agent_context.roles import DEFAULT_AGENT_NAMES
 
 ROLE_ROOT = Path(__file__).resolve().parents[4] / 'runtime_contracts' / 'codex'
@@ -38,6 +38,9 @@ def profile(role: str) -> tuple[str, dict]:
             or type(config['timeout_seconds']) is not int or not 10 <= config['timeout_seconds'] <= 600
             or config['reasoning_effort'] not in ('low', 'medium', 'high')):
         raise ValueError('invalid role configuration')
+    schema = output_schema(role)
+    if schema is not None:
+        config['schema'] = schema
     return text, config
 
 
@@ -122,7 +125,8 @@ def observe(root: Path, role: str, day: date, symbol: str, row: dict, *,
         start = time.monotonic()
         record['started_at'] = datetime.now(timezone.utc).isoformat()
         try:
-            output, usage = execute(prompt, timeout=config['timeout_seconds'], effort=config['reasoning_effort'])
+            output, usage = execute(prompt, timeout=config['timeout_seconds'], effort=config['reasoning_effort'],
+                                    schema=config.get('schema'))
             record.update(usage=usage)
             feedback = validate(output)
         except (AgentError, ValueError) as exc:
