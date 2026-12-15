@@ -315,27 +315,29 @@ def detect_participation_context_missing(market_date: str) -> Gap | None:
 
 
 def detect_turnover_incomplete(market_date: str) -> Gap | None:
-    from sqlalchemy import func, select
+    from sqlalchemy import select
 
     from app.db import session_scope
     from app.db_models import DailyPriceBar, Symbol
+    from app.repositories.eod_run_repository import load_unpaired_turnover_volumes
 
+    day = date.fromisoformat(market_date)
     with session_scope() as session:
-        count = int(
-            session.scalar(
-                select(func.count())
-                .select_from(DailyPriceBar)
-                .join(Symbol, Symbol.id == DailyPriceBar.symbol_id)
-                .where(
-                    DailyPriceBar.trade_date == date.fromisoformat(market_date),
-                    DailyPriceBar.volume > 0,
-                    DailyPriceBar.turnover == 0,
-                    Symbol.is_active.is_(True),
-                    Symbol.market.in_(('KOSPI', 'KOSDAQ')),
-                )
+        rows = session.execute(
+            select(DailyPriceBar.eod_run_id, Symbol.symbol, DailyPriceBar.volume)
+            .join(Symbol, Symbol.id == DailyPriceBar.symbol_id)
+            .where(
+                DailyPriceBar.trade_date == day,
+                DailyPriceBar.volume > 0,
+                DailyPriceBar.turnover == 0,
+                Symbol.is_active.is_(True),
+                Symbol.market.in_(('KOSPI', 'KOSDAQ')),
             )
-            or 0
+        ).all()
+        evidence = load_unpaired_turnover_volumes(
+            session, day=day, run_ids={r.eod_run_id for r in rows if r.eod_run_id},
         )
+        count = sum(evidence.get((run, symbol)) != volume for run, symbol, volume in rows)
     return Gap('turnover_incomplete', market_date, count) if count else None
 
 
@@ -469,7 +471,8 @@ def build_default_service(config: GapFillConfig | None = None) -> DataGapFillSer
 
     def fix_turnover(market_date: str) -> Mapping[str, Any]:
         return daily_turnover_repair_service.repair_for_market_date(
-            market_date=market_date, apply=True, allow_partial_verified=True
+            market_date=market_date, apply=True, allow_partial_verified=True,
+            fill_missing_turnover_only=True,
         )
 
     return DataGapFillService(

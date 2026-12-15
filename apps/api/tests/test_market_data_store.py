@@ -3258,6 +3258,32 @@ class PykrxEnrichmentStoreIntegrationTests(unittest.TestCase):
             self.assertEqual(row.close_price, 106)
             self.assertEqual(row.turnover, 105_000)
 
+    def test_incomplete_turnover_retry_drops_incompatible_existing_cash(self) -> None:
+        trade_date = date(2026, 9, 18)
+        bar = {
+            'trade_date': trade_date, 'open_price': 100, 'high_price': 110,
+            'low_price': 90, 'close_price': 100, 'volume': 1_000, 'turnover': 105_000,
+        }
+        for changed in (
+            {'volume': 1_001},  # Still inside the price bounds, but for a different volume.
+            {'high_price': 104},
+            {'low_price': 106, 'open_price': 106, 'close_price': 106},
+            # Both bounds exceed bigint when multiplied by the volume.
+            {'high_price': 10**16, 'low_price': 10**16, 'open_price': 10**16, 'close_price': 10**16},
+        ):
+            with self.subTest(changed=changed):
+                persist_daily_price_bars('661501', [bar], market='KOSPI', source='pykrx')
+                retry = {**bar, **changed, 'turnover': 0}
+                persist_daily_price_bars('661501', [retry], market='KOSPI', source='pykrx')
+                with session_scope() as session:
+                    row = session.execute(
+                        select(DailyPriceBar).join(Symbol).where(
+                            Symbol.symbol == '661501',
+                            DailyPriceBar.trade_date == trade_date,
+                        )
+                    ).scalar_one()
+                    self.assertEqual((row.volume, row.turnover), (retry['volume'], 0))
+
     def test_full_market_replace_rolls_back_delete_when_insert_fails(self) -> None:
         def short_row(symbol: str, total_volume: int) -> dict:
             return {

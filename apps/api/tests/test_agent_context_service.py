@@ -11,6 +11,7 @@ from app.agent_context.read_service import (
     AgentContextReadService,
     PERSISTED_FACTOR_FAMILIES,
     _build_compact_liquidity_context,
+    _build_turnover_context,
     _build_decider_data_quality_context,
     _build_decider_flow_short_selling_quality_context,
     _build_decider_intraday_quality_context,
@@ -3187,6 +3188,44 @@ class AgentContextReadServiceTests(unittest.TestCase):
             'daily_price_context.provider_turnover_krw',
         )
 
+    def test_historical_turnover_outside_traded_range_is_never_republished_as_raw(self):
+        price = {
+            'trade_date': '2026-12-15', 'source': 'pykrx', 'close_price': 100,
+            'volume': 10, 'low_price': 90, 'high_price': 110, 'turnover': 1500,
+            'liquidity': {'provider_turnover_krw': 1500, 'turnover_krw': 1500},
+        }
+        result = _build_turnover_context(
+            requested_market_date=date(2026, 12, 15), price_context=price, price_context_history=[],
+            freshness_provenance={'freshness_status': 'fresh'},
+        )
+        self.assertEqual(result['trading_value_source'], 'estimated')
+        self.assertIsNone(result['raw_trading_value_krw'])
+        self.assertIsNone(result['turnover'])
+        self.assertEqual(result['turnover_krw'], 1000)
+        self.assertIn('turnover_outside_daily_range', result['price_bar_issue_codes'])
+        self.assertEqual(price['turnover'], 1500)
+
+    def test_mismatched_valuation_cannot_promote_an_estimate_to_raw_turnover(self):
+        for volume, amount in ((12, 1000), (10, 1101), (10, 899), (10.5, 1000), (10, 950.5), (None, 1000)):
+            with self.subTest(volume=volume, amount=amount):
+                result = _build_turnover_context(
+                    requested_market_date=date(2026, 12, 15),
+                    price_context={
+                        'trade_date': '2026-12-15', 'source': 'pykrx', 'close_price': 100,
+                        'volume': 10, 'low_price': 90, 'high_price': 110, 'turnover': 0,
+                    },
+                    price_context_history=[],
+                    freshness_provenance={'freshness_status': 'fresh'},
+                    valuation_context={'valuation_snapshot': {'trading_value': amount, 'volume': volume}},
+                    valuation_context_freshness_provenance={
+                        'freshness_status': 'fresh', 'as_of_market_date': '2026-12-15',
+                        'source_provider': 'pykrx_valuation',
+                    },
+                )
+                self.assertEqual(result['trading_value_source'], 'estimated')
+                self.assertIsNone(result['raw_trading_value_krw'])
+                self.assertEqual(result['estimated_trading_value_krw'], 1000)
+
     def test_build_compact_liquidity_context_prefers_raw_pykrx_trading_value_over_estimate(self):
         context = _build_compact_liquidity_context(
             requested_market_date=date.fromisoformat('2026-04-08'),
@@ -3197,6 +3236,8 @@ class AgentContextReadServiceTests(unittest.TestCase):
                 'source': 'pykrx_ohlcv',
                 'captured_at': '2026-04-08T15:30:00+09:00',
                 'close_price': 71000,
+                'low_price': 70000,
+                'high_price': 83000,
                 'volume': 120000,
                 'turnover': 0,
                 'liquidity': {
@@ -5086,6 +5127,8 @@ class AgentContextReadServiceTests(unittest.TestCase):
                                 'source': 'pykrx_ohlcv',
                                 'captured_at': '2026-04-08T15:30:00+09:00',
                                 'close_price': 71000,
+                                'low_price': 70000,
+                                'high_price': 83000,
                                 'volume': 120000,
                                 'turnover': 0,
                                 'liquidity': {
@@ -5163,6 +5206,7 @@ class AgentContextReadServiceTests(unittest.TestCase):
                                     'captured_at': captured_at,
                                     'payload': {
                                         'market_cap': 420000000000,
+                                        'volume': 120000,
                                         'trading_value': 9870000000,
                                         'per': 11.1,
                                         'pbr': 1.3,

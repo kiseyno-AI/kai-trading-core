@@ -589,7 +589,7 @@ def _get_market_ohlcv_by_ticker(trade_date: str, market: str):
 
     PyKRX's per-symbol date-range API can omit/zero 거래대금 depending on the
     endpoint/version, while the market-wide daily API carries provider trading
-    value.  Use this as the authoritative turnover source for EOD bars.
+    value.  Check its quantity and cash against the per-symbol bar before use.
     """
     getter = getattr(stock, 'get_market_ohlcv_by_ticker', None) or getattr(stock, 'get_market_ohlcv')
     return _call_pykrx(getter, trade_date, market)
