@@ -56,6 +56,7 @@ def _directory(role, day):
 def _history(role, day):
     directory = _directory(role, day)
     profile_hash = shadow.digest(shadow.profile(role))
+    model = shadow.decider_runtime(role)[0] if role in shadow.DECIDER_ROLES else None
     records = []
     for path in directory.glob('*.json'):
         try:
@@ -67,7 +68,7 @@ def _history(role, day):
                 raise ValueError
             fields = ('started_at', 'symbol', 'status', 'error', 'elapsed_ms', 'usage')
             record = {key: data.get(key) for key in fields}
-            record['current_profile'] = data.get('profile_sha256') == profile_hash
+            record['current_profile'] = data.get('profile_sha256') == profile_hash and data.get('model') == model
         except (KeyError, ValueError, OSError, RecursionError):
             record = {'status': 'unreadable'}
         records.append(dict(record, file=path.name))
@@ -119,7 +120,7 @@ def _run(args):
     rows = _inputs(args)
     symbols = sorted(rows)
     records = []
-    errors = Counter()
+    errors: Counter[str] = Counter()
 
     def one(symbol):
         try:

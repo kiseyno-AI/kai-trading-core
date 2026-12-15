@@ -31,7 +31,7 @@ def _fixture(home):
     rows = [
         {'type': 'session_meta', 'payload': {'id': thread, 'session_id': session, 'model_provider': 'openai'}},
         {'type': 'event_msg', 'payload': dict(type='task_started', **ids)},
-        {'type': 'turn_context', 'payload': dict(model=MODEL, **ids)},
+        {'type': 'turn_context', 'payload': dict(model=MODEL, effort='max', **ids)},
         {'type': 'token_usage_record', 'payload': dict(
             thread_id=thread, session_id=session, response_id='resp_fixture', model=MODEL,
             thread_token_usage=dict(**usage, total_tokens=18), **ids)},
@@ -48,7 +48,7 @@ def _fixture(home):
 
 def test_binding_observes_a_single_finished_session_without_copying_payloads(tmp_path):
     events, _, registry, rollout = _fixture(tmp_path)
-    result = observe(tmp_path, _lines(events), (ANSWER + '\n').encode(), 'openai/' + MODEL)
+    result = observe(tmp_path, _lines(events), (ANSWER + '\n').encode(), 'openai/' + MODEL, 'max')
     assert set(result) == {'provider', 'model', 'fingerprint'}
     assert (result['provider'], result['model']) == ('openai', MODEL)
     assert all(type(n) is int for n in result['fingerprint'].values())
@@ -120,7 +120,7 @@ def test_session_proof_rejects_ambiguous_or_untrusted_data(tmp_path, mutation):
         target = path.rename(path.with_suffix('.target'))
         path.symlink_to(target)
     with pytest.raises(ValueError) as rejected:
-        observe(home, _lines(events), answer.encode(), MODEL)
+        observe(home, _lines(events), answer.encode(), MODEL, 'max')
     assert 'private mismatch' not in str(rejected.value)
 
 
@@ -129,7 +129,7 @@ def test_reject_group_writable_evidence(tmp_path, file_index):
     fixture = _fixture(tmp_path)
     fixture[file_index].chmod(0o660)
     with pytest.raises(ValueError):
-        observe(tmp_path, _lines(fixture[0]), ANSWER.encode(), MODEL)
+        observe(tmp_path, _lines(fixture[0]), ANSWER.encode(), MODEL, 'max')
 
 
 def test_completed_session_uses_committed_wal_evidence_even_before_checkpoint(tmp_path):
@@ -141,11 +141,11 @@ def test_completed_session_uses_committed_wal_evidence_even_before_checkpoint(tm
         db.commit()
         # A stale base file still names the requested model. Reject the newer mismatch.
         with pytest.raises(ValueError, match='Unverified'):
-            observe(tmp_path, _lines(events), ANSWER.encode(), 'openai/' + MODEL)
+            observe(tmp_path, _lines(events), ANSWER.encode(), 'openai/' + MODEL, 'max')
         db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         db.execute('UPDATE threads SET model=?', (MODEL,))
         db.commit()
-        result = observe(tmp_path, _lines(events), ANSWER.encode(), 'openai/' + MODEL)
+        result = observe(tmp_path, _lines(events), ANSWER.encode(), 'openai/' + MODEL, 'max')
         assert result['model'] == MODEL
 
 
@@ -154,4 +154,16 @@ def test_rejects_linked_registry_sidecars(tmp_path, suffix):
     events, _, registry, _ = _fixture(tmp_path)
     registry.with_name(registry.name + suffix).symlink_to(tmp_path / 'unrelated')
     with pytest.raises(ValueError, match='Unverified'):
-        observe(tmp_path, _lines(events), ANSWER.encode(), 'openai/' + MODEL)
+        observe(tmp_path, _lines(events), ANSWER.encode(), 'openai/' + MODEL, 'max')
+
+
+@pytest.mark.parametrize('actual', [None, 'low', 'ultra', ''])
+def test_completed_session_must_confirm_the_requested_effort(tmp_path, actual):
+    events, rows, _, rollout = _fixture(tmp_path)
+    if actual is None:
+        del rows[2]['payload']['effort']
+    else:
+        rows[2]['payload']['effort'] = actual
+    rollout.write_bytes(_lines(rows))
+    with pytest.raises(ValueError, match='Unverified'):
+        observe(tmp_path, _lines(events), ANSWER.encode(), 'openai/' + MODEL, 'max')

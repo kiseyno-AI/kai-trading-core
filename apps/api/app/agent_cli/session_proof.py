@@ -48,7 +48,7 @@ def _registry(home, thread, expected):
     return provider, model, tokens, info, rollout
 
 
-def observe(home: Path, stdout: bytes, answer: bytes, expected_model: str) -> dict:
+def observe(home: Path, stdout: bytes, answer: bytes, expected_model: str, expected_effort: str) -> dict:
     """Verify the isolated post-exit files before the caller removes the temporary home."""
     from app.agent_cli.runner import strict_json
 
@@ -91,6 +91,7 @@ def observe(home: Path, stdout: bytes, answer: bytes, expected_model: str) -> di
         if (meta['id'] != thread or meta['model_provider'] != provider or usage['thread_id'] != thread
                 or not meta['session_id'] or usage['session_id'] != meta['session_id']
                 or context['model'] != model or usage['model'] != model or not usage['response_id']
+                or not expected_effort or context['effort'] != expected_effort
                 or not start['turn_id'] or not start['root_turn_id']
                 or any(record[key] != start[key] for record in (context, usage, complete)
                        for key in ('turn_id', 'root_turn_id'))

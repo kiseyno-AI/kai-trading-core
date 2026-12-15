@@ -11,5 +11,9 @@ fi
 export DB_AUTO_UPGRADE=false BACKGROUND_RUNNER_ENABLED=false STARTUP_MAINTENANCE_ENABLED=false
 export OPENCLAW_AGENT_MAX_PROMPT_CHARS="${OPENCLAW_AGENT_MAX_PROMPT_CHARS:-150000}"
 export PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=15000 -c lock_timeout=1000'
+bundled_codex="/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+if [[ -z "${KRX_CODEX_DECIDER_BINARY:-}" && -x "$bundled_codex" ]]; then
+    export KRX_CODEX_DECIDER_BINARY="$bundled_codex"
+fi
 export PYTHONPATH="$api"
 exec "$python" -B -P -m app.agent_cli "$@"

@@ -372,6 +372,7 @@ class Settings(BaseSettings):
     krx_daily_codex_enabled: bool = False
     krx_daily_technical_codex_enabled: bool = False
     krx_codex_decider_binary: str = 'codex'
+    krx_codex_decider_parallel_subtasks: int | None = Field(default=None, ge=1, le=3)
     openclaw_agent_max_prompt_chars: int = 125_000
     openclaw_feedback_trigger_after_fundamentals_refresh: bool = False
     openclaw_feedback_retry_max_cycles: int = 3
@@ -445,6 +446,15 @@ class Settings(BaseSettings):
             return None
         normalized = str(value).strip()
         return normalized or None
+
+    @model_validator(mode='after')
+    def apply_codex_decider_defaults(self):
+        # Explicit role pins still win, including a deliberately invalid value (fail closed).
+        if self.krx_daily_codex_enabled:
+            for key in ('openclaw_signal_decider_expected_model', 'openclaw_short_term_decider_expected_model'):
+                if key not in self.model_fields_set:
+                    setattr(self, key, 'openai/gpt-6.3-astra')
+        return self
 
     @model_validator(mode='after')
     def validate_market_snapshot_open_drive_timing(self):

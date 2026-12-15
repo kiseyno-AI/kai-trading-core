@@ -12,12 +12,28 @@ import tempfile
 import time
 import tomllib
 
-from app.agent_cli.runner import AgentError, execute, output_schema, strict_json
+from app.agent_cli.runner import AgentError, execute, execute_observed, output_schema, strict_json
+from app.agent_context.model_identity import DECIDER_ROLES, expected_decider_model
 from app.agent_context.roles import DEFAULT_AGENT_NAMES
 
 ROLE_ROOT = Path(__file__).resolve().parents[4] / 'runtime_contracts' / 'codex'
 ROLES = (*DEFAULT_AGENT_NAMES, 'weekly-analyst', 'data-integrity-auditor')
 STATE = Path.home() / '.local' / 'share' / 'kai-agents'
+
+
+def decider_runtime(role: str) -> tuple[str, str]:
+    # The standalone launcher does not source the running service's .env.
+    from app.core.settings import Settings
+
+    cli_settings = Settings(krx_daily_codex_enabled=True)
+    model = expected_decider_model(role, settings_obj=cli_settings)
+    if not model:
+        raise AgentError('codex_expected_model_invalid')
+    return model, cli_settings.krx_codex_decider_binary
+
+
+def valid_effort(role: str, effort: str) -> bool:
+    return effort in ('low', 'medium', 'high') or (role in DECIDER_ROLES and effort in ('max', 'ultra'))
 
 
 def profile(role: str) -> tuple[str, dict]:
@@ -36,7 +52,7 @@ def profile(role: str) -> tuple[str, dict]:
     config = tomllib.loads((root / 'config.toml').read_text(encoding='utf-8'))
     if (set(config) != {'timeout_seconds', 'reasoning_effort'}
             or type(config['timeout_seconds']) is not int or not 10 <= config['timeout_seconds'] <= 600
-            or config['reasoning_effort'] not in ('low', 'medium', 'high')):
+            or not valid_effort(role, config['reasoning_effort'])):
         raise ValueError('invalid role configuration')
     schema = output_schema(role)
     if schema is not None:
@@ -88,6 +104,10 @@ def observe(root: Path, role: str, day: date, symbol: str, row: dict, *,
         'symbol': symbol, 'source_id': str(row['source_id']), 'prompt_sha256': digest(prompt),
         'profile_sha256': digest([instructions, config]), 'shadow_only': True,
     }
+    model = None
+    if role in DECIDER_ROLES:
+        model, binary = decider_runtime(role)
+        identity.update(model=model, reasoning_effort=config['reasoning_effort'])
     record = dict(identity, prompt_chars=len(prompt), usage={}, feedback=None, elapsed_ms=None,
                   baseline_metrics=row.get('baseline_metrics', {}))
     if dry_run:
@@ -125,8 +145,14 @@ def observe(root: Path, role: str, day: date, symbol: str, row: dict, *,
         start = time.monotonic()
         record['started_at'] = datetime.now(timezone.utc).isoformat()
         try:
-            output, usage = execute(prompt, timeout=config['timeout_seconds'], effort=config['reasoning_effort'],
-                                    schema=config.get('schema'))
+            if model is not None:
+                output, usage, _ = execute_observed(
+                    prompt, expected_model=model, binary=binary,
+                    timeout=config['timeout_seconds'], effort=config['reasoning_effort'], schema=config.get('schema'),
+                )
+            else:
+                output, usage = execute(prompt, timeout=config['timeout_seconds'], effort=config['reasoning_effort'],
+                                        schema=config.get('schema'))
             record.update(usage=usage)
             feedback = validate(output)
         except (AgentError, ValueError) as exc:

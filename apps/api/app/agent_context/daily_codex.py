@@ -30,6 +30,11 @@ class DailyCodex:
         self._stop_reason: str | None = None
         self._failures = 0
 
+    def parallelism(self, default: int) -> int:
+        if self.role in DECIDER_ROLES and settings.krx_codex_decider_parallel_subtasks is not None:
+            return settings.krx_codex_decider_parallel_subtasks
+        return min(3, default)
+
     def dispatch_batch(self, *, spec, market_date: date, batch_items: list[dict]) -> dict:
         from app.agent_cli.contracts import build_prompt, validate_output
         from app.agent_context.orchestrator import (
@@ -90,6 +95,7 @@ class DailyCodex:
                 model = expected
                 try:
                     runtime = codex_contract.verify(before, codex_contract.snapshot(self.role, instructions, options))
+                    runtime['reasoning_effort'] = options['reasoning_effort']
                 except ValueError:
                     raise runner.AgentError('codex_contract_changed') from None
             validate_output(self.role, market_date, symbol, output)

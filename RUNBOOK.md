@@ -257,6 +257,15 @@ Codex 0.177.4 for both deciders. Check the two role-specific expected models,
 completed-session evidence and runtime contracts before switching versions.
 Keep normal market close and admission gates intact.
 
+With full Codex routing, each decider defaults to `openai/gpt-6.3-astra`.
+The reviewed role profiles request `ultra` and allow up to 295 seconds inside
+the existing 300 second batch budget. A smaller configured batch budget
+still applies. Set `KRX_CODEX_DECIDER_PARALLEL_SUBTASKS=2` to run two symbols
+at a time within each decision role without changing summary concurrency.
+The two existing role-specific model environment variables override the defaults.
+Change model or effort between sessions only. Historical evidence retains
+its observed identity and remains separate from the new model cohort.
+
 Verify parent `daily_codex_enabled=true`, child `agent_backend=codex_cli`,
 and the [stored publication evidence](docs/CODEX_AGENT_CLI.md#daily-routing).
 For rollback, turn off the full flag and restart while idle. The independent

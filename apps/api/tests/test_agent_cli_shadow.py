@@ -119,3 +119,31 @@ def test_canonical_contract_changes_prevent_stale_reuse(tmp_path, monkeypatch):
     assert request(True)['cached']
     canonical.write_text('Calibration B')
     assert request(True)['error'] == 'cache_miss'
+
+
+@pytest.mark.parametrize('role', ['signal-decider', 'short-term-decider'])
+def test_standalone_decider_pins_model_and_effort_and_scopes_cache(tmp_path, role, monkeypatch):
+    from tests.test_agent_cli_contracts import SYMBOL, example
+
+    calls = []
+
+    def observe_model(prompt, **kwargs):
+        calls.append(kwargs)
+        return example(role), {}, {}
+
+    monkeypatch.setattr(shadow, 'execute_observed', observe_model)
+    row = fixture_row(SYMBOL)
+    result = shadow.observe(tmp_path, role, DAY, SYMBOL, row, dry_run=False)
+    assert result['status'] == 'ok'
+    assert calls[0]['expected_model'] == result['model'] == 'openai/gpt-6.3-astra'
+    assert calls[0]['effort'] == result['reasoning_effort'] == 'ultra'
+    from app.agent_cli import __main__ as cli
+
+    monkeypatch.setattr(shadow, 'STATE', tmp_path)
+    assert cli._history(role, DAY)[0]['current_profile_ok'] == 1
+    key = 'OPENCLAW_' + role.upper().replace('-', '_') + '_EXPECTED_MODEL'
+    monkeypatch.setenv(key, 'openai/different-model')
+    other = shadow.observe(tmp_path, role, DAY, SYMBOL, row, dry_run=False, cached_only=True)
+    assert other['error'] == 'cache_miss'
+    assert cli._history(role, DAY)[0]['current_profile_ok'] == 0
+    assert len(calls) == 1
