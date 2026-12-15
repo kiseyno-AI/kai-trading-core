@@ -68,7 +68,7 @@ def _matches_price_rules(row: dict, buy: Decimal, sell: Decimal) -> bool:
     return reason is not None and row.get('exit_status') == reason and row['status'] == f'{reason}_exited'
 
 
-def _trip(row: dict, week_start: date, score_field: str) -> _Trip | str:
+def _trip(row: dict, week_start: date, score_field: str, extra_cost_bps: int = 0) -> _Trip | str:
     key, role, symbol = row.get('decision_snapshot_id'), row.get('decision_agent_name'), row.get('symbol')
     if (type(key) is not int or key <= 0 or not isinstance(role, str) or role not in DECIDER_ROLES
             or not is_canonical_krx_short_code(symbol)):
@@ -126,6 +126,11 @@ def _trip(row: dict, week_start: date, score_field: str) -> _Trip | str:
     if (net != _number(row.get('realized_net_pnl_krw')) or gross != _number(row.get('realized_gross_pnl_krw'))
             or cost != _number(row.get('cost_krw'))):
         return 'unverified_net_pnl'
+    if extra_cost_bps:
+        if bps + extra_cost_bps >= 20000:
+            return 'invalid_stressed_cost'
+        debit += buy * quantity * extra_cost_bps / 20000
+        net -= (buy + sell) * quantity * extra_cost_bps / 20000
     if not _matches_price_rules(row, buy, sell):
         return 'invalid_price_path'
     score = _number(row.get(score_field))
@@ -239,3 +244,41 @@ def replay_week(
             for name in ('baseline', *sorted(DECIDER_ROLES), _ALL, _HINDSIGHT)
         },
     }
+
+
+def replay_exclusion(
+    paper_trades: list[dict], *, excluded_ids: set[int], week_start: date,
+    starting_cash_krw: int, extra_cost_bps: int,
+) -> dict:
+    """Compare a fixed closed cohort with and without the proposed exclusions."""
+    _validate_parameters(week_start, 'confidence_score_10')
+    if (type(starting_cash_krw) is not int or starting_cash_krw <= 0
+            or type(extra_cost_bps) is not int or not 0 < extra_cost_bps < 20000):
+        raise ValueError('expected positive whole cash and stress in bps')
+    if (not isinstance(paper_trades, list) or not paper_trades
+            or not all(isinstance(row, dict) for row in paper_trades)
+            or not isinstance(excluded_ids, set) or any(type(key) is not int for key in excluded_ids)):
+        raise ValueError('expected a non-empty cohort and a set of decision IDs')
+
+    def run(trips: list[_Trip]) -> float:
+        if not trips:
+            return 0.0
+        result = _scenario(trips, _ALL, Decimal(0), Decimal(0), starting_cash_krw)
+        if result['executed_count'] != len(trips) or _number(result['net_return_pct']) is None:
+            raise ValueError('incomplete paired replay')
+        return result['net_return_pct']
+
+    returns = {}
+    for prefix, extra in (('', 0), ('stress_', extra_cost_bps)):
+        trips = []
+        for row in paper_trades:
+            trip = _trip(row, week_start, 'confidence_score_10', extra)
+            if isinstance(trip, str):
+                raise ValueError(trip)
+            trips.append(trip)
+        ids = {trip.key for trip in trips}
+        if len(ids) != len(trips) or not excluded_ids <= ids:
+            raise ValueError('duplicate or unknown decision ID')
+        returns[prefix + 'baseline_pct'] = run(trips)
+        returns[prefix + 'candidate_pct'] = run([t for t in trips if t.key not in excluded_ids])
+    return returns

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.agent_context.wait_paper_ledger import WaitPaperLedger
-from app.analytics.weekly_portfolio_replay import exclusion_reason, replay_week
+from app.analytics.weekly_portfolio_replay import exclusion_reason, replay_exclusion, replay_week
 
 MONDAY = date(2026, 12, 7)
 OPEN = datetime(2026, 12, 7, tzinfo=timezone.utc)
@@ -167,3 +167,72 @@ def test_directional_thresholds_include_equality_but_dates_require_canonical_for
     assert exclusion_reason(row, week_start=MONDAY) is None
     assert exclusion_reason(dict(row, stop_loss_price='88'), week_start=MONDAY) == 'invalid_price_path'
     assert exclusion_reason(dict(row, market_date='20261207'), week_start=MONDAY) == 'invalid_time'
+
+
+def test_exclusion_keeps_the_other_role_and_reprices_both_legs(tmp_path):
+    signal = closed(tmp_path, sell='90')
+    short = closed(tmp_path, key=2, role=SHORT, start=4, end=6)
+    result = replay_exclusion([short, signal], excluded_ids={1}, week_start=MONDAY,
+                              starting_cash_krw=5000, extra_cost_bps=100)
+    # Base P&Ls +94.75 and -104.75 become +84.25 and -114.25 at 150 bps.
+    assert result == {
+        'baseline_pct': -0.2, 'candidate_pct': 1.895,
+        'stress_baseline_pct': -0.6, 'stress_candidate_pct': 1.685,
+    }
+
+
+def test_exclusion_can_stay_in_cash_only_with_a_fundable_baseline_even_under_stress(tmp_path):
+    row = closed(tmp_path)
+    options = dict(week_start=MONDAY, extra_cost_bps=100, excluded_ids={1})
+    funded = replay_exclusion([row], starting_cash_krw=1008, **options)
+    assert funded['candidate_pct'] == funded['stress_candidate_pct'] == 0.0
+    # The purchase costs 1002.5 normally, 1007.5 under stress.
+    with pytest.raises(ValueError):
+        replay_exclusion([row], starting_cash_krw=1007, **options)
+
+
+@pytest.mark.parametrize('ask_size, bid_size', [(10, 20), (20, 10)])
+def test_exclusion_cannot_credit_an_unfillable_baseline(tmp_path, ask_size, bid_size):
+    rows = [closed(tmp_path, key=k, ask_size=ask_size, bid_size=bid_size) for k in (1, 2)]
+    with pytest.raises(ValueError):
+        replay_exclusion(rows, excluded_ids={2}, week_start=MONDAY,
+                         starting_cash_krw=5000, extra_cost_bps=100)
+
+
+@pytest.mark.parametrize('change', [
+    {'paper_trades': []}, {'paper_trades': [None]}, {'excluded_ids': {2}},
+    {'excluded_ids': {True}}, {'excluded_ids': [1]}, {'starting_cash_krw': True},
+    {'week_start': MONDAY + timedelta(days=1)}, {'extra_cost_bps': True},
+    {'extra_cost_bps': -1}, {'extra_cost_bps': 19950},
+])
+def test_exclusion_requires_a_valid_cohort_and_costs(tmp_path, change):
+    options = dict(paper_trades=[closed(tmp_path)], week_start=MONDAY, starting_cash_krw=5000,
+                   extra_cost_bps=100, excluded_ids={1})
+    with pytest.raises(ValueError):
+        replay_exclusion(**{**options, **change})
+
+
+def test_exclusion_cannot_drop_duplicates_or_open_positions_even_if_excluded(tmp_path):
+    row = closed(tmp_path)
+    options = dict(week_start=MONDAY, starting_cash_krw=5000, extra_cost_bps=100)
+    assert replay_exclusion([row], excluded_ids=set(), **options)['candidate_pct'] == 1.895
+    for bad in (closed(tmp_path, start=4, end=6), dict(row, decision_snapshot_id=2, status='open')):
+        with pytest.raises(ValueError):
+            replay_exclusion([row, bad], excluded_ids={bad['decision_snapshot_id']}, **options)
+
+
+def test_candidate_cannot_spend_proceeds_from_an_excluded_trade(tmp_path):
+    rows = [closed(tmp_path, 1, start=1, end=2),
+            closed(tmp_path, 2, start=3, end=5, sell='90'),
+            closed(tmp_path, 3, start=6, end=8)]
+    options = dict(week_start=MONDAY, starting_cash_krw=1050, extra_cost_bps=100)
+    assert replay_exclusion(rows, excluded_ids=set(), **options)['stress_baseline_pct'] > 0
+    with pytest.raises(ValueError):
+        replay_exclusion(rows, excluded_ids={1}, **options)
+
+
+def test_paired_replay_rejects_nonfinite_portfolio_returns(tmp_path):
+    row = closed(tmp_path, sell='1e400')
+    with pytest.raises(ValueError):
+        replay_exclusion([row], excluded_ids=set(), week_start=MONDAY,
+                         starting_cash_krw=5000, extra_cost_bps=100)
