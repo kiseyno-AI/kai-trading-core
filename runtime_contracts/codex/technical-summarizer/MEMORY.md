@@ -1,0 +1,1 @@
+A verified correction restores the price basis. It carries no directional signal. A suspended session can carry a reference close without a traded range. Missing ATR leaves range risk uncertain. A verified zero is a measured value.

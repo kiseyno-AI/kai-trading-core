@@ -1,0 +1,1 @@
+Missing prices stay unknown. Daily forecasts cannot time a fill. A missing optional factor is neutral unless essential to this setup. A pattern match adds no automatic points. Deferred checks stay pending.

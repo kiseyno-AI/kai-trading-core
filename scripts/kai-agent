@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+launcher="$(realpath "$0")"
+api="$(cd "$(dirname "$launcher")/../apps/api" && pwd)"
+python="${KAI_AGENT_PYTHON:-$api/.venv/bin/python}"
+if [[ ! -x "$python" ]]; then
+    echo 'Set KAI_AGENT_PYTHON to the Core environment Python executable.' >&2
+    exit 2
+fi
+export DB_AUTO_UPGRADE=false BACKGROUND_RUNNER_ENABLED=false STARTUP_MAINTENANCE_ENABLED=false
+export OPENCLAW_AGENT_MAX_PROMPT_CHARS="${OPENCLAW_AGENT_MAX_PROMPT_CHARS:-150000}"
+export PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=15000 -c lock_timeout=1000'
+export PYTHONPATH="$api"
+exec "$python" -B -P -m app.agent_cli "$@"
