@@ -252,10 +252,11 @@ while idle. The latter still enables the feedback stage. The scheduled market,
 news and daily review processes read the same environment on their next run.
 
 Use `KRX_CODEX_DECIDER_BINARY` to select a compatible absolute executable if
-the default CLI cannot use the configured models. The local rollout verified
-Codex 0.177.4 for both deciders. Check the two role-specific expected models,
-completed-session evidence and runtime contracts before switching versions.
-Keep normal market close and admission gates intact.
+the default CLI cannot use the configured models. This path also serves the
+technical and fundamental summaries, supplementary analysts and CLI reviews.
+Verify completed-session evidence with the [role settings](docs/CODEX_AGENT_CLI.md#confirming-a-publication)
+before switching versions. EOD remains on the ephemeral CLI default at low
+effort with a 180-second limit. Keep market close and admission gates intact.
 
 With full Codex routing, each decider defaults to `openai/gpt-6.3-astra`.
 The reviewed role profiles request `ultra` and allow up to 295 seconds inside

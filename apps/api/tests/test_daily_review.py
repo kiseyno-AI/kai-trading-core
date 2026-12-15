@@ -106,8 +106,10 @@ def test_scheduled_review_exposes_only_public_status_and_runs_once(tmp_path, mon
     assert 'displayed offer depth' not in artifact['candidate_contracts']['short-term-decider']
 
 
-def test_codex_daily_review_uses_repository_contract_without_openclaw(tmp_path, monkeypatch):
+@pytest.mark.parametrize('verified', [True, False])
+def test_codex_daily_review_uses_repository_contract_without_openclaw(tmp_path, monkeypatch, verified):
     monkeypatch.setattr(daily_review.settings, 'krx_daily_codex_enabled', True)
+    monkeypatch.setattr(daily_review.settings, 'krx_codex_decider_binary', '/test/bin/codex')
     monkeypatch.setattr(daily_review.settings, 'openclaw_state_dir', str(tmp_path / 'missing'))
     monkeypatch.setattr(daily_review, 'inspect_openclaw_storage_admission', lambda **kw: pytest.fail('OpenClaw'))
     store = SideAgentStore(tmp_path)
@@ -115,24 +117,33 @@ def test_codex_daily_review_uses_repository_contract_without_openclaw(tmp_path, 
     contract = (daily_review.CONTRACTS / 'postmortem-analyst' / 'AGENTS.md').read_bytes()
     evidence = {'roles': {role: watch_outcomes() for role in daily_review.DECIDER_ROLES}}
 
-    def execute(prompt, *, timeout, effort):
+    def execute(prompt, *, expected_model, binary, timeout, effort):
+        assert expected_model == 'openai/gpt-6.3-astra' and effort == 'high'
+        assert binary == '/test/bin/codex' and timeout == int(daily_review.settings.side_agents_timeout_seconds)
         payload = {'schema_version': 'daily_review_v1', 'market_date': '2026-11-10', 'evidence': evidence}
         assert prompt == contract.decode() + '\n\n' + build_message('daily_review', payload)
+        if not verified:
+            raise codex.AgentError('codex_model_unverified')
         return {
             'schema_version': 'daily_review_v1', 'market_date': '2026-11-10', 'summary_ko': '근거 확인',
             'roles': {role: {'assessment_ko': '검토', 'findings': [], 'focus': None}
                       for role in daily_review.DECIDER_ROLES},
-        }, {}
+        }, {}, {'provider': 'openai', 'model': 'gpt-6.3-astra'}
 
-    monkeypatch.setattr(codex, 'execute', execute)
+    monkeypatch.setattr(codex, 'execute', lambda *a, **kw: pytest.fail('unverified Codex dispatch'))
+    monkeypatch.setattr(codex, 'execute_observed', execute)
     result = daily_review.run_due_daily_review(
         now=now, store=store, is_trading_day=lambda _: True,
         evidence_loader=lambda *args, **kw: evidence,
     )
-    assert result.status == 'ok'
     record = store.load_result('daily-review', '2026-11-10')
     assert record['provider'] == 'codex_cli'
     assert record['analyst_contract_sha256'] == hashlib.sha256(contract).hexdigest()
+    if not verified:
+        assert result.detail == 'codex_dispatch_failed'
+        assert record['status'] == 'retry_wait' and 'candidate_contracts' not in record
+        return
+    assert result.status == 'ok'
     assert set(record['candidate_contracts']) == daily_review.DECIDER_ROLES
 
 

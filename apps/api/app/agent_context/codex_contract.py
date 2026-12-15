@@ -1,4 +1,4 @@
-"""Verify the role profile actually sent to a daily Codex decider."""
+"""Verify the role profile actually sent to a daily Codex agent."""
 
 import hashlib
 import re
@@ -8,13 +8,14 @@ from app.agent_cli import shadow
 from app.agent_context.model_identity import DECIDER_ROLES, RUNTIME_CONTRACT_VERSION
 from app.agent_context.safe_file import SafeFileReadError, read_bounded_regular_file
 
+VERIFIED_ROLES = DECIDER_ROLES | shadow.ASTRA_SUMMARIZERS
 _DIGESTS = ('canonical_sha256', 'profile_sha256', 'files_sha256')
 
 
 def snapshot(role: str, instructions: str, options: dict) -> dict:
     """Reconstruct the CLI profile independently from bounded regular files."""
-    if not isinstance(role, str) or role not in DECIDER_ROLES:
-        raise ValueError('invalid Codex decider role')
+    if not isinstance(role, str) or role not in VERIFIED_ROLES:
+        raise ValueError('invalid Codex agent role')
     root = shadow.ROLE_ROOT / role
     canonical = shadow.ROLE_ROOT.parent / 'openclaw' / RUNTIME_CONTRACT_VERSION / role / 'AGENTS.md'
     documents = (root / 'AGENTS.md', root / 'MEMORY.md', root / 'skills/analysis/SKILL.md', canonical)
@@ -46,16 +47,16 @@ def snapshot(role: str, instructions: str, options: dict) -> dict:
             'files_sha256': shadow.digest(list(evidence.values())),
         }
     except (SafeFileReadError, OSError, TypeError, ValueError):
-        raise ValueError('invalid Codex decider profile') from None
+        raise ValueError('invalid Codex agent profile') from None
 
 
 def verify(before: dict, after: dict) -> dict:
     """Publish only compact provenance when both independent observations match."""
     if (not isinstance(before, dict) or not isinstance(after, dict)
             or before is after or before != after or set(before) != {'role', *_DIGESTS}
-            or not isinstance(before['role'], str) or before['role'] not in DECIDER_ROLES
+            or not isinstance(before['role'], str) or before['role'] not in VERIFIED_ROLES
             or any(not isinstance(before[k], str) or not re.fullmatch('[a-f0-9]{64}', before[k]) for k in _DIGESTS)):
-        raise ValueError('Codex decider contract changed or missing')
+        raise ValueError('Codex agent contract changed or missing')
     return {
         **before, 'provider': 'codex_cli', 'version': RUNTIME_CONTRACT_VERSION,
         'status': 'verified', 'verified': True,

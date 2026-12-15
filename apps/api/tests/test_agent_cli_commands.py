@@ -29,9 +29,9 @@ def isolated(monkeypatch, tmp_path):
         return {'items': [{'symbol': row['symbol'], 'feedback': {
             'role': ROLE, 'symbol': row['symbol'], 'market_date': DAY, 'summary': '모델 요약',
             'confidence': 0.8, 'details': {}, 'risk_flags': [], 'improvement_notes': [],
-        }}]}, {'input_tokens': 10}
+        }}]}, {'input_tokens': 10}, {}
 
-    monkeypatch.setattr(shadow, 'execute', execute)
+    monkeypatch.setattr(shadow, 'execute_observed', execute)
     monkeypatch.setattr(cohort, 'load_cohort', load)
     return calls
 
@@ -76,7 +76,7 @@ def test_rate_limit_pauses_new_work(capsys, isolated, monkeypatch):
         isolated.append(1)
         raise AgentError('codex_rate_limited')
 
-    monkeypatch.setattr(shadow, 'execute', stop)
+    monkeypatch.setattr(shadow, 'execute_observed', stop)
     report = invoke(capsys, ARGS, 1)
     assert report['errors'] == {'codex_rate_limited': 1} and report['not_attempted'] == 1
     assert len(isolated) == 1
@@ -107,11 +107,12 @@ def test_review_does_not_load_cohort_or_pass_arbitrary_report_fields(capsys, iso
     }))
 
     def review(prompt, **kwargs):
+        assert kwargs['effort'] == 'medium' and kwargs['expected_model'] == 'openai/gpt-6.3-astra'
         assert 'private-key' not in prompt
         return dict(role=role, market_date=DAY, advisory_only=True, summary='검토',
-                    evidence_ids=['daily.coverage'], review_notes=[]), {}
+                    evidence_ids=['daily.coverage'], review_notes=[]), {}, {}
 
-    monkeypatch.setattr(shadow, 'execute', review)
+    monkeypatch.setattr(shadow, 'execute_observed', review)
     assert invoke(capsys, args)['comparison']['valid'] == 1
     assert invoke(capsys, args + ['--cached-only'])['cached'] == 1
 

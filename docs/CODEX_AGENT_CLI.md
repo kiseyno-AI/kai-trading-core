@@ -39,7 +39,7 @@ Each directory under [runtime_contracts/codex](../runtime_contracts/codex) has i
 | weekly-analyst | Aggregate touch, fill and simulation counts, testable hypotheses |
 | data-integrity-auditor | Daily coverage, finding counts and missing proofs |
 
-Each standalone comparison runs `codex exec` in a temporary workspace with a fresh home, a new session, a link to the operator's existing login and read-only sandbox settings. Shell, app, plugin, memory, web and multi-agent features are disabled. The technical summarizer supplies [Codex structured output](https://learn.chatgpt.com/docs/non-interactive-mode) with a temporary JSON schema for nested views and scenarios. The schema participates in the profile hash. Empty lists and nullable fields preserve missing evidence. The runner rejects tool events, incomplete turns and invalid JSON. Core contract checks remain mandatory. For summaries and report reviewers the default CLI model can change over time. Record CLI and model versions separately for controlled benchmarks. No long-lived agent service is required.
+Each standalone comparison runs `codex exec` in a temporary workspace with a fresh home, a new session, a link to the operator's existing login and read-only sandbox settings. Shell, app, plugin, memory, web and multi-agent features are disabled. The technical summarizer supplies [Codex structured output](https://learn.chatgpt.com/docs/non-interactive-mode) with a temporary JSON schema for nested views and scenarios. The schema participates in the profile hash. Empty lists and nullable fields preserve missing evidence. The runner rejects tool events, incomplete turns and invalid JSON. Core contract checks remain mandatory. The EOD summarizer uses the local CLI default, which can change between runs. Record CLI and model versions separately for controlled benchmarks. No long-lived agent service is required.
 
 ## Evidence and reproducibility
 
@@ -79,10 +79,22 @@ Check the role, provider and profile SHA-256 in
 `summary_payload.decision_provenance.runtime_contract`. CLI comparisons and
 the local status command have no daily publication authority.
 
-Summary calls use ephemeral sessions. Their default-model label carries no
-identity guarantee. Each decider explicitly requests its configured OpenAI
-model using `KRX_CODEX_DECIDER_BINARY` (service default `codex`). Daily Codex
-and standalone deciders default to `openai/gpt-6.3-astra` with `ultra` effort.
+The EOD summarizer keeps its ephemeral CLI default, low effort and 180-second
+limit. Its default-model label carries no identity guarantee. The other roles
+below use `openai/gpt-6.3-astra` with completed-session verification through
+`KRX_CODEX_DECIDER_BINARY` (service default `codex`).
+
+| Role | Effort | Role timeout in seconds |
+| --- | --- | ---: |
+| Technical summary | high | 295 |
+| Fundamental summary | medium | 295 |
+| Short-term and signal decisions | ultra | 295 |
+| Weekly review | ultra | 600 |
+| Daily integrity audit | medium | 300 |
+
+Daily calls still respect the shorter batch budget. Technical and fundamental
+summaries record the verified model and role contract. Only deciders attach
+`model_identity` for decision admission.
 The standalone launcher prefers the bundled ChatGPT CLI on macOS when no
 binary override is present. It reads the caller's environment. Explicit
 `OPENCLAW_SIGNAL_DECIDER_EXPECTED_MODEL` and

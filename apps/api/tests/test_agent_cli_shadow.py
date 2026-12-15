@@ -1,5 +1,5 @@
-from datetime import date
 import json
+from datetime import date
 
 import pytest
 
@@ -32,9 +32,9 @@ def test_independent_symbol_result_is_reused_only_for_the_same_evidence(tmp_path
         calls.append(prompt)
         response = answer('005930')
         response['items'][0]['feedback']['risk_flags'] = ['gap', 'gap']
-        return response, {'input_tokens': 19}
+        return response, {'input_tokens': 19}, {}
 
-    monkeypatch.setattr(shadow, 'execute', fake)
+    monkeypatch.setattr(shadow, 'execute_observed', fake)
     row = fixture_row()
 
     def run():
@@ -76,13 +76,13 @@ def test_concurrent_requests_cannot_launch_the_same_observation_twice(tmp_path, 
 
     def fake(prompt, **kwargs):
         sent.append(1)
-        return answer('005930'), {}
+        return answer('005930'), {}, {}
 
     def request(_):
         gate.wait(timeout=10)
         return shadow.observe(tmp_path, ROLE, DAY, '005930', fixture_row(), dry_run=False)
 
-    monkeypatch.setattr(shadow, 'execute', fake)
+    monkeypatch.setattr(shadow, 'execute_observed', fake)
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(request, range(2)))
     assert len(sent) == 1 and sum(r['cached'] for r in results) == 1
@@ -107,7 +107,7 @@ def test_canonical_contract_changes_prevent_stale_reuse(tmp_path, monkeypatch):
     canonical = root / 'openclaw' / 'v1' / ROLE / 'AGENTS.md'
     canonical.parent.mkdir(parents=True)
     monkeypatch.setattr(shadow, 'ROLE_ROOT', root / 'codex')
-    monkeypatch.setattr(shadow, 'execute', lambda *args, **kw: (answer('005930'), {}))
+    monkeypatch.setattr(shadow, 'execute_observed', lambda *args, **kw: (answer('005930'), {}, {}))
 
     def request(cached_only=False):
         return shadow.observe(tmp_path, ROLE, DAY, '005930', fixture_row(), dry_run=False, cached_only=cached_only)
@@ -147,3 +147,25 @@ def test_standalone_decider_pins_model_and_effort_and_scopes_cache(tmp_path, rol
     assert other['error'] == 'cache_miss'
     assert cli._history(role, DAY)[0]['current_profile_ok'] == 0
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(('role', 'effort'), [
+    ('technical-summarizer', 'high'), ('fundamental-summarizer', 'medium'),
+    ('weekly-analyst', 'ultra'), ('data-integrity-auditor', 'medium'), ('eod-summarizer', 'low'),
+])
+def test_analyst_comparison_model_and_effort_are_explicit_except_eod(tmp_path, role, effort):
+    from tests.test_agent_cli_advisory import DAY as REPORT_DAY
+    from tests.test_agent_cli_advisory import _daily, _weekly
+
+    if role in ('weekly-analyst', 'data-integrity-auditor'):
+        inputs = {'source_id': 'report', 'context': _weekly() if role == 'weekly-analyst' else _daily()}
+        symbol, day = 'report', REPORT_DAY
+    else:
+        inputs, symbol, day = fixture_row(), '005930', DAY
+    record = shadow.observe(tmp_path, role, day, symbol, inputs, dry_run=True, cached_only=False)
+    assert shadow.profile(role)[1]['reasoning_effort'] == effort
+    if role == 'eod-summarizer':
+        assert 'model' not in record and 'reasoning_effort' not in record
+        assert shadow.profile(role)[1]['timeout_seconds'] == 180
+    else:
+        assert record['model'] == 'openai/gpt-6.3-astra' and record['reasoning_effort'] == effort

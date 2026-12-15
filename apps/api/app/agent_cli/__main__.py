@@ -56,7 +56,7 @@ def _directory(role, day):
 def _history(role, day):
     directory = _directory(role, day)
     profile_hash = shadow.digest(shadow.profile(role))
-    model = shadow.decider_runtime(role)[0] if role in shadow.DECIDER_ROLES else None
+    model = shadow.observed_runtime(role)[0] if role in shadow.OBSERVED_ROLES else None
     records = []
     for path in directory.glob('*.json'):
         try:

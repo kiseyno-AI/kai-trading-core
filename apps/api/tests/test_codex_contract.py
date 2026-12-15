@@ -10,7 +10,7 @@ SIGNAL = 'signal-decider'
 TACTICAL = 'short-term-decider'
 
 
-@pytest.mark.parametrize('role', [SIGNAL, TACTICAL])
+@pytest.mark.parametrize('role', [SIGNAL, TACTICAL, 'technical-summarizer', 'fundamental-summarizer'])
 def test_verified_contract_binds_exact_cli_profile_without_persisting_text_or_paths(role):
     instructions, options = shadow.profile(role)
     before = snapshot(role, instructions, options)

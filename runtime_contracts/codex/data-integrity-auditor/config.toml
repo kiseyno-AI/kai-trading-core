@@ -1,2 +1,2 @@
-timeout_seconds = 180
-reasoning_effort = "low"
+timeout_seconds = 300
+reasoning_effort = "medium"

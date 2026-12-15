@@ -12,28 +12,36 @@ import tempfile
 import time
 import tomllib
 
-from app.agent_cli.runner import AgentError, execute, execute_observed, output_schema, strict_json
+from app.agent_cli.runner import ANALYST_MODEL, AgentError, execute, execute_observed, output_schema, strict_json
 from app.agent_context.model_identity import DECIDER_ROLES, expected_decider_model
 from app.agent_context.roles import DEFAULT_AGENT_NAMES
 
 ROLE_ROOT = Path(__file__).resolve().parents[4] / 'runtime_contracts' / 'codex'
 ROLES = (*DEFAULT_AGENT_NAMES, 'weekly-analyst', 'data-integrity-auditor')
+ASTRA_SUMMARIZERS = frozenset({'technical-summarizer', 'fundamental-summarizer'})
+OBSERVED_ROLES = DECIDER_ROLES | ASTRA_SUMMARIZERS | {'weekly-analyst', 'data-integrity-auditor'}
 STATE = Path.home() / '.local' / 'share' / 'kai-agents'
 
 
-def decider_runtime(role: str) -> tuple[str, str]:
+def observed_runtime(role: str) -> tuple[str, str]:
     # The standalone launcher does not source the running service's .env.
     from app.core.settings import Settings
 
+    if role not in OBSERVED_ROLES:
+        raise ValueError('invalid observed role')
     cli_settings = Settings(krx_daily_codex_enabled=True)
-    model = expected_decider_model(role, settings_obj=cli_settings)
+    model = expected_decider_model(role, settings_obj=cli_settings) if role in DECIDER_ROLES else ANALYST_MODEL
     if not model:
         raise AgentError('codex_expected_model_invalid')
     return model, cli_settings.krx_codex_decider_binary
 
 
 def valid_effort(role: str, effort: str) -> bool:
-    return effort in ('low', 'medium', 'high') or (role in DECIDER_ROLES and effort in ('max', 'ultra'))
+    return (
+        effort in ('low', 'medium', 'high')
+        or (role in DECIDER_ROLES and effort in ('max', 'ultra'))
+        or (role == 'weekly-analyst' and effort == 'ultra')
+    )
 
 
 def profile(role: str) -> tuple[str, dict]:
@@ -105,8 +113,8 @@ def observe(root: Path, role: str, day: date, symbol: str, row: dict, *,
         'profile_sha256': digest([instructions, config]), 'shadow_only': True,
     }
     model = None
-    if role in DECIDER_ROLES:
-        model, binary = decider_runtime(role)
+    if role in OBSERVED_ROLES:
+        model, binary = observed_runtime(role)
         identity.update(model=model, reasoning_effort=config['reasoning_effort'])
     record = dict(identity, prompt_chars=len(prompt), usage={}, feedback=None, elapsed_ms=None,
                   baseline_metrics=row.get('baseline_metrics', {}))
