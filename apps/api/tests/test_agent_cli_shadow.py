@@ -1,0 +1,89 @@
+from datetime import date
+import json
+
+import pytest
+
+from app.agent_cli import shadow
+
+DAY = date(2026, 12, 14)
+ROLE = 'technical-summarizer'
+
+
+def fixture_row(symbol='005930'):
+    return {'context': {'symbol': symbol, 'market_date': DAY.isoformat(),
+                        'company': {'market': 'KOSPI'}, 'session_key': 'private-key'},
+            'source_id': '7', 'baseline': {'summary': 'original answer'},
+            'baseline_metrics': {'input_tokens': 10}}
+
+
+def answer(symbol):
+    return {'items': [{'symbol': symbol, 'feedback': {
+        'symbol': symbol, 'market_date': DAY.isoformat(), 'role': ROLE, 'summary': '추세 확인',
+        'confidence': 0.8, 'details': {}, 'risk_flags': [], 'improvement_notes': [],
+    }}]}
+
+
+def test_independent_symbol_result_is_reused_only_for_the_same_evidence(tmp_path, monkeypatch):
+    calls = []
+
+    def fake(prompt, **kwargs):
+        assert 'original answer' not in prompt and 'private-key' not in prompt
+        assert 'reference close' in prompt
+        calls.append(prompt)
+        response = answer('005930')
+        response['items'][0]['feedback']['risk_flags'] = ['gap', 'gap']
+        return response, {'input_tokens': 19}
+
+    monkeypatch.setattr(shadow, 'execute', fake)
+    row = fixture_row()
+
+    def run():
+        return shadow.observe(tmp_path, ROLE, DAY, '005930', row, dry_run=False)
+
+    result = run()
+    assert result['status'] == 'ok' and result['feedback']['confidence'] == 0.8
+    row['baseline_metrics']['input_tokens'] = 20
+    cached = run()
+    assert cached['cached'] and len(calls) == 1
+    assert result['feedback']['risk_flags'] == cached['feedback']['risk_flags'] == ['gap']
+    assert cached['baseline_metrics']['input_tokens'] == 20
+    row['context']['close_price'] = 10
+    assert not run()['cached'] and len(calls) == 2
+    assert 'original answer' not in json.dumps(result)
+    for path in tmp_path.rglob('*.json'):
+        assert 'private-key' not in path.read_text() and path.stat().st_mode & 0o077 == 0
+
+
+
+@pytest.mark.parametrize('role', shadow.ROLES)
+def test_only_assigned_role_context_is_loaded(role):
+    text, options = shadow.profile(role)
+    root = shadow.ROLE_ROOT / role
+    assert text.startswith(f'# {role}\n')
+    assert (root / 'MEMORY.md').read_text().strip() in text
+    assert (root / 'skills/analysis/SKILL.md').read_text().strip() in text
+    assert all((shadow.ROLE_ROOT / other / 'MEMORY.md').read_text().strip() not in text
+               for other in shadow.ROLES if other != role)
+    assert options['timeout_seconds'] > 0
+
+
+def test_concurrent_requests_cannot_launch_the_same_observation_twice(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    gate = Barrier(2)
+    sent = []
+
+    def fake(prompt, **kwargs):
+        sent.append(1)
+        return answer('005930'), {}
+
+    def request(_):
+        gate.wait(timeout=10)
+        return shadow.observe(tmp_path, ROLE, DAY, '005930', fixture_row(), dry_run=False)
+
+    monkeypatch.setattr(shadow, 'execute', fake)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(request, range(2)))
+    assert len(sent) == 1 and sum(r['cached'] for r in results) == 1
+    assert all(r['status'] == 'ok' for r in results)

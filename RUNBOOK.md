@@ -234,6 +234,14 @@ and run `python -m app.analytics.monitor_learning` from `apps/api`. See
 - `POST /eod/composite-factors/compute`
 - `GET /eod/composite-factors`
 
+## Isolated Codex agent evaluations
+
+Run `scripts/kai-agent list` to inspect the seven roles. Preview a completed
+KRX cohort with `scripts/kai-agent run technical-summarizer --date YYYY-MM-DD --all --dry-run`.
+See [CLI usage and evidence requirements](docs/CODEX_AGENT_CLI.md) for private
+comparisons, role memories, advisory reports and retry behavior. This independent
+command has no daily-stage or trading authority.
+
 ## OpenClaw decider identity compatibility
 
 Core accepts the verified local agent SQLite formats 25 and 38. The database
