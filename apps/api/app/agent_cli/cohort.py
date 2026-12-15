@@ -48,8 +48,8 @@ def _metrics(row, role, day):
             if type(value) is int and value >= 0:
                 result[key] = value
     try:
-        start = datetime.fromisoformat(meta.get('started_at'))
-        end = datetime.fromisoformat(meta.get('completed_at'))
+        start = datetime.fromisoformat(meta.get('started_at', ''))
+        end = datetime.fromisoformat(meta.get('completed_at', ''))
         if start.tzinfo and end.tzinfo and end >= start:
             result['elapsed_ms'] = round((end - start).total_seconds() * 1000)
     except (TypeError, ValueError):
@@ -65,9 +65,16 @@ def _reuse_evidence(db, day, role, symbols, proof, cutoff):
         return {}
     request = parent.request_payload or {}
     scopes = proof.get('role_symbol_scopes') or {r: proof['admitted_symbols'] for r in proof['roles']}
+    ranked = request.get('role_symbol_scopes')
+    # The parent preserves dispatch rank. The proof sorts each role's symbols.
+    if not isinstance(ranked, dict) or ranked.keys() != scopes.keys():
+        return {}
+    for name, values in ranked.items():
+        if (not isinstance(values, list) or not all(isinstance(s, str) for s in values)
+                or sorted(values) != scopes[name]):
+            return {}
     if (request.get('mode') != DAILY_RETRY_CYCLE_MODE or request.get('market_date') != day.isoformat()
             or sorted(request.get('roles') or []) != sorted(proof['roles'])
-            or request.get('role_symbol_scopes') != scopes
             or parent.symbols_total != sum(map(len, scopes.values()))
             or request.get('source_summary_run_id') != proof.get('source_summary_run_id')):
         return {}
@@ -96,6 +103,7 @@ def _matches_reuse(row, evidence, summary):
 def _rows(db, role, day):
     proof = _proof(db, day, 'agent_feedback_summaries')
     summary = role in SUMMARIZER_AGENT_NAMES
+    model: type[Feedback | Decision]
     if summary:
         symbols = proof['role_symbol_scopes'][role]
         model, run_id = Feedback, Feedback.run_id

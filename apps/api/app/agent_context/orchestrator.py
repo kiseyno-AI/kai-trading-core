@@ -17,7 +17,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 from urllib.parse import quote, urlparse
 from zoneinfo import ZoneInfo
 
@@ -163,6 +163,9 @@ from app.db_models import AgentContextFeedback, EODCollectionRun
 from app.eod.live_progress import daily_pipeline_live_progress
 from app.external_news.store import list_external_news_items
 from app.forecast_context.service import timesfm_forecast_service, unavailable_evidence
+
+if TYPE_CHECKING:
+    from app.agent_context.technical_codex import DailyTechnicalCodex
 
 logger = logging.getLogger(__name__)
 
@@ -6720,6 +6723,7 @@ class AgentFeedbackOrchestrator:
         upstream_summary_run_id: str | None = None,
         persistence_guard: Callable[..., Any] | None = None,
         expected_weekly_policy_binding: Mapping[str, Any] | None = None,
+        technical_codex: DailyTechnicalCodex | None = None,
     ) -> dict[str, Any]:
         normalized_market_date = market_date if isinstance(market_date, date) else date.fromisoformat(market_date)
         resolved_policy_context_as_of_date = (
@@ -6781,6 +6785,10 @@ class AgentFeedbackOrchestrator:
         ).strip() or None
         specs = self._select_specs(roles=roles)
         requested_role_names = [spec.role for spec in specs]
+        if technical_codex is not None and (
+            requested_role_names != ['technical-summarizer'] or not normalized_parent_run_id
+        ):
+            raise ValueError('Codex daily dispatch requires a technical-only child run')
         requested_symbols = _normalize_requested_symbols(symbols)
         uses_precomputed_auto_scope = bool(
             auto_scope
@@ -6942,8 +6950,10 @@ class AgentFeedbackOrchestrator:
             [normalized_role_symbol_scopes.get(role, []) for role in requested_role_names]
         )
         request_run_id = request_run_id or f'symbol-run-{normalized_market_date.isoformat()}-{uuid.uuid4().hex[:10]}'
-        batch_size = max(1, settings.openclaw_agent_symbol_chunk_size)
+        batch_size = 1 if technical_codex is not None else max(1, settings.openclaw_agent_symbol_chunk_size)
         role_parallelism = max(1, settings.openclaw_agent_parallel_subtasks)
+        if technical_codex is not None:
+            role_parallelism = min(3, role_parallelism)
         request_payload = {
             'market_date': normalized_market_date.isoformat(),
             'symbols': list(scoped_dispatch_symbols),
@@ -6961,6 +6971,7 @@ class AgentFeedbackOrchestrator:
             'symbol_chunk_size': batch_size,
             'parallel_subtasks': role_parallelism,
             'role_parallel_subtasks': role_parallelism,
+            **({'technical_backend': 'codex_cli'} if technical_codex is not None else {}),
             'total_parallel_subtasks': role_parallelism,
             'reuse_existing': reuse_existing,
             'force_recompute': force_recompute,
@@ -7777,7 +7788,8 @@ class AgentFeedbackOrchestrator:
                             )
                         )
                     ]
-                if symbols_requiring_context and not run_openclaw_dispatch_preflight(symbols_requiring_context):
+                if (symbols_requiring_context and technical_codex is None
+                        and not run_openclaw_dispatch_preflight(symbols_requiring_context)):
                     symbols_requiring_context = []
                 source_context_scope_symbols_for_revalidation = list(
                     symbols_requiring_context
@@ -7951,8 +7963,10 @@ class AgentFeedbackOrchestrator:
                     queue: list[tuple[int, list[dict[str, Any]]]] = []
                     for batch_index, batch in enumerate(indexed_batches):
                         slot = (batch_index % role_parallelism) + 1
-                        session_reuse_mode = 'fresh_per_batch'
-                        stable_session_key = f"agent:{spec.agent_name}:{_fresh_feedback_session_key(agent_name=spec.agent_name, request_run_id=request_run_id, batch_index=batch_index + 1, slot=slot)}"
+                        session_reuse_mode = 'ephemeral' if technical_codex is not None else 'fresh_per_batch'
+                        stable_session_key = None
+                        if technical_codex is None:
+                            stable_session_key = f"agent:{spec.agent_name}:{_fresh_feedback_session_key(agent_name=spec.agent_name, request_run_id=request_run_id, batch_index=batch_index + 1, slot=slot)}"
                         dispatch_id = f'{request_run_id}:{role}:slot-{slot}:batch-{batch_index + 1}'
                         batch_with_session = [
                             {
@@ -7980,6 +7994,7 @@ class AgentFeedbackOrchestrator:
                             batch_symbols=[str(item.get('symbol')) for item in batch_with_session],
                         )
 
+                    batch_client = technical_codex if technical_codex is not None else self._get_client()
                     executor = concurrent.futures.ThreadPoolExecutor(max_workers=role_parallelism)
                     try:
                         future_map: dict[
@@ -7992,7 +8007,7 @@ class AgentFeedbackOrchestrator:
                         ] = {}
                         client_batch_timeout = float(
                             getattr(
-                                self._get_client(),
+                                batch_client,
                                 'batch_http_timeout_seconds',
                                 getattr(settings, 'openclaw_agent_batch_timeout_seconds', 0)
                                 or DEFAULT_OPENCLAW_AGENT_BATCH_TIMEOUT_SECONDS,
@@ -8015,7 +8030,7 @@ class AgentFeedbackOrchestrator:
                             0.0,
                             float(
                                 getattr(
-                                    self._get_client(),
+                                    batch_client,
                                     'minimum_dispatch_interval_seconds',
                                     0.0,
                                 )
@@ -8033,8 +8048,9 @@ class AgentFeedbackOrchestrator:
                             spec: AgentDispatchSpec,
                             market_date: date,
                             batch_items: list[dict[str, Any]],
+                            client=batch_client,
                         ) -> tuple[dict[str, Any], float]:
-                            result = self._get_client().dispatch_batch(
+                            result = client.dispatch_batch(
                                 spec=spec,
                                 market_date=market_date,
                                 batch_items=batch_items,
@@ -8086,6 +8102,11 @@ class AgentFeedbackOrchestrator:
                                 try:
                                     if future in timed_out:
                                         future.cancel()
+                                        if technical_codex is not None:
+                                            raise AgentDispatchRetryableError('codex_timeout', details={
+                                                'provider': 'codex_cli', 'failure_kind': 'dispatch_failed',
+                                                'timeout_seconds': batch_future_timeout_seconds,
+                                            })
                                         raise AgentDispatchRetryableError(
                                             'OpenClaw batch dispatch timed out '
                                             'after model and rate-admission budgets',

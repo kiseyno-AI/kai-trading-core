@@ -255,13 +255,14 @@ def test_reused_decision_rejects_replaced_feedback_receipt(stored):
         load_cohort('signal-decider', DAY)
 
 
-def test_one_reused_symbol_and_one_new_child_share_the_proven_role_scope(stored):
+@pytest.mark.parametrize('ranked_symbols', [[SYMBOL, '000002'], ['000002', SYMBOL]])
+def test_one_reused_symbol_and_one_new_child_share_the_proven_role_scope(stored, ranked_symbols):
     symbols = [SYMBOL, '000002']
     proof = DailyPipelineStageService._build_feedback_completion_scope_proof(
         _completed_feedback_result(symbols=symbols, cutoff_at=CUTOFF), invocation_symbols=None)
     stored.execute(Stage.__table__.update().where(Stage.stage_id == 'agent_feedback_summaries')
                    .values(details={'completion_scope_proof': proof}))
-    _prior_child(stored, TECH, symbols=symbols)
+    _prior_child(stored, TECH, symbols=ranked_symbols)
     stored.execute(Run.__table__.insert().values(
         id=11, run_id='new', market_date=DAY, status='completed', completed_at=CUTOFF,
         request_payload=dict(parent_run_id='summary-run', knowledge_cutoff_at=CUTOFF.isoformat())))
@@ -279,6 +280,9 @@ def test_one_reused_symbol_and_one_new_child_share_the_proven_role_scope(stored)
 
 @pytest.mark.parametrize('changes', [
     {'roles': ['signal-decider']}, {'role_symbol_scopes': {'signal-decider': [SYMBOL]}},
+    {'role_symbol_scopes': [SYMBOL]},
+    *({'role_symbol_scopes': {'short-term-decider': [SYMBOL], 'signal-decider': invalid}}
+      for invalid in (SYMBOL, [SYMBOL, None], [SYMBOL, SYMBOL], ['000002'])),
     {'source_summary_run_id': 'stale-summary'}, {'knowledge_cutoff_at': CUTOFF.replace(hour=1).isoformat()},
 ])
 def test_reuse_requires_the_same_retry_parent_scope(stored, changes):

@@ -49,4 +49,34 @@ Prompts reuse Core's batch preparation and restore bounded score availability, h
 
 Observations live under `~/.local/share/kai-agents/<role>/<date>/`. Successes are keyed by original evidence identity, prompt and role configuration. Private JSON files contain the validated original output, telemetry and integrity metadata. They exclude raw prompts, baseline text and provider diagnostics. Records are published atomically with a per-key lock and checksum. Interrupted or failed work may require a new call. A corrupted success fails closed. Preserve it for investigation. Aggregate run reports live under `~/.local/share/kai-agents/reports/<role>/<date>/`.
 
-Compare identical roles and dates. The comparison uses Core-normalized answers on each side. It reports valid coverage, paired latency, token totals with missing counts, confidence differences, flag counts and action agreement when applicable. A timing delta is the median of individual differences. Cached input is already included in total input. Different prompts, transport, model versions and historical load can affect results. For paired technical summaries, `technical_review` counts structured views, stated invalidations, groups of two to four numeric scenario weights totaling 100%, and explicitly high extension above the contract’s 0.60 confidence cap. These are diagnostic counts. They leave scores and validation status intact. Review factual claims against source values separately. Investment performance requires later outcomes and independent forward validation. Production routing requires a separate reviewed change.
+Compare identical roles and dates. The comparison uses Core-normalized answers on each side. It reports valid coverage, paired latency, token totals with missing counts, confidence differences, flag counts and action agreement when applicable. A timing delta is the median of individual differences. Cached input is already included in total input. Different prompts, transport, model versions and historical load can affect results. For paired technical summaries, `technical_review` counts structured views, stated invalidations, groups of two to four numeric scenario weights totaling 100%, and explicitly high extension above the contract’s 0.60 confidence cap. These are diagnostic counts. They leave scores and validation status intact. Review factual claims against source values separately. Investment performance requires later outcomes and independent forward validation. See [role evidence](CODEX_ROLE_EVIDENCE.md) for the source material and limits of each analytical check.
+
+## Daily routing
+
+`KRX_DAILY_TECHNICAL_CODEX_ENABLED` defaults to false. When enabled, the scheduled
+PyKRX path and explicit summary stage, including targeted recovery, select Codex
+for pending `technical-summarizer` children only. Other roles retain their usual
+providers. Core still controls eligibility, input cutoff, reuse, validation,
+persistence and completion evidence. The independent `kai-agent` commands and
+their saved answers have no publication authority.
+
+Core dispatches one symbol per ephemeral session using the same versioned role
+profile, with up to three concurrent calls subject to Core's lower parallelism
+setting. The service user needs a working `codex` executable on the runner's
+standard, Homebrew or /usr/local path, and a file-backed login in its Codex home.
+The child receives the projected prompt on stdin and a temporary workspace.
+The prompt and credentials stay out of the failure diagnostics.
+
+Verify the technical child request's `technical_backend` and the published
+`summary_payload.decision_provenance.runtime_contract` fields `provider=codex_cli`,
+`role=technical-summarizer` and `profile_sha256`. The model label
+`codex-cli/default` describes the invocation. The underlying model identity
+remains unverified. Inspect daily runs in Core. The standalone CLI status only
+counts local comparisons.
+
+Authentication, quota, startup and other terminal provider errors stop new
+technical calls for that parent. Three consecutive retryable call or response
+failures also stop new calls. Already active calls can finish. Skipped symbols
+are recorded separately without a provider attempt. There is no silent provider
+switch. Fix the cause or follow the [rollback procedure](../RUNBOOK.md#daily-krx-technical-summaries-with-codex)
+before starting targeted recovery in a new parent.

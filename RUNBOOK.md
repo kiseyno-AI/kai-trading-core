@@ -242,6 +242,21 @@ See [CLI usage and evidence requirements](docs/CODEX_AGENT_CLI.md) for private
 comparisons, role memories, advisory reports and retry behavior. This independent
 command has no daily-stage or trading authority.
 
+## Daily KRX technical summaries with Codex
+
+The default is OpenClaw. To enable Codex for pending technical summaries, install
+the reviewed Core tree with its runtime contracts. Verify the service user has
+a working Codex CLI and file-backed login. Keep
+`OPENCLAW_FEEDBACK_TRIGGER_AFTER_FUNDAMENTALS_REFRESH=true`, set
+`KRX_DAILY_TECHNICAL_CODEX_ENABLED=true` in the service environment and restart
+Core while the pipeline is idle. Leave the market close gate and scheduler intact.
+
+Check the parent request for `technical_codex_enabled=true` and new technical
+children for `technical_backend=codex_cli`. Check provider and profile hash in
+published feedback as described in the [daily routing guide](docs/CODEX_AGENT_CLI.md#daily-routing).
+For rollback, disable the flag and restart while idle. Recover only missing
+role and symbol pairs at the original cutoff. Preserve completed work.
+
 ## OpenClaw decider identity compatibility
 
 Core accepts the verified local agent SQLite formats 25 and 38. The database

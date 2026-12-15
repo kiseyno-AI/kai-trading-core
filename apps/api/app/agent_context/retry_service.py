@@ -3036,6 +3036,7 @@ class FeedbackRetryCycleConfig:
     scope_authority: Mapping[str, Any] | None = None
     role_symbol_scopes: Mapping[str, Sequence[str]] | None = None
     progress_callback: Callable[..., Any] | None = None
+    technical_codex_enabled: bool = False
 
 
 def _bind_source_summary_scope(config: FeedbackRetryCycleConfig) -> tuple[FeedbackRetryCycleConfig, dict | None]:
@@ -6459,6 +6460,8 @@ class AgentFeedbackRetryService:
             previous_cycle_number=previous_cycle_number,
             previous_completed_cycles=previous_completed_cycles,
         )
+        technical_codex_enabled = getattr(config, 'technical_codex_enabled', False) is True
+        technical_codex = None
 
         request_payload = {
             'market_date': config.market_date.isoformat(),
@@ -6487,6 +6490,7 @@ class AgentFeedbackRetryService:
                 'child_link_field': 'parent_run_id',
             },
             'roles': list(roles),
+            **({'technical_codex_enabled': technical_codex_enabled} if 'technical-summarizer' in roles else {}),
             'max_cycles': config.max_cycles,
             'outer_batch_size': config.outer_batch_size,
             'fs_div': resolved_fs_div,
@@ -6758,6 +6762,16 @@ class AgentFeedbackRetryService:
                     if dispatch_symbols:
                         try:
                             dispatch_results: list[dict[str, Any]] = []
+                            dispatch_options = {}
+                            if role == 'technical-summarizer' and technical_codex_enabled:
+                                # A provider outage applies across this parent's chunks and retry cycles.
+                                if technical_codex is None:
+                                    from app.agent_context.technical_codex import (
+                                        DailyTechnicalCodex,
+                                    )
+
+                                    technical_codex = DailyTechnicalCodex()
+                                dispatch_options['technical_codex'] = technical_codex
                             dispatch_chunks = self._symbol_chunks(
                                 dispatch_symbols,
                                 batch_size=config.outer_batch_size,
@@ -6827,6 +6841,7 @@ class AgentFeedbackRetryService:
                                     expected_weekly_policy_binding=(
                                         weekly_policy_binding
                                     ),
+                                    **dispatch_options,
                                 )
                                 dispatch_results.append(dispatch_result)
                                 shared_dispatch_circuit_open = (

@@ -3315,6 +3315,9 @@ def _run_daily_agent_feedback_followup(
                 knowledge_cutoff_at or datetime.now(timezone.utc)
             ),
             feedback_scope_mode=feedback_scope_mode,
+            technical_codex_enabled=(
+                stage_id == 'agent_feedback_summaries' and settings.krx_daily_technical_codex_enabled
+            ),
             source_summary_run_id=source_summary_run_id,
             max_cycles=settings.openclaw_feedback_retry_max_cycles,
             outer_batch_size=settings.openclaw_feedback_retry_outer_batch_size,

@@ -3,6 +3,7 @@ name: analysis
 description: Evaluate near-term participation, chase risk and a supported trigger plan.
 ---
 
-1. Verify the canonical price and turnover, hard blocks and market posture. Check momentum against recent participation and relative leadership.
-2. Test the supplied active tactical pattern against independently supported levels. Compare upside, stop distance and supplied costs. Never infer a return across a reference reset.
-3. Name the main blocker and what changed. Avoid duplicate penalties. Require coherent trigger, chase, target and stop for a watch. Reject an unsupported plan. Leave execution to Core and Exec.
+1. Check hard blocks, canonical prices, turnover and market regime. Test whether fresh participation and relative leadership support the observed `session_range.close_position_in_range`. Keep valuation in the background. Give dated catalysts weight when they affect this holding window.
+2. Separate the opening gap from the signed open-to-close move. Use the gap only when `gap.reliable` is true and prices share a basis. Never bridge a reference reset. A positive daily return can hide a fade after the open. For an active pattern, report the supplied `signed_intraday_change_pct` condition and compare your independently supported trigger with the source close.
+3. Consider how a gap beyond the chase cap would affect the setup. A prior print or daily high cannot establish a fill. Check `quote_freshness_status` for spread and verify depth separately. Compare reachable upside with stop distance and supplied costs. Use horizon-matched daily close forecasts only as context.
+4. Name the main blocker and earliest invalidation. Explain what changed since any supplied prior decision. Count shared weaknesses once. Require a coherent trigger, chase cap, target and stop for a watch or wait. Reject unsupported plans. Leave execution to Core and Exec.
