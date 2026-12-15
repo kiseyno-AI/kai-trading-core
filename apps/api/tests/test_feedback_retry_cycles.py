@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import os
 import sys
@@ -5069,14 +5070,20 @@ class FeedbackRetryCycleTests(unittest.TestCase):
             {failed_key},
         )
 
-    def test_exact_lease_loss_parent_reuses_only_persisted_child_success(
-        self,
-    ):
+    def test_exact_lease_loss_parent_reuses_only_persisted_child_success(self):
+        self._check_lease_loss_reuse(broad=False)
+
+    def test_lease_loss_reuses_decisions_from_a_proven_summary_intersection(self):
+        self._check_lease_loss_reuse(broad=True)
+
+    def _check_lease_loss_reuse(self, *, broad: bool):
         service = AgentFeedbackRetryService()
         suffix = uuid4().hex[:10].upper()
         success_symbol = f'S{suffix}'
         failed_symbol = f'F{suffix}'
         symbols = [success_symbol, failed_symbol]
+        if broad:
+            symbols.sort()
         role = 'short-term-decider'
         market_date = date.fromisoformat('2026-04-16')
         lease_parent = f'feedback-cycle-2026-04-16-{suffix.lower()}'
@@ -5103,7 +5110,7 @@ class FeedbackRetryCycleTests(unittest.TestCase):
             decision_role: len(role_scopes[decision_role])
             for decision_role in roles
         }
-        lease_parent_payload = {
+        lease_parent_payload: dict = {
             'market_date': market_date.isoformat(),
             'request_run_id': lease_parent,
             'mode': 'daily_retry_cycle_role_sequenced',
@@ -5129,6 +5136,46 @@ class FeedbackRetryCycleTests(unittest.TestCase):
             },
         }
         with session_scope() as session:
+            if broad:
+                summary_id = f'summary-{suffix}'
+                run_ids.append(summary_id)
+                admitted = sorted([*symbols, f'Z{suffix}'])
+                session.add(AgentContextFeedbackRun(
+                    run_id=summary_id, market_date=market_date, status='completed',
+                    symbols_total=7, completed_count=7, failed_count=0,
+                    started_at=datetime.fromisoformat(cutoff),
+                    completed_at=datetime.fromisoformat(cutoff) + timedelta(minutes=1),
+                    request_payload={
+                        'mode': DAILY_RETRY_CYCLE_MODE, 'roles': list(SUMMARIZER_AGENT_NAMES),
+                        'requested_symbols': admitted, 'symbols': admitted, 'fs_div': 'CFS',
+                        'knowledge_cutoff_at': cutoff,
+                        'prepared_decider_role_symbol_scopes': role_scopes,
+                        'role_symbol_scopes': {
+                            name: admitted if name == 'eod-summarizer' else symbols
+                            for name in SUMMARIZER_AGENT_NAMES
+                        },
+                        'feedback_scope_mode': 'broad_feedback_universe',
+                        'request_run_id': summary_id,
+                        'admission_knowledge_cutoff_at': cutoff,
+                    },
+                    summary_payload={},
+                ))
+                lease_parent_payload['source_summary_run_id'] = summary_id
+                lease_parent_payload['scope_authority'] = {
+                    'schema_version': FEEDBACK_SCOPE_AUTHORITY_SCHEMA_VERSION,
+                    'kind': FEEDBACK_SCOPE_AUTHORITY_COMPLETED_SUMMARY_INTERSECTION,
+                    'source_summary_run_id': summary_id,
+                    'source_feedback_scope_mode': 'broad_feedback_universe',
+                    'decision_feedback_scope_mode': 'decider_scope_fast_path',
+                    'knowledge_cutoff_at': cutoff, 'fs_div': 'CFS',
+                    'completed_symbols': symbols,
+                    'completed_scope_proof': {
+                        'schema_version': 'completed_summarizer_intersection_v1',
+                        'completed_symbols': symbols, 'admitted_symbols': admitted,
+                    },
+                    'admitted_symbol_count': len(admitted),
+                    'admitted_symbols_sha256': hashlib.sha256('\n'.join(admitted).encode()).hexdigest(),
+                }
             session.add_all(
                 [
                     AgentContextFeedbackRun(
@@ -5307,12 +5354,50 @@ class FeedbackRetryCycleTests(unittest.TestCase):
             (failed_symbol,),
         )
 
+        if broad:
+            authority = lease_parent_payload['scope_authority']
+            with session_scope() as session:
+                source = session.execute(select(AgentContextFeedbackRun).where(
+                    AgentContextFeedbackRun.run_id == summary_id,
+                )).scalar_one()
+                original_source = source.request_payload
+                source.request_payload = {
+                    **original_source,
+                    'prepared_decider_role_symbol_scopes': {
+                        'short-term-decider': [failed_symbol], 'signal-decider': [success_symbol],
+                    },
+                }
+            self.assertEqual(build_snapshot().role_states[role].reused_symbols, ())
+            with session_scope() as session:
+                source = session.execute(select(AgentContextFeedbackRun).where(
+                    AgentContextFeedbackRun.run_id == summary_id,
+                )).scalar_one()
+                source.request_payload = original_source
+            for corrupt in (
+                {'scope_authority': {**authority, 'source_summary_run_id': 'unrelated'}},
+                {'scope_authority': {**authority, 'admitted_symbols_sha256': '0' * 64}},
+                {'scope_authority': {**authority, 'completed_scope_proof': {
+                    **authority['completed_scope_proof'], 'admitted_symbols': symbols,
+                }}},
+                {'role_symbol_scopes': {**role_scopes, role: [failed_symbol]}},
+            ):
+                with self.subTest(field=next(iter(corrupt))):
+                    with session_scope() as session:
+                        parent = session.execute(select(AgentContextFeedbackRun).where(
+                            AgentContextFeedbackRun.run_id == lease_parent,
+                        )).scalar_one()
+                        parent.request_payload = {**lease_parent_payload, **corrupt}
+                    self.assertEqual(build_snapshot().role_states[role].reused_symbols, ())
+                    pinned = build_snapshot(reuse_parent_run_id=lease_parent)
+                    self.assertEqual(pinned.role_states[role].reused_symbols, ())
+
         with session_scope() as session:
             parent = session.execute(
                 select(AgentContextFeedbackRun).where(
                     AgentContextFeedbackRun.run_id == lease_parent
                 )
             ).scalar_one()
+            parent.request_payload = lease_parent_payload
             parent.status = 'failed'
 
         failed_parent_snapshot = build_snapshot()

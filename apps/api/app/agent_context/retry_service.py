@@ -60,6 +60,7 @@ from app.agent_context.run_modes import (
     DAILY_RETRY_CYCLE_MODE,
     FEEDBACK_SCOPE_AUTHORITY_COMPLETED_SUMMARY_INTERSECTION,
     FEEDBACK_SCOPE_AUTHORITY_SCHEMA_VERSION,
+    FEEDBACK_SCOPE_MODE_BROAD_FEEDBACK_UNIVERSE,
     FEEDBACK_SCOPE_MODE_DECIDER_SCOPE_FAST_PATH,
     OPENCLAW_SHARED_DISPATCH_CIRCUIT_BREAKER_SCHEMA_VERSION,
     OPENCLAW_SHARED_DISPATCH_ORCHESTRATOR_SOURCE,
@@ -3040,6 +3041,115 @@ class FeedbackRetryCycleConfig:
     daily_codex_enabled: bool = False
 
 
+def _prepared_summary_decider_scopes(
+    payload: Mapping[str, Any],
+) -> tuple[list[str], dict[str, list[str]], str]:
+    prepared = _exact_completed_summary_scope(payload)
+    if prepared is None or not prepared[0]:
+        raise ValueError('source summary prepared role scope is unavailable')
+    prepared_symbols = prepared[0]
+    frozen = payload.get('prepared_decider_role_symbol_scopes')
+    provenance = 'frozen_decider_role_scopes_v1'
+    if frozen is None:
+        # Old parents prove prerequisite membership, never an invented role ranking.
+        frozen = {role: prepared_symbols for role in DECISION_SUPPORT_AGENT_NAMES}
+        provenance = 'legacy_prepared_summary_scope'
+    frozen = _normalize_role_symbol_scopes(
+        frozen, roles=DECISION_SUPPORT_AGENT_NAMES, requested_symbols=prepared_symbols,
+    )
+    if frozen is None:
+        raise ValueError('source summary role scope is unavailable')
+    return prepared_symbols, frozen, provenance
+
+
+def lease_loss_parent_is_reusable(
+    row: Mapping[str, Any], *, market_date: date, rows: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Verify the original admission and the exact upstream summary before reusing a child."""
+    payload = row.get('request_payload')
+    if not isinstance(payload, dict):
+        return False
+    raw_cutoff = payload.get('knowledge_cutoff_at')
+    try:
+        normalized_cutoff = _normalize_admission_knowledge_cutoff(
+            raw_cutoff
+        )
+        knowledge_cutoff_at = (
+            datetime.fromisoformat(normalized_cutoff)
+            if normalized_cutoff is not None
+            else None
+        )
+    except (TypeError, ValueError):
+        return False
+    if knowledge_cutoff_at is None or row.get('status') != 'abandoned':
+        return False
+    symbols = payload.get('requested_symbols')
+    authority = payload.get('scope_authority')
+    proof = None
+    source_id = None
+    if (
+        isinstance(authority, Mapping)
+        and authority.get('source_feedback_scope_mode') == FEEDBACK_SCOPE_MODE_BROAD_FEEDBACK_UNIVERSE
+    ):
+        # The parent requested the intersection. Its digest covers the
+        # original admission, which must come from the exact summary run.
+        source_id = payload.get('source_summary_run_id')
+        if (
+            not isinstance(source_id, str)
+            or not source_id.strip()
+            or source_id != authority.get('source_summary_run_id')
+        ):
+            return False
+        source = next((r for r in rows if r['run_id'] == source_id), None)
+        if not source or not isinstance(symbols, list):
+            return False
+        try:
+            _, frozen, _ = _prepared_summary_decider_scopes(source['request_payload'])
+            selected = _normalize_role_symbol_scopes(
+                payload.get('role_symbol_scopes'),
+                roles=DECISION_SUPPORT_AGENT_NAMES,
+                requested_symbols=symbols,
+            )
+            if not selected or any(
+                not set(scope).issubset(frozen[role]) for role, scope in selected.items()
+            ):
+                return False
+            proof = resolve_latest_completed_summary_knowledge_cutoff(
+                market_date=market_date,
+                feedback_scope_mode=FEEDBACK_SCOPE_MODE_BROAD_FEEDBACK_UNIVERSE,
+                source_run_id=source_id,
+                fs_div=payload.get('fs_div'),
+            )
+        except (TypeError, ValueError):
+            return False
+        scope = proof.get('completed_scope_proof')
+        if (
+            proof.get('ready') is not True
+            or not isinstance(scope, Mapping)
+            or scope != authority.get('completed_scope_proof')
+            or proof.get('requested_symbols') != symbols
+        ):
+            return False
+        proof = {**proof, 'requested_symbol_count': len(symbols)}
+        symbols = scope.get('admitted_symbols')
+    return terminal_feedback_lease_loss_evidence_error(
+        child_run=row,
+        child_run_id=str(row.get('run_id') or '').strip(),
+        market_date=market_date,
+        metadata={
+            'symbols': symbols,
+            'fs_div': payload.get('fs_div'),
+            'reuse_existing_feedback': payload.get(
+                'reuse_existing'
+            ),
+            'force': payload.get('force_recompute'),
+        },
+        knowledge_cutoff_at=knowledge_cutoff_at,
+        completed_summary_proof=proof,
+        expected_summary_source_run_id=source_id,
+    ) is None
+
+
 def _bind_source_summary_scope(config: FeedbackRetryCycleConfig) -> tuple[FeedbackRetryCycleConfig, dict | None]:
     source_id = str(getattr(config, 'source_summary_run_id', None) or '').strip()
     if not source_id:
@@ -3067,19 +3177,7 @@ def _bind_source_summary_scope(config: FeedbackRetryCycleConfig) -> tuple[Feedba
         or _normalize_admission_knowledge_cutoff(payload.get('knowledge_cutoff_at')) != cutoff
     ):
         raise ValueError('source summary date, cutoff or terminal authority does not match request')
-    prepared = _exact_completed_summary_scope(payload)
-    if prepared is None or not prepared[0]:
-        raise ValueError('source summary prepared role scope is unavailable')
-    prepared_symbols = prepared[0]
-    frozen = payload.get('prepared_decider_role_symbol_scopes')
-    provenance = 'frozen_decider_role_scopes_v1'
-    if frozen is None:
-        # Old parents prove prerequisite membership, never an invented role ranking.
-        frozen = {role: prepared_symbols for role in DECISION_SUPPORT_AGENT_NAMES}
-        provenance = 'legacy_prepared_summary_scope'
-    frozen = _normalize_role_symbol_scopes(
-        frozen, roles=DECISION_SUPPORT_AGENT_NAMES, requested_symbols=prepared_symbols,
-    )
+    prepared_symbols, frozen, provenance = _prepared_summary_decider_scopes(payload)
     selected = config.role_symbol_scopes or {role: frozen[role] for role in config.roles}
     selected = _normalize_role_symbol_scopes(
         selected, roles=config.roles,
@@ -3932,39 +4030,6 @@ class AgentFeedbackRetryService:
                 if str(raw_role or '').strip().lower() in normalized_roles
             }
 
-        def lease_loss_parent_is_reusable(row: dict[str, Any]) -> bool:
-            payload = row.get('request_payload')
-            if not isinstance(payload, dict):
-                return False
-            raw_cutoff = payload.get('knowledge_cutoff_at')
-            try:
-                normalized_cutoff = _normalize_admission_knowledge_cutoff(
-                    raw_cutoff
-                )
-                knowledge_cutoff_at = (
-                    datetime.fromisoformat(normalized_cutoff)
-                    if normalized_cutoff is not None
-                    else None
-                )
-            except (TypeError, ValueError):
-                return False
-            if knowledge_cutoff_at is None:
-                return False
-            return terminal_feedback_lease_loss_evidence_error(
-                child_run=row,
-                child_run_id=str(row.get('run_id') or '').strip(),
-                market_date=market_date,
-                metadata={
-                    'symbols': payload.get('requested_symbols'),
-                    'fs_div': payload.get('fs_div'),
-                    'reuse_existing_feedback': payload.get(
-                        'reuse_existing'
-                    ),
-                    'force': payload.get('force_recompute'),
-                },
-                knowledge_cutoff_at=knowledge_cutoff_at,
-            ) is None
-
         parent_by_child_run_id: dict[str, str | None] = {}
         latest_parent_by_key: dict[tuple[str, str], tuple[str, str]] = {}
         latest_child_by_parent_key: dict[
@@ -4161,7 +4226,22 @@ class AgentFeedbackRetryService:
                 row=row,
                 scopes=scopes,
             )
-            reused_parent_evidence_by_key = reused_evidence_by_key_for_run(
+            lease_loss_parent_reusable = lease_loss_parent_is_reusable(
+                row, market_date=market_date, rows=rows,
+            )
+            invalid_authority = (
+                status == 'abandoned' and 'scope_authority' in payload and not lease_loss_parent_reusable
+            )
+            # A pinned ID cannot override a failed authority check. An unpinned
+            # lookup must retain this parent as a barrier to older receipts.
+            if invalid_authority:
+                if required_prior_parent_run_id is not None:
+                    continue
+                # Damaged parent scopes can omit a child that actually ran.
+                for parent_id, symbol, role in latest_child_by_parent_key:
+                    if parent_id == run_id:
+                        latest_parent_by_key.setdefault((symbol, role), (run_id, status))
+            reused_parent_evidence_by_key = {} if invalid_authority else reused_evidence_by_key_for_run(
                 row=row,
                 scopes=scopes,
             )
@@ -4171,7 +4251,6 @@ class AgentFeedbackRetryService:
                 reuse_attestation_by_parent_key[
                     (run_id, symbol, role)
                 ] = evidence
-            lease_loss_parent_reusable = lease_loss_parent_is_reusable(row)
             for role, scoped_symbols in scopes.items():
                 for symbol in scoped_symbols:
                     key = (symbol, role)

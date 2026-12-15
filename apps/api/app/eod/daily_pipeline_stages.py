@@ -937,6 +937,94 @@ class DailyPipelineStageService:
             ),
         }
 
+    def _interrupted_decider_summary(
+        self, *, source_id: int, market_date: str, eod_id: int,
+        symbols: list[str] | None, fs_div: str,
+    ) -> tuple[dict[str, Any], datetime, bool]:
+        """Restore only an exact completed summary preceding a lost decision lease."""
+        from app.agent_context import lease_loss_evidence
+        from app.agent_context.run_state_service import (
+            agent_context_feedback_run_state_service as runs,
+        )
+
+        prior = self.run_state_service.get_latest_run_for_context(
+            market_date=market_date, triggers=('auto_eod_followup_resume',),
+        ) or {}
+        metadata = prior.get('run_metadata') or {}
+        stages = prior.get('stages') or {}
+        summary = stages.get('agent_feedback_summaries') or {}
+        decision = stages.get('signal_decider') or {}
+        parent_id = (decision.get('source_run_ids') or {}).get('agent_feedback_run_id')
+        error = prior.get('error_message') or ''
+        lineage = summary_cutoff_proof_from_stage(summary)
+        details = summary.get('details') or {}
+        proof = self.validated_stage_completion_scope_proof(
+            'agent_feedback_summaries', details.get('completion_scope_proof'),
+        )
+        if not (
+            type(source_id) is int and source_id > 0 and prior.get('id') == source_id
+            and prior.get('market_date') == market_date
+            and prior.get('trigger') == 'auto_eod_followup_resume'
+            and prior.get('current_stage') == 'signal_decider'
+            and prior.get('status') == decision.get('status') == 'failed'
+            and summary.get('status') == 'completed'
+            and parent_id and error == decision.get('error_message')
+            and error.startswith(f'feedback retry lease ownership lost for {parent_id} at ')
+            and metadata.get('reused_eod_collection_run_id') == eod_id
+            and metadata.get('resolved_stages') == list(TERMINAL_FEEDBACK_CONTINUATION_STAGE_ORDER)
+            and metadata.get('force') is False and metadata.get('reuse_existing_feedback') is True
+            and metadata.get('fs_div') == fs_div and symbols and metadata.get('symbols') == symbols
+            and lineage and proof and proof['source_run_id'] == lineage['source_run_id']
+            and proof['requested_symbols'] == symbols
+        ):
+            raise ValueError('Interrupted decider recovery requires exact prior run and summary evidence')
+        day = date.fromisoformat(market_date)
+        source = runs.get_run(run_id=lineage['source_run_id'])
+        parent = runs.get_run(run_id=parent_id)
+        resolution = resolve_latest_completed_summary_knowledge_cutoff(
+            market_date=day, fs_div=fs_div, **lineage,
+        )
+        cutoff = resolution.get('knowledge_cutoff_at')
+        completed = resolution.get('requested_symbols')
+        if not (
+            source and parent and resolution.get('ready') is True
+            and resolution.get('source_run_id') == lineage['source_run_id']
+            and isinstance(cutoff, datetime) and cutoff.isoformat() == proof['knowledge_cutoff_at']
+            and isinstance(completed, list) and completed
+        ):
+            raise ValueError('Interrupted decider summary cutoff unavailable')
+        request = parent['request_payload']
+        mode = request.get('point_in_time_recovery')
+        frozen = source['request_payload'].get('prepared_decider_role_symbol_scopes')
+        if (
+            type(mode) is not bool or source['request_payload'].get('point_in_time_recovery') is not mode
+            or request.get('source_summary_run_id') != lineage['source_run_id']
+            or not frozen or request.get('role_symbol_scopes') != frozen
+            or lease_loss_evidence.terminal_feedback_completed_run_evidence_error(
+                child_run=source, child_run_id=lineage['source_run_id'], stage_id='agent_feedback_summaries',
+                market_date=day, metadata=metadata, knowledge_cutoff_at=cutoff,
+            ) is not None
+            or lease_loss_evidence.terminal_feedback_lease_loss_evidence_error(
+                child_run=parent, child_run_id=parent_id, market_date=day, metadata=metadata,
+                knowledge_cutoff_at=cutoff, expected_summary_source_run_id=lineage['source_run_id'],
+                completed_summary_proof={**resolution, 'requested_symbol_count': len(completed)},
+            ) is not None
+        ):
+            raise ValueError('Interrupted decider parent evidence invalid')
+        # The compact stage omits long lists. Rebuild its proof via the ordinary
+        # finalizer and require the original digest before creating a new run.
+        result = details['result_summary']
+        progress = result['progress']
+        restored = {
+            **result, 'resumed_from_persisted_stage': True,
+            'progress': {**progress, 'summary': {
+                **progress['summary'], 'role_symbol_scopes': proof['role_symbol_scopes'],
+            }},
+        }
+        if self._build_feedback_completion_scope_proof(restored, invocation_symbols=symbols) != proof:
+            raise ValueError('Interrupted decider summary proof changed')
+        return restored, cutoff, mode
+
     def run(
         self,
         *,
@@ -975,6 +1063,7 @@ class DailyPipelineStageService:
         summary_cutoff_proof: Mapping[str, Any] | None = None,
         summary_cutoff_contract_repair: bool = False,
         same_day_intraday_watch_rearm_resume: bool = False,
+        interrupted_decider_pipeline_run_id: int | None = None,
         preopen_continuation_source_pipeline_run_id: int | None = None,
     ) -> dict[str, Any]:
         normalized_market_date = self._normalize_market_date(market_date)
@@ -1762,6 +1851,23 @@ class DailyPipelineStageService:
                     'prerequisites': prerequisites,
                 }
 
+        restored_summary = None
+        decision_input_mode = point_in_time_recovery
+        if interrupted_decider_pipeline_run_id is not None:
+            if not (
+                exact_feedback_retry_suffix and allow_previous_session_preopen_recovery
+                and not bypass_prerequisite_gate and not allow_expired_analysis_replay
+                and inherited_feedback_retry_config is None and summary_cutoff_proof is None
+                and reused_eod_collection_run_id is not None
+            ):
+                raise ValueError('Interrupted decisions require an owned automatic preopen recovery')
+            restored_summary, feedback_knowledge_cutoff_at, decision_input_mode = (
+                self._interrupted_decider_summary(
+                    source_id=interrupted_decider_pipeline_run_id, market_date=resolved_market_date,
+                    eod_id=reused_eod_collection_run_id, symbols=resolved_symbols, fs_div=resolved_fs_div,
+                )
+            )
+
         stage_outcomes: dict[str, dict[str, Any]] = {}
         stage_invocation_symbols: dict[str, list[str] | None] = {}
         handled: set[str] = set()
@@ -2364,6 +2470,8 @@ class DailyPipelineStageService:
                     'same_day_intraday_watch_continuation_admitted': (
                         allow_same_day_intraday_watch_continuation
                     ),
+                    **({'interrupted_decider_pipeline_run_id': interrupted_decider_pipeline_run_id}
+                       if restored_summary is not None else {}),
                     'previous_session_preopen_recovery_admitted': (
                         allow_previous_session_preopen_recovery
                     ),
@@ -3728,12 +3836,18 @@ class DailyPipelineStageService:
                         },
                     }
                 else:
-                    def execute_current_stage() -> dict[str, Any]:
+                    def execute_current_stage(
+                        stage_id: str = stage_id, stage_symbols: list[str] | None = stage_symbols,
+                    ) -> dict[str, Any]:
                         stage_invocation_symbols[stage_id] = (
                             list(stage_symbols)
                             if stage_symbols is not None
                             else None
                         )
+                        if stage_id == 'agent_feedback_summaries' and restored_summary is not None:
+                            if stage_symbols != resolved_symbols:
+                                raise ValueError('Interrupted decision cohort changed before summary reuse')
+                            return restored_summary
                         if (
                             stage_id == 'signal_decider_evaluations'
                             and stage_symbols == []
@@ -3826,9 +3940,9 @@ class DailyPipelineStageService:
                                 }
                                 else None
                             ),
-                            point_in_time_recovery=(
-                                point_in_time_recovery
-                            ),
+                            point_in_time_recovery=point_in_time_recovery,
+                            **({'decision_input_mode': decision_input_mode}
+                               if restored_summary is not None and stage_id == 'signal_decider' else {}),
                             exact_stage_recovery_authorized=(
                                 stage_id == recovery_stage_id
                                 and recovery_stage_partition is not None
@@ -8303,6 +8417,7 @@ class DailyPipelineStageService:
         feedback_cutoff_resolution: dict[str, Any] | None = None,
         completion_parent_proof: Mapping[str, Any] | None = None,
         point_in_time_recovery: bool = False,
+        decision_input_mode: bool | None = None,
         allow_same_day_intraday_watch_continuation: bool = False,
         allow_previous_session_preopen_recovery: bool = False,
         provider_admission_fence_owned: bool = False,
@@ -9116,7 +9231,9 @@ class DailyPipelineStageService:
                 else FEEDBACK_SCOPE_MODE_DECIDER_SCOPE_FAST_PATH
             )
             retry_outer_batch_size = feedback_outer_batch_size
-            retry_point_in_time_recovery = point_in_time_recovery
+            retry_point_in_time_recovery = (
+                decision_input_mode if decision_input_mode is not None else point_in_time_recovery
+            )
             if (
                 stage_id == 'agent_feedback_summaries'
                 and isinstance(feedback_retry_config_override, Mapping)

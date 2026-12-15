@@ -31,6 +31,7 @@ from app.agent_context.decision_input_quality import (
 from app.agent_context.eligibility import AGENT_FEEDBACK_SCOPE_REQUESTED
 from app.agent_context.feedback_failure_taxonomy import build_failure_groups
 from app.agent_context.orchestrator import agent_feedback_orchestrator
+from app.agent_context.retry_service import lease_loss_parent_is_reusable
 from app.agent_context.roles import (
     DECISION_SUPPORT_AGENT_NAMES,
     SHORT_TERM_DECIDER_AGENT_NAME,
@@ -61,6 +62,7 @@ from app.db_models import (
     AgentContextFeedbackFailure,
     AgentContextFeedbackRun,
     BrokerOrder,
+    CoreExecBuyAuthorityState,
     CurrentMarketSnapshotCache,
     DailyActionSummary,
     DailyAdvancedValueFactorResult,
@@ -440,6 +442,7 @@ def _load_projected_decider_feedback_runs(
         'admission_knowledge_cutoff_at',
         'idempotency_key',
         'scope_authority',
+        'source_summary_run_id',
         'source_context_overlay_event_ids',
     )
     summary_fields = (
@@ -519,6 +522,12 @@ def _load_projected_decider_feedback_runs(
                 'failed_count': row['failed_count'],
                 'request_payload': projected_request,
                 'summary_payload': projected_summary,
+                'verified_lease_loss': (
+                    row['status'] == 'abandoned'
+                    and raw_request.get('mode') == DAILY_RETRY_CYCLE_MODE
+                    and isinstance(raw_summary.get('admission_lease_loss'), dict)
+                    and lease_loss_parent_is_reusable(row, market_date=market_date, rows=rows)
+                ),
                 'started_at': row['started_at'],
                 'completed_at': row['completed_at'],
                 'created_at': row['created_at'],
@@ -874,6 +883,74 @@ def _set_plan_refresh_transaction_timeouts(session: Any) -> None:
     session.execute(text(f'SET LOCAL lock_timeout = {lock_timeout_ms}'))
     session.execute(
         text(f'SET LOCAL idle_in_transaction_session_timeout = {timeout_ms}')
+    )
+
+
+def _can_defer_preopen_refresh(
+    session: Any, *, source_market_date: date, target_trade_date: date, scope_state: dict[str, Any],
+) -> bool:
+    """Only a single blocked cohort with no existing authority can wait."""
+    parents = scope_state.get('source_parent_run_id_by_key') or {}
+    blocked = scope_state.get('blocked_source_scope_keys') or set()
+    if (
+        len(set(parents.values())) != 1
+        or not parents.keys() <= blocked
+        or not (scope_state.get('selected_by_key') or {}).keys() <= blocked
+    ):
+        return False
+
+    run = AgentContextFeedbackRun
+    parent = session.execute(select(run.status, run.updated_at).where(
+        run.run_id == next(iter(parents.values())),
+        run.market_date == source_market_date,
+        run.status == 'running',
+        run.completed_at.is_(None),
+    )).mappings().one_or_none()
+    if parent is None or agent_context_feedback_run_state_service._is_stale_running_row(dict(parent)):
+        return False
+    if session.scalar(select(CoreExecBuyAuthorityState.scope_key).where(
+        CoreExecBuyAuthorityState.market_date == target_trade_date,
+    ).limit(1)) is not None:
+        return False
+
+    plan = SignalDeciderExecutionPlanItem
+    trace = plan.traceability_payload
+    rows = session.execute(select(
+        plan.source_market_date, plan.execution_window, plan.planned_side,
+        plan.symbol, plan.decision_agent_name, plan.eligibility_status, plan.execution_status,
+        plan.first_ready_at, plan.submitted_at, plan.order_request_id, plan.broker_order_row_id,
+        plan.submission_payload, trace['handoff_active'].label('handoff_active'),
+        trace['exec_monitoring_active'].label('monitoring_active'),
+        trace['exec_agent_approved'].label('approved'),
+        trace['approval_state'].label('approval_state'),
+        plan.validation_payload['handoff'].label('handoff'),
+        plan.validation_payload['blocking_reasons'].label('reasons'),
+    ).where(plan.target_trade_date == target_trade_date))
+    return all(
+        row.source_market_date == source_market_date
+        and (row.symbol, row.decision_agent_name) in parents
+        and row.execution_window == EXECUTION_WINDOW_NEXT_OPEN
+        and row.planned_side == 'buy'
+        and row.execution_status == EXECUTION_STATUS_PLANNED
+        and row.eligibility_status == ELIGIBILITY_BLOCKED
+        and row.first_ready_at is None
+        and row.submitted_at is None
+        and row.order_request_id is None
+        and row.broker_order_row_id is None
+        and row.submission_payload in (None, {})
+        and row.handoff_active is False
+        and row.monitoring_active is False
+        and row.approved is None
+        and row.approval_state == 'blocked'
+        and isinstance(row.handoff, dict)
+        and row.handoff.get('approval_state') == 'blocked'
+        and row.handoff.get('exec_monitoring_active') is False
+        and isinstance(row.reasons, list)
+        and any(
+            isinstance(reason, dict) and reason.get('code') == 'agent_context_incomplete_candidate_set'
+            for reason in row.reasons
+        )
+        for row in rows
     )
 
 
@@ -4788,6 +4865,30 @@ class SignalDeciderNextOpenExecutionService:
                 session,
                 target_trade_date=resolved_target_date,
             )
+            # A source SHARE lock would block the decider's own lease UPDATE.
+            # Recheck after preflight, under the date lock, before taking that fence.
+            if (
+                trigger == 'preopen_scheduler'
+                and _compact_response
+                and not force
+                and completion_parent_proof is None
+                and initial_market_state.state == 'PREOPEN'
+                and initial_market_state.market == 'KRX'
+                and initial_market_state.is_trading_day
+                and initial_market_state.server_time[:10] == resolved_target_date.isoformat()
+                and _can_defer_preopen_refresh(
+                    session, source_market_date=source_market_date, target_trade_date=resolved_target_date,
+                    scope_state=snapshot_generation_state['scope_state'],
+                )
+                and self.market_state_getter().state == 'PREOPEN'
+            ):
+                return {
+                    'triggered': False,
+                    'status': 'deferred',
+                    'reason': 'source_decision_cohort_running',
+                    'completion_manifest': None,
+                    'items': [],
+                }
             _lock_dispatch_authority_source_tables(session)
             if not force:
                 # Repairs must finish before these source-table locks are held,
@@ -7397,6 +7498,7 @@ class SignalDeciderNextOpenExecutionService:
         def strict_parent_selected_snapshot(
             *,
             parent: dict[str, Any],
+            reusing_parent: dict[str, Any],
             key: tuple[str, str],
             visited_parent_ids: frozenset[str] = frozenset(),
         ) -> SignalDeciderDecisionSnapshot | None:
@@ -7407,6 +7509,29 @@ class SignalDeciderNextOpenExecutionService:
                 or parent_run_id in visited_parent_ids
                 or parent_started_at is None
             ):
+                return None
+            lease_lost = normalized_run_status(parent) == 'abandoned'
+            if lease_lost:
+                # A lost lease never grants authority. Only an exact retry of
+                # the same summary cohort can attest an already saved child.
+                prior = request_payload(parent)
+                current = request_payload(reusing_parent)
+                ended = comparable_datetime(parent.get('completed_at'))
+                resumed = comparable_datetime(reusing_parent.get('started_at'))
+                if not (
+                    parent.get('verified_lease_loss') is True
+                    and has_strict_child_lineage(parent)
+                    and scope_authority_state(reusing_parent) == 'valid'
+                    and prior.get('source_summary_run_id')
+                    and prior['source_summary_run_id'] == current.get('source_summary_run_id')
+                    and prior.get('scope_authority') == current.get('scope_authority')
+                    and prior.get('role_symbol_scopes') == current.get('role_symbol_scopes')
+                    and ended is not None and resumed is not None and ended <= resumed
+                ):
+                    return None
+            elif normalized_run_status(parent) not in {
+                'completed', 'completed_with_failures', 'partial', 'failed',
+            }:
                 return None
             next_visited = visited_parent_ids | {parent_run_id}
             for run in run_snapshots:
@@ -7428,6 +7553,16 @@ class SignalDeciderNextOpenExecutionService:
                 if key in failed_scope_keys_for_run(run):
                     return None
                 direct_snapshot = snapshots_by_run_key.get((run_id, key))
+                if lease_lost:
+                    finished = comparable_datetime(run.get('completed_at'))
+                    observed = snapshot_observed_at(direct_snapshot) if direct_snapshot is not None else None
+                    if (
+                        normalized_run_status(run) not in {'completed', 'completed_with_failures', 'partial'}
+                        or finished is None or observed is None or ended is None
+                        or not parent_started_at <= observed <= finished <= ended
+                    ):
+                        return None
+                    return direct_snapshot
                 if direct_snapshot is not None:
                     return direct_snapshot
                 if key not in reused_scope_keys_for_run(run):
@@ -7448,15 +7583,9 @@ class SignalDeciderNextOpenExecutionService:
                 )
                 if prior_parent is None:
                     return reused
-                if normalized_run_status(prior_parent) not in {
-                    'completed',
-                    'completed_with_failures',
-                    'partial',
-                    'failed',
-                }:
-                    return None
                 prior_selected = strict_parent_selected_snapshot(
                     parent=prior_parent,
+                    reusing_parent=parent,
                     key=key,
                     visited_parent_ids=next_visited,
                 )
@@ -7494,15 +7623,9 @@ class SignalDeciderNextOpenExecutionService:
                     key=key,
                 )
                 if prior_parent is not None:
-                    if normalized_run_status(prior_parent) not in {
-                        'completed',
-                        'completed_with_failures',
-                        'partial',
-                        'failed',
-                    }:
-                        return None
                     prior_selected = strict_parent_selected_snapshot(
                         parent=prior_parent,
+                        reusing_parent=strict_parent,
                         key=key,
                     )
                     if prior_selected is None or prior_selected.id != selected.id:

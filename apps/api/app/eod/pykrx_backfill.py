@@ -8731,6 +8731,23 @@ class PykrxBackfillService:
                     set(cohort_symbols) - processed_terminal_symbols
                 )
                 if unprocessed_terminal_symbols:
+                    if (
+                        run_metadata.get('interrupted_decider_pipeline_run_id') is not None
+                        and set(unprocessed_terminal_symbols).intersection(run_metadata.get('symbols') or ())
+                    ):
+                        # A second interruption needs its own verified receipts.
+                        # Never reset an already restored prefix to a fresh summary.
+                        result = build_daily_skip_result(
+                            reason='interrupted_decider_recovery_incomplete',
+                            market_date=market_date, latest_available_trade_date=latest_available_trade_date,
+                            existing_run=latest_eod_run,
+                        )
+                        result['followup_recovery'] = {
+                            'status': 'blocked', 'retry_scheduled': False, 'stage_debt_preserved': True,
+                            'resume_from_stage': pipeline_run.get('current_stage'),
+                            'blocker': 'interrupted_decider_recovery_incomplete',
+                        }
+                        return result
                     stage_debt_terminal_progression = True
                     stage_debt_terminal_progression_basis = cohort_basis
                     stage_debt_terminal_progression_symbols = (
@@ -10065,6 +10082,16 @@ class PykrxBackfillService:
                 provider_admission_fence_owned
             ),
         }
+        if (
+            stage_debt_terminal_progression and point_in_time_recovery
+            and pipeline_run.get('current_stage') == 'signal_decider'
+            and pipeline_run.get('status') == 'failed'
+            and str(pipeline_run.get('error_message') or '').startswith('feedback retry lease ownership lost for ')
+            and get_market_state().state == 'PREOPEN'
+        ):
+            # Retain the full terminal stage manifest for debt reconciliation.
+            # The stage service verifies the saved summary before any dispatch.
+            recovery_kwargs['interrupted_decider_pipeline_run_id'] = int(pipeline_run['id'])
         if market_risk_recovery_scope_outcome is not None:
             recovery_kwargs['recovery_stage_scope_outcome'] = (
                 market_risk_recovery_scope_outcome
