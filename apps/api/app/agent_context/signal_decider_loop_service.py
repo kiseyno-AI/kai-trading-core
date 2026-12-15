@@ -1908,6 +1908,29 @@ class SignalDeciderLoopRepository:
 
         return [rows_by_fingerprint[content_fingerprint] for content_fingerprint in return_order]
 
+    def daily_decision_counts(self, market_date: date) -> list[dict[str, Any]]:
+        snapshot = SignalDeciderDecisionSnapshot
+        recent_days = (
+            select(snapshot.market_date)
+            .where(snapshot.agent_name == SIGNAL_DECIDER_AGENT_NAME, snapshot.market_date <= market_date)
+            .distinct().order_by(snapshot.market_date.desc()).limit(15)
+        )
+        stmt = (
+            select(snapshot.feedback_id, snapshot.market_date, snapshot.symbol, snapshot.agent_name, snapshot.decision_action)
+            .where(snapshot.agent_name == SIGNAL_DECIDER_AGENT_NAME, snapshot.market_date.in_(recent_days))
+            .order_by(snapshot.market_date.desc(), snapshot.created_at.desc(), snapshot.id.desc())
+        )
+        with session_scope() as session:
+            rows = _dedupe_decision_snapshot_rows(session.execute(stmt).all())
+        counts = {}
+        for row in rows:
+            actions = counts.setdefault(row.market_date, {'buy': 0, 'wait': 0, 'reject': 0})
+            actions[_normalize_action(row.decision_action)] += 1
+        return [
+            {'market_date': day.isoformat(), 'decision_count': sum(actions.values()), 'decision_actions': actions}
+            for day, actions in sorted(counts.items())
+        ]
+
     def list_decision_snapshots(
         self,
         *,
