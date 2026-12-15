@@ -256,3 +256,24 @@ class DailyTechnicalSnapshotServiceTests(unittest.TestCase):
                 )
 
         self.replace_scope_mock.assert_not_called()
+
+
+def test_atr_needs_fourteen_ranges_entirely_after_resumption():
+    for resumed, available in ((14, False), (15, True)):
+        bars = _bars()
+        bars[-resumed - 1].update(open_price=0, high_price=0, low_price=0, close_price=20, volume=0, turnover=0)
+        snapshot = DailyTechnicalSnapshotService().compute_snapshot(
+            symbol='005930', market_date=bars[-1]['trade_date'], bars=bars,
+        )
+        assert (snapshot.atr_14 is not None) == available
+
+
+def test_halted_session_keeps_its_close_but_does_not_create_a_zero_low_or_whole_price_range():
+    bars = _bars()
+    bars[-2].update(open_price=0, high_price=0, low_price=0, volume=0, turnover=0)
+    snapshot = DailyTechnicalSnapshotService().compute_snapshot(
+        symbol='005930', market_date=bars[-1]['trade_date'], bars=bars,
+    )
+    assert snapshot.atr_14 is None
+    assert snapshot.signal_payload['range']['prior_20d_low'] is None
+    assert snapshot.signal_payload['moving_averages']['ma_10'] is not None

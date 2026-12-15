@@ -113,6 +113,7 @@ from app.eod.pykrx_pipeline_runner import (
     should_skip_point_in_time_current_only_stage,
 )
 from app.market.clock import get_market_state
+from app.market.daily_bar import daily_bar_integer
 from app.market.session import latest_krx_trading_date
 from app.eod.technical_snapshots import daily_technical_snapshot_service
 from app.signals.daily_signal_features import daily_signal_feature_service
@@ -13141,12 +13142,12 @@ class PykrxBackfillService:
             items.append(
                 {
                     'trade_date': normalized_trade_date,
-                    'open_price': int(row.get('시가', 0) or 0),
-                    'high_price': int(row.get('고가', 0) or 0),
-                    'low_price': int(row.get('저가', 0) or 0),
-                    'close_price': int(row.get('종가', 0) or 0),
-                    'volume': int(row.get('거래량', 0) or 0),
-                    'turnover': int(row.get('거래대금', 0) or 0),
+                    'open_price': daily_bar_integer(row.get('시가')),
+                    'high_price': daily_bar_integer(row.get('고가')),
+                    'low_price': daily_bar_integer(row.get('저가')),
+                    'close_price': daily_bar_integer(row.get('종가')),
+                    'volume': daily_bar_integer(row.get('거래량')),
+                    'turnover': daily_bar_integer(row.get('거래대금', 0)),
                     'per': fundamentals.get('per'),
                     'pbr': fundamentals.get('pbr'),
                     'bps': fundamentals.get('bps'),

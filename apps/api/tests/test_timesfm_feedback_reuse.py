@@ -65,7 +65,7 @@ def persisted_forecasts(monkeypatch):
             'quantiles': [[98, 99, 99.5, 100, 101, 102, 103, 103.5, 104] for _ in range(20)],
         }],
     })
-    monkeypatch.setattr(forecast_service, 'load_recent_price_bars_by_symbol', loader)
+    monkeypatch.setattr(forecast_service, 'load_stored_price_bars_by_symbol', loader)
     monkeypatch.setattr(forecast_service, '_run_worker', worker)
     evidence = forecast_service.TimesFMForecastService().build_for_symbols(
         market_date=MARKET_DATE, symbols=[SYMBOL], knowledge_cutoff_at=CUTOFF,

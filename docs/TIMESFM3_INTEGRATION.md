@@ -283,9 +283,10 @@ unit tests do not establish numerical model correctness or forecast profitabilit
 - [MLX installation](https://ml-explore.github.io/mlx/build/html/install.html)
 - [Model weight license](https://huggingface.co/google/timesfm-3.0-pytorch/blob/43046b85ec22d584a13f8098c2ed39c889e129c2/LICENSE)
 
-## Verified historical close in PyKRX run 394
+## Verified historical close in manual recovery run 394
 
-On 2026-07-23 this collection stored the high, low, close and open in
+The 2026-07-23 manual Naver recovery was labelled PyKRX. It stored
+the high, low, close and open in
 the open, high, low and close fields respectively. Positive stored closes
 can therefore represent opens. New TimesFM windows after that session
 project the stored low field to a close only when the exact bar, run,
@@ -299,3 +300,12 @@ the input fingerprint bind revalidation to the same evidence. Historical
 forecasts without the marker retain their original fingerprints. The daily
 audit flags those affected windows for review. No stored candle, financial
 factor, prior decision, historical volume or turnover is rewritten.
+
+A KIS J snapshot from the close of the first session after a halt
+can establish a change of reference price. The prior regular close
+and resumed close must match the adjacent KRX sessions. When the new
+reference differs from that prior close, new inputs start at resumption.
+The `kis_resume_reference_v1` source and evidence enter the fingerprint.
+A shorter window still has to meet the minimum context requirement.
+Older forecasts replay their own source markers. No split multiplier
+is guessed and no earlier history is spliced onto a new price basis.

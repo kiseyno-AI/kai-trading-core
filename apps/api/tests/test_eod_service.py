@@ -188,6 +188,19 @@ class EODServiceDailyRowTests(IsolatedAsyncioTestCase):
                     symbols_failed=1,
                 )
 
+    async def test_missing_or_fractional_kis_fields_are_not_fabricated(self) -> None:
+        service = EODService()
+        row = dict(stck_bsop_date='20260923', stck_oprc='100', stck_hgpr='110',
+                   stck_lwpr='90', stck_clpr='105', acml_vol='10', acml_tr_pbmn='1050')
+        for field, value in (('acml_tr_pbmn', None), ('stck_oprc', 100.5), ('acml_vol', True)):
+            with (
+                self.subTest(field=field),
+                patch('app.eod.service.kis_client.fetch_domestic_daily_chart',
+                      new=AsyncMock(return_value={'output2': [dict(row, **{field: value})]})),
+                self.assertRaisesRegex(ValueError, 'OHLCV'),
+            ):
+                await service.fetch_symbol_eod(item=UniverseSymbol(symbol='005930'), market_date='2026-09-23')
+
     async def test_fetch_uses_the_requested_date_row(self) -> None:
         service = EODService()
         requested_row = {
@@ -231,6 +244,12 @@ class EODServiceDailyRowTests(IsolatedAsyncioTestCase):
                     'persisted': False,
                 },
             )
+            with patch('app.market_data_store.session_scope') as session_scope:
+                session = session_scope.return_value.__enter__.return_value
+                session.execute.return_value.scalar_one_or_none.return_value = None
+                service.persist_snapshot(snapshot.to_dict(), run_id=42)
+                bar = session.add.call_args.args[0]
+                self.assertEqual((bar.eod_run_id, bar.close_price, bar.turnover), (42, 105, 1050))
             fetch_chart.assert_awaited_once_with(
                 symbol='005930',
                 market_code='J',

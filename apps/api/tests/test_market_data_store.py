@@ -1891,6 +1891,21 @@ class HistoricalPriceBarPersistenceTests(unittest.TestCase):
             'turnover': 105_000,
         }
 
+    def test_bad_ohlcv_is_rejected_before_single_or_batch_writes(self) -> None:
+        for fields in (
+            dict(open_price=110, high_price=90, low_price=105, close_price=100),
+            dict(open_price=0, high_price=0, low_price=544, close_price=0, volume=0, turnover=0),
+            dict(open_price=111), dict(close_price=89), dict(close_price=100.5),
+            dict(volume=False), dict(volume=-1), dict(volume=0), dict(turnover=-1),
+        ):
+            bad = dict(self._bar(), trade_date='2026-07-23', **fields)
+            with self.subTest(fields=fields), patch('app.market_data_store.session_scope') as session:
+                with self.assertRaisesRegex(ValueError, 'OHLCV'):
+                    persist_daily_price_bars('005930', [self._bar(), bad], market='KOSPI', source='pykrx')
+                with self.assertRaisesRegex(ValueError, 'OHLCV'):
+                    persist_daily_price_bar(dict(bad, symbol='005930', business_date=bad['trade_date']))
+                session.assert_not_called()
+
     def test_historical_bar_write_preserves_existing_current_symbol_state(self) -> None:
         existing = SimpleNamespace(
             id=91,

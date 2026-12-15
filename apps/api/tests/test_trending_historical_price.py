@@ -1,0 +1,201 @@
+from datetime import date, datetime
+
+import pytest
+from sqlalchemy.orm import sessionmaker
+
+from app import db, market_data_store as store
+from app.db_models import DailyMarketRiskSnapshot, DailyPriceBar, Symbol
+
+
+@pytest.fixture
+def july_prices(monkeypatch):
+    with db.isolated_engine.connect() as connection:
+        for table in ('symbols', 'daily_price_bars', 'daily_technical_snapshots',
+                      'daily_action_summaries', 'daily_trending_ranks', 'daily_market_risk_snapshots'):
+            connection.exec_driver_sql(f'CREATE TEMP TABLE {table} AS SELECT * FROM {table} WITH NO DATA')
+        connection.exec_driver_sql(
+            'ALTER TABLE daily_trending_ranks ALTER COLUMN id SET NOT NULL, '
+            'ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY'
+        )
+        monkeypatch.setattr(db, 'SessionLocal', sessionmaker(bind=connection))
+        connection.execute(Symbol.__table__.insert().values(id=7, symbol='005930', market='KOSPI', name_ko='fixture'))
+        for day, values in ((22, (99, 100, 98, 100)), (23, (106, 95, 105, 98)),
+                            (24, (115, 126, 115, 126)), (27, (126, 130, 125, 126))):
+            opening, high, low, close = values
+            connection.execute(DailyPriceBar.__table__.insert().values(
+                id=day, symbol_id=7, trade_date=date(2026, 7, day), eod_run_id=394 if day == 23 else 400,
+                open_price=opening, high_price=high, low_price=low, close_price=close, source='pykrx',
+                volume=100, turnover=close * 100,
+                captured_at=datetime.fromisoformat(f'2026-07-{day}T18:00:00+09:00'),
+            ))
+        receipt = datetime.fromisoformat('2026-07-24T03:00:00+09:00')
+        raw = dict(trht_yn='N', stck_prpr='105', stck_oprc='98', stck_hgpr='106', stck_lwpr='95',
+                   acml_vol='101', acml_tr_pbmn='10500')
+        connection.execute(DailyMarketRiskSnapshot.__table__.insert().values(
+            id=9, symbol_id=7, market_date=date(2026, 7, 23), created_at=receipt, updated_at=receipt,
+            captured_at=datetime.fromisoformat('2026-07-23T18:59:20+09:00'),
+            snapshot_payload=dict(feature_version='kis_quote2_snapshot_v1', market_code='J',
+                                  source_endpoint='inquire-price-2', raw=raw),
+        ))
+        connection.commit()
+        yield connection
+
+
+def rank(day):
+    market_date = date(2026, 7, day)
+    store.compute_and_persist_daily_trending_ranks(
+        market_date=market_date, periods=['1d'], symbols=['005930'], authoritative_scope=True,
+    )
+    return store.load_trending_stocks(market_date=market_date, period='1d', direction='both')
+
+
+def test_one_day_rank_uses_the_proven_candle_in_both_price_and_technical_payloads(july_prices):
+    [item] = rank(23)
+    assert item['metric']['value'] == 5.0
+    assert item['price'] == dict(
+        open_price=98, high_price=106, low_price=95, close_price=105, previous_close_price=100,
+        change=5, change_pct=5.0, volume=100, turnover=None, source='pykrx_20260723_ohlc_kis_verified_v1',
+        captured_at='2026-07-23T18:00:00+00:00',
+    )
+    assert item['technical']['close_price'] == 105
+
+
+def test_next_session_uses_proven_previous_close_and_its_own_ohlcv(july_prices):
+    [item] = rank(24)
+    assert item['metric']['value'] == 20.0
+    assert item['price']['open_price'] == 115
+    assert item['price']['close_price'] == 126
+    assert item['price']['previous_close_price'] == 105
+    assert item['price']['turnover'] == 12600
+    assert item['price']['source'] == 'pykrx'
+
+
+@pytest.mark.parametrize('day', [23, 24])
+def test_unproven_incident_never_falls_back_to_raw_prices(july_prices, day):
+    july_prices.execute(DailyMarketRiskSnapshot.__table__.delete())
+    july_prices.commit()
+    assert rank(day) == []
+
+
+def test_orphaned_rotated_bar_is_never_used_for_ranking_and_remains_auditable(july_prices):
+    from app.internal.daily_input_integrity import _load
+
+    july_prices.execute(DailyPriceBar.__table__.update().where(DailyPriceBar.id == 23).values(eod_run_id=None))
+    july_prices.commit()
+    assert rank(23) == []
+    assert rank(24) == []
+    assert '005930' in _load(date(2026, 7, 24), None)[1]
+
+
+def test_no_fallback_to_a_symbols_older_bar_on_the_next_session(july_prices):
+    # Another symbol traded on the 23rd, so the global previous session still exists.
+    july_prices.execute(DailyPriceBar.__table__.update().where(DailyPriceBar.id == 23).values(symbol_id=8))
+    july_prices.commit()
+    assert rank(24) == []
+
+
+def test_proof_lookup_outage_preserves_the_prior_ranking(july_prices, monkeypatch):
+    before = rank(23)
+
+    def unavailable(**kwargs):
+        raise RuntimeError('temporary outage')
+
+    monkeypatch.setattr(store, 'load_recent_price_bars_by_symbol', unavailable)
+    with pytest.raises(RuntimeError, match='temporary outage'):
+        rank(23)
+    assert store.load_trending_stocks(market_date='2026-07-23', period='1d', direction='both') == before
+
+
+def test_unrelated_session_does_not_recheck_historical_evidence(july_prices, monkeypatch):
+    def unexpected(**kwargs):
+        pytest.fail('unrelated session cannot depend on historical proof')
+
+    monkeypatch.setattr(store, 'load_recent_price_bars_by_symbol', unexpected)
+    [item] = rank(27)
+    assert item['price']['previous_close_price'] == 126
+    assert item['metric']['value'] == 0
+
+
+@pytest.mark.parametrize(('day', 'expected'), [(23, 5.0), (24, 20.0)])
+def test_market_breadth_projects_the_whole_market_before_ranking_a_subset(july_prices, day, expected):
+    # The requested peer gains 3% then 25%. The other symbol gains 5% then 20%.
+    july_prices.execute(Symbol.__table__.insert().values(id=8, symbol='000660', market='KOSPI', name_ko='peer'))
+    for session, close in ((22, 10000), (23, 10300), (24, 12875)):
+        july_prices.execute(DailyPriceBar.__table__.insert().values(
+            id=100 + session, symbol_id=8, trade_date=date(2026, 7, session), eod_run_id=400,
+            open_price=close, high_price=close, low_price=close, close_price=close,
+            source='pykrx', volume=10, turnover=close * 10,
+            captured_at=datetime.fromisoformat(f'2026-07-{session}T18:00:00+09:00'),
+        ))
+    july_prices.commit()
+    [peer] = store.load_daily_market_relative_contexts(market_date=date(2026, 7, day), symbols=['000660'])
+    assert peer['breadth']['up_count'] == 2
+    assert peer['relative_strength']['return_population'] == 2
+    assert peer['relative_strength']['return_rank'] == (2 if day == 23 else 1)
+    [item] = store.load_daily_market_relative_contexts(market_date=date(2026, 7, day), symbols=['005930'])
+    assert item['relative_strength']['return_pct'] == expected
+
+
+def test_unverified_prior_close_and_zero_current_close_cannot_produce_a_return(july_prices):
+    july_prices.execute(DailyMarketRiskSnapshot.__table__.delete())
+    july_prices.execute(DailyPriceBar.__table__.update().where(DailyPriceBar.id == 27).values(close_price=0))
+    july_prices.commit()
+    for day in (23, 27):
+        [item] = store.load_daily_market_relative_contexts(market_date=date(2026, 7, day), symbols=['005930'])
+        assert item['status'] == 'unavailable'
+        assert item['breadth'] is None
+    [next_day] = store.load_daily_market_relative_contexts(market_date='2026-07-24', symbols=['005930'])
+    assert next_day['status'] == 'partial'
+    assert next_day['breadth']['missing_previous_close_count'] == 1
+    assert next_day['relative_strength']['return_pct'] is None
+    assert next_day['relative_strength']['return_population'] == 0
+
+
+@pytest.mark.parametrize(('day', 'close'), [(24, 0), (24, -1), (27, 0), (27, -1)])
+def test_nonpositive_session_closes_never_enter_rank_or_breadth(july_prices, day, close):
+    july_prices.execute(DailyPriceBar.__table__.update().where(DailyPriceBar.id == day).values(close_price=close))
+    july_prices.commit()
+    assert rank(27) == []
+    [item] = store.load_daily_market_relative_contexts(market_date='2026-07-27', symbols=['005930'])
+    assert not (item['relative_strength'] or {}).get('return_rank')
+
+
+def test_reference_change_on_resumption_does_not_create_a_gain(july_prices):
+    july_prices.execute(DailyPriceBar.__table__.update().where(DailyPriceBar.id == 24).values(
+        open_price=0, high_price=0, low_price=0, close_price=100, volume=0, turnover=0,
+    ))
+    july_prices.execute(DailyPriceBar.__table__.update().where(DailyPriceBar.id == 27).values(
+        open_price=990, high_price=1040, low_price=940, close_price=960, volume=100, turnover=97000,
+    ))
+    stamp = datetime.fromisoformat('2026-07-27T18:00:00+09:00')
+    raw = dict(trht_yn='N', stck_prdy_clpr='100', stck_sdpr='1000', stck_prpr='960')
+    july_prices.execute(DailyMarketRiskSnapshot.__table__.insert().values(
+        id=11, symbol_id=7, market_date=stamp.date(), captured_at=stamp, created_at=stamp, updated_at=stamp,
+        snapshot_payload=dict(feature_version='kis_quote2_snapshot_v1', market_code='J',
+                              source_endpoint='inquire-price-2', raw=raw),
+    ))
+    july_prices.commit()
+    assert rank(27) == []
+    [item] = store.load_daily_market_relative_contexts(market_date=stamp.date(), symbols=['005930'])
+    assert item['breadth']['up_count'] == 0
+    assert item['relative_strength']['return_pct'] is None
+    assert item['relative_strength']['return_rank'] is None
+
+
+def test_unchanged_reference_after_a_halt_keeps_a_comparable_return(july_prices):
+    july_prices.execute(DailyPriceBar.__table__.update().where(DailyPriceBar.id == 24).values(
+        open_price=0, high_price=0, low_price=0, close_price=120, volume=0, turnover=0,
+    ))
+    stamp = datetime.fromisoformat('2026-07-27T18:00:00+09:00')
+    raw = dict(trht_yn='N', stck_prdy_clpr='120', stck_sdpr='120', stck_prpr='126')
+    july_prices.execute(DailyMarketRiskSnapshot.__table__.insert().values(
+        id=11, symbol_id=7, market_date=stamp.date(), captured_at=stamp, created_at=stamp, updated_at=stamp,
+        snapshot_payload=dict(feature_version='kis_quote2_snapshot_v1', market_code='J',
+                              source_endpoint='inquire-price-2', raw=raw),
+    ))
+    july_prices.commit()
+    [ranked] = rank(27)
+    assert ranked['metric']['value'] == 5.0
+    [item] = store.load_daily_market_relative_contexts(market_date=stamp.date(), symbols=['005930'])
+    assert item['breadth']['up_count'] == 1
+    assert item['relative_strength']['return_pct'] == 5.0

@@ -23148,6 +23148,76 @@ class PykrxBackfillServiceTests(TestCase):
         self.assertEqual(completed_metadata['failed_symbols'], ['472220'])
         self.assertEqual(completed_metadata['downstream_retry_symbols'], [])
 
+    def test_manual_naver_recovery_cannot_impersonate_pykrx_even_on_a_flat_session(self) -> None:
+        service = PykrxBackfillService()
+        for trigger in ('manual_naver_recovery', ' MANUAL_NAVER_RECOVERY '):
+            with (
+                self.subTest(trigger=trigger),
+                patch.object(service, 'load_active_universe', side_effect=AssertionError('loaded universe')),
+                patch.object(service, 'resolve_latest_trade_date', side_effect=AssertionError('resolved date')),
+                patch('app.eod.pykrx_backfill.create_eod_collection_run', side_effect=AssertionError('started run')),
+                patch('app.eod.pykrx_backfill._get_market_ohlcv_by_date', side_effect=AssertionError('fetched')),
+                self.assertRaisesRegex(ValueError, 'Manual Naver recovery'),
+            ):
+                service._run_market_data_pipeline(
+                    start_date='20260723', end_date='20260723', markets=('KOSPI',), trigger=trigger,
+                    refresh_universe=False, mode='daily_auto', selected_stages=('price_collection',),
+                    chain_fundamentals_followup=False,
+                )
+
+    def test_bad_ohlcv_recovers_or_stays_symbol_local_in_both_daily_modes(self) -> None:
+        service = PykrxBackfillService()
+        service.symbol_pause_seconds = 0
+        day = date(2026, 4, 3)
+        correct = {'시가': 100, '고가': 110, '저가': 90, '종가': 105, '거래량': 10, '거래대금': 1020}
+        rotated = dict(correct, 시가=110, 고가=90, 저가=105, 종가=100)
+        halted = {'시가': 0, '고가': 0, '저가': 0, '종가': 544, '거래량': 0, '거래대금': 0}
+        direct = {
+            '000001': rotated, '000002': rotated, '000003': halted,
+            '000004': correct, '000005': {'종가': 544}, '000006': dict(correct, 시가=100.5),
+        }
+        market = pd.DataFrame.from_dict({
+            '000001': correct, '000002': rotated, '000003': halted,
+            '000004': correct, '000006': dict(correct, 시가=100.5),
+        }, orient='index')
+        successful = ['000001', '000003', '000004']
+        failed = ['000002', '000005', '000006']
+        symbols = [PykrxSymbol(symbol=s, market='KOSPI', name_ko=s) for s in direct]
+
+        def daily_frame(start, end, symbol):
+            return pd.DataFrame([direct[symbol]], index=[day])
+
+        for mode in ('daily_auto', 'daily_stage_run'):
+            with (
+                self.subTest(mode=mode),
+                patch.object(service, 'load_active_universe', return_value=symbols),
+                patch.object(service, 'resolve_latest_trade_date', return_value=day.isoformat()),
+                patch('app.eod.pykrx_backfill.create_eod_collection_run', return_value=13),
+                patch('app.eod.pykrx_backfill._get_market_ohlcv_by_date', side_effect=daily_frame),
+                patch('app.eod.pykrx_backfill._get_market_ohlcv_by_ticker', return_value=market) as fetch,
+                patch('app.eod.pykrx_backfill.persist_daily_price_bars', return_value=1) as save,
+                patch('app.eod.pykrx_backfill.update_eod_collection_run_progress'),
+                patch('app.eod.pykrx_backfill.complete_eod_collection_run'),
+                patch('app.eod.pykrx_backfill.daily_price_context_service.rebuild_for_market_date', return_value={
+                    'requested_symbols': 3, 'contexts_persisted': 3, 'contexts_failed': 0,
+                    **_atomic_exact_scope_proof(
+                        manifest_version='price_contexts_scope_outcomes_v1', selected_symbols=successful,
+                    ),
+                }) as contexts,
+            ):
+                result = service._run_market_data_pipeline(
+                    start_date='20260403', end_date='20260403', markets=('KOSPI',), trigger='test',
+                    refresh_universe=False, mode=mode, selected_stages=('price_collection',),
+                    chain_fundamentals_followup=False,
+                )
+                self.assertEqual([call.args[0] for call in save.call_args_list], successful)
+                self.assertEqual([call.args[1][0]['close_price'] for call in save.call_args_list], [105, 544, 105])
+                self.assertEqual(contexts.call_args.kwargs['symbols'], successful)
+                self.assertEqual(result['price_recovery']['recovered_symbols'], ['000001'])
+                self.assertEqual(result['price_recovery']['unresolved_symbols'], failed)
+                self.assertEqual(result['price_retry_symbols'], failed)
+                fetch.assert_called_once_with('20260403', 'KOSPI')
+
     def test_daily_price_collection_recovers_alphanumeric_symbol_from_exact_market_frame(self) -> None:
         service = PykrxBackfillService()
         service.symbol_pause_seconds = 0

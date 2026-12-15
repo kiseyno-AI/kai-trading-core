@@ -1106,6 +1106,59 @@ historical close correction. If the historical proof query fails, forecasts
 using that PyKRX session can be unavailable. Verify database access before
 classifying that condition as a price defect.
 
+## Daily candle admission and historical inputs
+
+Reject malformed daily OHLCV before publication. Both scheduled and
+explicit daily runs can use the exact-session market frame once per
+market if the direct candle fails. Only unresolved symbols remain in
+price retry debt. A multi-date write is atomic for one symbol. Silently
+skipping a broken date would make a partial history look complete.
+Use the symbol and date in the rejection to target the retry. Missing
+KIS chart fields must not be coerced into zero values.
+A zero-volume suspension with a positive reference
+close and zero open, high, low and turnover is valid. Positive volume
+with zero turnover can wait for enrichment but cannot rank as zero
+liquidity. Keep the provider and collection trigger accurate during
+manual repair. Never estimate a provider cash value from price times
+volume or accept positional fields without checking their names.
+
+Migration `20261215_0092` enforces OHLCV shape on new PostgreSQL rows
+and price or lineage changes, including direct SQL. It rejects a
+`manual_naver_recovery` bar labelled `pykrx`. It leaves existing rows
+and their unrelated metadata alone. Apply using the normal Alembic
+upgrade procedure. Downgrading to `20261124_0091` removes the guard
+only. Check imports and schema parity before restarting Core.
+
+The 2026-07-23 session requires special handling. Run 394 used
+`manual_naver_recovery` despite its PyKRX label. The stored columns
+contained high, low, close, open in that order. The one-off script
+read the first price as close and multiplied it by volume to estimate
+turnover. Its mapper is absent from Git. The PyKRX runner now rejects
+this unsupported trigger before opening a collection. Even if a run
+is deleted, an invalid candle cannot pass as an unrelated price on
+this date. Existing bars and decisions are historical evidence. Do
+not rotate them in place.
+
+New indicator computations use `load_recent_price_bars_by_symbol`.
+The projected candle requires a complete independent post-close KIS J
+match known before the next KRX open. Cash turnover requires equal
+session volume and a value within the observed price range times
+volume. Otherwise it is unknown. Missing price proof or a zero
+reference close ends the usable price window. Do not splice older
+bars across a gap. A proof query failure interrupts the computation
+before rankings can be replaced with an empty result. A verified
+post-halt change of reference price starts a new comparable series.
+A no-trade bar carries a close but cannot establish an intraday low
+or true range. ATR needs 14 consecutive ranges between traded
+sessions after a suspension.
+
+Raw quote history and frozen forecast replay retain their original
+source versions. Compare derived results off-line with the original
+symbol and ranking universe. Include peers in beta benchmarks,
+percentiles and composite ranks. Do not overwrite previously published
+agent inputs, dispatch new work or open a price repair batch to apply
+this interpretation.
+
 ## Daily bar reconciliation (stored bars vs. the regular session)
 
 Stored daily bars come from PyKRX's per-symbol endpoint and are the KRX regular-session values. On 2026-11-08 we found that PyKRX's market-wide ticker frame, which had been treated as "official", differs from the regular session for most symbols since about 2026-09-14 (2026-11-06, 000660: frame close 1,132,000 / volume 7,907,029; regular session, stored bar and Naver 1,176,000 / 7,789,034), and that the KIS `J` daily chart is not a stable reference either (some dates carry the regular close, others a different close or volume). The stored bars matched Naver on every sampled price. Nothing was restated; the change that briefly took OHLC from the frame (PR #700) was reverted before it collected a session, and the restatement tool refuses `--apply`.
