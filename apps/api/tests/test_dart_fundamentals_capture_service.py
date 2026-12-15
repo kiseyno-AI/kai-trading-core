@@ -1,6 +1,6 @@
-import unittest
 import asyncio
-from datetime import date, timedelta
+import unittest
+from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, Mock, patch
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -24,7 +24,7 @@ from app.dart.fundamentals_store import (
     LegacyCfsRecoveryCandidateDriftError,
 )
 from app.dart.signals_service import build_authoritative_absence_audit_signal
-from app.integrations.dart.client import DartLookupError
+from app.integrations.dart.client import DartClient, DartLookupError
 
 
 def DartFundamentalsCaptureService(**kwargs):
@@ -231,7 +231,7 @@ class FakeCaptureClient:
             ],
         }
 
-    async def lookup_corp_code(self, *, stock_code=None, corp_code=None, corp_name=None):
+    async def lookup_corp_code(self, *, stock_code=None, corp_code=None, corp_name=None, market_date=None):
         self.lookup_calls.append({'stock_code': stock_code, 'corp_code': corp_code, 'corp_name': corp_name})
         if stock_code == '999999':
             raise LookupError('Unknown stock_code: 999999')
@@ -713,7 +713,7 @@ class DartFundamentalsCaptureServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_non_authoritative_corp_cache_cannot_terminalize_absence(self):
         class NonAuthoritativeClient:
-            async def lookup_corp_code(self, *, stock_code):
+            async def lookup_corp_code(self, *, stock_code, market_date=None):
                 raise DartLookupError(f'Unknown stock_code: {stock_code}')
 
             def corp_code_mapping_authority(self):
@@ -743,7 +743,7 @@ class DartFundamentalsCaptureServiceTests(unittest.IsolatedAsyncioTestCase):
         calls = []
 
         class AlphaClient:
-            async def lookup_corp_code(self, *, stock_code):
+            async def lookup_corp_code(self, *, stock_code, market_date=None):
                 calls.append(('lookup', stock_code))
                 return {
                     'corp_code': '00126380',
@@ -839,7 +839,7 @@ class DartFundamentalsCaptureServiceTests(unittest.IsolatedAsyncioTestCase):
         stock_codes = list(stock_codes or ['005930'])
 
         class BulkMappingClient(FakeCaptureClient):
-            async def lookup_corp_codes_for_stocks(self, *, stock_codes):
+            async def lookup_corp_codes_for_stocks(self, *, stock_codes, market_date):
                 return {
                     'resolved': [
                         {
@@ -3720,7 +3720,7 @@ class DartFundamentalsCaptureServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_daily_incremental_refresh_tolerates_terminal_mapping_failure(self):
         class UnsupportedCaptureClient(FakeCaptureClient):
-            async def lookup_corp_code(self, *, stock_code):
+            async def lookup_corp_code(self, *, stock_code, market_date=None):
                 raise DartLookupError(f'Unknown stock_code: {stock_code}')
 
         client = UnsupportedCaptureClient()
@@ -4038,9 +4038,59 @@ class DartFundamentalsCaptureServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['terminal_not_applicable_stock_codes'], ['00104K'])
         self.assertEqual(result['retry_debt_stock_codes'], [])
 
+    async def test_daily_mapping_keeps_only_the_previous_session_miss_retryable(self):
+        repository = FakeCaptureRepository()
+        repository.symbol_states = {
+            '005930': {'stock_code': '005930', 'latest_fundamentals_receipt_date': '2026-12-15'},
+            '0227D0': {'stock_code': '0227D0', 'latest_fundamentals_receipt_date': '2026-12-14'},
+        }
+        service = DartFundamentalsCaptureService(
+            client=DartClient(krx_stock_name_loader=lambda codes: {code: 'IPO' for code in codes}),
+            repository=repository,
+            active_symbol_loader=lambda: [{'symbol': '005930'}, {'symbol': '0227D0'}],
+            global_share_issuance_enabled=True,
+            global_share_issuance_activation_loader=lambda **_kwargs: {'enabled': True},
+        )
+        fetched = datetime(2026, 12, 14, 12, 9, 6, tzinfo=UTC)
+        cache = [{'stock_code': '005930', 'corp_code': '00126380', 'corp_name': 'Samsung'}]
+        with (
+            patch('app.integrations.dart.client.datetime', wraps=datetime) as clock,
+            patch('app.integrations.dart.client.settings.dart_corp_code_cache_ttl_seconds', 86400),
+            patch.object(service.client, '_load_persisted_corp_code_snapshot', return_value=(cache, fetched)),
+            patch.object(service.client, '_request') as request,
+            patch('app.dart.sync_service.dart_disclosure_sync_service.sync_disclosures_for_corporations') as sync,
+            patch(
+                'app.dart.sync_service.dart_disclosure_sync_service.sync_global_share_issuance_evidence',
+                return_value={
+                    'run_id': 901,
+                    'status': 'partial',
+                    'scan_status': 'completed',
+                    'coverage_ready_stock_codes': ['005930'],
+                    'retry_debt_stock_codes': ['0227D0'],
+                },
+            ),
+        ):
+            clock.now.return_value = datetime(2026, 12, 15, 12, 6, 3, tzinfo=UTC)
+            result = await service.run_daily_incremental_refresh(
+                market_date=date(2026, 12, 15), run_piotroski_followup=False, run_feedback_followup=False,
+            )
+            scoped = await service.run_daily_incremental_refresh(
+                market_date=date(2026, 12, 15), symbols=['005930'],
+                run_piotroski_followup=False, run_feedback_followup=False,
+            )
+        request.assert_not_awaited()
+        sync.assert_not_awaited()
+        self.assertEqual(scoped['selected_stock_codes'], ['005930'])
+        self.assertEqual(scoped['retry_debt_stock_codes'], [])
+        self.assertEqual(result['successful_stock_codes'], ['005930'])
+        self.assertEqual(result['terminal_not_applicable_stock_codes'], [])
+        self.assertEqual(result['retry_debt_stock_codes'], ['0227D0'])
+        self.assertEqual(result['status'], 'partial')
+        self.assertEqual(result['symbols_failed'], 1)
+
     async def test_compound_refresh_preserves_core_failure_evidence(self):
         class BulkMappingClient(FakeCaptureClient):
-            async def lookup_corp_codes_for_stocks(self, *, stock_codes):
+            async def lookup_corp_codes_for_stocks(self, *, stock_codes, market_date):
                 return {
                     'resolved': [
                         {
@@ -4122,7 +4172,7 @@ class DartFundamentalsCaptureServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def _compound_partial_reasons(self, *, fundamentals_retry_debt, issuance_ready):
         class BulkMappingClient(FakeCaptureClient):
-            async def lookup_corp_codes_for_stocks(self, *, stock_codes):
+            async def lookup_corp_codes_for_stocks(self, *, stock_codes, market_date):
                 return {
                     'resolved': [
                         {'stock_code': stock_code, 'corp_code': f'corp-{stock_code}'}
@@ -4220,7 +4270,7 @@ class DartFundamentalsCaptureServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_compound_refresh_propagates_progress_callback_failure(self):
         class BulkMappingClient(FakeCaptureClient):
-            async def lookup_corp_codes_for_stocks(self, *, stock_codes):
+            async def lookup_corp_codes_for_stocks(self, *, stock_codes, market_date):
                 return {
                     'resolved': [
                         {
@@ -4274,7 +4324,7 @@ class DartFundamentalsCaptureServiceTests(unittest.IsolatedAsyncioTestCase):
         stock_codes = ['000001', '000002', '000003']
 
         class BulkMappingClient(FakeCaptureClient):
-            async def lookup_corp_codes_for_stocks(self, *, stock_codes):
+            async def lookup_corp_codes_for_stocks(self, *, stock_codes, market_date):
                 return {
                     'resolved': [
                         {

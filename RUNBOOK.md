@@ -1278,6 +1278,7 @@ Set this up under a long-running process manager (LaunchAgent, systemd, pm2, or 
 
 - Set `DART_API_KEY` in `apps/api/.env` before calling DART-backed endpoints.
 - `DART_CORP_CODE_CACHE_TTL_SECONDS` controls how long the in-memory corp-code mapping is reused before refreshing from Open DART.
+- A daily refresh can reuse positive mappings inside that TTL. If the list was fetched before the requested KRX date in Seoul and a lookup remains unresolved, only that symbol stays retryable until the normal list refresh. An authoritative list fetched on or after that date can confirm an unsupported code.
 - `POST /disclosures/dart/sync/events` polls `list.json` over a rolling recent window and upserts by `rcept_no` into the disclosure-event tables.
 - The DART machine-DB path now stores only periodic financial-report disclosures; non-financial DART events are intentionally skipped during persistence.
 - `GET /disclosures/dart/sync/inspect` returns the latest sync run, recent runs, aggregate counts, and recent stored events.
