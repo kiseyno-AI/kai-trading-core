@@ -5520,12 +5520,15 @@ def _build_decider_factor_score_quality_context(
             raw_status,
             freshness_provenance=_maybe_dict(score_payload.get('freshness_provenance')),
         )
-        if normalized_status == DECIDER_QUALITY_STATUS_PARTIAL and raw_status == 'partial':
+        score_available = _to_float(score_payload.get('score')) is not None
+        if normalized_status == DECIDER_QUALITY_STATUS_AVAILABLE and not score_available:
+            normalized_status = DECIDER_QUALITY_STATUS_PARTIAL
+        elif normalized_status == DECIDER_QUALITY_STATUS_PARTIAL and raw_status == 'partial' and score_available:
             normalized_status = DECIDER_QUALITY_STATUS_AVAILABLE
         score_entries[family] = {
             'status': normalized_status,
             'source_status': raw_status,
-            'score_available': score_payload.get('score') is not None,
+            'score_available': score_available,
             'components_used': score_payload.get('components_used'),
             'components_possible': score_payload.get('components_possible'),
             'freshness': _compact_provenance_summary(_maybe_dict(score_payload.get('freshness_provenance'))),

@@ -282,3 +282,20 @@ unit tests do not establish numerical model correctness or forecast profitabilit
 - [MLX forecaster implementation](https://github.com/google-research/timesfm/blob/master/src/timesfm3/mlx/timesfm3_forecaster.py)
 - [MLX installation](https://ml-explore.github.io/mlx/build/html/install.html)
 - [Model weight license](https://huggingface.co/google/timesfm-3.0-pytorch/blob/43046b85ec22d584a13f8098c2ed39c889e129c2/LICENSE)
+
+## Verified historical close in PyKRX run 394
+
+On 2026-07-23 this collection stored the high, low, close and open in
+the open, high, low and close fields respectively. Positive stored closes
+can therefore represent opens. New TimesFM windows after that session
+project the stored low field to a close only when the exact bar, run,
+date and symbol match and an independent stored KIS J post-close snapshot
+confirms the full four-field rotation before the decision cutoff. Halted
+symbols additionally need zero trading evidence and a matching previous
+KRX close. A missing proof leaves that forecast unavailable.
+
+The input source marker `pykrx_20260723_ohlc_kis_verified_v1` and proof in
+the input fingerprint bind revalidation to the same evidence. Historical
+forecasts without the marker retain their original fingerprints. The daily
+audit flags those affected windows for review. No stored candle, financial
+factor, prior decision, historical volume or turnover is rewritten.

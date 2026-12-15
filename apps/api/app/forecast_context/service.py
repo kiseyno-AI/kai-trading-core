@@ -22,6 +22,7 @@ from typing import Any
 from app.core.numbers import finite_float
 from app.core.settings import settings
 from app.eod.finality import validate_finalized_krx_write_date
+from app.forecast_context.close_projection import SOURCE as VERIFIED_CLOSE_SOURCE, project_closes
 from app.forecast_context.mlx_runner import MAX_INPUT_POINTS, MODEL_ID, MODEL_REVISION, PACKAGE_VERSION
 from app.market.session import KRX_EXCHANGE_CALENDAR, KRX_EXCHANGE_CALENDAR_SOURCE
 from app.market_data_store import load_recent_price_bars_by_symbol
@@ -90,6 +91,8 @@ def _prepare_window(
             'trade_date': trade_date.isoformat(), 'close_price': close,
             'captured_at': captured_at.isoformat(), 'source': str(row.get('source') or ''),
         })
+        if row.get('source') == VERIFIED_CLOSE_SOURCE:
+            normalized[-1]['close_proof'] = row['close_proof']
     dates = [row['trade_date'] for row in normalized]
     if len(set(dates)) != len(dates):
         raise ForecastUnavailable('duplicate_price_dates')
@@ -190,6 +193,7 @@ class TimesFMForecastService:
                 market_date=market_date, symbols=symbols,
                 history_days=settings.timesfm_context_length,
             )
+            project_closes(histories, market_date, cutoff, symbols)
         except Exception as exc:
             reason = str(exc) if isinstance(exc, ForecastUnavailable) else 'source_history_unavailable'
             return {s: unavailable_evidence(s, market_date, reason) for s in symbols}
@@ -340,6 +344,11 @@ class TimesFMForecastService:
                 market_date=market_date, symbols=list(available),
                 history_days=max(item[2] for item in available.values()),
             )
+            # Historical evidence predating the projection retains its original source hash.
+            projected = [s for s, (item, _, _) in available.items()
+                         if VERIFIED_CLOSE_SOURCE in item.get('input_sources', [])]
+            if projected:
+                project_closes(histories, market_date, available[projected[0]][1], projected)
             for symbol, (evidence, cutoff, length) in available.items():
                 try:
                     window = _prepare_window(

@@ -1066,6 +1066,44 @@ The background runner also runs this audit for the latest trading day at most on
 
 The audit only reports. To fill a hole, recompute the affected stage for that date, for example `python -m app.internal.ops eod-momentum-factors-compute --market-date YYYY-MM-DD`; the other factor stages have matching `eod-<name>-factors-compute` commands (see "pykrx EOD backfill"). That writes to the database, so review the dates the audit lists first.
 
+## Post-pipeline input integrity
+
+Run independently after the scheduled close and any explicit recovery for
+the previous KRX session. Choose the date from the exchange calendar so
+an entirely missing publication does not shift the check to a different day.
+Use the Core apps/api environment and keep the output private.
+
+```sh
+umask 077
+DB_AUTO_UPGRADE=false python -B -m app.internal.daily_input_integrity --market-date 2026-12-14
+```
+
+Exit 0 means the checked invariants passed, 3 requests investigation,
+4 means the pipeline is still running or changed during inspection and
+1 indicates an audit error. Do not treat a terminal partial run as pending.
+Use the latest meaningful stage history across both scheduler and recovery
+runs. Inspect retry debt and source health for flagged stages. An empty
+provider response with explicit terminal evidence and a valid numeric zero
+are separate from a missing publication or a provider failure.
+
+Compare exact published symbol sets where available and check candle
+geometry, price, volume, turnover and fallback evidence. Compare the three
+summary roles with each decider's own frozen request, referenced feedback,
+score availability, forecast lineage and response contract. A partially
+covered factor with no finite score stays partial. The report includes
+role/symbol keys to narrow investigation. It cannot determine whether a
+free-text summary conveyed every important fact or a model used a field.
+Review representative examples and investigate unexplained changes in
+distributions against prior sessions. Check the original universe for any
+omissions outside the persisted manifests.
+
+The command uses stored evidence only and does not dispatch, call a market
+provider, infer, change any plan or repair stored bars. Reproduce confirmed
+defects on the smallest affected date, symbol, role and stage. Keep existing
+valid model feedback, historical decisions and live order authority intact.
+See [TimesFM evidence](docs/TIMESFM3_INTEGRATION.md) for the supported
+historical close correction.
+
 ## Daily bar reconciliation (stored bars vs. the regular session)
 
 Stored daily bars come from PyKRX's per-symbol endpoint and are the KRX regular-session values. On 2026-11-08 we found that PyKRX's market-wide ticker frame, which had been treated as "official", differs from the regular session for most symbols since about 2026-09-14 (2026-11-06, 000660: frame close 1,132,000 / volume 7,907,029; regular session, stored bar and Naver 1,176,000 / 7,789,034), and that the KIS `J` daily chart is not a stable reference either (some dates carry the regular close, others a different close or volume). The stored bars matched Naver on every sampled price. Nothing was restated; the change that briefly took OHLC from the frame (PR #700) was reverted before it collected a session, and the restatement tool refuses `--apply`.
