@@ -3037,6 +3037,7 @@ class FeedbackRetryCycleConfig:
     role_symbol_scopes: Mapping[str, Sequence[str]] | None = None
     progress_callback: Callable[..., Any] | None = None
     technical_codex_enabled: bool = False
+    daily_codex_enabled: bool = False
 
 
 def _bind_source_summary_scope(config: FeedbackRetryCycleConfig) -> tuple[FeedbackRetryCycleConfig, dict | None]:
@@ -6460,8 +6461,9 @@ class AgentFeedbackRetryService:
             previous_cycle_number=previous_cycle_number,
             previous_completed_cycles=previous_completed_cycles,
         )
-        technical_codex_enabled = getattr(config, 'technical_codex_enabled', False) is True
-        technical_codex = None
+        daily_codex_enabled = getattr(config, 'daily_codex_enabled', False) is True
+        technical_codex_enabled = daily_codex_enabled or getattr(config, 'technical_codex_enabled', False) is True
+        codex_by_role = {}
 
         request_payload = {
             'market_date': config.market_date.isoformat(),
@@ -6490,6 +6492,7 @@ class AgentFeedbackRetryService:
                 'child_link_field': 'parent_run_id',
             },
             'roles': list(roles),
+            'daily_codex_enabled': daily_codex_enabled,
             **({'technical_codex_enabled': technical_codex_enabled} if 'technical-summarizer' in roles else {}),
             'max_cycles': config.max_cycles,
             'outer_batch_size': config.outer_batch_size,
@@ -6763,15 +6766,15 @@ class AgentFeedbackRetryService:
                         try:
                             dispatch_results: list[dict[str, Any]] = []
                             dispatch_options = {}
-                            if role == 'technical-summarizer' and technical_codex_enabled:
-                                # A provider outage applies across this parent's chunks and retry cycles.
-                                if technical_codex is None:
-                                    from app.agent_context.technical_codex import (
-                                        DailyTechnicalCodex,
-                                    )
+                            if (daily_codex_enabled and role in DEFAULT_AGENT_NAMES) or (
+                                role == 'technical-summarizer' and technical_codex_enabled
+                            ):
+                                # Reuse provider state across chunks and retries for this role only.
+                                if role not in codex_by_role:
+                                    from app.agent_context.daily_codex import DailyCodex
 
-                                    technical_codex = DailyTechnicalCodex()
-                                dispatch_options['technical_codex'] = technical_codex
+                                    codex_by_role[role] = DailyCodex(role)
+                                dispatch_options['daily_codex'] = codex_by_role[role]
                             dispatch_chunks = self._symbol_chunks(
                                 dispatch_symbols,
                                 batch_size=config.outer_batch_size,

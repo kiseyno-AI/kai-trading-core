@@ -1,0 +1,101 @@
+import json
+import shutil
+
+import pytest
+
+from app.agent_cli import shadow
+from app.agent_context.codex_contract import snapshot, verify
+
+SIGNAL = 'signal-decider'
+TACTICAL = 'short-term-decider'
+
+
+@pytest.mark.parametrize('role', [SIGNAL, TACTICAL])
+def test_verified_contract_binds_exact_cli_profile_without_persisting_text_or_paths(role):
+    instructions, options = shadow.profile(role)
+    before = snapshot(role, instructions, options)
+    after = snapshot(role, instructions, options)
+    proof = verify(before, after)
+    assert proof['role'] == role
+    assert proof['provider'] == 'codex_cli'
+    assert proof['verified'] is True
+    assert proof['profile_sha256'] == shadow.digest([instructions, options])
+    encoded = json.dumps(proof)
+    assert len(encoded) < 1024
+    assert str(shadow.ROLE_ROOT) not in encoded and 'AGENTS.md' not in encoded
+
+
+@pytest.fixture
+def isolated_profile(tmp_path, monkeypatch):
+    root = tmp_path.resolve() / 'contracts'
+    canonical = root / 'openclaw' / 'v1' / SIGNAL / 'AGENTS.md'
+    canonical.parent.mkdir(parents=True)
+    shutil.copyfile(shadow.ROLE_ROOT.parent / 'openclaw' / 'v1' / SIGNAL / 'AGENTS.md', canonical)
+    local = root / 'codex' / SIGNAL
+    shutil.copytree(shadow.ROLE_ROOT / SIGNAL, local)
+    monkeypatch.setattr(shadow, 'ROLE_ROOT', local.parent)
+    return local, canonical
+
+
+def test_rejects_injected_instructions_wrong_role_and_config_override():
+    instructions, options = shadow.profile(SIGNAL)
+    for role, text, config in (
+        ('technical-summarizer', instructions, options),
+        (TACTICAL, instructions, options),
+        (SIGNAL, instructions + ' extra', options),
+        (SIGNAL, instructions, options | {'timeout_seconds': float(options['timeout_seconds'])}),
+        (SIGNAL, instructions, options | {'provider': 'other'}),
+    ):
+        with pytest.raises(ValueError):
+            snapshot(role, text, config)
+
+
+@pytest.mark.parametrize('filename', ['AGENTS.md', 'MEMORY.md', 'skills/analysis/SKILL.md', 'config.toml', 'canonical'])
+def test_rejects_replacement_even_with_identical_bytes(isolated_profile, filename):
+    local, canonical = isolated_profile
+    path = canonical if filename == 'canonical' else local / filename
+    before = snapshot(SIGNAL, *shadow.profile(SIGNAL))
+    replacement = path.with_suffix('.replacement')
+    shutil.copyfile(path, replacement)
+    replacement.replace(path)
+    after = snapshot(SIGNAL, *shadow.profile(SIGNAL))
+    assert before['profile_sha256'] == after['profile_sha256']
+    with pytest.raises(ValueError):
+        verify(before, after)
+
+
+def test_rejects_changed_canonical_contract_even_if_new_profile_matches_disk(isolated_profile):
+    _, canonical = isolated_profile
+    original = shadow.profile(SIGNAL)
+    before = snapshot(SIGNAL, *original)
+    canonical.write_text('replaced contract', encoding='utf-8')
+    with pytest.raises(ValueError):
+        snapshot(SIGNAL, *original)
+    after = snapshot(SIGNAL, *shadow.profile(SIGNAL))
+    assert before['canonical_sha256'] != after['canonical_sha256']
+    assert before['profile_sha256'] != after['profile_sha256']
+    with pytest.raises(ValueError):
+        verify(before, after)
+
+
+def test_rejects_symlinked_ancestor_and_oversized_file(isolated_profile):
+    local, canonical = isolated_profile
+    original = shadow.profile(SIGNAL)
+    saved = (local / 'skills').rename(local / 'original')
+    (local / 'skills').symlink_to(saved, target_is_directory=True)
+    with pytest.raises(ValueError):
+        snapshot(SIGNAL, *original)
+    (local / 'skills').unlink()
+    saved.rename(local / 'skills')
+    canonical.write_bytes(b'x' * (1024 * 1024 + 1))
+    with pytest.raises(ValueError):
+        snapshot(SIGNAL, *shadow.profile(SIGNAL))
+
+
+def test_rejects_malformed_or_missing_pre_and_post_observations():
+    before = snapshot(SIGNAL, *shadow.profile(SIGNAL))
+    for after in (before, None, {}, before | {'role': TACTICAL}, before | {'files_sha256': 'bad'}):
+        with pytest.raises(ValueError):
+            verify(before, after)
+    with pytest.raises(ValueError):
+        verify({}, {})

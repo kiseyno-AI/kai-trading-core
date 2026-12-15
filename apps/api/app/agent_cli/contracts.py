@@ -10,7 +10,8 @@ from app.agent_context.orchestrator import (
     OpenClawAgentClient,
 )
 from app.agent_context.response_contract import REQUIRED_RESPONSE_KEYS, build_contract_prompt_suffix, normalize_agent_response
-from app.agent_context.roles import DEFAULT_AGENT_NAMES, SUMMARIZER_AGENT_NAMES
+from app.agent_context.reuse_service import FUNDAMENTAL_SUMMARY_REUSE_REASON
+from app.agent_context.roles import DECISION_SUPPORT_AGENT_NAMES, DEFAULT_AGENT_NAMES, SUMMARIZER_AGENT_NAMES
 from app.core.audit_logging import _is_sensitive_key
 from app.core.settings import settings
 from app.market.symbol_codes import KRX_EQUITY_MARKETS, normalize_krx_short_code
@@ -50,7 +51,28 @@ def _check_scope(role, market_date, symbol):
         raise ValueError('Invalid KRX task identity')
 
 
-def _check_same_day_evidence(row, symbol, day):
+def _reused_fundamentals(row, role, name, summary, symbol, day):
+    if role not in DECISION_SUPPORT_AGENT_NAMES or name != 'fundamental-summarizer':
+        return False
+    trace = (row.get('upstream_traceability') or {}).get(name)
+    if not isinstance(trace, dict):
+        return False
+    prior = summary.get('market_date')
+    fingerprint = trace.get('input_fingerprint')
+    return (
+        summary.get('symbol') == symbol and summary.get('role') == name
+        and isinstance(prior, str) and prior == trace.get('market_date')
+        and date.fromisoformat(prior).isoformat() == prior and prior < day
+        and trace.get('agent_name') == name
+        and trace.get('source') == 'persisted_feedback_fingerprint_reuse'
+        and trace.get('reuse_reason') == FUNDAMENTAL_SUMMARY_REUSE_REASON
+        and all(trace.get(key) for key in ('feedback_id', 'run_id', 'received_at'))
+        and isinstance(fingerprint, str) and bool(fingerprint.strip())
+        and fingerprint == trace.get('stored_input_fingerprint')
+    )
+
+
+def _check_same_day_evidence(row, symbol, day, role):
     # Inspect only current-session identities. Historical bars and as-of evidence may legitimately predate them.
     for key in ('price_context', 'technical_snapshot', 'signal_features', 'action_summary'):
         block = row.get(key)
@@ -61,7 +83,9 @@ def _check_same_day_evidence(row, symbol, day):
             raise ValueError('Same-day evidence mismatch')
     for name, summary in (row.get('upstream_summaries') or {}).items():
         if (not isinstance(summary, dict) or summary.get('symbol', symbol) != symbol
-                or summary.get('market_date', day) != day or summary.get('role', name) != name):
+                or summary.get('role', name) != name
+                or (summary.get('market_date', day) != day
+                    and not _reused_fundamentals(row, role, name, summary, symbol, day))):
             raise ValueError('Upstream summary mismatch')
 
 
@@ -76,7 +100,7 @@ def _check_context(role, market_date, symbol, context):
                 or row.get('market_date', market_date.isoformat()) != market_date.isoformat()
                 or row.get('currency', 'KRW') != 'KRW'):
             raise ValueError('Stored symbol context mismatch')
-        _check_same_day_evidence(row, symbol, market_date.isoformat())
+        _check_same_day_evidence(row, symbol, market_date.isoformat(), role)
         for block in (row, row.get('company'), row.get('market_session')):
             if isinstance(block, dict):
                 markets.extend(block[k] for k in ('market', 'exchange') if block.get(k) is not None)

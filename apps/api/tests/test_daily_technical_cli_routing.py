@@ -5,7 +5,7 @@ from datetime import UTC, date, datetime
 import pytest
 
 from app.agent_context import retry_service as retry
-from app.agent_context.roles import SUMMARIZER_AGENT_NAMES
+from app.agent_context.roles import DECISION_SUPPORT_AGENT_NAMES, SUMMARIZER_AGENT_NAMES
 from app.core.settings import Settings, settings
 from app.eod import daily_pipeline_stages as stages
 from app.eod import pykrx_pipeline_runner as scheduled
@@ -32,7 +32,22 @@ def requested(monkeypatch):
     return calls
 
 
+def test_decider_binary_override_is_independent_of_daily_opt_in(monkeypatch):
+    monkeypatch.delenv('KRX_CODEX_DECIDER_BINARY', raising=False)
+    monkeypatch.delenv('KRX_DAILY_CODEX_ENABLED', raising=False)
+    assert Settings().krx_codex_decider_binary == 'codex'
+    binary = '/Applications/CLI Bundle.app/Contents/MacOS/codex'
+    monkeypatch.setenv('KRX_CODEX_DECIDER_BINARY', binary)
+    assert Settings().krx_codex_decider_binary == binary
+    assert Settings().krx_daily_codex_enabled is False
+
+
 def test_default_keeps_existing_runtime(monkeypatch):
+    monkeypatch.delenv('KRX_DAILY_CODEX_ENABLED', raising=False)
+    assert Settings().krx_daily_codex_enabled is False
+    monkeypatch.setenv('KRX_DAILY_CODEX_ENABLED', 'true')
+    assert Settings().krx_daily_codex_enabled is True
+    assert retry.FeedbackRetryCycleConfig(market_date=DAY, roles=(TECH,)).daily_codex_enabled is False
     monkeypatch.delenv('KRX_DAILY_TECHNICAL_CODEX_ENABLED', raising=False)
     assert Settings().krx_daily_technical_codex_enabled is False
     monkeypatch.setenv('KRX_DAILY_TECHNICAL_CODEX_ENABLED', 'true')
@@ -40,19 +55,22 @@ def test_default_keeps_existing_runtime(monkeypatch):
     assert retry.FeedbackRetryCycleConfig(market_date=DAY, roles=(TECH,)).technical_codex_enabled is False
 
 
-@pytest.mark.parametrize('enabled', [False, True])
-def test_scheduled_routes_only_the_summary_stage(monkeypatch, requested, enabled):
+@pytest.mark.parametrize(('daily', 'enabled'), [(False, False), (False, True), (True, False), (True, True)])
+def test_scheduled_routes_both_stages_only_when_daily_enabled(monkeypatch, requested, daily, enabled):
+    monkeypatch.setattr(settings, 'krx_daily_codex_enabled', daily)
     monkeypatch.setattr(settings, 'krx_daily_technical_codex_enabled', enabled)
     for followup in (scheduled._run_daily_feedback_followup, scheduled._run_daily_signal_decider_followup):
         followup(market_date=DAY.isoformat(), enabled=True, knowledge_cutoff_at=CUTOFF)
     summary, deciders = requested
+    assert summary.daily_codex_enabled is deciders.daily_codex_enabled is daily
     assert summary.technical_codex_enabled is enabled
     assert summary.reuse_existing and summary.knowledge_cutoff_at == CUTOFF
     assert deciders.technical_codex_enabled is False
 
 
-@pytest.mark.parametrize('enabled', [False, True])
-def test_explicit_stage_and_exact_recovery_preserve_scope(monkeypatch, requested, enabled):
+@pytest.mark.parametrize(('daily', 'enabled'), [(False, False), (False, True), (True, False)])
+def test_explicit_stage_and_exact_recovery_preserve_scope(monkeypatch, requested, daily, enabled):
+    monkeypatch.setattr(settings, 'krx_daily_codex_enabled', daily)
     monkeypatch.setattr(settings, 'krx_daily_technical_codex_enabled', enabled)
     service = stages.DailyPipelineStageService()
     options = {
@@ -72,6 +90,7 @@ def test_explicit_stage_and_exact_recovery_preserve_scope(monkeypatch, requested
     service._execute_stage('agent_feedback_summaries', feedback_retry_config_override=override,
                            feedback_reuse_parent_run_id='prior', **options)
     summary, deciders, resumed = requested
+    assert summary.daily_codex_enabled is deciders.daily_codex_enabled is resumed.daily_codex_enabled is daily
     assert summary.technical_codex_enabled is resumed.technical_codex_enabled is enabled
     assert deciders.technical_codex_enabled is False
     assert resumed.roles == (TECH,) and resumed.role_symbol_scopes == {TECH: ['005930']}
@@ -79,10 +98,16 @@ def test_explicit_stage_and_exact_recovery_preserve_scope(monkeypatch, requested
     assert resumed.reuse_existing and resumed.reuse_parent_run_id == 'prior'
 
 
-@pytest.mark.parametrize(('roles', 'enabled'), [
-    (SUMMARIZER_AGENT_NAMES, True), ((TECH,), True), ((TECH,), False),
+@pytest.mark.parametrize(('roles', 'daily', 'enabled'), [
+    (SUMMARIZER_AGENT_NAMES, True, False),
+    (DECISION_SUPPORT_AGENT_NAMES, True, False),
+    (SUMMARIZER_AGENT_NAMES, False, True),
+    (DECISION_SUPPORT_AGENT_NAMES, False, True),
+    ((TECH,), True, True),
+    ((TECH,), False, True),
+    ((TECH,), False, False),
 ])
-def test_child_dispatch_shares_one_daily_runtime_across_chunks_and_retry(monkeypatch, roles, enabled):
+def test_child_dispatch_shares_one_runtime_per_role_across_chunks_and_retry(monkeypatch, roles, daily, enabled):
     from tests.test_feedback_retry_cycles import (
         RecordingRunStateService,
         _role_state,
@@ -126,21 +151,53 @@ def test_child_dispatch_shares_one_daily_runtime_across_chunks_and_retry(monkeyp
         config=retry.FeedbackRetryCycleConfig(
             market_date=DAY, roles=roles, symbols=symbols, outer_batch_size=1,
             knowledge_cutoff_at=CUTOFF, role_symbol_scopes={role: symbols for role in roles},
-            technical_codex_enabled=enabled,
+            technical_codex_enabled=enabled, daily_codex_enabled=daily,
         ),
         prerequisites={'ready': True}, preloaded_eligible_symbols=symbols, effective_knowledge_cutoff_at=CUTOFF,
     )
-    technical = [call for call in calls if call['roles'] == [TECH]]
-    assert [call['symbols'] for call in technical] == [['000660'], ['005930'], ['000660']]
-    assert all('000050' not in call['symbols'] for call in calls)
-    for role in set(roles) - {TECH}:
-        assert [c['symbols'] for c in calls if c['roles'] == [role]] == [['000660'], ['005930']]
-    assert all('technical_codex' not in call for call in calls if call['roles'] != [TECH] or not enabled)
-    if enabled:
-        from app.agent_context.technical_codex import DailyTechnicalCodex
+    assert all('technical_codex' not in call for call in calls)
+    runtimes = []
+    for role in roles:
+        role_calls = [call for call in calls if call['roles'] == [role]]
+        expected = [['000660'], ['005930']] + ([['000660']] if role == TECH else [])
+        assert [call['symbols'] for call in role_calls] == expected
+        if daily or (role == TECH and enabled):
+            runtime = role_calls[0]['daily_codex']
+            assert runtime.role == role
+            assert all(call['daily_codex'] is runtime for call in role_calls)
+            assert all(runtime is not previous for previous in runtimes)
+            runtimes.append(runtime)
+        else:
+            assert all('daily_codex' not in call for call in role_calls)
+    for request in (state.started[0]['request_payload'], state.finished[0]['summary_payload']['request']):
+        assert request['daily_codex_enabled'] is daily
+        if TECH in roles:
+            assert request['technical_codex_enabled'] is (enabled or daily)
 
-        runtime = technical[0]['technical_codex']
-        assert isinstance(runtime, DailyTechnicalCodex)
-        assert all(call['technical_codex'] is runtime for call in technical)
-    assert state.started[0]['request_payload']['technical_codex_enabled'] is enabled
-    assert state.finished[0]['summary_payload']['request']['technical_codex_enabled'] is enabled
+
+@pytest.mark.parametrize('daily', [False, True])
+def test_preopen_rebind_keeps_exact_decider_scope(monkeypatch, daily):
+    from tests.test_weekly_policy_rebind_service import (
+        _market_state,
+        _RetryService,
+        _service,
+    )
+
+    monkeypatch.setattr(settings, 'krx_daily_codex_enabled', daily)
+    target = date(2026, 10, 22)
+    retry_service = _RetryService()
+    service, run_state = _service(
+        as_of_date=target,
+        source_market_date=date(2026, 10, 21),
+        target_trade_date=target,
+        artifact_week_end=date(2026, 10, 20),
+        market_state=_market_state(target, state='PREOPEN'),
+        retry_service=retry_service,
+    )
+    result = service.coordinate_for_target(target_trade_date=target)
+    assert result['status'] == 'completed'
+    (config, force), = retry_service.calls
+    assert config.daily_codex_enabled is daily
+    assert config.roles == DECISION_SUPPORT_AGENT_NAMES
+    assert config.role_symbol_scopes == run_state.role_symbol_scopes
+    assert not force and config.reuse_existing

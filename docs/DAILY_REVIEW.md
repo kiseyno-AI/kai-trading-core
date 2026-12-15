@@ -20,9 +20,11 @@ Review coverage reports the earliest and latest registration timestamps and how 
 
 The independent `com.kai.daily-review` launchd job checks on the hour and half-hour. The first eligible KRX slot is 16:30 KST, with catch-up until 06:00 KST the next calendar day. The review uses stored evidence at its cutoff and reports gaps in later-arriving inputs. A date lock prevents overlap. A completed date is immutable to the scheduler. Failures retry at least 25 minutes apart up to `SIDE_AGENTS_MAX_DAILY_ATTEMPTS` (three by default). Older weekly postmortems remain available via the legacy manual command.
 
-Install the reviewed `postmortem-analyst` runtime contract using `scripts/sync_openclaw_runtime_contract.py --agent postmortem-analyst --install` and confirm it with `--check`. Run `scripts/install_side_agents_launchd.sh --daily-review` to install the dedicated job. Daily Review verifies OpenClaw storage capacity and that the canonical and live analyst files match. Its log is `var/side-agents/logs/daily-review.log`; the atomic records are `var/side-agents/daily-review/YYYY-MM-DD.json` or under `SIDE_AGENTS_OUTPUT_DIR` when set. The Core API and scheduler must share that directory.
+Run `scripts/install_side_agents_launchd.sh --daily-review` to install the dedicated job. It logs to `var/side-agents/logs/daily-review.log` and writes atomic records to `var/side-agents/daily-review/YYYY-MM-DD.json` or under `SIDE_AGENTS_OUTPUT_DIR` when set. The Core API and scheduler must share that directory. Each new private record includes the selected `provider` (`codex_cli` or `openclaw`). The public status response keeps its existing fields.
 
-Keep the analyst's OpenClaw model and reasoning setting aligned with both deciders. The current setting is `openai/gpt-6.1-sol` with `medium` reasoning.
+With [`KRX_DAILY_CODEX_ENABLED=true`](SIDE_AGENTS.md#provider-selection), the job sends the repository's [postmortem contract](../runtime_contracts/openclaw/v1/postmortem-analyst/AGENTS.md) and the bounded `daily_review` evidence to a fresh Codex session. It checks the contract hash across evidence collection and dispatch. A CLI failure consumes one attempt. The job needs no live OpenClaw workspace.
+
+With the flag off, install the reviewed contract using `scripts/sync_openclaw_runtime_contract.py --agent postmortem-analyst --install` and confirm it with `--check`. Daily Review checks OpenClaw storage capacity and requires the live contract to match the repository. Keep the OpenClaw model and reasoning setting aligned with both deciders.
 
 ## Web handoff
 

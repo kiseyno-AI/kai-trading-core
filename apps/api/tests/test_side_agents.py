@@ -7,8 +7,13 @@ from pathlib import Path
 import httpx
 import pytest
 
-from app.side_agents import runner
-from app.side_agents.client import SideAgentClient, SideAgentDispatchError, build_message
+from app.agent_cli import runner as codex
+from app.side_agents import client, runner
+from app.side_agents.client import (
+    SideAgentClient,
+    SideAgentDispatchError,
+    build_message,
+)
 from app.side_agents.payloads import build_news_payloads
 from app.side_agents.schemas import (
     MARKET_SCHEMA,
@@ -24,6 +29,11 @@ from app.side_agents.store import SideAgentStore
 
 DAY = date(2026, 11, 9)  # Monday
 REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+@pytest.fixture(autouse=True)
+def default_gateway(monkeypatch):
+    monkeypatch.setattr(runner.settings, 'krx_daily_codex_enabled', False)
 
 
 def kst(hour: int, minute: int = 0, day: int = 9) -> datetime:
@@ -257,6 +267,76 @@ def test_market_context_runs_once_and_is_idempotent(tmp_path):
     assert saved['advisory_only'] is True and saved['output']['regime'] == 'neutral'
     again = _run_due(tmp_path, gw, kst(22), only=['market-context-analyst'])
     assert [o.status for o in again.outcomes] == ['skipped'] and len(gw.calls) == 1
+
+
+def test_codex_evening_reviews_use_the_role_contracts_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner.settings, 'krx_daily_codex_enabled', True)
+    gateway = Gateway([])
+    calls = []
+
+    def execute(prompt, *, timeout, effort):
+        agent, task, reply = [
+            (runner.MARKET_AGENT, 'market_context', market_output()),
+            (runner.NEWS_AGENT, 'news_events', news_output(['000660'])),
+        ][len(calls)]
+        contract = REPO_ROOT / 'runtime_contracts' / 'openclaw' / 'v1' / agent / 'AGENTS.md'
+        payload = {'market_date': DAY.isoformat()} if task == 'market_context' else build_news_payloads(
+            DAY, _news_inputs(['000660']), batch_size=1,
+        )[0]
+        assert prompt == contract.read_text(encoding='utf-8') + '\n\n' + build_message(task, payload)
+        assert timeout == 5 and effort == 'low'
+        calls.append(agent)
+        return reply, {}
+
+    monkeypatch.setattr(codex, 'execute', execute)
+    options = {'news_inputs_loader': lambda d, n: _news_inputs(['000660'])}
+    first = _run_due(tmp_path, gateway, kst(21, 30), **options)
+    assert [o.status for o in first.outcomes] == ['ok', 'ok']
+    second = _run_due(tmp_path, gateway, kst(22), **options)
+    assert [o.detail for o in second.outcomes] == ['already_done', 'already_done']
+    assert calls == [runner.MARKET_AGENT, runner.NEWS_AGENT] and not gateway.calls
+
+
+def test_codex_news_failures_keep_backoff_and_validate_symbol_identity(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner.settings, 'krx_daily_codex_enabled', True)
+    monkeypatch.setattr(runner.settings, 'side_agents_news_batch_size', 1)
+    gateway = Gateway([])
+    calls = []
+
+    def execute(prompt, **kwargs):
+        calls.append(prompt)
+        if len(calls) == 1:
+            raise codex.AgentError('codex_rate_limited')
+        return news_output(['005930']), {}
+
+    monkeypatch.setattr(codex, 'execute', execute)
+    options = {'only': [runner.NEWS_AGENT], 'news_inputs_loader': lambda d, n: _news_inputs(['000660', '005930'])}
+    first = _run_due(tmp_path, gateway, kst(21, 30), **options)
+    assert [o.detail for o in first.outcomes] == ['codex_rate_limited']
+    assert _run_due(tmp_path, gateway, kst(21, 40), **options).outcomes[0].detail == 'retry_gap'
+    assert _run_due(tmp_path, gateway, kst(22), **options).outcomes[0].status == 'rejected'
+    assert not list((tmp_path / runner.NEWS_AGENT).glob('*.json'))
+    assert len(calls) == 2 and not gateway.calls
+
+
+def test_codex_refuses_cross_role_and_changed_contracts(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner.settings, 'krx_daily_codex_enabled', True)
+    monkeypatch.setattr(client, 'CONTRACTS', tmp_path)
+    contract = tmp_path / runner.POSTMORTEM_AGENT / 'AGENTS.md'
+    contract.parent.mkdir()
+    contract.write_text('review v1')
+
+    def execute(prompt, **kwargs):
+        assert prompt.startswith('review v1')
+        contract.write_text('review v2')
+        return postmortem_output(), {}
+
+    monkeypatch.setattr(codex, 'execute', execute)
+    analyst = Gateway([]).client()
+    with pytest.raises(SideAgentDispatchError, match='invalid_side_agent_task'):
+        analyst.call(agent=runner.POSTMORTEM_AGENT, task='market_context', payload={})
+    with pytest.raises(SideAgentDispatchError, match='side_agent_contract_changed'):
+        analyst.call(agent=runner.POSTMORTEM_AGENT, task='postmortem', payload={})
 
 
 def test_gateway_failure_backs_off_then_exhausts_budget_without_hammering(tmp_path, monkeypatch):

@@ -1,3 +1,4 @@
+import hashlib
 import json
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -6,12 +7,15 @@ from zoneinfo import ZoneInfo
 import pytest
 from fastapi.testclient import TestClient
 
+from app.agent_cli import runner as codex
 from app.main import app
 from app.side_agents import daily_review
+from app.side_agents.client import build_message
 from app.side_agents.store import SideAgentStore
 
 
 def install_analyst_contract(tmp_path, monkeypatch):
+    monkeypatch.setattr(daily_review.settings, 'krx_daily_codex_enabled', False)
     monkeypatch.setattr(daily_review.settings, 'openclaw_state_dir', str(tmp_path))
     monkeypatch.setattr(daily_review.settings, 'openclaw_dispatch_min_free_bytes', 0)
     workspace = tmp_path / 'workspace-postmortem-analyst'
@@ -97,8 +101,39 @@ def test_scheduled_review_exposes_only_public_status_and_runs_once(tmp_path, mon
     assert run['watch_outcomes']['signal-decider']['ask_entry_count'] == 3
     assert run['watch_outcomes']['short-term-decider']['watch_event_count'] == 1
     artifact = store.load_result('daily-review', day.isoformat())
+    assert artifact['provider'] == 'openclaw' and 'provider' not in run
     assert 'displayed offer depth' in artifact['candidate_contracts']['signal-decider']
     assert 'displayed offer depth' not in artifact['candidate_contracts']['short-term-decider']
+
+
+def test_codex_daily_review_uses_repository_contract_without_openclaw(tmp_path, monkeypatch):
+    monkeypatch.setattr(daily_review.settings, 'krx_daily_codex_enabled', True)
+    monkeypatch.setattr(daily_review.settings, 'openclaw_state_dir', str(tmp_path / 'missing'))
+    monkeypatch.setattr(daily_review, 'inspect_openclaw_storage_admission', lambda **kw: pytest.fail('OpenClaw'))
+    store = SideAgentStore(tmp_path)
+    now = datetime(2026, 11, 10, 22, tzinfo=ZoneInfo('Asia/Seoul'))
+    contract = (daily_review.CONTRACTS / 'postmortem-analyst' / 'AGENTS.md').read_bytes()
+    evidence = {'roles': {role: watch_outcomes() for role in daily_review.DECIDER_ROLES}}
+
+    def execute(prompt, *, timeout, effort):
+        payload = {'schema_version': 'daily_review_v1', 'market_date': '2026-11-10', 'evidence': evidence}
+        assert prompt == contract.decode() + '\n\n' + build_message('daily_review', payload)
+        return {
+            'schema_version': 'daily_review_v1', 'market_date': '2026-11-10', 'summary_ko': '근거 확인',
+            'roles': {role: {'assessment_ko': '검토', 'findings': [], 'focus': None}
+                      for role in daily_review.DECIDER_ROLES},
+        }, {}
+
+    monkeypatch.setattr(codex, 'execute', execute)
+    result = daily_review.run_due_daily_review(
+        now=now, store=store, is_trading_day=lambda _: True,
+        evidence_loader=lambda *args, **kw: evidence,
+    )
+    assert result.status == 'ok'
+    record = store.load_result('daily-review', '2026-11-10')
+    assert record['provider'] == 'codex_cli'
+    assert record['analyst_contract_sha256'] == hashlib.sha256(contract).hexdigest()
+    assert set(record['candidate_contracts']) == daily_review.DECIDER_ROLES
 
 
 def test_scheduled_review_rejects_an_outdated_live_analyst_contract(tmp_path, monkeypatch):

@@ -369,7 +369,9 @@ class Settings(BaseSettings):
     )
     openclaw_agent_parallel_subtasks: int = 1
     openclaw_agent_symbol_chunk_size: int = 1
+    krx_daily_codex_enabled: bool = False
     krx_daily_technical_codex_enabled: bool = False
+    krx_codex_decider_binary: str = 'codex'
     openclaw_agent_max_prompt_chars: int = 125_000
     openclaw_feedback_trigger_after_fundamentals_refresh: bool = False
     openclaw_feedback_retry_max_cycles: int = 3

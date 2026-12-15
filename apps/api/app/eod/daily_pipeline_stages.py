@@ -9170,6 +9170,7 @@ class DailyPipelineStageService:
                     # resolved instant remains fixed for every child cycle.
                     knowledge_cutoff_at=resolved_feedback_cutoff,
                     feedback_scope_mode=retry_feedback_scope_mode,
+                    daily_codex_enabled=settings.krx_daily_codex_enabled,
                     technical_codex_enabled=(
                         stage_id == 'agent_feedback_summaries'
                         and 'technical-summarizer' in roles

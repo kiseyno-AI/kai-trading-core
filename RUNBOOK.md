@@ -242,19 +242,26 @@ See [CLI usage and evidence requirements](docs/CODEX_AGENT_CLI.md) for private
 comparisons, role memories, advisory reports and retry behavior. This independent
 command has no daily-stage or trading authority.
 
-## Daily KRX technical summaries with Codex
+## Daily KRX agents with Codex
 
-The default is OpenClaw. To enable Codex for pending technical summaries, install
-the reviewed Core tree with its runtime contracts. Verify the service user has
-a working Codex CLI and file-backed login. Keep
-`OPENCLAW_FEEDBACK_TRIGGER_AFTER_FUNDAMENTALS_REFRESH=true`, set
-`KRX_DAILY_TECHNICAL_CODEX_ENABLED=true` in the service environment and restart
-Core while the pipeline is idle. Leave the market close gate and scheduler intact.
+Install the reviewed Core tree with its runtime contracts. Verify the service
+user has a working Codex CLI and file-backed login. Both daily flags default to
+false. For the full rollout, set `KRX_DAILY_CODEX_ENABLED=true`, keep
+`OPENCLAW_FEEDBACK_TRIGGER_AFTER_FUNDAMENTALS_REFRESH=true` and restart Core
+while idle. The latter still enables the feedback stage. The scheduled market,
+news and daily review processes read the same environment on their next run.
 
-Check the parent request for `technical_codex_enabled=true` and new technical
-children for `technical_backend=codex_cli`. Check provider and profile hash in
-published feedback as described in the [daily routing guide](docs/CODEX_AGENT_CLI.md#daily-routing).
-For rollback, disable the flag and restart while idle. Recover only missing
+Use `KRX_CODEX_DECIDER_BINARY` to select a compatible absolute executable if
+the default CLI cannot use the configured models. The local rollout verified
+Codex 0.177.4 for both deciders. Check the two role-specific expected models,
+completed-session evidence and runtime contracts before switching versions.
+Keep normal market close and admission gates intact.
+
+Verify parent `daily_codex_enabled=true`, child `agent_backend=codex_cli`,
+and the [stored publication evidence](docs/CODEX_AGENT_CLI.md#daily-routing).
+For rollback, turn off the full flag and restart while idle. The independent
+`KRX_DAILY_TECHNICAL_CODEX_ENABLED` flag then selects technical-only routing.
+Turn off both flags for the original OpenClaw routing. Recover only missing
 role and symbol pairs at the original cutoff. Preserve completed work.
 
 ## OpenClaw decider identity compatibility

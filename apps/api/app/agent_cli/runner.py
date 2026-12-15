@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 from pathlib import Path
 import signal
 import subprocess
@@ -96,6 +97,25 @@ def output_schema(role: str) -> dict | None:
 
 def execute(prompt: str, *, binary: str = 'codex', timeout: int = 180, effort: str = 'low',
             schema: dict | None = None) -> tuple[dict, dict]:
+    output, usage, _ = _execute(prompt, binary, timeout, effort, schema, expected_model=None)
+    return output, usage
+
+
+def execute_observed(prompt: str, *, expected_model: str, binary: str = 'codex', timeout: int = 180,
+                     effort: str = 'low', schema: dict | None = None) -> tuple[dict, dict, dict]:
+    """Request one named model and verify its completed local session before cleanup."""
+    if not re.fullmatch(r'openai/[A-Za-z0-9][A-Za-z0-9._-]*', expected_model):
+        raise AgentError('codex_expected_model_invalid')
+    if binary != 'codex' and not Path(binary).is_absolute():
+        raise AgentError('codex_start_failed')
+    output, usage, proof = _execute(prompt, binary, timeout, effort, schema, expected_model)
+    if not proof:
+        raise AgentError('codex_model_unverified')
+    return output, usage, proof
+
+
+def _execute(prompt: str, binary: str, timeout: int, effort: str, schema: dict | None,
+             expected_model: str | None) -> tuple[dict, dict, dict | None]:
     auth = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex') / 'auth.json'
     if not auth.is_file():
         raise AgentError('codex_file_login_required')
@@ -106,11 +126,16 @@ def execute(prompt: str, *, binary: str = 'codex', timeout: int = 180, effort: s
         work.mkdir(mode=0o700)
         (home / 'auth.json').symlink_to(auth.absolute())
         args = [
-            binary, 'exec', '--json', '--ephemeral', '--ignore-user-config',
+            binary, 'exec', '--json', '--ignore-user-config',
             '--skip-git-repo-check', '--sandbox', 'read-only',
             '-c', 'approval_policy="never"', '-c', 'web_search="disabled"',
             '-c', 'project_doc_max_bytes=0', '-c', f'model_reasoning_effort="{effort}"',
         ]
+        if expected_model is None:
+            args.append('--ephemeral')
+        else:
+            # Keep session evidence only inside this private, single-call home.
+            args.extend(['--model', expected_model.split('/')[1], '-c', 'model_provider="openai"'])
         for feature in ('apps', 'computer_use', 'hooks', 'memories', 'multi_agent', 'plugins',
                         'shell_tool', 'shell_snapshot', 'unified_exec'):
             args.extend(['--disable', feature])
@@ -150,6 +175,17 @@ def execute(prompt: str, *, binary: str = 'codex', timeout: int = 180, effort: s
             usage = _turn_usage(stdout)
             if answer.is_symlink() or not answer.is_file() or answer.stat().st_size > 256_000:
                 raise AgentError('codex_invalid_output')
-            return strict_json(answer.read_bytes()), usage
+            raw = answer.read_bytes()
+            output = strict_json(raw)
         except (OSError, ValueError, TypeError, AttributeError, RecursionError):
             raise AgentError('codex_invalid_output') from None
+
+        observation = None
+        if expected_model is not None:
+            from app.agent_cli.session_proof import observe
+
+            try:
+                observation = observe(home, stdout, raw, expected_model)
+            except (ValueError, OSError):
+                raise AgentError('codex_model_unverified') from None
+        return output, usage, observation

@@ -162,3 +162,25 @@ print('{{"type":"turn.completed"}}')
     binary.chmod(0o700)
     result, _ = execute('private', binary=str(binary), schema=schema)
     assert not Path(result['file']).exists()
+
+
+def test_model_pin_does_not_substitute_for_completion_evidence(tmp_path, monkeypatch):
+    from app.agent_cli.runner import execute_observed
+
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path))
+    (tmp_path / 'auth.json').write_text('fake')
+    binary = tmp_path / 'fake-codex'
+    binary.write_text(f"""#!{sys.executable}
+import sys, os
+from pathlib import Path
+args = sys.argv
+assert '--ephemeral' not in args and args[args.index('--model')+1] == 'sample-model'
+assert 'model_provider="openai"' in args and '--ignore-user-config' in args
+Path(args[args.index('--output-last-message')+1]).write_text('{{}}')
+print({_DONE!r})
+""")
+    binary.chmod(0o700)
+    with pytest.raises(AgentError, match='codex_model_unverified'):
+        execute_observed('prompt', binary=str(binary), expected_model='openai/sample-model')
+    with pytest.raises(AgentError, match='codex_expected_model_invalid'):
+        execute_observed('prompt', binary=str(binary), expected_model='other/model')

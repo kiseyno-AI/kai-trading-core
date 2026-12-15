@@ -30,6 +30,7 @@ from app.agent_context.run_state_service import (
 from app.agent_context.signal_decider_weekly_learning_service import (
     signal_decider_weekly_learning_service,
 )
+from app.core.settings import settings
 from app.market.clock import get_market_state
 from app.eod.summary_cutoff_contract import (
     COMPLETED_SUMMARIZER_INTERSECTION_PROOF_VERSION,
@@ -650,6 +651,7 @@ class WeeklyPolicyRebindPreparationService:
             scope_authority=retry_request['scope_authority'],
             role_symbol_scopes=retry_request['role_symbol_scopes'],
             progress_callback=assert_session_not_open,
+            daily_codex_enabled=settings.krx_daily_codex_enabled,
         )
         try:
             retry_result = self.retry_service.run_retry_cycles(
