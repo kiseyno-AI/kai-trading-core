@@ -199,3 +199,73 @@ def test_unchanged_reference_after_a_halt_keeps_a_comparable_return(july_prices)
     [item] = store.load_daily_market_relative_contexts(market_date=stamp.date(), symbols=['005930'])
     assert item['breadth']['up_count'] == 1
     assert item['relative_strength']['return_pct'] == 5.0
+
+
+def test_market_wide_resumptions_use_bounded_parameters_and_exact_pairs(july_prices):
+    from sqlalchemy import event
+
+    from app.market.price_basis import trim_reference_resets
+
+    stamp = datetime.fromisoformat('2026-07-27T18:00:00+09:00')
+    july_prices.execute(Symbol.__table__.insert().values(id=8, symbol='000660', market='KOSPI', name_ko='peer'))
+    raw = {'trht_yn': 'N', 'stck_prdy_clpr': '100', 'stck_sdpr': '1000', 'stck_prpr': '960'}
+    for symbol_id in (7, 8):
+        july_prices.execute(
+            DailyMarketRiskSnapshot.__table__.insert().values(
+                id=10 + symbol_id,
+                symbol_id=symbol_id,
+                market_date=stamp.date(),
+                is_trade_halted=False,
+                captured_at=stamp,
+                created_at=stamp,
+                updated_at=stamp,
+                snapshot_payload={
+                    'feature_version': 'kis_quote2_snapshot_v1',
+                    'market_code': 'J',
+                    'source_endpoint': 'inquire-price-2',
+                    'raw': raw,
+                },
+            )
+        )
+    july_prices.commit()
+
+    def history(day='2026-07-27'):
+        return [
+            {
+                'trade_date': day,
+                'volume': 100,
+                'close_price': 960,
+                'source': 'pykrx',
+                'captured_at': stamp.isoformat(),
+            },
+            {'trade_date': '2026-07-24', 'volume': 0, 'open_price': 0, 'close_price': 100},
+        ]
+
+    # The peer has a valid snapshot only on a different symbol's resumption date.
+    histories = {str(s): history() for s in range(100000, 100484)}
+    histories.update({'005930': history(), '000660': history('2026-07-28')})
+    reads = []
+
+    @event.listens_for(july_prices, 'before_cursor_execute')
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if 'daily_market_risk_snapshots' in statement:
+            reads.append(len(parameters))
+
+    trim_reference_resets(histories, list(histories), datetime.fromisoformat('2026-07-29T08:00:00+09:00'))
+    assert len(histories['005930']) == 1 and histories['005930'][0]['close_proof']['risk_id'] == 17
+    assert len(histories['000660']) == 2
+    assert len(reads) == 1 and reads[0] < 20
+
+
+def test_factor_recovery_requires_exact_stored_prices_and_no_output(july_prices):
+    from app.eod.pykrx_backfill import _unpublished_factor_inputs_match
+
+    july_prices.exec_driver_sql('CREATE TEMP TABLE daily_momentum_factor_results (market_date date)')
+    july_prices.commit()
+    args = {'market_date': '2026-07-27', 'eod_id': 400, 'symbols': ['005930']}
+    assert _unpublished_factor_inputs_match(**args)
+    assert not _unpublished_factor_inputs_match(**{**args, 'eod_id': 401})
+    assert not _unpublished_factor_inputs_match(**{**args, 'symbols': ['000660']})
+    july_prices.exec_driver_sql("INSERT INTO daily_momentum_factor_results VALUES ('2026-07-27')")
+    july_prices.commit()
+    assert not _unpublished_factor_inputs_match(**args)

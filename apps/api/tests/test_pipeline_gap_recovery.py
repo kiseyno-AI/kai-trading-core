@@ -4346,3 +4346,149 @@ def test_price_only_factor_on_price_cohort_is_not_a_stage_debt_scope_mismatch() 
         'fundamentals_daily_refresh',
         [SYMBOLS[2]],
     )
+
+
+def _interrupted_momentum():
+    from app.eod import pykrx_backfill as recovery
+
+    metadata, stages = _native_preferred_followup_evidence()
+    stages = {k: v for k, v in stages.items() if k in ('fundamentals_daily_refresh', 'piotroski_filter')}
+    order = list(AUTO_DAILY_TRACKED_STAGE_ORDER)
+    for name in order[: order.index('fundamentals_daily_refresh')]:
+        stages[name] = {'status': 'completed'}
+    failed = {
+        'status': 'failed',
+        'processed': 0,
+        'succeeded': 0,
+        'failed': 0,
+        'total': 0,
+        'started_at': '2026-10-30T12:00:00Z',
+        'completed_at': '2026-10-30T12:00:05Z',
+    }
+    error = {
+        'failure_reason': 'stage_execution_exception',
+        'stage_attempt_failed': True,
+        'failure_scope_known': False,
+    }
+    stages['momentum_factors'] = dict(failed, source_run_ids={'eod_run_id': 77}, details=error)
+    metadata.update(
+        daily_pipeline_run_id=91,
+        limited_run=False,
+        requested_symbols=['000001', '000002', '005935'],
+        expected_daily_pipeline_stages=order,
+        stage_progress=deepcopy(stages),
+    )
+    metadata['stage_progress']['momentum_factors'] = dict(failed, **error)
+    primary = {
+        'id': 91,
+        'status': 'failed',
+        'market_date': '2026-10-30',
+        'stages': stages,
+        'current_stage': 'momentum_factors',
+        'completed_at': '2026-10-30T12:00:06Z',
+        'run_metadata': {
+            'mode': 'daily_auto',
+            'entrypoint': recovery.AUTO_EOD_PIPELINE_ENTRYPOINT,
+            'eod_collection_run_id': 77,
+            'resolved_stages': order,
+        },
+    }
+    return {
+        'market_date': '2026-10-30',
+        'eod_collection_run_id': 77,
+        'latest_eod_metadata': metadata,
+        'stage_rows': stages,
+        'latest_pipeline_run': primary,
+        'incomplete_stages': order[order.index('momentum_factors') :],
+    }
+
+
+def test_first_factor_interruption_admits_only_proven_unpublished_work(monkeypatch):
+    from app.eod import pykrx_backfill as recovery
+
+    args = _interrupted_momentum()
+    parent = args['latest_eod_metadata']['requested_symbols']
+    monkeypatch.setattr(recovery, '_unpublished_factor_inputs_match', lambda **kw: kw['symbols'] == parent)
+    result = _resolve_followup_stage_debt_state(**args)
+    assert result['ready'], result.get('reason')
+    state = result['state']
+    assert state['interrupted_primary_id'] == 91
+    assert _next_followup_stage_debt_request(state) == ('momentum_factors', parent)
+    assert set(state['proofs_by_stage']) == {'fundamentals_daily_refresh', 'piotroski_filter'}
+    assert set(state['successful_by_stage']) == set(state['proofs_by_stage'])
+    for stage in FACTOR_FOLLOWUP_STAGE_ORDER[:-1]:
+        expected = parent if stage in recovery.NON_DART_FACTOR_FOLLOWUP_STAGE_IDS else parent[:2]
+        assert state['pending_by_stage'][stage] == expected
+    assert 'composite_factors' not in state['pending_by_stage']
+    assert 'signal_features' not in state['pending_by_stage']
+    def validate(saved):
+        return _validated_followup_stage_debt_state(
+            saved, market_date='2026-10-30', eod_collection_run_id=77,
+            parent_symbols=parent, publication_symbols=parent, eod_metadata=args['latest_eod_metadata'],
+        )
+
+    with patch.object(recovery.daily_pipeline_run_state_service, 'get_run', return_value=args['latest_pipeline_run']):
+        assert validate(state)['interrupted_primary_id'] == 91
+        assert validate({**state, 'interrupted_primary_id': 92}) is None
+        legacy = dict(state)
+        del legacy['interrupted_primary_id']
+        assert validate(legacy) is None  # Legacy pending alone cannot overrule Piotroski terminal evidence.
+    with patch.object(recovery.daily_pipeline_run_state_service, 'get_run', return_value=None):
+        assert validate(state) is None
+    kwargs = {
+        'pipeline_run': args['latest_pipeline_run'],
+        'latest_eod_run': {'id': 77, 'run_metadata': args['latest_eod_metadata']},
+        'state': state,
+    }
+    assert recovery._completed_primary_followup_cohort(**kwargs) is None
+    advanced = _advance_followup_stage_debt_state(
+        state,
+        stage_id='momentum_factors',
+        invocation_symbols=parent,
+        recovery_pipeline_run_id=92,
+        stage_result={
+            'status': 'completed',
+            'result': _exact_result(
+                selected=parent,
+                successful=parent,
+                retry_debt=[],
+                version='factor_scope_outcomes_v1',
+            ),
+        },
+    )
+    assert advanced
+
+    assert recovery._first_factor_after_progress(advanced, 92, ('value_factors', parent))
+    assert not recovery._first_factor_after_progress(advanced, 91, ('value_factors', parent))
+    assert not recovery._first_factor_after_progress(advanced, 92, ('fundamentals_daily_refresh', parent))
+    assert not recovery._first_factor_after_progress(advanced, 92, ('momentum_factors', parent))
+    advanced['recovery_attempts_by_stage']['value_factors'] = 1
+    assert not recovery._first_factor_after_progress(advanced, 92, ('value_factors', parent))
+    assert recovery._completed_primary_followup_cohort(**{**kwargs, 'state': advanced}) == []
+    args['stage_rows']['signal_decider'] = {'status': 'completed'}
+    assert recovery._completed_primary_followup_cohort(**{**kwargs, 'state': advanced}) is None
+
+
+@pytest.mark.parametrize(
+    'conflict', ['publication', 'lineage', 'progress', 'later_stage', 'membership', 'unknown', 'limited']
+)
+def test_first_factor_interruption_keeps_ambiguous_work_blocked(monkeypatch, conflict):
+    from app.eod import pykrx_backfill as recovery
+
+    args = _interrupted_momentum()
+    metadata = args['latest_eod_metadata']
+    monkeypatch.setattr(recovery, '_unpublished_factor_inputs_match', lambda **kw: conflict != 'publication')
+    if conflict == 'lineage':
+        metadata['daily_pipeline_run_id'] = 90
+    if conflict == 'progress':
+        metadata['stage_progress']['momentum_factors']['succeeded'] = 1
+    if conflict == 'later_stage':
+        args['stage_rows']['quality_factors'] = {'status': 'partial'}
+    if conflict == 'membership':
+        metadata['requested_symbols'] = ['000001']
+    if conflict == 'limited':
+        metadata['limited_run'] = True
+    if conflict == 'unknown':
+        del args['stage_rows']['momentum_factors']['details']['stage_attempt_failed']
+    result = _resolve_followup_stage_debt_state(**args)
+    assert result['required'] and not result['ready']
