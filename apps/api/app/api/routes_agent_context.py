@@ -1478,6 +1478,11 @@ async def get_agent_feedback_progress(
         raise HTTPException(status_code=500, detail=f'Agent feedback progress read failed: {exc}') from exc
 
 
+@router.get('/feedback/decision-counts')
+def get_feedback_decision_counts(market_date: date = Query(...)) -> dict:
+    return {'items': signal_decider_loop_service.repository.daily_decision_counts(market_date)}
+
+
 @router.get('/feedback/calendar')
 async def get_agent_feedback_calendar_summary(
     month: str = Query(...),

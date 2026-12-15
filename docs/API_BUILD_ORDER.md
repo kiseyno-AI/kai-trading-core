@@ -872,3 +872,5 @@ and [operation and rollback](US_REBOUND_OPERATION.md).
 - Core execution handoff schema `signal_decider_exec_plan_v4` accepts only canonical KIS/stock/KRX/KRW/Asia-Seoul routes for executable dispatch. Any US marker in market, exchange, currency, asset class, or session timezone fails closed and is durably marked non-retryable instead of being rewritten as a domestic order.
 
 - Automatic daily EOD capture now chains into DART fundamentals daily refresh by default in environments where `DART_API_KEY` is configured, so price -> PyKRX enrichment -> technical -> action -> fundamentals -> filtering -> factor/scoring -> agent feedback can run as one daily cycle. The agent-feedback follow-up remains gated by `OPENCLAW_FEEDBACK_TRIGGER_AFTER_FUNDAMENTALS_REFRESH=true` plus same-day prerequisites for PyKRX enrichment, filtering, and factor/scoring completeness.
+
+- [Daily candidate decision counts](../.codex/skills/fastapi-trading-api/references/api/agent-context-feedback-decision-counts.md) supplies the Observatory card directly from stored decision snapshots.
