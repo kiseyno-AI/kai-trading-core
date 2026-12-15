@@ -5,7 +5,8 @@ from sqlalchemy.orm import sessionmaker
 
 from app import db
 from app.agent_cli.cohort import load_cohort
-from app.agent_context.roles import DEFAULT_AGENT_NAMES, SUMMARIZER_AGENT_NAMES
+from app.agent_context.roles import DECISION_SUPPORT_AGENT_NAMES, DEFAULT_AGENT_NAMES, SUMMARIZER_AGENT_NAMES
+from app.agent_context.run_modes import DAILY_RETRY_CYCLE_MODE
 from app.db_models import (
     AgentContextFeedback as Feedback,
     AgentContextFeedbackRun as Run,
@@ -47,7 +48,7 @@ def stored(monkeypatch):
             else:
                 identity = next(r for r in decisions['decision_identities'] if r['decision_agent_name'] == role)
                 run_id, row_id, parent = identity['decision_run_id'], identity['decision_snapshot_id'], decisions
-            insert(Run, run_id=run_id, request_payload=dict(
+            insert(Run, id=i, run_id=run_id, status='completed', completed_at=CUTOFF, request_payload=dict(
                 parent_run_id=parent['source_run_id'], knowledge_cutoff_at=CUTOFF.isoformat()))
             keys = dict(role=role, market_date=DAY.isoformat(), symbol=SYMBOL)
             context = dict(**keys, request_run_id=run_id, signal_decider_trace={'answer': True})
@@ -55,12 +56,12 @@ def stored(monkeypatch):
             meta = dict(**keys, request_run_id=run_id, batch_symbols=[SYMBOL],
                         started_at=CUTOFF.isoformat(), completed_at=CUTOFF.replace(second=1).isoformat(),
                         raw_response={'usage': dict(input_tokens=20, output_tokens=30, total_tokens=50)})
-            if is_summary:
-                insert(Feedback, id=row_id, agent_name=role, symbol=SYMBOL, run_id=run_id,
-                       context_payload=context, feedback_payload=response, summary_payload=meta)
-            else:
+            insert(Feedback, id=i, agent_name=role, symbol=SYMBOL, run_id=run_id, received_at=CUTOFF,
+                   context_payload=context, feedback_payload=response, summary_payload=meta)
+            if not is_summary:
                 for snapshot_id in (row_id, row_id + 1000):
-                    insert(Decision, id=snapshot_id, agent_name=role, symbol=SYMBOL, decision_run_id=run_id,
+                    insert(Decision, id=snapshot_id, feedback_id=i, feedback_received_at=CUTOFF,
+                           agent_name=role, symbol=SYMBOL, decision_run_id=run_id,
                            request_payload=context, response_payload={**response, 'snapshot': snapshot_id},
                            response_summary_payload=meta)
         connection.commit()
@@ -157,3 +158,134 @@ def test_payload_read_is_repeatable_and_read_only(stored, monkeypatch):
 
     monkeypatch.setattr(cohort, '_rows', check_transaction)
     assert SYMBOL in load_cohort(TECH, DAY)
+
+
+def _prior_child(stored, role, *, symbols=(SYMBOL,), **changes):
+    is_summary = role in SUMMARIZER_AGENT_NAMES
+    roles = SUMMARIZER_AGENT_NAMES if is_summary else DECISION_SUPPORT_AGENT_NAMES
+    parent_id = 'summary-run' if is_summary else 'signal-decider-completed'
+    run_id = f'child-{role}' if is_summary else f'decision-run-{role}-{SYMBOL}'
+    request = dict(mode=DAILY_RETRY_CYCLE_MODE, market_date=DAY.isoformat(), roles=list(roles),
+                   role_symbol_scopes={name: list(symbols) for name in roles}, knowledge_cutoff_at=CUTOFF.isoformat(),
+                   fs_div='CFS')
+    if not is_summary:
+        request['source_summary_run_id'] = 'summary-run'
+    evidence = dict(schema_version='agent_feedback_reuse_evidence_v1',
+                    feedback_id=DEFAULT_AGENT_NAMES.index(role) + 1, feedback_run_id=run_id,
+                    feedback_received_at=CUTOFF.isoformat())
+    evidence.update(changes)
+    stored.execute(Run.__table__.insert().values(
+        id=10, run_id=parent_id, market_date=DAY, status='completed', completed_at=CUTOFF,
+        symbols_total=len(roles) * len(symbols), completed_count=len(roles) * len(symbols), failed_count=0,
+        request_payload=request,
+        summary_payload={'reused_symbols_by_role': {role: [SYMBOL]},
+                         'reused_feedback_evidence_by_role': {role: {SYMBOL: evidence}}}))
+    stored.execute(Run.__table__.update().where(Run.run_id == run_id).values(
+        status='partial', request_payload=dict(
+            parent_run_id='previous-parent', knowledge_cutoff_at=CUTOFF.isoformat())))
+    stored.commit()
+    return run_id
+
+
+@pytest.mark.parametrize('role', [TECH, 'signal-decider'])
+def test_recovered_stage_reads_only_its_proven_original_child(stored, role):
+    original = load_cohort(role, DAY)
+    _prior_child(stored, role)
+    assert load_cohort(role, DAY) == original
+
+
+@pytest.mark.parametrize('role', [TECH, 'signal-decider'])
+@pytest.mark.parametrize('changes', [
+    {'feedback_id': 900}, {'feedback_run_id': 'another-child'},
+    {'feedback_received_at': CUTOFF.replace(second=1).isoformat()},
+    {'schema_version': 'unknown'},
+])
+def test_reused_cohort_rejects_mismatched_feedback_receipts(stored, role, changes):
+    _prior_child(stored, role, **changes)
+    with pytest.raises(ValueError):
+        load_cohort(role, DAY)
+
+
+@pytest.mark.parametrize('role', [TECH, 'signal-decider'])
+@pytest.mark.parametrize('changes', [
+    {'status': 'running'}, {'completed_at': None}, {'market_date': DAY.replace(day=13)},
+    {'request_payload': {'parent_run_id': 'previous-parent', 'knowledge_cutoff_at': 'wrong'}},
+])
+def test_reuse_cannot_override_original_child_validity(stored, role, changes):
+    run_id = _prior_child(stored, role)
+    stored.execute(Run.__table__.update().where(Run.run_id == run_id).values(**changes))
+    stored.commit()
+    with pytest.raises(ValueError):
+        load_cohort(role, DAY)
+
+
+def test_reused_snapshot_requires_matching_feedback_and_identity(stored):
+    _prior_child(stored, 'signal-decider', decision_snapshot_id=1102)
+    with pytest.raises(ValueError):
+        load_cohort('signal-decider', DAY)
+
+
+@pytest.mark.parametrize('role', [TECH, 'signal-decider'])
+def test_receipt_for_another_role_does_not_authorize_reuse(stored, role):
+    _prior_child(stored, role)
+    parent = Run.__table__
+    summary = stored.execute(parent.select().where(Run.id == 10)).one().summary_payload
+    summary['reused_symbols_by_role'] = {'eod-summarizer': [SYMBOL]}
+    stored.execute(parent.update().where(Run.id == 10).values(summary_payload=summary))
+    stored.commit()
+    with pytest.raises(ValueError, match='Unproven'):
+        load_cohort(role, DAY)
+
+
+@pytest.mark.parametrize('changes', [
+    {'decision_snapshot_fingerprint': 'wrong'}, {'decision_snapshot_observed_at': CUTOFF.replace(hour=8).isoformat()},
+])
+def test_reused_decision_rejects_conflicting_optional_snapshot_evidence(stored, changes):
+    _prior_child(stored, 'signal-decider', decision_snapshot_id=102, **changes)
+    with pytest.raises(ValueError, match='Unproven'):
+        load_cohort('signal-decider', DAY)
+
+
+def test_reused_decision_rejects_replaced_feedback_receipt(stored):
+    _prior_child(stored, 'signal-decider', decision_snapshot_id=102)
+    stored.execute(Feedback.__table__.update().where(Feedback.agent_name == 'signal-decider')
+                   .values(received_at=CUTOFF.replace(second=10)))
+    stored.commit()
+    with pytest.raises(ValueError, match='Unproven'):
+        load_cohort('signal-decider', DAY)
+
+
+def test_one_reused_symbol_and_one_new_child_share_the_proven_role_scope(stored):
+    symbols = [SYMBOL, '000002']
+    proof = DailyPipelineStageService._build_feedback_completion_scope_proof(
+        _completed_feedback_result(symbols=symbols, cutoff_at=CUTOFF), invocation_symbols=None)
+    stored.execute(Stage.__table__.update().where(Stage.stage_id == 'agent_feedback_summaries')
+                   .values(details={'completion_scope_proof': proof}))
+    _prior_child(stored, TECH, symbols=symbols)
+    stored.execute(Run.__table__.insert().values(
+        id=11, run_id='new', market_date=DAY, status='completed', completed_at=CUTOFF,
+        request_payload=dict(parent_run_id='summary-run', knowledge_cutoff_at=CUTOFF.isoformat())))
+    keys = dict(role=TECH, symbol='000002', market_date=DAY.isoformat())
+    stored.execute(Feedback.__table__.insert().values(
+        id=11, market_date=DAY, agent_name=TECH, symbol='000002', run_id='new',
+        context_payload=dict(**keys, request_run_id='new'),
+        feedback_payload=dict(**keys, response_contract_valid=True)))
+    stored.commit()
+    rows = load_cohort(TECH, DAY)
+    assert list(rows) == symbols
+    assert rows[SYMBOL]['context']['request_run_id'] == f'child-{TECH}'
+    assert rows['000002']['context']['request_run_id'] == 'new'
+
+
+@pytest.mark.parametrize('changes', [
+    {'roles': ['signal-decider']}, {'role_symbol_scopes': {'signal-decider': [SYMBOL]}},
+    {'source_summary_run_id': 'stale-summary'}, {'knowledge_cutoff_at': CUTOFF.replace(hour=1).isoformat()},
+])
+def test_reuse_requires_the_same_retry_parent_scope(stored, changes):
+    _prior_child(stored, 'signal-decider')
+    parent = Run.__table__
+    request = stored.execute(parent.select().where(Run.id == 10)).one().request_payload
+    stored.execute(parent.update().where(Run.id == 10).values(request_payload={**request, **changes}))
+    stored.commit()
+    with pytest.raises(ValueError, match='Unproven'):
+        load_cohort('signal-decider', DAY)

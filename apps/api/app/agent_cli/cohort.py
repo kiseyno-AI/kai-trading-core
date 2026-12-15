@@ -2,9 +2,11 @@
 
 from datetime import date, datetime
 
-from sqlalchemy import or_, select, text
+from sqlalchemy import and_, select, text
 
+from app.agent_context.reuse_service import _authoritative_summary_reuse_evidence, _request_payload_knowledge_cutoff_at
 from app.agent_context.roles import DEFAULT_AGENT_NAMES, SUMMARIZER_AGENT_NAMES
+from app.agent_context.run_modes import DAILY_RETRY_CYCLE_MODE
 from app.db import session_scope
 from app.db_models import (
     AgentContextFeedback as Feedback,
@@ -55,6 +57,42 @@ def _metrics(row, role, day):
     return result
 
 
+def _reuse_evidence(db, day, role, symbols, proof, cutoff):
+    """Bind prior children only through the published retry parent's exact role scope."""
+    parent = db.scalar(select(Run).where(Run.run_id == proof['source_run_id'], Run.market_date == day,
+                                         Run.status == 'completed', Run.completed_at.is_not(None)))
+    if parent is None:
+        return {}
+    request = parent.request_payload or {}
+    scopes = proof.get('role_symbol_scopes') or {r: proof['admitted_symbols'] for r in proof['roles']}
+    if (request.get('mode') != DAILY_RETRY_CYCLE_MODE or request.get('market_date') != day.isoformat()
+            or sorted(request.get('roles') or []) != sorted(proof['roles'])
+            or request.get('role_symbol_scopes') != scopes
+            or parent.symbols_total != sum(map(len, scopes.values()))
+            or request.get('source_summary_run_id') != proof.get('source_summary_run_id')):
+        return {}
+    return _authoritative_summary_reuse_evidence(
+        run=parent, market_date=day, roles=[role], symbols=symbols, knowledge_cutoff_at=cutoff,
+        fs_div=request.get('fs_div') or 'CFS')
+
+
+def _matches_reuse(row, evidence, summary):
+    if not evidence or evidence['feedback_id'] != row.feedback_id or evidence['feedback_run_id'] != row.run_id:
+        return False
+    try:
+        if datetime.fromisoformat(evidence['feedback_received_at']) != row.received_at:
+            return False
+        if not summary:
+            observed = evidence.get('decision_snapshot_observed_at')
+            if (evidence.get('decision_snapshot_id') not in (None, row.id)
+                    or evidence.get('decision_snapshot_fingerprint') not in (None, row.content_fingerprint)
+                    or observed is not None and datetime.fromisoformat(observed) != row.feedback_received_at):
+                return False
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def _rows(db, role, day):
     proof = _proof(db, day, 'agent_feedback_summaries')
     summary = role in SUMMARIZER_AGENT_NAMES
@@ -74,19 +112,31 @@ def _rows(db, role, day):
         model, run_id = Decision, Decision.decision_run_id
         context, baseline = Decision.request_payload, Decision.response_payload
         meta = Decision.response_summary_payload
+    cutoff = datetime.fromisoformat(proof['knowledge_cutoff_at'])
     query = (select(model.id, model.symbol, run_id.label('run_id'), context.label('context'),
-                    baseline.label('baseline'), meta.label('meta'))
-             .join(Run, Run.run_id == run_id)
+                    baseline.label('baseline'), meta.label('meta'), Run.request_payload.label('request'),
+                    Feedback.id.label('feedback_id'), Feedback.received_at)
+             .select_from(model).join(Run, Run.run_id == run_id)
              .where(model.market_date == day, model.agent_name == role, model.symbol.in_(symbols),
-                    Run.market_date == day,
-                    Run.request_payload['knowledge_cutoff_at'].as_string() == proof['knowledge_cutoff_at'],
-                    or_(Run.run_id == proof['source_run_id'],
-                        Run.request_payload['parent_run_id'].as_string() == proof['source_run_id'])))
+                    Run.market_date == day, Run.status.in_(('completed', 'partial')), Run.completed_at.is_not(None),
+                    Run.request_payload['knowledge_cutoff_at'].as_string() == proof['knowledge_cutoff_at']))
     if not summary:
-        query = query.where(Decision.id.in_(identities))
+        # Direct decisions are immutable. Only reuse requires the original mutable feedback receipt.
+        query = (query.where(Decision.id.in_(identities))
+                 .add_columns(Decision.content_fingerprint, Decision.feedback_received_at)
+                 .outerjoin(Feedback, and_(Feedback.id == Decision.feedback_id, Feedback.market_date == day,
+                                           Feedback.symbol == Decision.symbol, Feedback.agent_name == role,
+                                           Feedback.run_id == Decision.decision_run_id)))
     rows = {}
+    reused = None
     for row in db.execute(query.order_by(model.symbol)):
+        if proof['source_run_id'] not in (row.run_id, row.request.get('parent_run_id')):
+            if reused is None:
+                reused = _reuse_evidence(db, day, role, symbols, proof, cutoff)
+            if not _matches_reuse(row, reused.get((row.symbol, role)), summary):
+                raise ValueError('Unproven cohort reuse')
         if (row.symbol in rows or (not summary and identities[row.id] != (row.symbol, row.run_id))
+                or _request_payload_knowledge_cutoff_at(row.request) != cutoff
                 or any(not isinstance(data, dict) or data.get('symbol') != row.symbol
                        or data.get('market_date') != day.isoformat()
                        for data in (row.context, row.baseline))
