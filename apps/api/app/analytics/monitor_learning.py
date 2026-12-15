@@ -336,6 +336,24 @@ def _load_report(store: SideAgentStore, week_start: date) -> dict | None:
         return None
 
 
+def read_week_sessions(week_start: date, observations, ledger) -> tuple[list[dict], datetime]:
+    """Read strict exchange-close evidence without adding later reconstructions."""
+    sessions = []
+    cutoff = datetime.combine(week_start+timedelta(days=4), time(23, 59, 59), KST)
+    for offset in range(5):
+        day = week_start + timedelta(days=offset)
+        if not get_krx_exchange_calendar_day(day).is_open:
+            continue
+        close = KRX_EXCHANGE_CALENDAR.session_close(day.isoformat()).to_pydatetime().astimezone(KST)
+        sessions.append({
+            'market_date': day.isoformat(),
+            'observations': observations.history(day, as_of=close),
+            'paper_trades': ledger.history(day, as_of=close, include_reconstruction=False),
+        })
+        cutoff = close
+    return sessions, cutoff
+
+
 def build_weekly_report(
     *, week_start: date, now: datetime, observations=None, ledger=None,
     store: SideAgentStore | None = None,
@@ -354,19 +372,7 @@ def build_weekly_report(
         return existing
     observations = observations if observations is not None else WaitPriceObservations()
     ledger = ledger if ledger is not None else WaitPaperLedger()
-    sessions = []
-    cutoff = datetime.combine(week_start+timedelta(days=4), time(23, 59, 59), KST)
-    for offset in range(5):
-        day = week_start + timedelta(days=offset)
-        if not get_krx_exchange_calendar_day(day).is_open:
-            continue
-        close = KRX_EXCHANGE_CALENDAR.session_close(day.isoformat()).to_pydatetime().astimezone(KST)
-        sessions.append({
-            'market_date': day.isoformat(),
-            'observations': observations.history(day, as_of=close),
-            'paper_trades': ledger.history(day, as_of=close, include_reconstruction=False),
-        })
-        cutoff = close
+    sessions, cutoff = read_week_sessions(week_start, observations, ledger)
     report = analyze_week(
         week_start=week_start, sessions=sessions,
         baseline_min_score=settings.signal_decider_next_open_min_confidence_score_10,
