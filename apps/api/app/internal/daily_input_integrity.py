@@ -60,9 +60,14 @@ def _decision_issues(row, links, day):
     for name in _SUMMARIZERS:
         trace = (request.get('upstream_traceability') or {}).get(name) or {}
         summary = (request.get('upstream_summaries') or {}).get(name) or {}
-        if (trace.get('agent_name') != name or trace.get('market_date') != day
-                or type(trace.get('feedback_id')) is not int
-                or links.get((name, symbol)) != (trace.get('feedback_id'), trace.get('run_id'))
+        stored = links.get((name, symbol))
+        same_run = stored and trace.get('run_id') and stored[1] == trace['run_id']
+        if trace.get('source') == 'current_run_buffer':
+            linked = same_run and 'feedback_id' not in trace
+        else:
+            linked = (same_run and trace.get('source') == 'persisted_feedback'
+                      and type(trace.get('feedback_id')) is int and stored[0] == trace['feedback_id'])
+        if (trace.get('agent_name') != name or trace.get('market_date') != day or not linked
                 or (summary.get('role'), summary.get('symbol'), summary.get('market_date')) != (name, symbol, day)
                 or summary.get('response_contract_valid') is not True or not summary.get('summary')):
             yield 'summary_link'

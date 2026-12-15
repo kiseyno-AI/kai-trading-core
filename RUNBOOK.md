@@ -1102,7 +1102,9 @@ provider, infer, change any plan or repair stored bars. Reproduce confirmed
 defects on the smallest affected date, symbol, role and stage. Keep existing
 valid model feedback, historical decisions and live order authority intact.
 See [TimesFM evidence](docs/TIMESFM3_INTEGRATION.md) for the supported
-historical close correction.
+historical close correction. If the historical proof query fails, forecasts
+using that PyKRX session can be unavailable. Verify database access before
+classifying that condition as a price defect.
 
 ## Daily bar reconciliation (stored bars vs. the regular session)
 

@@ -454,3 +454,28 @@ def test_uncorroborated_rotation_cannot_affect_healthy_neighbors(july_batch, fie
     assert result['005930']['status'] == 'unavailable'
     assert result['000660']['status'] == 'available'
     assert [row['symbol'] for row in worker.call_args.args[0]['series']] == ['000660']
+
+
+def test_malformed_source_list_cannot_break_neighbor_revalidation(configured):
+    instance, histories, _, _ = configured
+    histories['000660'] = price_bars()
+    evidence = build(instance, ['005930', '000660'])
+    bad = evidence['000660']
+    bad['input_sources'] = None
+    bad.pop('evidence_fingerprint')
+    bad['evidence_fingerprint'] = service._fingerprint(bad)
+    assert instance.validate_evidence(
+        market_date=MARKET_DATE, evidence_by_symbol=evidence, knowledge_cutoff_at=CUTOFF,
+    ) == {'000660': 'invalid_forecast_evidence'}
+
+
+def test_projection_uses_only_evidence_matching_the_dispatch_cutoff(july_batch):
+    instance, histories, worker, _, _ = july_batch
+    histories['000660'] = price_bars()
+    earlier = build(instance, ['000660'], cutoff='2026-11-06T13:59:59+00:00')
+    projected = build(instance)
+    for evidence in (earlier | projected, projected | earlier):
+        assert instance.validate_evidence(
+            market_date=MARKET_DATE, evidence_by_symbol=evidence, knowledge_cutoff_at=CUTOFF,
+        ) == {'000660': 'forecast_cutoff_mismatch'}
+    assert worker.call_count == 2

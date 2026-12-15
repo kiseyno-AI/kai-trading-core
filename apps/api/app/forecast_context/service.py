@@ -331,6 +331,9 @@ class TimesFMForecastService:
                 if cutoff != _aware_datetime(evidence.get('knowledge_cutoff_at')):
                     raise ForecastUnavailable('forecast_cutoff_mismatch')
                 _validate_date(market_date, cutoff)
+                sources = evidence.get('input_sources', [])
+                if not isinstance(sources, list) or not all(isinstance(s, str) for s in sources):
+                    raise ForecastUnavailable('invalid_forecast_evidence')
                 length = evidence.get('context_length')
                 if not isinstance(length, int) or not 128 <= length <= 2048:
                     raise ForecastUnavailable('invalid_forecast_context_length')
@@ -348,7 +351,8 @@ class TimesFMForecastService:
             projected = [s for s, (item, _, _) in available.items()
                          if VERIFIED_CLOSE_SOURCE in item.get('input_sources', [])]
             if projected:
-                project_closes(histories, market_date, available[projected[0]][1], projected)
+                # Every accepted symbol already matched this batch's admission cutoff above.
+                project_closes(histories, market_date, _aware_datetime(knowledge_cutoff_at), projected)
             for symbol, (evidence, cutoff, length) in available.items():
                 try:
                     window = _prepare_window(

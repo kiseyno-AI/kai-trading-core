@@ -38,6 +38,7 @@ def frozen():
                    upstream_summaries={r: dict(identity, role=r, summary='ok', response_contract_valid=True)
                                        for r in upstream},
                    upstream_traceability={s['agent_name']: dict(agent_name=s['agent_name'], feedback_id=s['id'],
+                                                               source='persisted_feedback',
                                                                market_date=date_text, run_id='summary') for s in summaries})
     response = dict(identity, agent_name=role, response_contract_valid=True)
     return dict(bars={'000001': PRICE}, summaries=summaries,
@@ -143,3 +144,41 @@ def test_one_missing_row_cannot_hide_behind_the_same_total_or_a_valid_exclusion(
     assert result['missing_bars'] == ['000002']
     assert result['missing_signal_features'] == ['000001']
     assert 'missing_quality' not in result
+
+
+def test_unproven_empty_run_requires_investigation(monkeypatch, capsys):
+    import json
+    from app.internal import daily_input_integrity as module
+    from app.eod import pipeline_status
+
+    monkeypatch.setattr(module, '_pipeline', lambda day: [{'completed_at': 'done', 'status': 'completed'}])
+    monkeypatch.setattr(pipeline_status, '_load_daily_pipeline_stage_history', lambda **kwargs: {})
+    monkeypatch.setattr(module, '_load', lambda *args: ({}, set(), [], [], {'bars': set()}))
+    assert module.main(['--market-date', DAY.isoformat()]) == 3
+    assert json.loads(capsys.readouterr().out)['findings']['missing_proof'] == [
+        'agent_feedback_summaries', 'signal_decider', 'next_open_execution_plan',
+    ]
+
+
+def test_buffered_summaries_must_match_the_persisted_role_symbol_and_run_without_an_id():
+    from app.agent_context.orchestrator_helpers import build_upstream_feedback_bundle
+
+    inputs = frozen()
+    request = inputs['decisions'][0]['request_payload']
+    roles = list(request['upstream_summaries'])
+    buffered = {('000001', role): dict(feedback=request['upstream_summaries'][role], run_id='summary')
+                for role in roles}
+    _, trace, missing = build_upstream_feedback_bundle(
+        symbol='000001', market_date=DAY, buffered_lookup=buffered, upstream_reuse_decisions={},
+        upstream_summary_roles=roles,
+    )
+    assert not missing
+    request['upstream_traceability'] = trace
+    assert inspect_inputs(DAY, **inputs)['findings'] == {}
+    for invalid in ('wrong', None, ''):
+        trace['eod-summarizer']['run_id'] = invalid
+        assert 'summary_link' in inspect_inputs(DAY, **inputs)['findings']
+    trace['eod-summarizer']['run_id'] = 'summary'
+    assert 'summary_link' in inspect_inputs(DAY, **dict(inputs, summaries=inputs['summaries'][1:]))['findings']
+    trace['eod-summarizer'].update(source='persisted_feedback', run_id='summary')
+    assert 'summary_link' in inspect_inputs(DAY, **inputs)['findings']
