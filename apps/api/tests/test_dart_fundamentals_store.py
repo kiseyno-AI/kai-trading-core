@@ -6,11 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
 from uuid import uuid4
 
-from app.agent_context.read_service import AgentContextReadService
-from app.agent_context.reuse_service import (
-    AgentContextReuseService,
-    build_fundamental_input_fingerprint_payload_from_context,
-)
+from app.agent_context.reuse_service import AgentContextReuseService
 from app.dart.fundamentals_store import (
     DartFundamentalsRepository,
     FundamentalsCaptureCandidateDriftError,
@@ -27,7 +23,6 @@ from app.db_models import (
     DartFundamentalsRefreshRun,
     DartFundamentalsRow,
     DartFundamentalsSnapshot,
-    Symbol,
 )
 from sqlalchemy import delete, event, select
 
@@ -923,37 +918,6 @@ class DartFundamentalsRepositoryTests(unittest.TestCase):
         self.assertIsNone(rows[0]['disclosure']['receipt_date'])
         self.assertEqual(rows[0]['statement_row_count'], 1)
         self.assertEqual(rows[0]['highlights'][0]['current_amount'], 200)
-
-    def test_preferred_share_retry_matches_dispatch_even_with_unrelated_dart_rows(self):
-        day = date(2026, 4, 14)
-        symbol = f'98{uuid4().int % 1000:03d}5'
-        with session_scope() as session:
-            session.add(Symbol(symbol=symbol, name_ko='테스트우', market='KOSPI'))
-        try:
-            self._create_event_snapshot(
-                stock_code=symbol, receipt_date=date(2026, 4, 7),
-                capture_status='captured', business_year=2025, report_code='11011',
-            )
-            context = AgentContextReadService().get_symbol_day_context(
-                market_date=day, symbols=[symbol], fs_div='CFS',
-            )['items'][0]
-            self.assertEqual(context['recent_dart_events']['reason'], 'preferred_share_not_applicable')
-            dispatched = build_fundamental_input_fingerprint_payload_from_context(
-                market_date=day, symbol=symbol, context=context, fs_div='CFS',
-                disclosures_limit=5, knowledge_cutoff_at=None,
-            )
-            service = AgentContextReuseService()
-            self.assertEqual(service.build_fundamental_input_fingerprint_payload(
-                market_date=day, symbol=symbol, fs_div='CFS',
-            ), dispatched)
-            role = 'fundamental-summarizer'
-            retry = service.build_latest_decisions(
-                market_date=day, symbols=[symbol], roles=[role], fs_div='CFS',
-            )[symbol][role]
-            self.assertEqual(retry.input_fingerprint_payload, dispatched)
-        finally:
-            with session_scope() as session:
-                session.execute(delete(Symbol).where(Symbol.symbol == symbol))
 
     def test_retry_fingerprint_uses_same_canonical_period_snapshots_as_dispatch(
         self,

@@ -84,6 +84,7 @@ from app.eod.stage_heartbeat import PeriodicStageHeartbeat
 from app.eod.scope_outcomes import build_exact_symbol_scope_outcome
 from app.eod.pykrx_pipeline_runner import (
     AUTO_DAILY_FOLLOWUP_STAGE_ORDER,
+    AUTO_NUMERIC_RECOVERY_STAGES,
     AUTO_DAILY_TRACKED_STAGE_ORDER,
     DailyPipelineTrackingWriteError,
     FACTOR_FOLLOWUP_STAGE_ORDER,
@@ -4778,33 +4779,11 @@ class PykrxBackfillServiceTests(TestCase):
             stage_executor=ANY,
             stage_result_callback=ANY,
         )
-        self.assertTrue(
-            partial_feedback_call.kwargs[
-                'point_in_time_recovery'
-            ]
-        )
-        self.assertTrue(
-            partial_signal_decider_call.kwargs[
-                'point_in_time_recovery'
-            ]
-        )
-        self.assertEqual(
-            partial_feedback_call.kwargs['symbols'],
-            symbol_codes[:1],
-        )
-        self.assertEqual(
-            partial_signal_decider_call.kwargs['symbols'],
-            symbol_codes[:1],
-        )
+        self.assertIsNone(partial_feedback_call)
+        self.assertIsNone(partial_signal_decider_call)
         self.assertEqual(full_cohort_result['status'], 'completed')
-        self.assertEqual(
-            feedback_followup.call_args.kwargs['symbols'],
-            symbol_codes,
-        )
-        self.assertEqual(
-            signal_decider_followup.call_args.kwargs['symbols'],
-            symbol_codes,
-        )
+        feedback_followup.assert_not_called()
+        signal_decider_followup.assert_not_called()
         self.assertEqual(
             result['piotroski_filter_followup']['status'],
             'partial',
@@ -7024,6 +7003,83 @@ class PykrxBackfillServiceTests(TestCase):
             self.assertTrue(run.call_args.kwargs['reuse_existing_feedback'])
             collect.assert_not_called()
 
+    def test_unrecognized_recovery_state_cannot_fall_through_to_a_new_daily_run(self) -> None:
+        service = PykrxBackfillService()
+        with (
+            patch.object(service, 'resolve_latest_trade_date', return_value='2026-04-03'),
+            patch('app.eod.pykrx_backfill.advisory_eod_collection_lock', return_value=_lock()),
+            patch('app.eod.pykrx_backfill.load_latest_eod_collection_run',
+                  return_value={'id': 7, 'status': 'interrupted', 'symbols_failed': 0}),
+            patch.object(service, '_run_market_data_pipeline', return_value={'status': 'completed'}) as collect,
+        ):
+            result = service.run_daily_pipeline_if_due(
+                market_date='2026-04-03', trigger='auto_close_scheduler',
+            )
+        collect.assert_not_called()
+        self.assertFalse(result['triggered'])
+        self.assertEqual(result['reason'], 'followup_recovery_scope_unavailable')
+
+    def test_scheduled_recovery_leaves_agent_gaps_without_dispatch_or_convergence(self) -> None:
+        service = PykrxBackfillService()
+        for stage in (*TERMINAL_FOLLOWUP_CONTINUATION_STAGES, 'external_news_enrich'):
+            with (
+                self.subTest(stage=stage),
+                patch.object(service, 'resolve_latest_trade_date', return_value='2026-04-03'),
+                patch('app.eod.pykrx_backfill.advisory_eod_collection_lock', return_value=_lock()),
+                patch('app.eod.pykrx_backfill.load_latest_eod_collection_run',
+                      return_value={'id': 7, 'status': 'completed', 'symbols_failed': 0}),
+                patch('app.eod.pykrx_backfill.daily_pipeline_run_state_service') as state,
+                patch('app.eod.daily_pipeline_stages.daily_pipeline_stage_service.run') as dispatch,
+                patch.object(service, '_run_market_data_pipeline') as collect,
+            ):
+                state.get_latest_run_for_context.return_value = {
+                    'id': 91, 'status': 'partial', 'trigger': 'auto_close_scheduler',
+                    'updated_at': '2026-04-03T08:00:00+00:00',
+                    'run_metadata': {'resolved_stages': [stage], 'eod_collection_run_id': 7},
+                    'stages': {stage: {'status': 'failed' if stage == 'external_news_enrich' else 'partial'}},
+                }
+                state.count_runs.return_value = 0
+                result = service.run_daily_pipeline_if_due(
+                    market_date='2026-04-03', trigger='auto_close_scheduler',
+                )
+                self.assertEqual(result['reason'], 'numeric_recovery_no_work')
+                self.assertFalse(result['triggered'])
+                self.assertEqual(result['followup_recovery']['excluded_stages'], [stage])
+                self.assertFalse(result['followup_recovery']['retry_scheduled'])
+                dispatch.assert_not_called()
+                collect.assert_not_called()
+                state.converge_terminal_stages_run.assert_not_called()
+
+    def test_scheduled_recovery_repairs_only_pending_financial_symbols_before_open(self) -> None:
+        service = PykrxBackfillService()
+        parent, debt, eod = _residual_debt_terminal_progression_fixture(
+            factor_cohort=['000660', '005930'], residual_symbol='412540',
+        )
+        with (
+            patch.object(service, 'resolve_latest_trade_date', return_value='2026-04-03'),
+            patch('app.eod.pykrx_backfill._current_krx_calendar_date', return_value=date(2026, 4, 4)),
+            patch('app.eod.pykrx_backfill.advisory_eod_collection_lock', return_value=_lock()),
+            patch('app.eod.pykrx_backfill.load_latest_eod_collection_run', return_value=eod),
+            patch('app.eod.pykrx_backfill.daily_pipeline_run_state_service') as state,
+            patch('app.eod.pykrx_backfill._resolve_followup_stage_debt_state', return_value={
+                'required': True, 'ready': True, 'state': debt, 'source': 'persisted_stage_debt',
+            }),
+            patch.object(service, '_persist_followup_stage_debt_state', return_value={'updated': True}),
+            patch('app.eod.daily_pipeline_stages.daily_pipeline_stage_service.run',
+                  return_value={'status': 'partial', 'pipeline_run_id': 608}) as dispatch,
+            patch.object(service, '_run_market_data_pipeline') as collect,
+        ):
+            state.get_latest_run_for_context.return_value = parent
+            state.count_runs.return_value = 0
+            service.run_daily_pipeline_if_due(
+                market_date='2026-04-03', trigger='auto_close_scheduler', point_in_time_recovery=True,
+            )
+        collect.assert_not_called()
+        dispatch.assert_called_once()
+        self.assertEqual(dispatch.call_args.kwargs['stages'], ['fundamentals_daily_refresh'])
+        self.assertEqual(dispatch.call_args.kwargs['symbols'], ['412540'])
+        self.assertNotIn('inherited_feedback_retry_config', dispatch.call_args.kwargs)
+
     def test_completed_collection_resumes_only_incomplete_followups(self) -> None:
         service = PykrxBackfillService()
         failed_stage = 'external_news_collect'
@@ -7108,17 +7164,17 @@ class PykrxBackfillServiceTests(TestCase):
 
         self.assertTrue(result['triggered'])
         self.assertEqual(result['reason'], 'incomplete_followups_resumed')
-        self.assertEqual(result['followup_recovery']['resume_from_stage'], failed_stage)
-        expected_stages = list(AUTO_DAILY_FOLLOWUP_STAGE_ORDER[failed_index:])
+        expected_stages = ['macro_context_refresh', 'intraday_snapshots']
+        self.assertEqual(result['followup_recovery']['resume_from_stage'], expected_stages[0])
         self.assertEqual(result['followup_recovery']['stages'], expected_stages)
         self.assertNotIn('price_collection', expected_stages)
         resume_followups.assert_called_once_with(
             market_date='2026-04-03',
             stages=expected_stages,
             markets=('KOSPI', 'KOSDAQ', 'KONEX'),
-            force=True,
+            force=False,
             reuse_existing_feedback=True,
-            resume_from_stage=failed_stage,
+            resume_from_stage=expected_stages[0],
             trigger=AUTO_FOLLOWUP_RECOVERY_TRIGGER,
             reused_eod_collection_run_id=7,
             provider_admission_fence_owned=True,
@@ -11265,10 +11321,10 @@ class PykrxBackfillServiceTests(TestCase):
             'updated_at': datetime.now(timezone.utc).isoformat(),
             'completed_at': datetime.now(timezone.utc).isoformat(),
             'run_metadata': {
-                'resolved_stages': ['signal_decider'],
+                'resolved_stages': ['macro_context_refresh'],
                 'reused_eod_collection_run_id': 7,
             },
-            'stages': {'signal_decider': {'status': 'failed'}},
+            'stages': {'macro_context_refresh': {'status': 'failed'}},
         }
 
         with (
@@ -11309,10 +11365,10 @@ class PykrxBackfillServiceTests(TestCase):
             'updated_at': '2026-04-03T08:00:00+00:00',
             'completed_at': '2026-04-03T08:00:00+00:00',
             'run_metadata': {
-                'resolved_stages': ['signal_decider'],
+                'resolved_stages': ['macro_context_refresh'],
                 'reused_eod_collection_run_id': 7,
             },
-            'stages': {'signal_decider': {'status': 'failed'}},
+            'stages': {'macro_context_refresh': {'status': 'failed'}},
         }
 
         with (
@@ -11609,12 +11665,8 @@ class PykrxBackfillServiceTests(TestCase):
             )
 
         self.assertFalse(result['triggered'])
-        self.assertEqual(result['reason'], 'followup_recovery_backoff')
-        self.assertTrue(
-            result['followup_recovery']['retryable_feedback_rearm']
-        )
-        self.assertTrue(result['followup_recovery']['retry_scheduled'])
-        self.assertEqual(result['followup_recovery']['max_attempts'], 8)
+        self.assertEqual(result['reason'], 'numeric_recovery_no_work')
+        self.assertFalse(result['followup_recovery']['retry_scheduled'])
         resume_followups.assert_not_called()
         run_collection.assert_not_called()
 
@@ -12025,8 +12077,8 @@ class PykrxBackfillServiceTests(TestCase):
             )
 
         self.assertFalse(capped['triggered'])
-        self.assertEqual(capped['reason'], 'followup_recovery_limit_reached')
-        self.assertEqual(capped['followup_recovery']['max_attempts'], 8)
+        self.assertEqual(capped['reason'], 'numeric_recovery_no_work')
+        self.assertFalse(capped['followup_recovery']['consumes_retry_budget'])
         capped_resume_followups.assert_not_called()
         capped_run_collection.assert_not_called()
 
@@ -12276,11 +12328,9 @@ class PykrxBackfillServiceTests(TestCase):
 
         self.assertFalse(result['triggered'])
         self.assertEqual(result['reason'], 'followup_recovery_backoff')
-        self.assertTrue(
-            result['followup_recovery']['retryable_feedback_rearm']
-        )
-        self.assertTrue(result['followup_recovery']['retry_scheduled'])
-        self.assertEqual(result['followup_recovery']['max_attempts'], 8)
+        self.assertEqual(result['followup_recovery']['resume_from_stage'], 'signal_features')
+        self.assertFalse(result['followup_recovery'].get('retryable_feedback_rearm'))
+        self.assertEqual(result['followup_recovery']['max_attempts'], 5)
         resume_followups.assert_not_called()
         run_collection.assert_not_called()
 
@@ -24252,13 +24302,17 @@ class PykrxBackfillServiceTests(TestCase):
             'factor_scoring_followup',
             'signal_feature_followup',
             'signal_features',
+            'macro_context_followup',
+        )
+        for key in (
             'external_news_followup',
             'external_news_enrichment_followup',
-            'macro_context_followup',
             'feedback_followup',
             'signal_decider_followup',
             'next_open_execution_plan_followup',
-        )
+        ):
+            self.assertEqual(result[key]['status'], 'skipped')
+            self.assertEqual(result[key]['reason'], 'numeric_recovery_only')
         for result_key in result_keys:
             self.assertEqual(result[result_key]['status'], 'blocked')
             self.assertEqual(
@@ -24281,7 +24335,7 @@ class PykrxBackfillServiceTests(TestCase):
         for stage_id in (
             stage_id
             for stage_id in AUTO_DAILY_FOLLOWUP_STAGE_ORDER
-            if stage_id != 'intraday_snapshots'
+            if stage_id != 'intraday_snapshots' and stage_id in AUTO_NUMERIC_RECOVERY_STAGES
         ):
             stage_update = latest_stage_updates[stage_id]
             self.assertEqual(stage_update['status'], 'blocked')
@@ -24678,7 +24732,7 @@ class AutoPykrxEODSchedulerTests(IsolatedAsyncioTestCase):
             )
 
         load_recovery_target.assert_called_once_with(
-            on_or_after='2026-09-08',
+            on_or_after='2026-09-08', numeric_only=True,
             on_or_before='2026-09-14',
         )
         self.assertEqual(
@@ -24816,7 +24870,7 @@ class AutoPykrxEODSchedulerTests(IsolatedAsyncioTestCase):
 
                 self.assertEqual(disposition, RecoveryOnlyScheduleDisposition.DUE_STARTED)
                 self.assertEqual(load_recovery.call_args_list[-1], call(
-                    on_or_after='2026-11-11', on_or_before='2026-11-11',
+                    on_or_after='2026-11-11', on_or_before='2026-11-11', numeric_only=True,
                 ))
                 expected = {
                     'markets': ('KOSPI', 'KOSDAQ'),
@@ -25141,7 +25195,8 @@ class AutoPykrxEODSchedulerTests(IsolatedAsyncioTestCase):
             with self.subTest(result=result):
                 scheduler = AutoPykrxEODScheduler()
 
-                def load_recovery_target(*, on_or_after, on_or_before):
+                def load_recovery_target(*, on_or_after, on_or_before, numeric_only):
+                    self.assertTrue(numeric_only)
                     self.assertEqual(on_or_before, current_date)
                     return current_target if on_or_after == current_date else older
 

@@ -937,32 +937,6 @@ class DailyPipelineStageService:
             ),
         }
 
-    @staticmethod
-    def _resumed_summary_matches_decision_inputs(
-        config: Mapping[str, Any], *, market_date: str, source_id: str,
-        cutoff: datetime, fs_div: str,
-    ) -> bool:
-        from app.agent_context.run_state_service import (
-            agent_context_feedback_run_state_service,
-        )
-
-        prior = config.get('completed_decider_inputs')
-        if not isinstance(prior, Mapping) or config.get('point_in_time_recovery') is not False:
-            return False
-        run = agent_context_feedback_run_state_service.get_run(run_id=source_id)
-        request = run.get('request_payload') if isinstance(run, Mapping) else None
-        return bool(
-            run and run.get('status') == 'completed' and run.get('run_id') == source_id
-            and str(run.get('market_date')) == market_date and isinstance(request, Mapping)
-            and request.get('resumed_from_run_id') == config['source_run_id']
-            and request.get('point_in_time_recovery') is False
-            and request.get('knowledge_cutoff_at') == cutoff.isoformat()
-            and request.get('fs_div') == fs_div == config.get('fs_div')
-            and request.get('feedback_scope_mode') == config.get('feedback_scope_mode')
-            and request.get('policy_context_as_of_date') == market_date
-            and request.get('prepared_decider_role_symbol_scopes') == prior['frozen_scopes']
-        )
-
     def _interrupted_decider_summary(
         self, *, source_id: int, market_date: str, eod_id: int,
         symbols: list[str] | None, fs_div: str,
@@ -3951,7 +3925,7 @@ class DailyPipelineStageService:
                             ),
                             feedback_retry_config_override=(
                                 normalized_inherited_feedback_retry_config
-                                if stage_id in {'agent_feedback_summaries', 'signal_decider'}
+                                if stage_id == 'agent_feedback_summaries'
                                 else None
                             ),
                             feedback_cutoff_resolution=(
@@ -9256,7 +9230,6 @@ class DailyPipelineStageService:
                 if stage_id == 'agent_feedback_summaries'
                 else FEEDBACK_SCOPE_MODE_DECIDER_SCOPE_FAST_PATH
             )
-            reusable_decision_identities = None
             retry_outer_batch_size = feedback_outer_batch_size
             retry_point_in_time_recovery = (
                 decision_input_mode if decision_input_mode is not None else point_in_time_recovery
@@ -9299,24 +9272,6 @@ class DailyPipelineStageService:
                     if isinstance(inherited_scope_authority, Mapping)
                     else None
                 )
-            elif (
-                stage_id == 'signal_decider' and allow_previous_session_preopen_recovery
-                and point_in_time_recovery and not allow_expired_analysis_replay
-                and scope_authority is not None and feedback_retry_config_override is not None
-                and self._resumed_summary_matches_decision_inputs(
-                    feedback_retry_config_override, market_date=market_date,
-                    source_id=scope_authority['source_summary_run_id'],
-                    cutoff=resolved_feedback_cutoff, fs_div=fs_div,
-                )
-            ):
-                # Keep the historical execution fence. Only the model's input
-                # mode follows the completed decisions, never their parent ID.
-                retry_point_in_time_recovery = False
-                prior = feedback_retry_config_override['completed_decider_inputs']
-                reusable_decision_identities = frozenset(
-                    (item['decision_agent_name'], item['symbol'], item['decision_snapshot_id'],
-                     item['decision_run_id']) for item in prior['identities']
-                )
             result = self.feedback_retry_service.run_retry_cycles(
                 config=FeedbackRetryCycleConfig(
                     market_date=date.fromisoformat(market_date),
@@ -9342,7 +9297,6 @@ class DailyPipelineStageService:
                     outer_batch_size=retry_outer_batch_size,
                     reuse_existing=reuse_existing_feedback,
                     point_in_time_recovery=retry_point_in_time_recovery,
-                    reusable_decision_identities=reusable_decision_identities,
                     reuse_parent_run_id=(
                         feedback_reuse_parent_run_id
                         if stage_id == 'agent_feedback_summaries'

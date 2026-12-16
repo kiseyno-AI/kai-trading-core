@@ -58,9 +58,15 @@ class PreopenDailyRecoveryTests(TestCase):
         self._run_first_preopen_pipeline(cross_open=True)
 
     def test_scheduled_signal_cannot_borrow_preopen_admission_from_retry_metadata(self):
+        self._run_first_preopen_pipeline(cross_open=False, initial_open=True, price_retry=True)
+
+    def test_preopen_price_retry_rebuilds_stored_signal_without_running_agents(self):
+        self._run_first_preopen_pipeline(cross_open=False, price_retry=True)
+
+    def test_late_scheduled_catchup_after_open_keeps_model_and_plan_stages_out(self):
         self._run_first_preopen_pipeline(cross_open=False, initial_open=True)
 
-    def _run_first_preopen_pipeline(self, *, cross_open, initial_open=False):
+    def _run_first_preopen_pipeline(self, *, cross_open, initial_open=False, price_retry=False):
         service = PykrxBackfillService()
         scope = ['005930']
         calls = []
@@ -186,16 +192,24 @@ class PreopenDailyRecoveryTests(TestCase):
             selected_stages=('price_collection', 'pykrx_enrichment', 'market_risk_filter'),
             chain_fundamentals_followup=True, point_in_time_recovery=True,
             retry_context=({'preopen_stored_signal_recovery_admitted': True}
-                           if initial_open else None),
+                           if price_retry else None),
         )
 
         admitted = create_run.call_args.kwargs['run_metadata'].get(
             'preopen_stored_signal_recovery_admitted', False,
         )
-        if initial_open:
-            self.assertFalse(admitted)
-            stored.assert_not_called()
+        if price_retry or initial_open:
+            self.assertEqual(admitted, not initial_open)
+            if initial_open:
+                stored.assert_not_called()
+            else:
+                stored.assert_called_once_with(market_date='2026-04-03', exact_symbols=scope)
             live.assert_not_called()
+            for callback in agent_calls.values():
+                callback.assert_not_called()
+            completion.assert_not_called()
+            self.assertEqual(result['feedback_followup']['reason'], 'numeric_recovery_only')
+            self.assertEqual(result['next_open_execution_plan_followup']['status'], 'skipped')
             return
         self.assertTrue(admitted)
         self.assertEqual(result['status'], 'completed', result)

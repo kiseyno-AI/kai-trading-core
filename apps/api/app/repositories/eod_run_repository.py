@@ -967,6 +967,9 @@ def _recovery_fields(session: Any, keys: Sequence[str], *, summary_only: bool = 
         if summary_only and key == 'stage_progress':
             value = value['agent_feedback_summaries']
             key = 'feedback_summary_stage'
+        elif summary_only and key == 'followup_stage_debt':
+            value = value['pending_by_stage']
+            key = 'pending_by_stage'
         elif key == 'stage_progress':
             value = case((fields['followup_stage_debt']['interrupted_primary_id'].as_string().is_not(None), value))
         elif fields is metadata and key in ('followup_recovery_required', 'limited_run'):
@@ -986,6 +989,7 @@ def _load_eod_recovery_metadata(
     keys = (
         'failed_symbols', 'unattempted_symbols', 'failed_symbols_count', 'unattempted_symbols_count',
         'downstream_retry_symbols', 'downstream_retry_symbols_count', 'followup_recovery_required',
+        'inherited_downstream_retry_symbols', 'inherited_downstream_retry_symbols_count', 'followup_stage_debt',
         'daily_pipeline_run_id', 'markets', 'requested_symbols', 'stage_progress',
         'same_day_intraday_watch_rearm', 'nonblocking_partial_progression', 'nonblocking_feedback_retry_debt',
     )
@@ -2716,10 +2720,69 @@ def load_latest_pykrx_enrichment_repair_checkpoint(
         )
 
 
+def _only_non_numeric_followups_remain(
+    session: Any, eod: _EODRecoveryCandidate, pipeline: _PipelineRecoveryCandidate,
+) -> bool:
+    from app.eod.pykrx_pipeline_runner import (
+        AUTO_DAILY_TRACKED_STAGE_ORDER,
+        AUTO_NUMERIC_RECOVERY_STAGES,
+        _is_canonical_point_in_time_current_only_skip,
+        should_skip_point_in_time_current_only_stage,
+    )
+
+    # A terminal model gap can coexist with a separate numeric retry ledger.
+    metadata = eod.run_metadata
+    pending = metadata.get('pending_by_stage')
+    resolved = pipeline.run_metadata.get('resolved_stages')
+    if (
+        pipeline.status == 'running'
+        or pipeline.status not in _RECOVERABLE_DAILY_PIPELINE_STATUSES
+        or not isinstance(resolved, list)
+        or not all(stage in AUTO_DAILY_TRACKED_STAGE_ORDER or stage == 'signal_decider_evaluations'
+                   for stage in resolved)
+        or not set(resolved).difference(AUTO_NUMERIC_RECOVERY_STAGES, {'price_collection'})
+        or any(metadata.get(key) for key in (
+            'downstream_retry_symbols', 'downstream_retry_symbols_count',
+            'inherited_downstream_retry_symbols', 'inherited_downstream_retry_symbols_count',
+        ))
+        or (pending is not None and (not isinstance(pending, Mapping) or any(pending.values())))
+    ):
+        return False
+
+    rows = session.execute(
+        select(DailyPipelineStageRun).where(
+            DailyPipelineStageRun.pipeline_run_id == pipeline.id,
+            DailyPipelineStageRun.market_date == eod.trade_date,
+            DailyPipelineStageRun.stage_id.in_(AUTO_NUMERIC_RECOVERY_STAGES),
+        )
+    ).scalars()
+    missing = set(resolved).intersection(AUTO_NUMERIC_RECOVERY_STAGES)
+    for row in rows:
+        outcome = _pipeline_stage_outcome(row)
+        if not daily_pipeline_outcome_is_satisfied(outcome):
+            return False
+        # A historical safety skip is stored as completed but can become due before the next open.
+        summary = outcome['details'].get('result_summary')
+        if (
+            pending is None and row.stage_id in {'fundamentals_daily_refresh', 'signal_features'}
+            and isinstance(summary, Mapping)
+            and _is_canonical_point_in_time_current_only_skip(
+                summary, stage_id=row.stage_id, market_date=eod.trade_date.isoformat(),
+            )
+            and not should_skip_point_in_time_current_only_stage(
+                stage_id=row.stage_id, market_date=eod.trade_date,
+            )
+        ):
+            return False
+        missing.discard(row.stage_id)
+    return not missing
+
+
 def load_oldest_outstanding_auto_eod_recovery_target(
     *,
     on_or_after: str | date,
     on_or_before: str | date,
+    numeric_only: bool = False,
 ) -> AutoEODRecoveryTarget | None:
     """Return the oldest recent automatic EOD lineage with retry evidence.
 
@@ -2820,6 +2883,21 @@ def load_oldest_outstanding_auto_eod_recovery_target(
                 session,
                 market_dates=[eod_row.trade_date],
             )
+            linked_pipeline = next(
+                (
+                    pipeline_row
+                    for pipeline_row in pipeline_candidates
+                    if _is_automatic_daily_pipeline_run(pipeline_row)
+                    and _pipeline_run_links_to_eod(pipeline_row, eod_row)
+                ),
+                None,
+            )
+            if (
+                numeric_only and not eod_has_price_recovery_scope
+                and linked_pipeline is not None
+                and _only_non_numeric_followups_remain(session, eod_row, linked_pipeline)
+            ):
+                continue
             latest_recovery = _latest_exact_followup_recovery(
                 candidates=pipeline_candidates,
                 eod_run=eod_row,
@@ -2973,18 +3051,6 @@ def load_oldest_outstanding_auto_eod_recovery_target(
             if price_recovery_exhausted:
                 continue
 
-            linked_pipeline = next(
-                (
-                    pipeline_row
-                    for pipeline_row in pipeline_candidates
-                    if _is_automatic_daily_pipeline_run(pipeline_row)
-                    and _pipeline_run_links_to_eod(
-                        pipeline_row,
-                        eod_row,
-                    )
-                ),
-                None,
-            )
             pipeline_status = (
                 str(linked_pipeline.status or '').strip().lower()
                 if linked_pipeline is not None
@@ -3715,6 +3781,7 @@ def _current_source_terminal_authority_is_ready(
 def load_active_auto_eod_recovery_admission(
     *, on_or_after: str | date, on_or_before: str | date,
     allow_expired_current_only_debt: bool = False,
+    numeric_only: bool = False,
     target_trade_date: str | date | None = None,
     source_market_date: str | date | None = None,
     source_eod_run_id: int | None = None,
@@ -3726,7 +3793,9 @@ def load_active_auto_eod_recovery_admission(
     neither repairs historical data nor admits a current plan or order.
     """
     lower, upper = _normalize_trade_date(on_or_after), _normalize_trade_date(on_or_before)
-    target = load_oldest_outstanding_auto_eod_recovery_target(on_or_after=lower, on_or_before=upper)
+    target = load_oldest_outstanding_auto_eod_recovery_target(
+        on_or_after=lower, on_or_before=upper, numeric_only=numeric_only,
+    )
     if allow_expired_current_only_debt is not True:
         return AutoEODRecoveryAdmission(target)
     if target_trade_date is None or source_market_date is None or type(source_eod_run_id) is not int:
@@ -3755,7 +3824,9 @@ def load_active_auto_eod_recovery_admission(
             # A proved native completion can outlive a coarse partial parent.
             # Preserve that history without scheduling its work again.
             lower = source_date + timedelta(days=1)
-            target = load_oldest_outstanding_auto_eod_recovery_target(on_or_after=lower, on_or_before=upper)
+            target = load_oldest_outstanding_auto_eod_recovery_target(
+                on_or_after=lower, on_or_before=upper, numeric_only=numeric_only,
+            )
             continue
         with session_scope() as session:
             historical = session.get(EODCollectionRun, target.eod_run_id)
@@ -3767,7 +3838,9 @@ def load_active_auto_eod_recovery_admission(
             return AutoEODRecoveryAdmission(target, tuple(classifications), current_ready)
         classifications.append(proof)
         lower = date.fromisoformat(target.trade_date) + timedelta(days=1)
-        target = load_oldest_outstanding_auto_eod_recovery_target(on_or_after=lower, on_or_before=upper)
+        target = load_oldest_outstanding_auto_eod_recovery_target(
+            on_or_after=lower, on_or_before=upper, numeric_only=numeric_only,
+        )
     # Retry caps mean "no automatic retry available", not current completion.
     # Keep the original historical blocker rather than inventing a new retry.
     return AutoEODRecoveryAdmission(

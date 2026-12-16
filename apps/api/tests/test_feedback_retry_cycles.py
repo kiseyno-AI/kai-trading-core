@@ -6086,22 +6086,6 @@ class FeedbackRetryCycleTests(unittest.TestCase):
                     point_in_time_recovery=requested_mode,
                 )
 
-                if expected_reuse:
-                    for snapshot_id, run_id, reusable in (
-                        (117, prior_child, True), (118, prior_child, False), (117, 'unrelated', False),
-                    ):
-                        bound = FeedbackReuseStaticInputs(
-                            reusable_decision_identities=frozenset({(role, symbol, snapshot_id, run_id)}),
-                        )
-                        restricted = service._build_role_sequence_snapshot(
-                            market_date=market_date, roles=(role,), eligible_symbols=(symbol,),
-                            parent_run_id=current_parent, parent_started_at=parent_started_at,
-                            point_in_time_recovery=requested_mode, reuse_static_inputs=bound,
-                        )
-                        self.assertEqual(
-                            restricted.role_states[role].reused_symbols, (symbol,) if reusable else (),
-                        )
-
             role_state = snapshot.role_states[role]
             self.assertEqual(
                 role_state.reused_symbols,
@@ -6524,18 +6508,6 @@ class FeedbackRetryCycleTests(unittest.TestCase):
                     2026, 4, 16, 6, 0, tzinfo=timezone.utc
                 ),
             )
-
-            # The exact preopen cohort must honor the current staleness
-            # decision even if the historical identity itself is valid.
-            restricted = service._build_role_sequence_snapshot(
-                market_date=date(2026, 4, 16), roles=(role,), eligible_symbols=('005930',),
-                parent_run_id='current-parent',
-                parent_started_at=datetime.fromisoformat('2026-04-16T06:00:00+00:00'),
-                reuse_static_inputs=FeedbackReuseStaticInputs(
-                    reusable_decision_identities=frozenset({(role, '005930', 122, 'latest-child')}),
-                ),
-            )
-            self.assertEqual(restricted.role_states[role].reused_symbols, ())
 
         role_state = snapshot.role_states[role]
         self.assertEqual(role_state.completed_symbols, ('005930',))

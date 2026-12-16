@@ -43,6 +43,7 @@ from app.repositories.eod_run_repository import (
     eod_collection_advisory_lock_keys,
     eod_collection_advisory_lock_is_held,
     list_eod_collection_runs,
+    load_active_auto_eod_recovery_admission,
     load_latest_eod_collection_run,
     load_latest_pykrx_enrichment_repair_checkpoint,
     load_automatic_daily_eod_collection_run_by_id,
@@ -748,6 +749,116 @@ class OldestOutstandingAutoEODRecoveryDateTests(unittest.TestCase):
                 on_or_after=market_date,
                 on_or_before=market_date,
             )
+
+    def test_numeric_recovery_passes_over_older_agent_gap_without_erasing_it(self) -> None:
+        older, newer = date(2026, 12, 15), date(2026, 12, 16)
+        lineage = self._persist_nonblocking_partial_recovery_lineage(
+            market_date=older, include_pipeline_marker=False, reconcile_eod=False,
+        )
+        with self.session_factory.begin() as session:
+            price_gap = EODCollectionRun(
+                market='KRX', trade_date=newer, source='pykrx', trigger='auto_close_scheduler',
+                status='completed_with_errors', symbols_total=2, symbols_succeeded=1,
+                symbols_failed=1, run_metadata={'mode': 'daily_auto'},
+            )
+            session.add(price_gap)
+            session.flush()
+            expected = AutoEODRecoveryTarget(newer.isoformat(), price_gap.id)
+        with patch('app.repositories.eod_run_repository.session_scope', self._session_scope):
+            self.assertEqual(load_oldest_outstanding_auto_eod_recovery_target(
+                on_or_after=older, on_or_before=newer, numeric_only=True,
+            ), expected)
+            self.assertEqual(load_oldest_outstanding_auto_eod_recovery_target(
+                on_or_after=older, on_or_before=newer,
+            ), AutoEODRecoveryTarget(older.isoformat(), lineage['eod_run_id']))
+            admission = load_active_auto_eod_recovery_admission(
+                on_or_after=older, on_or_before=older, numeric_only=True,
+                allow_expired_current_only_debt=True,
+            )
+            self.assertIsNone(admission.target)
+            self.assertFalse(admission.current_source_terminal_ready)
+
+    def test_numeric_recovery_keeps_mixed_stage_debt_and_running_lineage(self) -> None:
+        market_date = date(2026, 12, 16)
+        lineage = self._persist_nonblocking_partial_recovery_lineage(
+            market_date=market_date, include_pipeline_marker=False, reconcile_eod=False,
+        )
+        target = AutoEODRecoveryTarget(market_date.isoformat(), lineage['eod_run_id'])
+
+        def lookup() -> AutoEODRecoveryTarget | None:
+            with patch('app.repositories.eod_run_repository.session_scope', self._session_scope):
+                return load_oldest_outstanding_auto_eod_recovery_target(
+                    on_or_after=market_date, on_or_before=market_date, numeric_only=True,
+                )
+
+        with self.session_factory.begin() as session:
+            pipeline = session.get_one(DailyPipelineRun, lineage['pipeline_run_id'])
+            assert pipeline.run_metadata is not None
+            pipeline.run_metadata['resolved_stages'] = [
+                'technical_snapshots', *pipeline.run_metadata['resolved_stages'],
+            ]
+            stage = DailyPipelineStageRun(
+                pipeline_run_id=pipeline.id, market_date=market_date,
+                stage_id='technical_snapshots', status='failed',
+            )
+            session.add(stage)
+            session.flush()
+            stage_id = stage.id
+        self.assertEqual(lookup(), target)
+        with self.session_factory.begin() as session:
+            session.get_one(DailyPipelineStageRun, stage_id).status = 'completed'
+        self.assertIsNone(lookup())
+        with self.session_factory.begin() as session:
+            eod = session.get_one(EODCollectionRun, lineage['eod_run_id'])
+            eod.run_metadata = {
+                'mode': 'daily_auto', 'followup_recovery_required': True,
+                'followup_stage_debt': {'pending_by_stage': {'fundamentals_daily_refresh': ['412540']}},
+            }
+        self.assertEqual(lookup(), target)
+        with self.session_factory.begin() as session:
+            eod = session.get_one(EODCollectionRun, lineage['eod_run_id'])
+            eod.run_metadata = {'mode': 'daily_auto'}
+            pipeline = session.get_one(DailyPipelineRun, lineage['pipeline_run_id'])
+            assert pipeline.run_metadata is not None
+            pipeline.status = 'running'
+            pipeline.run_metadata['resumable'] = True
+        self.assertEqual(lookup(), target)
+
+    def test_numeric_recovery_preserves_preopen_inputs_behind_an_agent_gap(self) -> None:
+        for day, stage_id in ((3, 'fundamentals_daily_refresh'), (10, 'signal_features')):
+            friday = date(2026, 4, day)
+            lineage = self._persist_nonblocking_partial_recovery_lineage(
+                market_date=friday, include_pipeline_marker=False, reconcile_eod=False,
+            )
+            market = SimpleNamespace(
+                state='PREOPEN', server_time=f'2026-04-{day + 3:02}T06:30:00+09:00',
+                is_trading_day=True, is_open=False,
+            )
+            with self.session_factory.begin() as session:
+                pipeline = session.get_one(DailyPipelineRun, lineage['pipeline_run_id'])
+                assert pipeline.run_metadata is not None
+                pipeline.run_metadata['resolved_stages'] = [stage_id, 'signal_decider']
+                session.add(DailyPipelineStageRun(
+                    pipeline_run_id=pipeline.id, market_date=friday,
+                    stage_id=stage_id, status='completed', details={'result_summary': {
+                        'triggered': False, 'status': 'skipped', 'skipped': True, 'safe_skip': True,
+                        'stage': stage_id, 'market_date': friday.isoformat(),
+                        'reason': 'point_in_time_recovery_current_only_stage',
+                    }},
+                ))
+            with (
+                self.subTest(stage_id=stage_id),
+                patch('app.repositories.eod_run_repository.session_scope', self._session_scope),
+                patch('app.eod.pykrx_pipeline_runner.get_market_state', return_value=market),
+                patch('app.eod.pykrx_pipeline_runner.previous_krx_trading_date', return_value=friday),
+            ):
+                self.assertEqual(load_oldest_outstanding_auto_eod_recovery_target(
+                    on_or_after=friday, on_or_before=friday, numeric_only=True,
+                ), AutoEODRecoveryTarget(friday.isoformat(), lineage['eod_run_id']))
+                market.state, market.is_open = 'OPEN', True
+                self.assertIsNone(load_oldest_outstanding_auto_eod_recovery_target(
+                    on_or_after=friday, on_or_before=friday, numeric_only=True,
+                ))
 
     def test_bare_nonblocking_partial_remains_recovery_eligible(self) -> None:
         market_date = date(2026, 10, 19)
