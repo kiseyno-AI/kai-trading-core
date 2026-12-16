@@ -160,6 +160,18 @@ def test_nonpositive_session_closes_never_enter_rank_or_breadth(july_prices, day
     assert not (item['relative_strength'] or {}).get('return_rank')
 
 
+def _record_halt(connection, stamp, close, **overrides):
+    raw = {'trht_yn': 'Y', 'stck_prpr': str(close), 'stck_oprc': '0', 'acml_vol': '0', **overrides}
+    connection.execute(DailyMarketRiskSnapshot.__table__.insert().values(
+        id=12, symbol_id=7, market_date=stamp.date(), is_trade_halted=True,
+        captured_at=stamp, created_at=stamp, updated_at=stamp,
+        snapshot_payload={
+            'feature_version': 'kis_quote2_snapshot_v1', 'market_code': 'J',
+            'source_endpoint': 'inquire-price-2', 'raw': raw,
+        },
+    ))
+
+
 def test_reference_change_on_resumption_does_not_create_a_gain(july_prices):
     july_prices.execute(DailyPriceBar.__table__.update().where(DailyPriceBar.id == 24).values(
         open_price=0, high_price=0, low_price=0, close_price=100, volume=0, turnover=0,
@@ -186,6 +198,10 @@ def test_unchanged_reference_after_a_halt_keeps_a_comparable_return(july_prices)
     july_prices.execute(DailyPriceBar.__table__.update().where(DailyPriceBar.id == 24).values(
         open_price=0, high_price=0, low_price=0, close_price=120, volume=0, turnover=0,
     ))
+    _record_halt(july_prices, datetime.fromisoformat('2026-07-24T18:00:00+09:00'), 120)
+    july_prices.commit()
+    assert not rank(27)
+
     stamp = datetime.fromisoformat('2026-07-27T18:00:00+09:00')
     raw = dict(trht_yn='N', stck_prdy_clpr='120', stck_sdpr='120', stck_prpr='126')
     july_prices.execute(DailyMarketRiskSnapshot.__table__.insert().values(
@@ -269,3 +285,77 @@ def test_factor_recovery_requires_exact_stored_prices_and_no_output(july_prices)
     july_prices.exec_driver_sql("INSERT INTO daily_momentum_factor_results VALUES ('2026-07-27')")
     july_prices.commit()
     assert not _unpublished_factor_inputs_match(**args)
+
+
+def test_confirmed_halt_needs_a_reference_before_comparing_the_resumed_bar(july_prices, monkeypatch):
+    from app.db_models import DailyTechnicalSnapshot
+    from app.eod.action_summaries import DailyActionSummaryService
+    from app.eod.technical_snapshots import DailyTechnicalSnapshotService
+    from app.market.session import KRX_EXCHANGE_CALENDAR
+
+    stamp = datetime.fromisoformat('2026-12-15T20:30:00+09:00')
+    sessions = KRX_EXCHANGE_CALENDAR.sessions_in_range('2026-11-10', '2026-12-16')[-21:]
+    for index, session in enumerate(sessions):
+        close = 644 if index == 0 else 599
+        opening, high, low, volume = close, close, close, 100
+        if index == 19:
+            opening = high = low = volume = 0
+        if index == 20:
+            opening, high, low, close, volume = 3615, 4695, 3320, 4695, 216247
+        july_prices.execute(DailyPriceBar.__table__.insert().values(
+            id=100 + index, symbol_id=7, trade_date=session.date(), source='pykrx',
+            open_price=opening, high_price=high, low_price=low, close_price=close, volume=volume,
+            turnover=close * volume, captured_at=datetime.combine(session.date(), stamp.timetz()),
+        ))
+    _record_halt(july_prices, stamp, 599)
+    july_prices.commit()
+    monkeypatch.setattr(store, '_utcnow', lambda: datetime.fromisoformat('2026-12-16T20:31:00+09:00'))
+
+    day = '2026-12-16'
+    bars = store.load_daily_bars_for_symbol('005930', end_date=day, limit=21, for_derived=True)
+    technical = DailyTechnicalSnapshotService().compute_snapshot(
+        symbol='005930', market_date=day, bars=bars,
+    )
+    assert (technical.return_5d, technical.return_20d, technical.volume_ratio_20d) == (None, None, None)
+    assert technical.signal_payload['price_bar_context']['gap']['reliable'] is False
+    assert technical.close_price == 4695
+    assert bars[-1]['source'] == 'pykrx' and 'close_proof' not in bars[-1]
+    action = DailyActionSummaryService().compute_summary(technical.to_row())
+    assert (action.signal_score, action.bias_direction) == (0, 'neutral')
+    row = technical.to_row()
+    row.pop('symbol')
+    july_prices.execute(DailyTechnicalSnapshot.__table__.insert().values(id=8, symbol_id=7, **row))
+    july_prices.commit()
+    result = store.compute_and_persist_daily_trending_ranks(
+        market_date=day, periods=['1d', '5d', '20d'], symbols=['005930'], authoritative_scope=True,
+    )
+    assert result['trending_ranks_persisted'] == 0
+    assert len(store.load_daily_bars_for_symbol('005930', end_date=day, limit=21)) == 21
+
+
+@pytest.mark.parametrize('overrides', [
+    None, {'trht_yn': 'N'}, {'stck_prpr': '119'}, {'stck_shrn_iscd': '000660'}, {'stck_bsop_date': '20260723'},
+])
+def test_zero_volume_without_corroborated_halt_does_not_break_history(july_prices, overrides):
+    july_prices.execute(DailyPriceBar.__table__.update().where(DailyPriceBar.id == 24).values(
+        open_price=0, high_price=0, low_price=0, close_price=120, volume=0, turnover=0,
+    ))
+    if overrides:
+        _record_halt(july_prices, datetime.fromisoformat('2026-07-24T18:00:00+09:00'), 120, **overrides)
+    july_prices.commit()
+    [ranked] = rank(27)
+    assert ranked['metric']['value'] == 5.0
+
+
+def test_after_close_update_cannot_turn_an_intraday_halt_into_close_evidence(july_prices):
+    july_prices.execute(DailyPriceBar.__table__.update().where(DailyPriceBar.id == 24).values(
+        open_price=0, high_price=0, low_price=0, close_price=120, volume=0, turnover=0,
+    ))
+    _record_halt(july_prices, datetime.fromisoformat('2026-07-24T10:00:00+09:00'), 120)
+    july_prices.execute(DailyMarketRiskSnapshot.__table__.update().where(DailyMarketRiskSnapshot.id == 12).values(
+        updated_at=datetime.fromisoformat('2026-07-24T20:00:00+09:00'),
+    ))
+    july_prices.commit()
+
+    [ranked] = rank(27)
+    assert ranked['metric']['value'] == 5.0

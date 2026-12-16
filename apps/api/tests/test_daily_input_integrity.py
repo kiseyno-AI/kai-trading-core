@@ -15,6 +15,28 @@ def test_impossible_candles_and_displaced_close_are_distinct_from_nontrading():
     assert result['findings'] == {'invalid_ohlcv': ['000003', '000004']}
 
 
+def test_zero_turnover_needs_matching_unpaired_market_volume_evidence():
+    rows = {
+        '000001': dict(PRICE, turnover=0, unpaired_volume=30),
+        '000002': dict(PRICE, turnover=0, unpaired_volume=10),
+        '000003': dict(PRICE, turnover=0),
+    }
+    result = inspect_inputs(DAY, bars=rows, summaries=[], decisions=[])
+    assert result['findings'] == {'invalid_ohlcv': ['000002', '000003']}
+
+
+def test_turnover_range_flags_only_traded_bars_with_incompatible_cash():
+    bars = {
+        '000001': dict(PRICE, turnover=98 * 30),
+        '000002': dict(PRICE, turnover=104 * 30),
+        '000003': dict(PRICE, turnover=104 * 30 + 1),
+        '000004': dict(PRICE, turnover=98 * 30 - 1),
+        '000005': dict(PRICE, volume=0, turnover=0),
+    }
+    result = inspect_inputs(DAY, bars=bars, summaries=[], decisions=[])
+    assert result['findings'] == {'turnover_outside_daily_range': ['000003', '000004']}
+
+
 def frozen():
     date_text = DAY.isoformat()
     identity = dict(symbol='000001', market_date=date_text)

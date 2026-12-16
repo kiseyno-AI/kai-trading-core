@@ -1,7 +1,7 @@
 import hashlib
 import unittest
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from threading import Event, Thread, current_thread
 from time import perf_counter
 from types import SimpleNamespace
@@ -3215,6 +3215,43 @@ class PykrxEnrichmentStoreIntegrationTests(unittest.TestCase):
         )
         self.assertEqual([row['symbol'] for row in rows], ['661501'])
 
+    def test_historical_turnover_invalidates_only_the_affected_liquidity_window(self) -> None:
+        from app.signals.low_risk_factor import DailyLowRiskFactorService
+
+        market_date = date(2026, 12, 16)
+        bars = [
+            {
+                'trade_date': market_date - timedelta(days=offset),
+                'open_price': 100, 'high_price': 110, 'low_price': 90, 'close_price': 100,
+                'volume': 1_000, 'turnover': 90_000 if offset % 2 else 110_000,
+            }
+            for offset in range(121)
+        ]
+        bars[1].update(volume=0, turnover=0)
+        for symbol, offset, amount in (
+            ('661501', 19, 89_999), ('661502', 0, 110_001), ('661503', 20, 89_999),
+        ):
+            history = bars.copy()
+            history[offset] = dict(history[offset], turnover=amount)
+            persist_daily_price_bars(symbol, history, market='KOSPI', source='pykrx')
+
+        with patch('app.signals.low_risk_factor.upsert_daily_low_risk_factor_results'):
+            result = DailyLowRiskFactorService().rebuild_for_market_date(
+                market_date=market_date, symbols=self.symbols, ranking_symbols=self.symbols,
+            )
+        items = {row['symbol']: row for row in result['items']}
+        for symbol in ('661501', '661502'):
+            self.assertIsNone(items[symbol]['avg_trading_value_20d'])
+            self.assertIsNone(items[symbol]['liquidity_rank'])
+            self.assertIsNone(items[symbol]['low_risk_score'])
+            self.assertEqual(items[symbol]['volatility_120d'], 0)
+        self.assertEqual(items['661503']['avg_trading_value_20d'], 95_500)
+        self.assertEqual(items['661503']['liquidity_rank'], 1)
+        raw = market_data_store.load_stored_price_bars_by_symbol(
+            market_date=market_date, symbols=['661501'], history_days=20,
+        )
+        self.assertEqual(raw['661501'][19]['turnover'], 89_999)
+
     def test_incomplete_turnover_retry_preserves_valid_durable_value(self) -> None:
         trade_date = '2026-09-18'
         valid_bar = {
@@ -3257,6 +3294,32 @@ class PykrxEnrichmentStoreIntegrationTests(unittest.TestCase):
             ).scalar_one()
             self.assertEqual(row.close_price, 106)
             self.assertEqual(row.turnover, 105_000)
+
+    def test_incomplete_turnover_retry_drops_incompatible_existing_cash(self) -> None:
+        trade_date = date(2026, 9, 18)
+        bar = {
+            'trade_date': trade_date, 'open_price': 100, 'high_price': 110,
+            'low_price': 90, 'close_price': 100, 'volume': 1_000, 'turnover': 105_000,
+        }
+        for changed in (
+            {'volume': 1_001},  # Still inside the price bounds, but for a different volume.
+            {'high_price': 104},
+            {'low_price': 106, 'open_price': 106, 'close_price': 106},
+            # Both bounds exceed bigint when multiplied by the volume.
+            {'high_price': 10**16, 'low_price': 10**16, 'open_price': 10**16, 'close_price': 10**16},
+        ):
+            with self.subTest(changed=changed):
+                persist_daily_price_bars('661501', [bar], market='KOSPI', source='pykrx')
+                retry = {**bar, **changed, 'turnover': 0}
+                persist_daily_price_bars('661501', [retry], market='KOSPI', source='pykrx')
+                with session_scope() as session:
+                    row = session.execute(
+                        select(DailyPriceBar).join(Symbol).where(
+                            Symbol.symbol == '661501',
+                            DailyPriceBar.trade_date == trade_date,
+                        )
+                    ).scalar_one()
+                    self.assertEqual((row.volume, row.turnover), (retry['volume'], 0))
 
     def test_full_market_replace_rolls_back_delete_when_insert_fails(self) -> None:
         def short_row(symbol: str, total_volume: int) -> dict:

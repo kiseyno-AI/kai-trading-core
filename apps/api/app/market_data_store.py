@@ -64,7 +64,7 @@ from app.eod.market_membership import (
     validate_market_membership_snapshot,
 )
 from app.market.clock import MarketState
-from app.market.daily_bar import valid_daily_ohlcv
+from app.market.daily_bar import valid_daily_ohlcv, verified_daily_turnover
 from app.market.symbol_codes import normalize_krx_short_code
 from app.repositories.eod_run_repository import (
     advisory_eod_collection_lock,
@@ -962,7 +962,12 @@ def persist_daily_price_bars(
                         (
                             and_(
                                 statement.excluded.volume > 0,
-                                statement.excluded.turnover <= 0,
+                                statement.excluded.turnover == 0,
+                                DailyPriceBar.volume == statement.excluded.volume,
+                                DailyPriceBar.turnover.between(
+                                    statement.excluded.low_price * cast(statement.excluded.volume, Numeric),
+                                    statement.excluded.high_price * cast(statement.excluded.volume, Numeric),
+                                ),
                             ),
                             DailyPriceBar.turnover,
                         ),
@@ -999,6 +1004,7 @@ _TURNOVER_REPAIR_ROW_LEVEL_REASONS = frozenset(
     {
         'missing_price_bars',
         'provider_stored_ohlc_mismatch',
+        'provider_stored_volume_mismatch',
         'invalid_provider_liquidity',
         'provider_volume_decreased',
         'provider_turnover_decreased',
@@ -1018,6 +1024,7 @@ def repair_daily_price_bar_turnovers(
     provider_ohlc_by_symbol: Mapping[str, Sequence[int]],
     apply: bool = False,
     allow_partial_verified: bool = False,
+    fill_missing_turnover_only: bool = False,
 ) -> dict[str, Any]:
     """Repair final volume and turnover without rewriting price/fundamental data.
 
@@ -1027,6 +1034,8 @@ def repair_daily_price_bar_turnovers(
     every expected bar; this prevents current adjusted history from being
     mixed into the point-in-time price series.  Provider liquidity must be
     complete and monotonic relative to the stored partial-close values.
+    Automated gap fill sets ``fill_missing_turnover_only`` to require an active
+    traded bar, zero stored turnover and identical provider volume.
 
     By default any gap blocks the whole date.  ``allow_partial_verified`` is an
     explicit operator choice for dates that can never be complete (for example
@@ -1173,6 +1182,9 @@ def repair_daily_price_bar_turnovers(
                 raise RuntimeError(
                     f'negative stored volume blocks turnover repair for {symbol}'
                 )
+            if fill_missing_turnover_only and (not row.is_active or not volume or row.turnover != 0):
+                unchanged_count += 1
+                continue
             provider_volume = normalized_provider_volumes.get(symbol)
             provider_ohlc = normalized_provider_ohlc.get(symbol)
             stored_ohlc = (
@@ -1189,12 +1201,17 @@ def repair_daily_price_bar_turnovers(
                 continue
             if provider_volume != volume:
                 stored_volume_changed_symbols.append(symbol)
+                if fill_missing_turnover_only:
+                    continue
             provider_turnover = normalized_turnovers.get(symbol)
             if provider_turnover is None:
                 invalid_provider_liquidity_symbols.append(symbol)
                 continue
-            if (provider_volume > 0 and provider_turnover <= 0) or (
-                provider_volume == 0 and provider_turnover != 0
+            if (provider_volume == 0 and provider_turnover != 0) or (
+                provider_volume > 0 and verified_daily_turnover(
+                    low=stored_ohlc[2], high=stored_ohlc[1], volume=provider_volume,
+                    source_volume=provider_volume, amount=provider_turnover,
+                ) is None
             ):
                 invalid_provider_liquidity_symbols.append(symbol)
                 continue
@@ -1237,6 +1254,8 @@ def repair_daily_price_bar_turnovers(
             blocked_reasons.append('invalid_provider_liquidity')
         if provider_stored_ohlc_mismatch_symbols:
             blocked_reasons.append('provider_stored_ohlc_mismatch')
+        if fill_missing_turnover_only and stored_volume_changed_symbols:
+            blocked_reasons.append('provider_stored_volume_mismatch')
         if provider_volume_decrease_symbols:
             blocked_reasons.append('provider_volume_decreased')
         if provider_turnover_decrease_symbols:
@@ -1276,6 +1295,7 @@ def repair_daily_price_bar_turnovers(
                 set(missing_price_bar_symbols)
                 | set(provider_stored_ohlc_mismatch_symbols)
                 | set(invalid_provider_liquidity_symbols)
+                | (set(stored_volume_changed_symbols) if fill_missing_turnover_only else set())
                 | set(provider_volume_decrease_symbols)
                 | set(provider_turnover_decrease_symbols)
             ),
@@ -1685,10 +1705,17 @@ def load_recent_price_bars_by_symbol(
         # Preserve recent windows without manufacturing a return across a legacy zero close.
         for bars in grouped.values():
             for index, bar in enumerate(bars):
+                # Older bars can pair market-wide cash with regular-session volume.
+                # Keep the price and the window position when only the cash is unusable.
+                if bar['turnover']:
+                    bar['turnover'] = verified_daily_turnover(
+                        low=bar['low_price'], high=bar['high_price'], volume=bar['volume'],
+                        source_volume=bar['volume'], amount=bar['turnover'],
+                    )
                 if not bar['close_price'] or bar['close_price'] < 0:
                     del bars[index:]
                     break
-        trim_reference_resets(grouped, list(grouped), _utcnow())
+        trim_reference_resets(grouped, list(grouped), _utcnow(), guard_pending_resumptions=True)
     return grouped
 
 

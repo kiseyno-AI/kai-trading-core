@@ -2846,6 +2846,81 @@ class PykrxBackfillServiceTests(TestCase):
         )
         self.assertTrue(observed_kwargs['inherit_feedback_prerequisite_admission'])
 
+    def test_daily_turnover_cannot_mix_market_amount_with_direct_volume(self) -> None:
+        frame = pd.DataFrame(
+            [{'시가': 18930, '고가': 19150, '저가': 18240, '종가': 19140,
+              '거래량': 86288, '거래대금': 1651805980}],
+            index=['006980'],
+        )
+        direct = {
+            'trade_date': date(2026, 12, 15), 'open_price': 18930, 'high_price': 19150,
+            'low_price': 18240, 'close_price': 19140, 'volume': 3233, 'turnover': 0, 'eps': 27,
+        }
+        coverage: dict[str, int] = {}
+        actual, = _enrich_bars_with_market_turnover(
+            bars=[direct], symbol='006980', market='KOSPI',
+            dependencies=MagicMock(get_market_ohlcv_by_ticker=None),
+            market_turnover_cache={('20261215', 'KOSPI'): frame},
+            turnover_coverage=coverage, run_id=1,
+        )
+        self.assertEqual(actual, direct)
+        self.assertEqual(direct['volume'], 3233)
+        self.assertEqual(coverage['provider_turnover_bars'], 0)
+        self.assertEqual(coverage['invalid_turnover_bars'], 0)
+        self.assertEqual(coverage['unpaired_turnover_bars'], 1)
+
+        # A malformed positive amount from the direct endpoint still needs repair.
+        actual, = _enrich_bars_with_market_turnover(
+            bars=[dict(direct, turnover=1)], symbol='006980', market='KOSPI',
+            dependencies=MagicMock(get_market_ohlcv_by_ticker=None),
+            market_turnover_cache={('20261215', 'KOSPI'): frame},
+            turnover_coverage=coverage, run_id=1,
+        )
+        self.assertEqual(actual['turnover'], 0)
+        self.assertEqual(coverage['invalid_turnover_bars'], 1)
+
+    def test_incompatible_market_activity_cannot_supply_turnover(self) -> None:
+        direct = {
+            'trade_date': date(2026, 12, 15), 'open_price': 100, 'high_price': 110,
+            'low_price': 95, 'close_price': 105, 'volume': 10, 'turnover': 0,
+        }
+        market = {'시가': 100, '고가': 110, '저가': 95, '종가': 105, '거래량': 20, '거래대금': 2040}
+        for row in (
+            {'거래대금': 2040}, dict(market, 거래량=0), dict(market, 거래량=10.5),
+            dict(market, 거래량=9), dict(market, 거래량=10, 거래대금=1101),
+            dict(market, 거래량=10, 거래대금=949), dict(market, 거래량=10, 거래대금=1000.5),
+        ):
+            with self.subTest(row=row):
+                coverage: dict[str, int] = {}
+                actual, = _enrich_bars_with_market_turnover(
+                    bars=[direct.copy()], symbol='0017J0', market='KOSDAQ',
+                    dependencies=MagicMock(get_market_ohlcv_by_ticker=None),
+                    market_turnover_cache={('20261215', 'KOSDAQ'): pd.DataFrame([row], index=['0017J0'])},
+                    turnover_coverage=coverage, run_id=1,
+                )
+                self.assertEqual(actual, direct)
+                self.assertEqual(coverage['provider_turnover_bars'], 0)
+                self.assertEqual(coverage['invalid_turnover_bars'], 1)
+
+    def test_verified_turnover_uses_direct_then_matching_volume_and_inclusive_price_bounds(self) -> None:
+        for native, amount, expected in ((0, 950, 950), (0, 1100, 1100), (1005, 1100, 1005)):
+            with self.subTest(native=native, amount=amount):
+                direct = {
+                    'trade_date': date(2026, 12, 15), 'open_price': 100, 'high_price': 110,
+                    'low_price': 95, 'close_price': 105, 'volume': 10, 'turnover': native,
+                }
+                frame = pd.DataFrame([{'거래량': 10, '거래대금': amount}], index=['0017J0'])
+                coverage: dict[str, int] = {}
+                actual, = _enrich_bars_with_market_turnover(
+                    bars=[direct], symbol='0017J0', market='KOSDAQ',
+                    dependencies=MagicMock(get_market_ohlcv_by_ticker=None),
+                    market_turnover_cache={('20261215', 'KOSDAQ'): frame},
+                    turnover_coverage=coverage, run_id=1,
+                )
+                self.assertEqual(actual, {**direct, 'turnover': expected})
+                self.assertEqual(coverage['provider_turnover_bars'], 1)
+                self.assertEqual(coverage['invalid_turnover_bars'], 0)
+
     def test_market_turnover_enrichment_rejects_invalid_turnover_but_preserves_zero_volume_bar(self) -> None:
         frames = {
             '20260402': pd.DataFrame({'거래대금': [0]}, index=['005930']),
@@ -22225,7 +22300,7 @@ class PykrxBackfillServiceTests(TestCase):
                         'low_price': 2,
                         'close_price': 3,
                         'volume': 5,
-                        'turnover': 6,
+                        'turnover': 12,
                     },
                 ],
             ),
@@ -22345,7 +22420,7 @@ class PykrxBackfillServiceTests(TestCase):
                     'low_price': 1,
                     'close_price': 2,
                     'volume': 3,
-                    'turnover': 6,
+                    'turnover': 0,
                 }],
             ),
             patch('app.eod.pykrx_backfill.create_eod_collection_run', return_value=12),
@@ -23277,7 +23352,7 @@ class PykrxBackfillServiceTests(TestCase):
         halted = {'시가': 0, '고가': 0, '저가': 0, '종가': 544, '거래량': 0, '거래대금': 0}
         direct = {
             '000001': rotated, '000002': rotated, '000003': halted,
-            '000004': correct, '000005': {'종가': 544}, '000006': dict(correct, 시가=100.5),
+            '000004': dict(correct, 거래량=7, 거래대금=0), '000005': {'종가': 544}, '000006': dict(correct, 시가=100.5),
         }
         market = pd.DataFrame.from_dict({
             '000001': correct, '000002': rotated, '000003': halted,
@@ -23300,7 +23375,7 @@ class PykrxBackfillServiceTests(TestCase):
                 patch('app.eod.pykrx_backfill._get_market_ohlcv_by_ticker', return_value=market) as fetch,
                 patch('app.eod.pykrx_backfill.persist_daily_price_bars', return_value=1) as save,
                 patch('app.eod.pykrx_backfill.update_eod_collection_run_progress'),
-                patch('app.eod.pykrx_backfill.complete_eod_collection_run'),
+                patch('app.eod.pykrx_backfill.complete_eod_collection_run') as complete,
                 patch('app.eod.pykrx_backfill.daily_price_context_service.rebuild_for_market_date', return_value={
                     'requested_symbols': 3, 'contexts_persisted': 3, 'contexts_failed': 0,
                     **_atomic_exact_scope_proof(
@@ -23315,6 +23390,13 @@ class PykrxBackfillServiceTests(TestCase):
                 )
                 self.assertEqual([call.args[0] for call in save.call_args_list], successful)
                 self.assertEqual([call.args[1][0]['close_price'] for call in save.call_args_list], [105, 544, 105])
+                paired = save.call_args_list[-1].args[1][0]
+                self.assertEqual((paired['volume'], paired['turnover']), (7, 0))
+                self.assertEqual(result['turnover_invalid_symbols'], [])
+                self.assertEqual(result['turnover_coverage']['status'], 'complete')
+                self.assertEqual(result['turnover_coverage']['unpaired_turnover_bars'], 1)
+                self.assertEqual(complete.call_args.kwargs['run_metadata']['turnover_unpaired_by_date'],
+                                 {'2026-04-03': {'000004': 7}})
                 self.assertEqual(contexts.call_args.kwargs['symbols'], successful)
                 self.assertEqual(result['price_recovery']['recovered_symbols'], ['000001'])
                 self.assertEqual(result['price_recovery']['unresolved_symbols'], failed)

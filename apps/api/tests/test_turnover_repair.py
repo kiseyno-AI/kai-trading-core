@@ -127,7 +127,7 @@ class DailyPriceBarTurnoverRepositoryTests(unittest.TestCase):
             result = repair_daily_price_bar_turnovers(
                 market_date='2026-08-19',
                 expected_symbols=['005930'],
-                turnover_by_symbol={'005930': 123_456},
+                turnover_by_symbol={'005930': 10_500},
                 provider_volume_by_symbol={'005930': 101},
                 provider_ohlc_by_symbol=self.provider_ohlc,
                 apply=True,
@@ -158,7 +158,7 @@ class DailyPriceBarTurnoverRepositoryTests(unittest.TestCase):
                 {
                     'repair_bar_id': 11,
                     'repair_volume': 101,
-                    'repair_turnover': 123_456,
+                    'repair_turnover': 10_500,
                 }
             ],
         )
@@ -175,7 +175,7 @@ class DailyPriceBarTurnoverRepositoryTests(unittest.TestCase):
             result = repair_daily_price_bar_turnovers(
                 market_date='2026-08-19',
                 expected_symbols=['005930', '000660'],
-                turnover_by_symbol={'005930': 10, '000660': 20},
+                turnover_by_symbol={'005930': 10_000, '000660': 10_500},
                 provider_volume_by_symbol={'005930': 100, '000660': 100},
                 provider_ohlc_by_symbol={
                     '005930': (100, 110, 90, 105),
@@ -225,7 +225,7 @@ class DailyPriceBarTurnoverRepositoryTests(unittest.TestCase):
             result = repair_daily_price_bar_turnovers(
                 market_date='2026-08-19',
                 expected_symbols=['005930'],
-                turnover_by_symbol={'005930': 123_456},
+                turnover_by_symbol={'005930': 10_500},
                 provider_volume_by_symbol={'005930': 100},
                 provider_ohlc_by_symbol=self.provider_ohlc,
                 apply=True,
@@ -247,7 +247,7 @@ class DailyPriceBarTurnoverRepositoryTests(unittest.TestCase):
             result = repair_daily_price_bar_turnovers(
                 market_date='2026-08-19',
                 expected_symbols=['005930'],
-                turnover_by_symbol={'005930': 123_456},
+                turnover_by_symbol={'005930': 10_500},
                 provider_volume_by_symbol={'005930': 100},
                 provider_ohlc_by_symbol=self.provider_ohlc,
                 apply=True,
@@ -272,7 +272,7 @@ class DailyPriceBarTurnoverRepositoryTests(unittest.TestCase):
             result = repair_daily_price_bar_turnovers(
                 market_date='2026-08-19',
                 expected_symbols=['005930'],
-                turnover_by_symbol={'005930': 123_456},
+                turnover_by_symbol={'005930': 10_500},
                 provider_volume_by_symbol={'005930': 101},
                 provider_ohlc_by_symbol={'005930': (101, 110, 90, 105)},
                 apply=True,
@@ -308,7 +308,7 @@ class DailyPriceBarTurnoverRepositoryTests(unittest.TestCase):
         result = self._partial_call(
             session,
             expected=['005930', '000660'],
-            turnovers={'005930': 10, '000660': 20},
+            turnovers={'005930': 10_000, '000660': 10_500},
             volumes={'005930': 100, '000660': 100},
             ohlc={
                 '005930': (100, 110, 90, 105),
@@ -325,8 +325,23 @@ class DailyPriceBarTurnoverRepositoryTests(unittest.TestCase):
         self.assertEqual(len(session.calls), 2)
         self.assertEqual(
             session.calls[1][1],
-            [{'repair_bar_id': 11, 'repair_volume': 100, 'repair_turnover': 10}],
+            [{'repair_bar_id': 11, 'repair_volume': 100, 'repair_turnover': 10_000}],
         )
+
+    def test_partial_repair_cannot_restore_cash_outside_the_traded_range(self):
+        session = _FakeSession([
+            SimpleNamespace(bar_id=11, symbol='005930', volume=100, turnover=0),
+            SimpleNamespace(bar_id=12, symbol='000660', volume=100, turnover=0),
+        ])
+        result = self._partial_call(
+            session, expected=['005930', '000660'],
+            turnovers={'005930': 10_500, '000660': 11_001},
+            volumes={'005930': 100, '000660': 100},
+            ohlc={'005930': (100, 110, 90, 105), '000660': (100, 110, 90, 105)},
+        )
+        self.assertEqual(result['status'], 'completed_partial')
+        self.assertEqual(result['invalid_provider_liquidity_symbols'], ['000660'])
+        self.assertEqual([item['repair_bar_id'] for item in session.calls[1][1]], [11])
 
     def test_partial_mode_leaves_an_ohlc_mismatch_row_untouched(self):
         session = _FakeSession(
@@ -339,7 +354,7 @@ class DailyPriceBarTurnoverRepositoryTests(unittest.TestCase):
         result = self._partial_call(
             session,
             expected=['005930', '000660'],
-            turnovers={'005930': 10, '000660': 20},
+            turnovers={'005930': 10_000, '000660': 10_500},
             volumes={'005930': 100, '000660': 100},
             ohlc={
                 '005930': (100, 110, 90, 105),
@@ -359,14 +374,14 @@ class DailyPriceBarTurnoverRepositoryTests(unittest.TestCase):
         session = _FakeSession(
             [
                 SimpleNamespace(bar_id=11, symbol='005930', volume=100, turnover=1),
-                SimpleNamespace(bar_id=12, symbol='000660', volume=100, turnover=500),
+                SimpleNamespace(bar_id=12, symbol='000660', volume=100, turnover=10_600),
             ]
         )
 
         result = self._partial_call(
             session,
             expected=['005930', '000660'],
-            turnovers={'005930': 10, '000660': 20},
+            turnovers={'005930': 10_000, '000660': 10_500},
             volumes={'005930': 100, '000660': 100},
             ohlc={
                 '005930': (100, 110, 90, 105),
@@ -389,7 +404,7 @@ class DailyPriceBarTurnoverRepositoryTests(unittest.TestCase):
         result = self._partial_call(
             session,
             expected=['005930', '000660'],
-            turnovers={'005930': 10, '000660': 20},
+            turnovers={'005930': 10_000, '000660': 10_500},
             volumes={'005930': 100},
             ohlc={'005930': (100, 110, 90, 105)},
         )
@@ -411,7 +426,7 @@ class DailyPriceBarTurnoverRepositoryTests(unittest.TestCase):
         result = self._partial_call(
             session,
             expected=['005930'],
-            turnovers={'005930': 10},
+            turnovers={'005930': 10_000},
             volumes={'005930': 100},
             ohlc={'005930': (100, 110, 90, 105)},
         )
@@ -432,7 +447,7 @@ class DailyPriceBarTurnoverRepositoryTests(unittest.TestCase):
         result = self._partial_call(
             session,
             expected=['005930', '000660'],
-            turnovers={'005930': 10, '000660': 20},
+            turnovers={'005930': 10_000, '000660': 10_500},
             volumes={'005930': 100, '000660': 100},
             ohlc={
                 '005930': (100, 110, 90, 105),
@@ -470,7 +485,7 @@ class DailyPriceBarTurnoverRepositoryTests(unittest.TestCase):
             result = repair_daily_price_bar_turnovers(
                 market_date='2026-08-19',
                 expected_symbols=['005930'],
-                turnover_by_symbol={'005930': 123_456},
+                turnover_by_symbol={'005930': 10_500},
                 provider_volume_by_symbol={'005930': 101},
                 provider_ohlc_by_symbol=self.provider_ohlc,
                 apply=True,
@@ -498,7 +513,7 @@ class DailyPriceBarTurnoverRepositoryTests(unittest.TestCase):
             result = repair_daily_price_bar_turnovers(
                 market_date='2026-08-19',
                 expected_symbols=['005930', '000660'],
-                turnover_by_symbol={'005930': 10},
+                turnover_by_symbol={'005930': 10_000},
                 provider_volume_by_symbol={'005930': 100, '000660': 0},
                 provider_ohlc_by_symbol={
                     '005930': (100, 110, 90, 105),
@@ -526,7 +541,7 @@ class DailyPriceBarTurnoverRepositoryTests(unittest.TestCase):
             result = repair_daily_price_bar_turnovers(
                 market_date='2026-08-19',
                 expected_symbols=['005930'],
-                turnover_by_symbol={'005930': 123_456},
+                turnover_by_symbol={'005930': 10_500},
                 provider_volume_by_symbol={'005930': 0},
                 provider_ohlc_by_symbol=self.provider_ohlc,
                 apply=True,
@@ -576,7 +591,7 @@ class DailyPriceBarTurnoverRepositoryTests(unittest.TestCase):
             result = repair_daily_price_bar_turnovers(
                 market_date='2026-08-19',
                 expected_symbols=['005930'],
-                turnover_by_symbol={'005930': 10},
+                turnover_by_symbol={'005930': 10_000},
                 provider_volume_by_symbol={'005930': 100},
                 provider_ohlc_by_symbol=self.provider_ohlc,
                 apply=False,
