@@ -12,7 +12,7 @@ import inspect
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import JSON, and_, case, column, func, or_, select, text, true
 
 from app.agent_context.lease_loss_evidence import (
     terminal_feedback_completed_run_evidence_error,
@@ -780,8 +780,8 @@ def _is_automatic_daily_pipeline_run(row: DailyPipelineRun) -> bool:
 
 
 def _pipeline_run_links_to_eod(
-    pipeline_run: DailyPipelineRun,
-    eod_run: EODCollectionRun,
+    pipeline_run: DailyPipelineRun | _PipelineRecoveryCandidate,
+    eod_run: EODCollectionRun | _EODRecoveryCandidate,
 ) -> bool:
     pipeline_metadata = (
         pipeline_run.run_metadata
@@ -967,6 +967,30 @@ def load_automatic_daily_eod_collection_run_by_id(
         return _serialize_eod_collection_run(row)
 
 
+def _recovery_fields(session: Any, keys: Sequence[str], *, summary_only: bool = False) -> Any:
+    """Project the selected fields in one pass over a potentially large PostgreSQL JSON value."""
+    metadata = EODCollectionRun.run_metadata
+    statement = select(EODCollectionRun.id)
+    fields: Any = metadata
+    if session.get_bind().dialect.name == 'postgresql':
+        record = func.json_to_record(
+            case((func.json_typeof(metadata) == 'object', metadata))
+        ).table_valued(*(column(key, JSON) for key in keys)).render_derived(with_types=True)
+        statement = statement.join_from(EODCollectionRun, record, true())
+        fields = record.c
+    for key in keys:
+        value = fields[key]
+        if summary_only and key == 'stage_progress':
+            value = value['agent_feedback_summaries']
+            key = 'feedback_summary_stage'
+        elif key == 'stage_progress':
+            value = case((fields['followup_stage_debt']['interrupted_primary_id'].as_string().is_not(None), value))
+        elif fields is metadata and key in ('followup_recovery_required', 'limited_run'):
+            value = value.as_boolean()
+        statement = statement.add_columns(value.label(key))
+    return statement
+
+
 def _load_eod_recovery_metadata(
     session: Any,
     *,
@@ -975,75 +999,16 @@ def _load_eod_recovery_metadata(
     candidate_by_id = {int(row.id): row for row in candidates}
     if not candidate_by_id:
         return
-    metadata = EODCollectionRun.run_metadata
-    rows = session.execute(
-        select(
-            EODCollectionRun.id,
-            metadata['failed_symbols'].label('failed_symbols'),
-            metadata['unattempted_symbols'].label('unattempted_symbols'),
-            metadata['failed_symbols_count'].as_integer().label(
-                'failed_symbols_count'
-            ),
-            metadata['unattempted_symbols_count'].as_integer().label(
-                'unattempted_symbols_count'
-            ),
-            metadata['downstream_retry_symbols'].label(
-                'downstream_retry_symbols'
-            ),
-            metadata['downstream_retry_symbols_count'].as_integer().label(
-                'downstream_retry_symbols_count'
-            ),
-            metadata['followup_recovery_required'].as_boolean().label(
-                'followup_recovery_required'
-            ),
-            metadata['daily_pipeline_run_id'].as_integer().label(
-                'daily_pipeline_run_id'
-            ),
-            metadata['markets'].label('markets'),
-            metadata['requested_symbols'].label('requested_symbols'),
-            metadata['stage_progress']['agent_feedback_summaries'].label(
-                'feedback_summary_stage'
-            ),
-            metadata['same_day_intraday_watch_rearm'].label(
-                'same_day_intraday_watch_rearm'
-            ),
-            metadata['nonblocking_partial_progression'].label(
-                'nonblocking_partial_progression'
-            ),
-            metadata['nonblocking_feedback_retry_debt'].label(
-                'nonblocking_feedback_retry_debt'
-            ),
-        ).where(EODCollectionRun.id.in_(tuple(candidate_by_id)))
+    keys = (
+        'failed_symbols', 'unattempted_symbols', 'failed_symbols_count', 'unattempted_symbols_count',
+        'downstream_retry_symbols', 'downstream_retry_symbols_count', 'followup_recovery_required',
+        'daily_pipeline_run_id', 'markets', 'requested_symbols', 'stage_progress',
+        'same_day_intraday_watch_rearm', 'nonblocking_partial_progression', 'nonblocking_feedback_retry_debt',
     )
-    for row in rows:
-        candidate_by_id[int(row.id)].run_metadata.update(
-            {
-                'failed_symbols': row.failed_symbols,
-                'unattempted_symbols': row.unattempted_symbols,
-                'failed_symbols_count': row.failed_symbols_count,
-                'unattempted_symbols_count': row.unattempted_symbols_count,
-                'downstream_retry_symbols': row.downstream_retry_symbols,
-                'downstream_retry_symbols_count': (
-                    row.downstream_retry_symbols_count
-                ),
-                'followup_recovery_required': (
-                    row.followup_recovery_required
-                ),
-                'daily_pipeline_run_id': row.daily_pipeline_run_id,
-                'markets': row.markets,
-                'requested_symbols': row.requested_symbols,
-                'feedback_summary_stage': row.feedback_summary_stage,
-                'same_day_intraday_watch_rearm': (
-                    row.same_day_intraday_watch_rearm
-                ),
-                'nonblocking_partial_progression': (
-                    row.nonblocking_partial_progression
-                ),
-                'nonblocking_feedback_retry_debt': (
-                    row.nonblocking_feedback_retry_debt
-                ),
-            }
-        )
+    query = _recovery_fields(session, keys, summary_only=True)
+    for row in session.execute(query.where(EODCollectionRun.id.in_(tuple(candidate_by_id)))).mappings():
+        values = dict(row)
+        candidate_by_id[values.pop('id')].run_metadata.update(values)
 
 
 def _failed_eod_needs_exact_complete_scope_check(
@@ -1346,6 +1311,78 @@ def _count_auto_followup_recovery_attempts(
             )
         ).scalar_one()
     )
+
+
+def _ordinary_followup_budget_available(
+    session: Any,
+    *,
+    eod_run: _EODRecoveryCandidate,
+    candidates: Sequence[_PipelineRecoveryCandidate],
+    attempts: int,
+) -> bool:
+    if attempts < _MAX_AUTO_FOLLOWUP_RECOVERY_RUNS_PER_EOD:
+        return True
+
+    # Only an otherwise exhausted lineage needs the detailed stage proofs.
+    from app.eod.pykrx_backfill import (
+        FOLLOWUP_STAGE_PROOF_RECOVERY_LINEAGE_KEY,
+        _count_nonconsuming_stage_debt_progress_runs,
+        _validated_followup_admission_partition,
+        _validated_followup_stage_debt_state,
+    )
+
+    keys = (
+        'followup_admission_scope_outcome', 'followup_stage_debt', 'daily_pipeline_run_id',
+        'limited_run', 'expected_daily_pipeline_stages', 'stage_progress',
+    )
+    proof = session.execute(
+        _recovery_fields(session, keys).where(EODCollectionRun.id == eod_run.id)
+    ).mappings().one_or_none()
+    if not proof or not proof['followup_stage_debt']:
+        return False
+    admission = _validated_followup_admission_partition(proof)
+    if not admission or not admission['successful_stock_codes']:
+        return False
+    state = _validated_followup_stage_debt_state(
+        proof['followup_stage_debt'], market_date=eod_run.trade_date.isoformat(),
+        eod_collection_run_id=eod_run.id, parent_symbols=admission['successful_stock_codes'],
+        publication_symbols=admission['selected_stock_codes'], require_pending=False, eod_metadata=proof,
+    )
+    if not state or (
+        attempts - _count_nonconsuming_stage_debt_progress_runs(state)
+        >= _MAX_AUTO_FOLLOWUP_RECOVERY_RUNS_PER_EOD
+    ):
+        return False
+
+    # A valid partition cannot waive an attempt from a different run or stage.
+    exact = {
+        run.id: run.run_metadata
+        for run in candidates
+        if run.trigger == _AUTO_DAILY_RECOVERY_TRIGGER
+        and run.market_date == eod_run.trade_date
+        and run.status in {'completed', 'partial'} and run.completed_at is not None
+        and run.run_metadata.get('reused_eod_collection_run_id') == eod_run.id
+        and _pipeline_run_links_to_eod(run, eod_run)
+    }
+    verified = 0
+    for stage, records in state['proofs_by_stage'].items():
+        for record in records:
+            lineage = record.get(FOLLOWUP_STAGE_PROOF_RECOVERY_LINEAGE_KEY)
+            if not lineage or not (
+                record.get('successful_stock_codes') or record.get('terminal_not_applicable_stock_codes')
+            ):
+                continue
+            run_metadata = exact.get(lineage['pipeline_run_id'], {})
+            symbols = run_metadata.get('symbols')
+            if (
+                run_metadata.get('resolved_stages') != [stage]
+                or not isinstance(symbols, list)
+                or not all(isinstance(code, str) for code in symbols)
+                or sorted(symbols) != sorted(record['selected_stock_codes'])
+            ):
+                return False
+            verified += 1
+    return verified == _count_nonconsuming_stage_debt_progress_runs(state)
 
 
 def _latest_exact_followup_recovery(
@@ -2865,7 +2902,9 @@ def load_oldest_outstanding_auto_eod_recovery_target(
                         trade_date=eod_row.trade_date.isoformat(),
                         eod_run_id=eod_row.id,
                     )
-                if followup_attempts < _MAX_AUTO_FOLLOWUP_RECOVERY_RUNS_PER_EOD:
+                if _ordinary_followup_budget_available(
+                    session, eod_run=eod_row, candidates=pipeline_candidates, attempts=followup_attempts,
+                ):
                     return AutoEODRecoveryTarget(
                         trade_date=eod_row.trade_date.isoformat(),
                         eod_run_id=eod_row.id,
@@ -2953,10 +2992,7 @@ def load_oldest_outstanding_auto_eod_recovery_target(
             linked_pipeline = next(
                 (
                     pipeline_row
-                    for pipeline_row in _load_pipeline_recovery_candidates(
-                        session,
-                        market_dates=[eod_row.trade_date],
-                    )
+                    for pipeline_row in pipeline_candidates
                     if _is_automatic_daily_pipeline_run(pipeline_row)
                     and _pipeline_run_links_to_eod(
                         pipeline_row,
@@ -3036,14 +3072,6 @@ def load_oldest_outstanding_auto_eod_recovery_target(
                             linked_pipeline
                         )
                     )
-            followup_attempts = (
-                _count_auto_followup_recovery_attempts(
-                    session,
-                    eod_run=eod_row,
-                )
-                if pipeline_is_incomplete
-                else 0
-            )
             legacy_cutoff_repair = bool(
                 pipeline_is_incomplete
                 and linked_pipeline is not None
@@ -3068,8 +3096,9 @@ def load_oldest_outstanding_auto_eod_recovery_target(
                 )
             )
             if pipeline_is_incomplete and (
-                followup_attempts
-                < _MAX_AUTO_FOLLOWUP_RECOVERY_RUNS_PER_EOD
+                _ordinary_followup_budget_available(
+                    session, eod_run=eod_row, candidates=pipeline_candidates, attempts=followup_attempts,
+                )
                 or legacy_cutoff_repair
                 or resumable_cutoff_repair
             ):

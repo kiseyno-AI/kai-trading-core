@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+import threading
 import unittest
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -10618,6 +10619,173 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                 'dispatch_write_ahead_readback_conflict',
             )
 
+    async def test_mixed_market_delivery_fences_stale_allow_and_requires_its_own_ack(self) -> None:
+        state = SimpleNamespace(
+            market='KRX', state='OPEN', is_trading_day=True,
+            server_time='2026-04-30T09:01:05+09:00',
+        )
+        allowed = {
+            'status': 'available', 'authoritative': True, 'action': 'allow', 'reason_code': 'normal',
+            'observed_at': '2026-04-30T09:01:00+09:00',
+            'market_breadth': {'market_symbol_count': 10, 'up_count': 8, 'down_count': 1, 'flat_count': 1},
+        }
+        blocked = {**allowed, 'action': 'reject', 'reason_code': 'risk_off'}
+        cache = {'last_refresh_attempted_at': '2026-04-30T09:01:04+09:00'}
+        staged = SimpleNamespace(observation_id='one', scope_key='scope', superseded=False)
+        flushed = SimpleNamespace(
+            observation_id='one', scope_key='scope', dispatch_allowed=False, allowed_markets=(),
+            errors=(), ack=SimpleNamespace(observation_id='one', model_dump=lambda **_: {}),
+        )
+        with (
+            patch('app.orders.exec_integration.async_get_market_state', return_value=state),
+            patch('app.orders.exec_integration._load_live_market_snapshot_context', return_value=(cache, False)),
+            patch('app.orders.next_open_execution._current_live_market_buy_authority',
+                  side_effect=[allowed, blocked] * 5),
+            patch('app.orders.exec_integration.core_exec_buy_authority_bridge.stage', return_value=staged) as stage,
+            patch('app.orders.exec_integration.core_exec_buy_authority_bridge.flush_scope', return_value=flushed),
+        ):
+            sync = await self.service.synchronize_current_buy_authority()
+            self.assertEqual(sync['route_status'], 'collection_in_flight')
+            evidence = stage.call_args.args[0].market_evidence
+            self.assertEqual([item.action for item in evidence], ['block_new_buy', 'block_new_buy'])
+            self.assertEqual([item.reason_code for item in evidence], ['collection_in_flight', 'risk_off'])
+            self.assertIsNone(evidence[0].observed_at)
+            self.assertIsNotNone(evidence[1].observed_at)
+            cache.clear()
+            flushed.allowed_markets = ('KOSPI',)
+            for superseded, observation_id, missing_ack, expected in (
+                (False, 'one', False, ['KOSPI']), (True, 'one', False, []),
+                (False, 'other', False, []), (False, 'one', True, []),
+            ):
+                staged.superseded = superseded
+                flushed.observation_id = observation_id
+                if missing_ack:
+                    flushed.ack = None
+                sync = await self.service.synchronize_current_buy_authority()
+                self.assertEqual(sync['accounts'][self.account_reference]['allowed_markets'], expected)
+
+    def _market_ack(self, *markets: str):
+        return patch.object(
+            self.service,
+            '_synchronize_open_buy_authority',
+            new=AsyncMock(return_value={
+                'applies': True,
+                'accounts': {self.account_reference: {
+                    'dispatch_allowed': len(markets) == 2,
+                    'allowed_markets': list(markets),
+                }},
+                'errors': [],
+            }),
+        )
+
+    def _seed_kosdaq_buy(self) -> int:
+        return self._seed_signal_candidate(
+            symbol='222222', name_ko='KOSDAQ', decision_run_id='kosdaq-run',
+            client_order_id=f'SDNO-KQ-{self.symbol}',
+            request_payload={
+                'signal_decider_policy': self._signal_decider_policy_request_fixture(),
+                'symbol_day_context': {'company': {'market': 'KOSDAQ'}},
+                'market_regime_context': {f'noise-{i}': 'x' * 300 for i in range(30)},
+            },
+        )
+
+    async def test_open_dispatch_isolates_market_and_keeps_monitor_and_protective_exits(self) -> None:
+        self._seed_kosdaq_buy()
+        self._seed_signal_monitor_for_isolation(symbol='005930', action='wait')
+        with self._market_ack('KOSDAQ'):
+            result = await self.service.dispatch_next_open_plan(
+                target_trade_date=self.target_trade_date, refresh_plan=False,
+            )
+        self.assertEqual(len(self.client.post_calls), 1, result['dispatch']['groups'])
+        items = self.client.post_calls[0]['items']
+        self.assertEqual({item['symbol'] for item in items}, {'222222', '005930'})
+        self.assertEqual(
+            {item['intent'] for item in items if item['symbol'] == '222222'},
+            {EXEC_INTENT_NEXT_OPEN_BUY, EXEC_INTENT_STOP_SELL, EXEC_INTENT_TARGET_SELL},
+        )
+        for entry in (item for item in items if item['side'] == 'buy'):
+            market = 'KOSDAQ' if entry['symbol'] == '222222' else 'KOSPI'
+            self.assertEqual(entry['risk_context']['market_regime_context']['market'], market)
+        self.assertIn('core_exec_buy_authority_not_acknowledged', {
+            group.get('reason') for group in result['dispatch']['groups']
+        })
+        with self._market_ack('KOSPI'):
+            await self.service.dispatch_next_open_plan(
+                target_trade_date=self.target_trade_date, refresh_plan=False, force=True,
+            )
+        self.assertEqual(len(self.client.post_calls), 2)
+        self.assertEqual({item['symbol'] for item in self.client.post_calls[1]['items']}, {self.symbol})
+        self.assertNotEqual(self.client.post_calls[0]['plan_id'], self.client.post_calls[1]['plan_id'])
+
+    async def test_open_sizing_only_prepares_acknowledged_market_or_monitor(self) -> None:
+        kosdaq = self._seed_kosdaq_buy()
+        monitor = self._seed_signal_monitor_for_isolation(symbol='005930', action='wait')
+        prepare = AsyncMock()
+        settings.core_quantity_sizing_enabled = True
+        with (
+            patch.object(self.service, '_core_quantity_refresh_service', SimpleNamespace(prepare_initial=prepare)),
+            self._market_ack('KOSDAQ'),
+        ):
+            await self.service.dispatch_next_open_plan(
+                target_trade_date=self.target_trade_date, refresh_plan=False,
+            )
+        assert prepare.await_args is not None
+        self.assertEqual({row.id for row in prepare.await_args.kwargs['rows']}, {kosdaq, monitor})
+
+    async def test_open_buy_does_not_guess_conflicting_snapshot_market_even_if_both_allowed(self) -> None:
+        with session_scope() as session:
+            snapshot = session.get(SignalDeciderDecisionSnapshot, self.snapshot_id)
+            snapshot.request_payload = {
+                **snapshot.request_payload,
+                'symbol_day_context': {'market': 'KOSPI', 'company': {'market': 'KOSDAQ'}},
+            }
+        with self._market_ack('KOSPI', 'KOSDAQ'):
+            result = await self.service.dispatch_next_open_plan(
+                target_trade_date=self.target_trade_date, refresh_plan=False,
+            )
+        self.assertEqual(self.client.post_calls, [])
+        self.assertEqual(result['dispatch']['groups'][0]['reason'], 'core_exec_buy_authority_not_acknowledged')
+
+    async def test_partial_market_ack_cannot_split_an_existing_plan_on_retry(self) -> None:
+        self._seed_kosdaq_buy()
+        with (
+            patch.object(self.client, 'post_execution_plan', side_effect=SystemExit) as original,
+            self.assertRaises(SystemExit),
+        ):
+            await self.service.dispatch_next_open_plan(target_trade_date=self.target_trade_date, refresh_plan=False)
+        with self._market_ack('KOSDAQ'):
+            await self.service.dispatch_next_open_plan(
+                target_trade_date=self.target_trade_date, refresh_plan=False, force=True,
+            )
+        self.assertEqual(self.client.post_calls, [])
+        with self._market_ack('KOSPI', 'KOSDAQ'):
+            await self.service.dispatch_next_open_plan(target_trade_date=self.target_trade_date, refresh_plan=False)
+        self.assertEqual(len(self.client.post_calls), 1)
+        self.assertEqual(self.client.post_calls[0]['plan_id'], original.call_args.args[0]['plan_id'])
+        self.assertEqual({item['symbol'] for item in self.client.post_calls[0]['items']}, {self.symbol, '222222'})
+
+    async def test_open_retry_and_activation_require_the_exact_original_markets(self) -> None:
+        with patch.object(self.client, 'post_execution_plan', side_effect=SystemExit), self.assertRaises(SystemExit):
+            await self.service.dispatch_next_open_plan(
+                target_trade_date=self.target_trade_date, refresh_plan=False,
+            )
+        with self._market_ack('KOSDAQ'):
+            await self.service.dispatch_next_open_plan(target_trade_date=self.target_trade_date, refresh_plan=False)
+        self.assertEqual(self.client.post_calls, [])
+        with self._market_ack('KOSPI'), patch.object(
+            self.client, 'post_execution_plan_activation',
+            side_effect=SignalDeciderExecClientError('timeout', code='unavailable', retryable=True),
+        ):
+            await self.service.dispatch_next_open_plan(target_trade_date=self.target_trade_date, refresh_plan=False)
+        self.assertEqual(len(self.client.post_calls), 1)
+        with self._market_ack('KOSDAQ'):
+            await self.service.dispatch_next_open_plan(target_trade_date=self.target_trade_date, refresh_plan=False)
+        self.assertEqual(self.client.activation_calls, [])
+        with self._market_ack('KOSPI'):
+            await self.service.dispatch_next_open_plan(target_trade_date=self.target_trade_date, refresh_plan=False)
+        self.assertEqual(len(self.client.activation_calls), 1)
+        self.assertEqual(self.client.activation_calls[0]['plan_id'], self.client.post_calls[0]['plan_id'])
+
     async def test_restart_does_not_retry_write_ahead_when_buy_authority_blocks(
         self,
     ) -> None:
@@ -18538,6 +18706,26 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         release_replacement.set()
         await replacement
+
+    async def test_background_dashboard_builds_leave_priority_reader_responsive(self) -> None:
+        loop = asyncio.get_running_loop()
+        responsive = []
+
+        def build(**kwargs):
+            # The loop must be able to serve another callback before this builder exits.
+            served = threading.Event()
+            loop.call_soon_threadsafe(served.set)
+            responsive.append(served.wait(timeout=1))
+            return {'market_date': self.target_trade_date.isoformat(), 'items': []}
+
+        with (
+            patch.object(self.service, '_build_runtime_daily_board_payload', side_effect=build),
+            patch.object(self.service, '_build_runtime_monitored_symbols_payload', side_effect=build),
+        ):
+            await self.service._store_dashboard_caches_from_overview(
+                market_date=self.target_trade_date, symbol=None, overview={}, refresh_state={},
+            )
+        self.assertEqual(responsive, [True, True])
 
     async def test_background_refresh_cannot_be_overwritten_by_old_foreground_build(
         self,

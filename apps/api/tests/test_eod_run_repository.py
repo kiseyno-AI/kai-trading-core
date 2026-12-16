@@ -1793,6 +1793,87 @@ class OldestOutstandingAutoEODRecoveryDateTests(unittest.TestCase):
             ),
         )
 
+    def test_only_proven_stage_progress_preserves_the_retry_budget(self):
+        from app.eod import pykrx_backfill as recovery
+        from tests.test_pipeline_gap_recovery import (
+            SYMBOLS,
+            _completed_stage_debt_prerequisites,
+            _interrupted_momentum,
+            _parent_admission_outcome,
+        )
+
+        setup = _interrupted_momentum()
+        day = date.fromisoformat(setup['market_date'])
+        primary = setup['latest_pipeline_run']
+        successful, proofs = _completed_stage_debt_prerequisites('agent_feedback_summaries')
+        state = {
+            'schema_version': recovery.FOLLOWUP_STAGE_DEBT_SCHEMA_VERSION,
+            'market_date': day.isoformat(), 'eod_collection_run_id': 77, 'interrupted_primary_id': 91,
+            'pending_by_stage': {}, 'successful_by_stage': successful, 'terminal_by_stage': {},
+            'proofs_by_stage': proofs, 'recovery_progress_count': len(proofs),
+            'recovery_attempts_by_stage': dict.fromkeys(proofs, 1),
+            'applied_recovery_pipeline_run_ids': [],
+        }
+        metadata = dict(
+            setup['latest_eod_metadata'], mode='daily_auto', requested_symbols=SYMBOLS,
+            followup_recovery_required=True, followup_stage_debt=state,
+            followup_admission_scope_outcome=_parent_admission_outcome(),
+        )
+
+        def attempt(run_id, stages, status):
+            return DailyPipelineRun(
+                id=run_id, market_date=day, trigger='auto_eod_followup_resume',
+                status=status, current_stage=stages[-1], completed_at=datetime.fromisoformat('2026-10-30T15:00:00Z'),
+                run_metadata={'reused_eod_collection_run_id': 77, 'resolved_stages': stages, 'symbols': SYMBOLS},
+            )
+
+        with self.session_factory.begin() as session:
+            for run_id, (stage, entries) in enumerate(proofs.items(), 92):
+                state['applied_recovery_pipeline_run_ids'].append(run_id)
+                entries[0][recovery.FOLLOWUP_STAGE_PROOF_RECOVERY_LINEAGE_KEY] = {
+                    'schema_version': recovery.FOLLOWUP_STAGE_RECOVERY_LINEAGE_SCHEMA_VERSION,
+                    'pipeline_run_id': run_id, 'eod_collection_run_id': 77, 'stage_id': stage,
+                }
+                session.add(attempt(run_id, [stage], 'completed'))
+            session.add(attempt(110, ['signal_decider', 'next_open_execution_plan'], 'failed'))
+            session.add(EODCollectionRun(
+                id=77, market='KRX', trade_date=day, source='pykrx', trigger='auto_close_scheduler',
+                status='completed', symbols_total=3, symbols_succeeded=3, run_metadata=metadata,
+            ))
+
+        with patch.object(recovery.daily_pipeline_run_state_service, 'get_run', return_value=primary):
+            self.assertEqual(
+                self._load_recovery_target_for_date(day),
+                AutoEODRecoveryTarget(day.isoformat(), 77),
+            )
+            for status, eod_id, stage, symbols in (
+                ('failed', 77, 'fundamentals_daily_refresh', SYMBOLS),
+                ('running', 77, 'fundamentals_daily_refresh', SYMBOLS),
+                ('completed', 78, 'fundamentals_daily_refresh', SYMBOLS),
+                ('completed', 77, 'signal_features', SYMBOLS),
+                ('completed', 77, 'fundamentals_daily_refresh', SYMBOLS[:-1]),
+            ):
+                with self.subTest(status=status, eod_id=eod_id, stage=stage, symbols=symbols):
+                    with self.session_factory.begin() as session:
+                        run = session.get(DailyPipelineRun, 92)
+                        run.status = status
+                        run.run_metadata = {
+                            'reused_eod_collection_run_id': eod_id, 'resolved_stages': [stage], 'symbols': symbols,
+                        }
+                    self.assertIsNone(self._load_recovery_target_for_date(day))
+            with self.session_factory.begin() as session:
+                session.get(DailyPipelineRun, 92).status = 'partial'
+                session.get(DailyPipelineRun, 92).run_metadata = {
+                    'reused_eod_collection_run_id': 77, 'resolved_stages': ['fundamentals_daily_refresh'],
+                    'symbols': list(reversed(SYMBOLS)),
+                }
+                for run_id in range(111, 114):
+                    session.add(attempt(run_id, ['signal_decider'], 'failed'))
+            self.assertEqual(self._load_recovery_target_for_date(day), AutoEODRecoveryTarget(day.isoformat(), 77))
+            with self.session_factory.begin() as session:
+                session.add(attempt(114, ['signal_decider'], 'failed'))
+            self.assertIsNone(self._load_recovery_target_for_date(day))
+
     def test_skips_exhausted_followup_lineages_without_using_price_budget(
         self,
     ) -> None:
@@ -5110,6 +5191,22 @@ class EODRunRepositoryTests(unittest.TestCase):
             run_metadata=run_metadata,
         )
         return run_id
+
+    def test_recovery_lookup_preserves_json_types_on_postgresql(self):
+        day = '2099-11-12'
+        run_id = self._create_completed_run(
+            trade_date=day, trigger='auto_close_scheduler', status='completed',
+            symbols_total=3, symbols_succeeded=3, symbols_failed=0,
+            run_metadata={
+                'mode': 'daily_auto', 'followup_recovery_required': True,
+                'stage_progress': {'agent_feedback_summaries': {'status': 'completed'}},
+                'requested_symbols': ['000001', '000002', '000003'],
+            },
+        )
+        self.assertEqual(
+            load_oldest_outstanding_auto_eod_recovery_target(on_or_after=day, on_or_before=day),
+            AutoEODRecoveryTarget(day, run_id),
+        )
 
     def test_list_eod_collection_runs_returns_plain_dict_rows(self):
         run_id = self._create_completed_run(

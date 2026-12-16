@@ -19,6 +19,7 @@ from app.orders.buy_authority_contract import (
     AUTHORITY_SCHEMA_VERSION,
     OBSERVATION_ID_PREFIX,
     OBSERVATION_SCHEMA_VERSION,
+    OBSERVED_ONLY_MARKET_POLICY,
     CoreBuyAuthorityAckV1,
     CoreBuyAuthorityObservationV1,
     core_buy_authority_material_fingerprint,
@@ -48,6 +49,7 @@ _SCOPE_STAGE_LOCKS_GUARD = threading.Lock()
 class StagedCoreBuyAuthorityObservation:
     observation_id: str
     scope_key: str
+    superseded: bool = False
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,7 @@ class CoreBuyAuthorityFlushResult:
     dispatch_allowed: bool
     ack: CoreBuyAuthorityAckV1 | None
     errors: tuple[str, ...]
+    allowed_markets: tuple[str, ...] = ()
 
 
 def _utcnow() -> datetime:
@@ -118,20 +121,21 @@ def core_buy_authority_scope_key(
     )
 
 
-def _observation_is_superseded(
+def _current_observation(
     session: Session,
     state: CoreExecBuyAuthorityState,
     observation: CoreBuyAuthorityObservationV1,
-) -> bool:
+) -> CoreBuyAuthorityObservationV1 | None:
     if state.latest_observation_id == observation.observation_id:
-        return False
+        return observation
     stored_evaluation = state.evaluated_at
     if stored_evaluation.tzinfo is None:
         stored_evaluation = stored_evaluation.replace(tzinfo=timezone.utc)
     if observation.market_date < state.market_date or observation.evaluated_at < stored_evaluation:
-        return True
+        return None
     if observation.market_date != state.market_date:
-        return False
+        return observation
+    regressed = []
     for index, market in enumerate(observation.market_evidence):
         if market.status != 'available' or market.observed_at is None:
             continue
@@ -150,8 +154,37 @@ def _observation_is_superseded(
             .limit(1)
         )
         if previous is not None and market.observed_at < _parse_datetime(previous):
-            return True
-    return False
+            if observation.market_policy != OBSERVED_ONLY_MARKET_POLICY:
+                return None
+            regressed.append(index)
+
+    if not regressed:
+        return observation
+    # A stale leg cannot release its own fence or veto fresh evidence for its peer.
+    # Bind the downgraded evidence to a new identity before persisting or sending it.
+    material = observation.model_dump(mode='python')
+    for index in regressed:
+        material['market_evidence'][index].update(
+            status='unavailable', authoritative=False, action='block_new_buy',
+            reason_code='market_authority_source_regressed',
+            observed_at=None, breadth_fingerprint=None,
+        )
+    material.update(
+        action='block_new_buy', authoritative=False, source_status='unavailable',
+        source_observed_at=None,
+        reason_codes=list(dict.fromkeys(
+            item['reason_code'] for item in material['market_evidence']
+            if item['action'] != 'allow'
+        )),
+    )
+    return _bind_observation(material)
+
+
+def _bind_observation(material: dict[str, Any]) -> CoreBuyAuthorityObservationV1:
+    fingerprint = core_buy_authority_material_fingerprint(material)
+    material['material_fingerprint'] = fingerprint
+    material['observation_id'] = f'{OBSERVATION_ID_PREFIX}{fingerprint}'
+    return CoreBuyAuthorityObservationV1.model_validate(material)
 
 
 def build_core_buy_authority_observation(
@@ -202,6 +235,7 @@ def build_core_buy_authority_observation(
         'authoritative': route_authority.get('authoritative') is True,
         'source_status': source_status,
         'reason_codes': [str(value).strip() for value in reason_codes],
+        'market_policy': route_authority.get('market_policy'),
         'required_markets': route_authority.get('required_markets'),
         'market_evidence': [
             {
@@ -221,10 +255,7 @@ def build_core_buy_authority_observation(
             if isinstance(item, dict)
         ],
     }
-    fingerprint = core_buy_authority_material_fingerprint(material)
-    material['material_fingerprint'] = fingerprint
-    material['observation_id'] = f'{OBSERVATION_ID_PREFIX}{fingerprint}'
-    return CoreBuyAuthorityObservationV1.model_validate(material)
+    return _bind_observation(material)
 
 
 class CoreExecBuyAuthorityBridge:
@@ -247,7 +278,6 @@ class CoreExecBuyAuthorityBridge:
         self,
         observation: CoreBuyAuthorityObservationV1,
     ) -> StagedCoreBuyAuthorityObservation:
-        payload = observation.model_dump(mode='json')
         scope_key = core_buy_authority_scope_key(observation)
         conflict_message: str | None = None
         with self._serialized_stage_session(scope_key=scope_key) as session:
@@ -256,6 +286,15 @@ class CoreExecBuyAuthorityBridge:
                 .where(CoreExecBuyAuthorityState.scope_key == scope_key)
                 .with_for_update()
             ).scalar_one_or_none()
+            if state is not None:
+                current = _current_observation(session, state, observation)
+                if current is None:
+                    return StagedCoreBuyAuthorityObservation(
+                        observation_id=state.latest_observation_id, scope_key=scope_key,
+                        superseded=True,
+                    )
+                observation = current
+            payload = observation.model_dump(mode='json')
             existing = session.execute(
                 select(CoreExecBuyAuthorityOutbox)
                 .where(
@@ -296,10 +335,6 @@ class CoreExecBuyAuthorityBridge:
             elif existing is not None and state is None:
                 conflict_message = (
                     'durable observation exists without its authority scope state'
-                )
-            elif state is not None and _observation_is_superseded(session, state, observation):
-                return StagedCoreBuyAuthorityObservation(
-                    observation_id=state.latest_observation_id, scope_key=scope_key,
                 )
             elif existing is None:
                 if observation.action == 'block_new_buy':
@@ -579,24 +614,54 @@ class CoreExecBuyAuthorityBridge:
                     ack = CoreBuyAuthorityAckV1.model_validate(outbox.ack_payload)
                 except ValueError as exc:
                     errors.append(f'invalid persisted ACK: {exc}')
-            allowed = bool(
-                not errors
-                and state.latest_action == 'allow'
+            observation = None
+            if outbox is not None and ack is not None:
+                try:
+                    observation = CoreBuyAuthorityObservationV1.model_validate(outbox.payload)
+                except ValueError as exc:
+                    errors.append(f'invalid persisted observation: {exc}')
+
+            allowed = False
+            allowed_markets: tuple[str, ...] = ()
+            if (
+                not errors and not state.last_error
                 and state.delivery_status == 'acknowledged'
-                and state.remote_fence_active is False
-                and outbox is not None
-                and outbox.status == 'acknowledged'
-                and ack is not None
-                and ack.status in {'applied', 'duplicate'}
-                and ack.observation_id == state.latest_observation_id
-                and ack.material_fingerprint == state.latest_material_fingerprint
-                and ack.fence_active is False
-                and ack.projection_pending is False
-            )
+                and outbox is not None and outbox.status == 'acknowledged'
+                and not outbox.last_error
+                and outbox.delivery_sequence == state.latest_delivery_sequence
+                and observation is not None
+                and observation.action == state.latest_action
+                and observation.market_date == state.market_date
+                and observation.scope.account_reference == state.account_reference
+                and observation.scope.runtime_mode == state.runtime_mode
+                and core_buy_authority_scope_key(observation) == outbox.scope_key == scope_key
+                and ack is not None and ack.status in {'applied', 'duplicate'}
+                and ack.observation_id == observation.observation_id == state.latest_observation_id
+                and ack.material_fingerprint == observation.material_fingerprint
+                == outbox.material_fingerprint == state.latest_material_fingerprint
+                and ack.scope_fingerprint == state.remote_scope_fingerprint
+                and ack.fence_active == state.remote_fence_active
+                and not ack.projection_pending
+            ):
+                if observation.market_policy == OBSERVED_ONLY_MARKET_POLICY:
+                    if ack.allowed_markets is not None and ack.fence_active == (len(ack.allowed_markets) < 2):
+                        allowed_markets = tuple(
+                            item.market for item in observation.market_evidence
+                            if item.market in ack.allowed_markets and item.action == 'allow'
+                            and item.status == 'available' and item.authoritative
+                            and item.breadth_fingerprint is not None
+                        )
+                        allowed = len(allowed_markets) == 2
+                else:
+                    allowed = (
+                        observation.action == 'allow' and not ack.fence_active
+                        and ack.allowed_markets is None
+                    )
             return CoreBuyAuthorityFlushResult(
                 scope_key=scope_key,
                 observation_id=state.latest_observation_id,
                 dispatch_allowed=allowed,
+                allowed_markets=allowed_markets,
                 ack=ack,
                 errors=tuple(errors),
             )

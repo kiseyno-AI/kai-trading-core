@@ -8,6 +8,8 @@ from zoneinfo import ZoneInfo
 
 
 SCHEMA_VERSION = 'krx_market_intraday_v1'
+KIS_BREADTH_RISK_BASIS = 'observed_only'
+LEGACY_KIS_BREADTH_RISK_BASIS = 'unobserved_as_decliners'
 SOURCE = 'kis_index_intraday_bar'
 SEOUL = ZoneInfo('Asia/Seoul')
 WINDOW_SECONDS = 1200
@@ -47,6 +49,7 @@ def build_krx_intraday_context(
     session_date = observed.astimezone(SEOUL).date().isoformat() if observed else None
     result: dict[str, object] = {
         'schema_version': SCHEMA_VERSION, 'source': SOURCE,
+        'risk_count_basis': KIS_BREADTH_RISK_BASIS,
         'market': market, 'index_code': index_code, 'session_date': session_date,
         'observed_at': row.get('provider_observed_at'),
         'status': 'unavailable', 'reason': 'current_verified_observation_missing',
@@ -69,7 +72,7 @@ def build_krx_intraday_context(
         or index_leg.get('observation_payload_match') is not True
         or _timestamp(index_leg.get('provider_observed_at')) != observed
         or proof.get('status') not in {'bounded', 'verified'}
-        or proof.get('risk_count_basis') != 'unobserved_as_decliners'
+        or proof.get('risk_count_basis') != KIS_BREADTH_RISK_BASIS
         or proof.get('limit_bucket_semantics') != 'included_in_direction_counts'
         or isinstance(expected, bool) or not isinstance(expected, int) or expected < 20
         or universe.get('market_date') != session_date
@@ -90,15 +93,16 @@ def build_krx_intraday_context(
         or buckets['lower_limit_count'] > buckets['decliners']
     ):
         return result
+    up_ratio = buckets['advancers'] / observed_count
     current = {
         'observed_at': observed.isoformat(), 'value': value,
-        'change_percent': change, 'up_ratio': buckets['advancers'] / expected,
-        'up_ratio_upper': (buckets['advancers'] + expected - observed_count) / expected,
+        # Retain both v1 fields. There is only one ratio for the observed sample.
+        'change_percent': change, 'up_ratio': up_ratio, 'up_ratio_upper': up_ratio,
     }
     previous = previous_row.get('intraday_context') if isinstance(previous_row, Mapping) else None
     observations: dict[datetime, dict[str, object]] = {}
     if isinstance(previous, Mapping) and all(previous.get(key) == result[key] for key in (
-        'schema_version', 'source', 'market', 'index_code', 'session_date',
+        'schema_version', 'source', 'market', 'index_code', 'session_date', 'risk_count_basis',
     )) and previous.get('membership_sha256') == fingerprint:
         history = previous.get('observations')
         for item in history[-MAX_OBSERVATIONS:] if isinstance(history, list) else []:
@@ -113,7 +117,7 @@ def build_krx_intraday_context(
                 and 0 <= (observed - at).total_seconds() <= WINDOW_SECONDS
                 and old_value is not None and old_value > 0
                 and old_change is not None and old_change > -100
-                and old_ratio is not None and old_upper is not None and 0 <= old_ratio <= old_upper <= 1):
+                and old_ratio is not None and old_upper is not None and 0 <= old_ratio == old_upper <= 1):
                 observations[at] = dict(item)
     observations[observed] = current
     ordered = sorted(observations.items())[-MAX_OBSERVATIONS:]
@@ -126,6 +130,6 @@ def build_krx_intraday_context(
         'membership_sha256': fingerprint,
         'observations': [item for _, item in ordered], 'window_seconds': window_seconds,
         'index_change_delta_pp': change - first['change_percent'],
-        'up_ratio_delta': current['up_ratio'] - first['up_ratio_upper'],
+        'up_ratio_delta': up_ratio - first['up_ratio'],
     })
     return result

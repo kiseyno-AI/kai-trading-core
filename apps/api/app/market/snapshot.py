@@ -32,7 +32,11 @@ from app.market.snapshot_store import (
     invalidate_market_snapshot_indices,
     market_snapshot_cache_store,
 )
-from app.market.krx_intraday_context import build_krx_intraday_context
+from app.market.krx_intraday_context import (
+    KIS_BREADTH_RISK_BASIS,
+    LEGACY_KIS_BREADTH_RISK_BASIS,
+    build_krx_intraday_context,
+)
 
 
 class MarketSnapshotConfigurationError(RuntimeError):
@@ -211,6 +215,15 @@ def _provider_snapshot_as_of(payload: Mapping[str, Any] | None) -> datetime | No
 
 def _normalize_market_snapshot_market_row(payload: Mapping[str, Any]) -> dict[str, Any]:
     row = deepcopy(dict(payload))
+    # Legacy KIS buckets are raw and still require the full consumer proof checks.
+    # Ratios from older history cannot be mixed with the observed-only series.
+    proof = row.get('breadth_completeness')
+    if isinstance(proof, Mapping) and proof.get('risk_count_basis') == LEGACY_KIS_BREADTH_RISK_BASIS:
+        row['breadth_completeness'] = {**proof, 'risk_count_basis': KIS_BREADTH_RISK_BASIS}
+    trend = row.get('intraday_context')
+    if isinstance(trend, Mapping) and trend.get('risk_count_basis') != KIS_BREADTH_RISK_BASIS:
+        row.pop('intraday_context')
+
     has_trading_value_unit = str(payload.get('trading_value_unit') or '').strip() != ''
     flow_unit = str(payload.get('investor_flow_value_unit') or '').strip().lower()
 
@@ -813,7 +826,7 @@ class MarketSnapshotService:
             'observed_symbol_count': directional_count,
             'coverage_ratio': coverage_ratio,
             'unobserved_symbol_count': expected_symbol_count - directional_count,
-            'risk_count_basis': 'unobserved_as_decliners',
+            'risk_count_basis': KIS_BREADTH_RISK_BASIS,
             'limit_bucket_semantics': KIS_BREADTH_LIMIT_BUCKET_SEMANTICS,
             'verification_basis': KIS_BREADTH_VERIFICATION_BASIS,
             'master_count_relation': KIS_BREADTH_MASTER_COUNT_RELATION,

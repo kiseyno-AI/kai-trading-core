@@ -3,7 +3,8 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi.responses import JSONResponse
 
 from app.orders.exec_integration import signal_decider_exec_integration_service
 from app.orders.monitoring_session_results import MonitoringSessionResults, read_monitoring_session_results
@@ -36,6 +37,14 @@ async def list_execution_runtime_monitored_symbols(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f'Execution runtime monitored-symbols read failed: {exc}') from exc
+
+
+@router.get('/monitoring-priority', responses={204: {'description': 'No current KST cache yet'}})
+async def get_monitoring_priority() -> Response:
+    payload = signal_decider_exec_integration_service.monitoring_priority()
+    if payload is None:
+        return Response(status_code=204)
+    return JSONResponse(payload)
 
 
 @router.get('/monitoring-session-results')

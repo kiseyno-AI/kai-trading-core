@@ -1,6 +1,6 @@
 import copy
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
@@ -30,6 +30,7 @@ from app.db_models import (
     AgentContextFeedbackFailure,
     AgentContextFeedbackRun,
     BrokerOrder,
+    CoreExecBuyAuthorityState,
     CurrentMarketSnapshotCache,
     OrderRequest,
     SignalDeciderDecisionSnapshot,
@@ -41,7 +42,7 @@ from app.market.clock import MarketState
 from app.agent_context.signal_decider_loop_service import (
     SignalDeciderLoopRepository,
 )
-from app.agent_context.roles import DECISION_SUPPORT_AGENT_NAMES
+from app.agent_context.roles import DECISION_SUPPORT_AGENT_NAMES, SUMMARIZER_AGENT_NAMES
 from app.agent_context.decision_input_quality import (
     build_decision_input_quality_envelope,
 )
@@ -3679,13 +3680,13 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
                 'exec_terminal_state_sync']['authority_preimage'], original_preimage)
         return service, row_id, payload, integration
 
-    async def _assert_compacted_quarantine_public_planner_recovery(self, *, short_term):
+    async def _assert_compacted_quarantine_public_planner_recovery(self, *, short_term, risk_off=False):
         _service, row_id, original_payload, integration = await self._compacted_quarantine_terminal_readback_fixture(
             short_term=short_term,
         )
         live = self._live_market_snapshot_context(
             observed_at=datetime(2026, 4, 30, 9, 10, 10, tzinfo=timezone(timedelta(hours=9))),
-            advancers=650, unchanged=50, decliners=250,
+            advancers=250 if risk_off else 650, unchanged=50, decliners=650 if risk_off else 250,
         )
         open_service = self._service(state='OPEN', server_time='2026-04-30T09:10:30+09:00')
         with patch('app.orders.next_open_execution._utcnow',
@@ -3695,6 +3696,12 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recovered['eligibility_status'], ELIGIBILITY_MONITOR_CANDIDATE)
         self.assertEqual(recovered['execution_status'], EXECUTION_STATUS_AWAITING_TRIGGER)
         self.assertNotIn('exec_dispatch', recovered['submission'])
+        if risk_off:
+            self.assertEqual(recovered['validation']['current_live_market_authority']['action'], 'reject')
+            self.assertIn(
+                'current_live_market_buy_authority_delegated_to_exec_watch',
+                {reason['code'] for reason in recovered['validation']['warnings']},
+            )
         with session_scope() as session:
             row = session.get(SignalDeciderExecutionPlanItem, row_id)
             snapshot = session.get(SignalDeciderDecisionSnapshot, row.decision_snapshot_id)
@@ -3702,6 +3709,7 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
                 rows=[row], snapshots={snapshot.id: snapshot}, trigger='new_generation',
             )
         self.assertEqual(recovered['decision_snapshot_id'], int(original_payload['items'][0]['decision_snapshot_id']))
+        self.assertEqual(replacement['items'][0]['intent'], 'intraday_watch_buy')
         self.assertNotEqual(replacement['plan_id'], original_payload['plan_id'])
         self.assertNotEqual((replacement['plan_id'], replacement['items'][0]['core_item_key']),
                             (original_payload['plan_id'], original_payload['items'][0]['core_item_key']))
@@ -3725,6 +3733,48 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_compacted_short_term_quarantine_readback_rearms_public_planner(self):
         await self._assert_compacted_quarantine_public_planner_recovery(short_term=True)
+
+    async def test_signal_quarantine_recovers_only_trigger_watch_during_risk_off(self):
+        await self._assert_compacted_quarantine_public_planner_recovery(short_term=False, risk_off=True)
+
+    async def test_short_term_quarantine_recovers_only_trigger_watch_during_risk_off(self):
+        await self._assert_compacted_quarantine_public_planner_recovery(short_term=True, risk_off=True)
+
+    async def test_risk_off_does_not_recover_watch_with_invalid_price_bounds(self):
+        _, row_id, _, _ = await self._compacted_quarantine_terminal_readback_fixture()
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, row_id)
+            snapshot = session.get(SignalDeciderDecisionSnapshot, row.decision_snapshot_id)
+            snapshot.target_price = 50_000  # below the original trigger
+        with patch('app.orders.next_open_execution._utcnow',
+                   return_value=datetime(2026, 4, 30, 0, 10, 30, tzinfo=timezone.utc)):
+            result = self._refresh_with_live_snapshot(
+                service=self._service(state='OPEN', server_time='2026-04-30T09:10:30+09:00'),
+                snapshot_context=self._live_market_snapshot_context(
+                    observed_at=datetime(2026, 4, 30, 9, 10, 10, tzinfo=timezone(timedelta(hours=9))),
+                ),
+                trigger='invalid_watch_during_risk_off',
+            )
+        self.assertEqual(result['execution_status'], EXECUTION_STATUS_REVOKED)
+        self.assertNotIn('recovery', result['submission']['revocation'])
+
+    def test_risk_off_does_not_recover_quarantined_immediate_buy(self):
+        settings.signal_decider_exec_integration_mode = 'dispatch'
+        service, _, old_plan_id, _ = self._stage_contract_quarantine_fixture(short_term=False)
+        pending = service.list_plan_items(target_trade_date=self.target_trade_date)['items'][0]
+        self._ack_pending_revocation(service=service, item=pending)
+        with patch('app.orders.next_open_execution._utcnow',
+                   return_value=datetime(2026, 4, 30, 0, 10, 30, tzinfo=timezone.utc)):
+            result = self._refresh_with_live_snapshot(
+                service=self._service(state='OPEN', server_time='2026-04-30T09:10:30+09:00'),
+                snapshot_context=self._live_market_snapshot_context(
+                    observed_at=datetime(2026, 4, 30, 9, 10, 10, tzinfo=timezone(timedelta(hours=9))),
+                ),
+                trigger='quarantined_immediate_buy_during_risk_off',
+            )
+        self.assertEqual(result['execution_status'], EXECUTION_STATUS_REVOKED)
+        self.assertEqual(result['submission']['exec_dispatch']['plan_id'], old_plan_id)
+        self.assertNotIn('recovery', result['submission']['revocation'])
 
     async def test_terminal_preimage_survives_clock_rollback_until_public_planner_recovery(self):
         _service, row_id, original_payload, integration = await self._compacted_quarantine_terminal_readback_fixture()
@@ -3978,6 +4028,157 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
                 for call in self.snapshot_generation_mock.call_args_list
             )
         )
+
+    def _seed_preopen_decider(self) -> str:
+        run_id = f'preopen-{uuid4().hex[:8]}'
+        self.feedback_run_ids.append(run_id)
+        with session_scope() as session:
+            session.add(AgentContextFeedbackRun(
+                run_id=run_id, market_date=self.market_date, status='running', symbols_total=2,
+                request_payload={
+                    'mode': 'daily_retry_cycle_role_sequenced',
+                    'roles': ['short-term-decider', 'signal-decider'],
+                    'symbols': ['005930'],
+                },
+            ))
+        return run_id
+
+    def _seed_blocked_preopen_buy(self) -> int:
+        snapshot_id = self._seed_snapshot(symbol='005930')
+        with session_scope() as session:
+            row = SignalDeciderExecutionPlanItem(
+                decision_snapshot_id=snapshot_id, source_market_date=self.market_date,
+                target_trade_date=self.target_trade_date, account_reference=self.account_reference,
+                policy_version=self.policy_version, symbol='005930', allocation_budget_krw=1500000,
+                client_order_id='planned-005930', execution_status='planned', eligibility_status='blocked',
+                traceability_payload={
+                    'handoff_active': False, 'exec_monitoring_active': False, 'approval_state': 'blocked',
+                },
+                validation_payload={
+                    'handoff': {'exec_monitoring_active': False, 'approval_state': 'blocked'},
+                    'blocking_reasons': [{'code': 'agent_context_incomplete_candidate_set'}],
+                },
+            )
+            session.add(row)
+            session.flush()
+            return row.id
+
+    def test_preopen_waits_for_live_decider_without_blocking_its_heartbeat(self) -> None:
+        service = self._service(state='PREOPEN', server_time='2026-04-30T05:37:00+09:00')
+        run_id = self._seed_preopen_decider()
+        acquired = MagicMock()
+
+        def track_acquisition(session):
+            # NOWAIT can retry during a concurrent write. Only a successful
+            # lock counts as entering the protected generation check.
+            _lock_dispatch_authority_source_tables(session)
+            acquired()
+
+        with patch(
+            'app.orders.next_open_execution._lock_dispatch_authority_source_tables',
+            side_effect=track_acquisition,
+        ) as fence:
+            for existing in (False, True):
+                if existing:
+                    self._seed_blocked_preopen_buy()
+                result = service.refresh_plan_if_due(target_trade_date=self.target_trade_date)
+                fence.assert_not_called()
+                self.assertEqual(result['reason'], 'source_decision_cohort_running')
+                self.assertFalse(result['triggered'])
+                self.assertIsNone(result['completion_manifest'])
+            with session_scope() as session:
+                parent = session.query(AgentContextFeedbackRun).filter_by(run_id=run_id).one()
+                parent.status = 'completed'
+                parent.completed_at = datetime.now(UTC)
+            service.refresh_plan_if_due(target_trade_date=self.target_trade_date)
+            acquired.assert_called_once()
+
+    def test_preopen_preserves_revalidation_for_live_or_uncertain_plan_rows(self) -> None:
+        service = self._service(state='PREOPEN', server_time='2026-04-30T05:37:00+09:00')
+        self._seed_preopen_decider()
+        row_id = self._seed_blocked_preopen_buy()
+        with session_scope() as session:
+            validation = session.query(SignalDeciderExecutionPlanItem).filter_by(id=row_id).one().validation_payload
+        variants = (
+            {'eligibility_status': 'eligible'},
+            {'eligibility_status': 'monitor_candidate'},
+            {'execution_status': 'dispatch_pending_remote_ack'},
+            {'planned_side': 'sell'},
+            {'first_ready_at': datetime.now(UTC)},
+            {'submitted_at': datetime.now(UTC)},
+            {'submission_payload': {'exec_dispatch': {'dispatch_status': 'accepted'}}},
+            {'traceability_payload': {'handoff_active': True}},
+            {'validation_payload': {'handoff': {'exec_monitoring_active': True}}},
+            {'validation_payload': {**validation, 'blocking_reasons': [{'code': 'signal_decider_wait_conflict_gate'}]}},
+            {'validation_payload': {**validation, 'blocking_reasons': []}},
+        )
+        with patch(
+            'app.orders.next_open_execution._lock_dispatch_authority_source_tables',
+            side_effect=RuntimeError('expected authority check'),
+        ):
+            for fields in variants:
+                with self.subTest(fields=fields):
+                    with session_scope() as session:
+                        row = session.get(SignalDeciderExecutionPlanItem, row_id)
+                        original = {field: getattr(row, field) for field in fields}
+                        for field, value in fields.items():
+                            setattr(row, field, value)
+                    with self.assertRaisesRegex(RuntimeError, 'expected authority check'):
+                        service.refresh_plan_if_due(target_trade_date=self.target_trade_date)
+                    with session_scope() as session:
+                        row = session.get(SignalDeciderExecutionPlanItem, row_id)
+                        for field, value in original.items():
+                            setattr(row, field, value)
+
+    def test_preopen_deferral_excludes_open_manual_final_and_stale_runs(self) -> None:
+        run_id = self._seed_preopen_decider()
+        service = self._service(state='PREOPEN', server_time='2026-04-30T05:37:00+09:00')
+        with patch(
+            'app.orders.next_open_execution._lock_dispatch_authority_source_tables',
+            side_effect=RuntimeError('expected authority check'),
+        ):
+            for trigger in ('manual', 'daily_pipeline_post_decider', 'eod_post_decider'):
+                with self.subTest(trigger=trigger), self.assertRaisesRegex(RuntimeError, 'expected authority check'):
+                    service.refresh_plan_items(target_trade_date=self.target_trade_date, trigger=trigger)
+            with self.assertRaisesRegex(RuntimeError, 'expected authority check'):
+                self._service().refresh_plan_if_due(target_trade_date=self.target_trade_date)
+            with patch(
+                'app.orders.next_open_execution._acquire_plan_refresh_advisory_lock',
+                side_effect=lambda *args, **kwargs: setattr(service, 'market_state_getter', self._service().market_state_getter),
+            ), self.assertRaisesRegex(RuntimeError, 'expected authority check'):
+                service.refresh_plan_if_due(target_trade_date=self.target_trade_date)
+            service = self._service(state='PREOPEN', server_time='2026-04-30T05:37:00+09:00')
+            with session_scope() as session:
+                parent = session.query(AgentContextFeedbackRun).filter_by(run_id=run_id).one()
+                parent.updated_at = datetime.now(UTC) - timedelta(days=3)
+            with self.assertRaisesRegex(RuntimeError, 'expected authority check'):
+                service.refresh_plan_if_due(target_trade_date=self.target_trade_date)
+
+    def test_preopen_preserves_target_session_authority_and_unrelated_candidates(self) -> None:
+        service = self._service(state='PREOPEN', server_time='2026-04-30T05:37:00+09:00')
+        self._seed_preopen_decider()
+        scope = uuid4().hex
+        with session_scope() as session:
+            session.add(CoreExecBuyAuthorityState(
+                scope_key=scope, provider='kis', market='KRX', currency='KRW', runtime_mode='mock',
+                account_reference=self.account_reference, latest_observation_id=scope,
+                latest_delivery_sequence=1, latest_material_fingerprint=scope,
+                latest_action='allow_new_buy', market_date=self.target_trade_date,
+                evaluated_at=datetime.now(UTC), delivery_status='acknowledged',
+            ))
+        with patch(
+            'app.orders.next_open_execution._lock_dispatch_authority_source_tables',
+            side_effect=RuntimeError('expected authority check'),
+        ):
+            try:
+                with self.assertRaisesRegex(RuntimeError, 'expected authority check'):
+                    service.refresh_plan_if_due(target_trade_date=self.target_trade_date)
+            finally:
+                with session_scope() as session:
+                    session.execute(delete(CoreExecBuyAuthorityState).where(CoreExecBuyAuthorityState.scope_key == scope))
+            self._seed_snapshot(symbol='000660')
+            with self.assertRaisesRegex(RuntimeError, 'expected authority check'):
+                service.refresh_plan_if_due(target_trade_date=self.target_trade_date)
 
     def test_scheduler_refresh_reuses_initial_scope_state_before_locked_reread(
         self,
@@ -6552,8 +6753,10 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(integration._row_is_dispatchable(rows[0]))
         account_base = {'account_reference': self.account_reference, 'as_of': now.isoformat()}
         accounts = SimpleNamespace(
-            get_account_summary=AsyncMock(return_value={**account_base, 'valuation': {'total_asset_value': 1000000}}),
-            get_positions=AsyncMock(return_value={**account_base, 'completeness': {'status': 'complete'}, 'items': []}),
+            get_sizing_snapshot=AsyncMock(return_value=(
+                {**account_base, 'valuation': {'total_asset_value': 1000000}},
+                {**account_base, 'completeness': {'status': 'complete'}, 'items': []},
+            )),
             get_buying_power=AsyncMock(return_value={**account_base, 'buying_power': {'orderable_cash': 100000}}),
         )
         quantity_service = CoreQuantityRefreshService(integration, account_service=accounts)
@@ -9397,6 +9600,151 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
             ('005930', 'signal-decider'),
             state['evidenced_scope_keys'],
         )
+
+    def test_next_open_reuses_only_verified_child_of_lease_lost_parent(self) -> None:
+        symbol = '005930'
+        role = 'signal-decider'
+        key = (symbol, role)
+        roles = list(DECISION_SUPPORT_AGENT_NAMES)
+        summary_id, prior_id, child_id, current_id = [uuid4().hex for _ in range(4)]
+        started = datetime(2026, 4, 29, 4, tzinfo=UTC)
+        cutoff = (started - timedelta(hours=1)).isoformat()
+        observed = started + timedelta(minutes=15)
+        ended = started + timedelta(minutes=20)
+        admitted = ['000660', symbol]
+        scopes = {name: [symbol] for name in roles}
+        authority = {
+            'schema_version': 'agent_feedback_scope_authority_v1',
+            'kind': 'completed_summary_intersection_authoritative_cohort',
+            'source_summary_run_id': summary_id,
+            'source_feedback_scope_mode': 'broad_feedback_universe',
+            'decision_feedback_scope_mode': 'decider_scope_fast_path',
+            'knowledge_cutoff_at': cutoff, 'fs_div': 'CFS',
+            'completed_symbols': [symbol],
+            'completed_scope_proof': {
+                'schema_version': 'completed_summarizer_intersection_v1',
+                'completed_symbols': [symbol], 'admitted_symbols': admitted,
+            },
+            'admitted_symbol_count': len(admitted),
+            'admitted_symbols_sha256': hashlib.sha256('\n'.join(admitted).encode()).hexdigest(),
+        }
+        mode = 'daily_retry_cycle_role_sequenced'
+        self._seed_feedback_run(
+            run_id=summary_id, symbols=admitted, roles=list(SUMMARIZER_AGENT_NAMES),
+            role_symbol_scopes={name: admitted if name == 'eod-summarizer' else [symbol]
+                                for name in SUMMARIZER_AGENT_NAMES},
+            mode=mode, symbols_total=4, completed_count=4,
+            started_at=started - timedelta(minutes=10),
+        )
+        self._seed_feedback_run(
+            run_id=prior_id, symbols=[symbol], roles=roles, started_at=started,
+            mode=mode, child_run_lineage=True, scope_authority=authority,
+            status='abandoned', symbols_total=2, completed_count=0, failed_count=2,
+        )
+        self._seed_feedback_run(
+            run_id=child_id, symbols=[symbol], roles=[role], parent_run_id=prior_id,
+            started_at=started + timedelta(minutes=5),
+        )
+        snapshot_id = self._seed_snapshot(
+            symbol=symbol, decision_run_id=child_id, feedback_received_at=observed,
+        )
+        self._seed_feedback_run(
+            run_id=current_id, symbols=[symbol], roles=roles, started_at=started + timedelta(hours=1),
+            mode=mode, child_run_lineage=True, scope_authority=authority,
+            symbols_total=2, completed_count=2, reused_symbols_by_role={role: [symbol]},
+            reused_feedback_evidence_by_role=self._reuse_evidence(
+                symbol=symbol, feedback_run_id=child_id,
+                feedback_received_at=observed, decision_snapshot_id=snapshot_id,
+            ),
+        )
+        with session_scope() as session:
+            rows = {row.run_id: row for row in session.query(AgentContextFeedbackRun).filter(
+                AgentContextFeedbackRun.run_id.in_(self.feedback_run_ids)
+            )}
+            summary = rows[summary_id]
+            summary.request_payload = {
+                **summary.request_payload, 'request_run_id': summary_id,
+                'feedback_scope_mode': 'broad_feedback_universe', 'fs_div': 'CFS',
+                'knowledge_cutoff_at': cutoff, 'admission_knowledge_cutoff_at': cutoff,
+                'prepared_decider_role_symbol_scopes': scopes,
+            }
+            prior = rows[prior_id]
+            prior.completed_at = ended
+            prior.request_payload = {
+                **prior.request_payload, 'market_date': self.market_date.isoformat(),
+                'request_run_id': prior_id, 'source_summary_run_id': summary_id,
+                'requested_knowledge_cutoff_at': cutoff, 'admission_scope_by_role': scopes,
+                'role_symbol_counts': {name: 1 for name in roles},
+                'retry_admission': {
+                    'schema_version': 'agent_feedback_retry_admission_v1',
+                    'claimed_at': started.isoformat(), 'owner_token_hash': 'a' * 64,
+                },
+            }
+            prior.summary_payload = {'admission_lease_loss': {
+                'schema_version': 'agent_feedback_retry_admission_lease_loss_v1',
+                'reason': 'heartbeat_refresh_grace_exceeded',
+                'stage': 'before_checkpoint:role_batch_completed',
+                'detected_at': ended.isoformat(), 'owner_token_fingerprint': 'a' * 16,
+            }}
+            rows[child_id].completed_at = observed + timedelta(seconds=1)
+            current = rows[current_id]
+            current.request_payload = {**current.request_payload, 'source_summary_run_id': summary_id}
+
+        def selection():
+            return self._service()._load_latest_decider_scope_state(source_market_date=self.market_date)
+
+        state = selection()
+        self.assertIn(key, state['evidenced_scope_keys'])
+        self.assertEqual(state['selected_by_key'][key].id, snapshot_id)
+        self.assertEqual(state['authoritative_run_id_by_key'][key], current_id)
+        for case in (
+            'missing_receipt', 'conflicting_receipt', 'before_child_start',
+            'child_mode_changed', 'retry_mode_changed', 'null_mode',
+        ):
+            with self.subTest(case=case), session_scope() as session:
+                child = session.query(AgentContextFeedbackRun).filter_by(run_id=child_id).one()
+                current = session.query(AgentContextFeedbackRun).filter_by(run_id=current_id).one()
+                if case == 'missing_receipt':
+                    snapshot = session.get(SignalDeciderDecisionSnapshot, snapshot_id)
+                    snapshot.created_at = observed
+                    snapshot.feedback_received_at = None
+                elif case == 'conflicting_receipt':
+                    summary = copy.deepcopy(current.summary_payload)
+                    receipt = summary['reused_feedback_evidence_by_role'][role][symbol]
+                    receipt['feedback_received_at'] = (observed - timedelta(seconds=1)).isoformat()
+                    current.summary_payload = summary
+                elif case == 'before_child_start':
+                    child.started_at = observed + timedelta(seconds=1)
+                else:
+                    changed = current if case == 'retry_mode_changed' else child
+                    changed.request_payload = {
+                        **changed.request_payload,
+                        'point_in_time_recovery': None if case == 'null_mode' else True,
+                    }
+                session.flush()
+                altered = self._service()._load_latest_decider_scope_state(
+                    source_market_date=self.market_date, _session=session,
+                )
+                session.rollback()
+                self.assertIsNone(altered['selected_by_key'][key])
+        with session_scope() as session:
+            child = session.query(AgentContextFeedbackRun).filter_by(run_id=child_id).one()
+            child.completed_at = ended + timedelta(seconds=1)
+        self.assertIsNone(selection()['selected_by_key'][key])
+        with session_scope() as session:
+            child = session.query(AgentContextFeedbackRun).filter_by(run_id=child_id).one()
+            child.completed_at = observed + timedelta(seconds=1)
+            current = session.query(AgentContextFeedbackRun).filter_by(run_id=current_id).one()
+            current.request_payload = {**current.request_payload, 'source_summary_run_id': 'other-summary'}
+        self.assertIsNone(selection()['selected_by_key'][key])
+        with session_scope() as session:
+            current = session.query(AgentContextFeedbackRun).filter_by(run_id=current_id).one()
+            current.request_payload = {**current.request_payload, 'source_summary_run_id': summary_id}
+            prior = session.query(AgentContextFeedbackRun).filter_by(run_id=prior_id).one()
+            prior.summary_payload = {'admission_lease_loss': {
+                **prior.summary_payload['admission_lease_loss'], 'owner_token_fingerprint': 'b' * 16,
+            }}
+        self.assertIsNone(selection()['selected_by_key'][key])
 
     def test_latest_snapshot_selection_reuses_prior_parent_child_snapshot(self) -> None:
         parent_a = f'parent-a-{uuid4().hex[:10]}'

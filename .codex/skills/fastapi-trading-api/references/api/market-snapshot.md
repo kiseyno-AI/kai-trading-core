@@ -43,17 +43,14 @@ Degradation behavior:
 
 ## Example request
 
-Breadth uses a completed same-date KIS master as an upper bound, not an exact
-provider population. `bounded` retains valid partial counts and their proof;
-`verified` means the observed count equals that upper bound. Missing or invalid
-proof remains `unverified`. Live consumers independently validate the proof and
-assign all potentially unobserved members to declines before evaluating the
-existing risk thresholds. No coverage-percentage cutoff replaces that risk check.
-The original scalar counts and `breadth_raw_buckets` always remain actual data.
+A completed same-date KIS master supplies an upper bound for each market.
+`bounded` retains valid partial counts and their proof. `verified` means the
+observed count equals that upper bound. Missing or invalid proof remains
+`unverified`. Live consumers independently validate proof and calculate
+breadth from observed advances, unchanged issues and declines.
 
-For example, this market-row fragment has 1,746 observed members and 92 unknown
-members. Risk evaluation uses 985 advances, 93 unchanged and 760 declines out of
-1,838, while the provider's actual decline count remains 668:
+This row has 1,746 observed issues, including 985 advances, 93 unchanged and
+668 declines. The gap of 92 affects coverage only. The decline ratio is 668 / 1,746.
 
 ```json
 {
@@ -75,7 +72,7 @@ members. Risk evaluation uses 985 advances, 93 unchanged and 760 declines out of
     "observed_symbol_count": 1746,
     "unobserved_symbol_count": 92,
     "coverage_ratio": 0.949946,
-    "risk_count_basis": "unobserved_as_decliners",
+    "risk_count_basis": "observed_only",
     "limit_bucket_semantics": "included_in_direction_counts",
     "verification_basis": "kis_directional_buckets_with_same_date_completed_master_upper_bound",
     "master_count_relation": "upper_bound",
@@ -105,15 +102,16 @@ available history, not a recovery judgment. Unverified/current-stale data is
 `unavailable`; insufficient history is `warming`. These states do not block the
 ordinary snapshot or daily/handoff paths. Reading adds no provider calls.
 
-The breadth lower bound counts only known advances; the upper bound also allows
-all unobserved members to be advances. `up_ratio_delta` compares current lower
-with anchor upper so missing members cannot manufacture improvement. Example
-optional market-row field:
+With `risk_count_basis="observed_only"`, both `up_ratio` and the v1 compatibility
+field `up_ratio_upper` equal advances divided by observed issues. `up_ratio_delta`
+subtracts the first observed ratio from the latest. Legacy cache rows retain the
+raw counts. Their old trend history is omitted until a new window starts.
 
 ```json
 {
   "intraday_context": {
     "schema_version": "krx_market_intraday_v1",
+    "risk_count_basis": "observed_only",
     "source": "kis_index_intraday_bar",
     "market": "KOSPI",
     "index_code": "0001",
@@ -124,11 +122,11 @@ optional market-row field:
     "membership_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "window_seconds": 600,
     "index_change_delta_pp": 0.18,
-    "up_ratio_delta": 0.03,
+    "up_ratio_delta": 0.04,
     "observations": [
-      {"observed_at": "2026-12-08T10:05:00+09:00", "value": 2700.0, "change_percent": 0.0, "up_ratio": 0.40, "up_ratio_upper": 0.41},
-      {"observed_at": "2026-12-08T10:10:00+09:00", "value": 2702.0, "change_percent": 0.07, "up_ratio": 0.42, "up_ratio_upper": 0.43},
-      {"observed_at": "2026-12-08T10:15:00+09:00", "value": 2705.0, "change_percent": 0.18, "up_ratio": 0.44, "up_ratio_upper": 0.45}
+      {"observed_at": "2026-12-08T10:05:00+09:00", "value": 2700.0, "change_percent": 0.0, "up_ratio": 0.40, "up_ratio_upper": 0.40},
+      {"observed_at": "2026-12-08T10:10:00+09:00", "value": 2702.0, "change_percent": 0.07, "up_ratio": 0.42, "up_ratio_upper": 0.42},
+      {"observed_at": "2026-12-08T10:15:00+09:00", "value": 2705.0, "change_percent": 0.18, "up_ratio": 0.44, "up_ratio_upper": 0.44}
     ]
   }
 }

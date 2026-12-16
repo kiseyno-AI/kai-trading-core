@@ -72,6 +72,7 @@ from app.orders.buy_authority_bridge import (
     build_core_buy_authority_observation,
     core_exec_buy_authority_bridge,
 )
+from app.orders.buy_authority_contract import OBSERVED_ONLY_MARKET_POLICY
 from app.orders.exec_payload_slimming import (
     compact_exec_item_link,
     compact_exec_readback,
@@ -108,6 +109,7 @@ from app.orders.next_open_execution import (
     _load_live_market_snapshot_context,
     _is_signal_trigger_entry_snapshot,
     _row_is_monitor_only_intraday_watch,
+    _specific_snapshot_krx_market,
     _trigger_entry_levels,
     _async_previous_trading_day,
     async_normalize_next_open_target_trade_date,
@@ -2647,6 +2649,40 @@ def _dispatch_group_requires_core_krx_buy_authority(
     )
 
 
+def _bound_krx_market(
+    row: SignalDeciderExecutionPlanItem,
+    snapshot: SignalDeciderDecisionSnapshot | None,
+) -> str | None:
+    if (
+        snapshot is None or snapshot.id != row.decision_snapshot_id
+        or snapshot.symbol != row.symbol or snapshot.market_date != row.source_market_date
+    ):
+        return None
+    return _specific_snapshot_krx_market(snapshot)
+
+
+def _open_authority_permits_row(
+    row: SignalDeciderExecutionPlanItem,
+    snapshots: dict[int, SignalDeciderDecisionSnapshot],
+    sync: dict[str, Any],
+) -> bool:
+    if sync.get('applies') is not True or not _dispatch_group_requires_core_krx_buy_authority(
+        route_family=_unsupported_exec_sizing_route_reason(getattr(row, 'traceability_payload', None)) or 'kis_krx_krw',
+        rows=[row],
+    ):
+        return True
+    accounts = sync.get('accounts')
+    authority = accounts.get(row.account_reference) if isinstance(accounts, dict) else None
+    if not isinstance(authority, dict):
+        return False
+    if 'allowed_markets' not in authority:
+        # Legacy observations require the aggregate all-markets ACK.
+        return authority.get('dispatch_allowed') is True
+    allowed = authority['allowed_markets']
+    market = _bound_krx_market(row, snapshots.get(row.decision_snapshot_id))
+    return market is not None and isinstance(allowed, (list, tuple)) and market in allowed
+
+
 class SignalDeciderExecClient:
     def __init__(
         self,
@@ -2914,14 +2950,31 @@ class SignalDeciderExecIntegrationService:
         }
         if not sync['applies']:
             return sync
-        if sync['route_action'] == 'allow' and isinstance(snapshot_context, dict):
+        evidence = route_authority.get('market_evidence') or []
+        if isinstance(snapshot_context, dict) and (
+            sync['route_action'] == 'allow' or any(item.get('action') == 'allow' for item in evidence)
+        ):
             attempted = _parse_aware_iso_datetime(snapshot_context.get('last_refresh_attempted_at'))
             succeeded = _parse_aware_iso_datetime(snapshot_context.get('last_refresh_succeeded_at'))
             if attempted is not None and (succeeded is None or attempted > succeeded):
                 # Another process may claim a new collection after our fast
                 # refresh returned; that old allow is not recovery evidence.
-                sync.update(route_action='block_new_buy', route_status='collection_in_flight')
-                return sync
+                sync.update(route_action='block_new_buy', route_status='collection_in_flight', source_observed_at=None)
+                if route_authority['action'] == 'allow':
+                    return sync
+                # Deliver a blocked peer immediately without republishing the old allow.
+                route_authority = {
+                    **route_authority,
+                    'status': 'unavailable', 'authoritative': False, 'observed_at': None,
+                    'reason_codes': list(dict.fromkeys([*route_authority['reason_codes'], 'collection_in_flight'])),
+                    'market_evidence': [
+                        {
+                            'market': item['market'], 'status': 'unavailable', 'authoritative': False,
+                            'action': 'block_new_buy', 'observed_at': None, 'reason_code': 'collection_in_flight',
+                        } if item['action'] == 'allow' else item
+                        for item in evidence
+                    ],
+                }
 
         configured_targets, target_errors = (
             signal_decider_next_open_execution_service._parse_account_targets()
@@ -2956,10 +3009,21 @@ class SignalDeciderExecIntegrationService:
                     scope_key=staged.scope_key,
                     client=self.client,
                 )
+                same_observation = (
+                    not staged.superseded
+                    and not flushed.errors
+                    and flushed.ack is not None
+                    and flushed.scope_key == staged.scope_key
+                    and flushed.ack.observation_id == flushed.observation_id == staged.observation_id
+                )
                 sync['accounts'][target.account_reference] = {
                     'scope_key': staged.scope_key,
                     'observation_id': staged.observation_id,
-                    'dispatch_allowed': flushed.dispatch_allowed,
+                    'dispatch_allowed': same_observation and flushed.dispatch_allowed,
+                    **(
+                        {'allowed_markets': list(flushed.allowed_markets) if same_observation else []}
+                        if observation.market_policy == OBSERVED_ONLY_MARKET_POLICY else {}
+                    ),
                     'errors': list(flushed.errors),
                     'ack': (
                         flushed.ack.model_dump(mode='json')
@@ -4184,36 +4248,14 @@ class SignalDeciderExecIntegrationService:
                 )
                 continue
 
-            requires_buy_authority = any(
-                _dispatch_group_requires_core_krx_buy_authority(
-                    route_family=route_family,
-                    rows=scoped_rows,
-                )
-                for (
-                    _scoped_account,
-                    _decision_agent_name,
-                    route_family,
-                ), scoped_rows in self._group_rows_by_dispatch_scope(
-                    group_rows
-                ).items()
-            )
-            if requires_buy_authority and buy_authority_sync.get('applies') is True:
-                synchronized_accounts = buy_authority_sync.get('accounts')
-                account_authority = (
-                    synchronized_accounts.get(group_account)
-                    if isinstance(synchronized_accounts, dict)
-                    else None
-                )
-                if not isinstance(account_authority, dict) or not account_authority.get(
-                    'dispatch_allowed'
-                ):
+            if buy_authority_sync.get('applies') is True:
+                snapshots = self._load_snapshots(group_rows)
+                if not all(_open_authority_permits_row(row, snapshots, buy_authority_sync) for row in group_rows):
                     results.append(
                         {
                             'plan_id': plan_id,
                             'status': 'activation_pending',
-                            'reason_code': (
-                                'core_exec_buy_authority_not_acknowledged'
-                            ),
+                            'reason_code': 'core_exec_buy_authority_not_acknowledged',
                         }
                     )
                     continue
@@ -4547,10 +4589,11 @@ class SignalDeciderExecIntegrationService:
                 for state in exec_states
             }
             delta_batch_key = next(iter(batch_keys)) if len(batch_keys) == 1 else None
+            snapshots = self._load_snapshots(group_rows)
             try:
                 payload, row_links = self._build_exec_plan_payload(
                     rows=group_rows,
-                    snapshots=self._load_snapshots(group_rows),
+                    snapshots=snapshots,
                     trigger=f'{trigger}_write_ahead_recovery',
                     delta_batch_key=delta_batch_key,
                 )
@@ -4795,53 +4838,21 @@ class SignalDeciderExecIntegrationService:
                         }
                     )
                     continue
-                required_authority_accounts = {
-                    scoped_account
-                    for (
-                        scoped_account,
-                        _decision_agent_name,
-                        route_family,
-                    ), scoped_rows in self._group_rows_by_dispatch_scope(
-                        group_rows
-                    ).items()
-                    if _dispatch_group_requires_core_krx_buy_authority(
-                        route_family=route_family,
-                        rows=scoped_rows,
+                # A persisted plan cannot be split without breaking its remote identity.
+                blocked_accounts = sorted({
+                    row.account_reference for row in group_rows
+                    if not _open_authority_permits_row(row, snapshots, buy_authority_sync)
+                })
+                if blocked_accounts:
+                    results.append(
+                        {
+                            'plan_id': plan_id,
+                            'status': 'not_found_pending_retry',
+                            'reason_code': 'core_exec_buy_authority_not_acknowledged',
+                            'blocked_account_references': blocked_accounts,
+                        }
                     )
-                }
-                if (
-                    required_authority_accounts
-                    and buy_authority_sync.get('applies') is True
-                ):
-                    synchronized_accounts = buy_authority_sync.get('accounts')
-                    account_results = (
-                        synchronized_accounts
-                        if isinstance(synchronized_accounts, dict)
-                        else {}
-                    )
-                    blocked_accounts = sorted(
-                        scoped_account
-                        for scoped_account in required_authority_accounts
-                        if not isinstance(
-                            account_results.get(scoped_account),
-                            dict,
-                        )
-                        or not account_results[scoped_account].get(
-                            'dispatch_allowed'
-                        )
-                    )
-                    if blocked_accounts:
-                        results.append(
-                            {
-                                'plan_id': plan_id,
-                                'status': 'not_found_pending_retry',
-                                'reason_code': (
-                                    'core_exec_buy_authority_not_acknowledged'
-                                ),
-                                'blocked_account_references': blocked_accounts,
-                            }
-                        )
-                        continue
+                    continue
                 try:
                     candidate_response = await self.client.post_execution_plan(
                         payload
@@ -5421,11 +5432,7 @@ class SignalDeciderExecIntegrationService:
         contract_rejected = []
         _, unsubmitted_rows = _partition_exec_dispatch_rows(rows, force=False)
         for row in unsubmitted_rows:
-            if (
-                buy_authority_sync.get('applies') is True
-                and (buy_authority_sync.get('accounts', {}).get(row.account_reference) or {}).get('dispatch_allowed') is not True
-                and not _row_is_monitor_only_intraday_watch(row)
-            ):
+            if not _open_authority_permits_row(row, snapshots, buy_authority_sync):
                 continue
             if not self._row_is_dispatchable(row):
                 continue
@@ -5456,11 +5463,12 @@ class SignalDeciderExecIntegrationService:
             rows = [row for row in rows if row.id not in rejected_ids]
         quantity_unprepared = []
         if settings.core_quantity_sizing_enabled:
-            quantity_rows = [
-                row for row in rows
-                if buy_authority_sync.get('applies') is not True
-                or (buy_authority_sync.get('accounts', {}).get(row.account_reference) or {}).get('dispatch_allowed') is True
-                or _row_is_monitor_only_intraday_watch(row)
+            # Preserve outstanding exposure in the reservation context even if its
+            # market no longer allows new entries. Only unsubmitted rows can be sized.
+            guarded_rows, pending_rows = _partition_exec_dispatch_rows(rows, force=False)
+            quantity_rows = guarded_rows + [
+                row for row in pending_rows
+                if _open_authority_permits_row(row, snapshots, buy_authority_sync)
             ]
             await self._core_quantity_service().prepare_initial(
                 rows=quantity_rows, snapshots=snapshots, dry_run=resolved_dry_run,
@@ -5513,7 +5521,7 @@ class SignalDeciderExecIntegrationService:
         skipped_group_count = len(quantity_unprepared)
         preview_plans: list[dict[str, Any]] = []
 
-        for (account_key, decision_agent_name, route_family), account_rows in grouped.items():
+        for (account_key, decision_agent_name, _route_family), account_rows in grouped.items():
             eligible_rows = [row for row in account_rows if self._row_is_dispatchable(row)]
             if not eligible_rows:
                 skipped_group_count += 1
@@ -5527,41 +5535,6 @@ class SignalDeciderExecIntegrationService:
                     }
                 )
                 continue
-
-            if (
-                _dispatch_group_requires_core_krx_buy_authority(
-                    route_family=route_family,
-                    rows=eligible_rows,
-                )
-                and buy_authority_sync.get('applies') is True
-            ):
-                account_authority = (
-                    buy_authority_sync.get('accounts', {}).get(account_key)
-                    if isinstance(buy_authority_sync.get('accounts'), dict)
-                    else None
-                )
-                if not isinstance(account_authority, dict) or not account_authority.get(
-                    'dispatch_allowed'
-                ):
-                    skipped_group_count += 1
-                    group_results.append(
-                        {
-                            'account_reference': account_key,
-                            'decision_agent_name': decision_agent_name,
-                            'dispatch_status': EXEC_DISPATCH_STATUS_SKIPPED,
-                            'message': (
-                                'Core OPEN buy authority was not acknowledged as '
-                                'allowing this exact Exec account scope.'
-                            ),
-                            'reason': 'core_exec_buy_authority_not_acknowledged',
-                            'eligible_count': len(eligible_rows),
-                            'buy_authority': account_authority,
-                            'buy_authority_errors': (
-                                buy_authority_sync.get('errors') or []
-                            ),
-                        }
-                    )
-                    continue
 
             already_dispatched_rows, dispatch_rows = _partition_exec_dispatch_rows(
                 eligible_rows,
@@ -5607,6 +5580,30 @@ class SignalDeciderExecIntegrationService:
                     }
                 )
                 continue
+
+            permitted = [
+                row for row in dispatch_rows
+                if _open_authority_permits_row(row, snapshots, buy_authority_sync)
+            ]
+            if len(permitted) != len(dispatch_rows):
+                skipped_group_count += 1
+                accounts = buy_authority_sync.get('accounts')
+                group_results.append(
+                    {
+                        'account_reference': account_key,
+                        'decision_agent_name': decision_agent_name,
+                        'dispatch_status': EXEC_DISPATCH_STATUS_SKIPPED,
+                        'message': 'Core OPEN buy authority did not allow this account and listing market.',
+                        'reason': 'core_exec_buy_authority_not_acknowledged',
+                        'eligible_count': len(dispatch_rows) - len(permitted),
+                        'buy_authority': accounts.get(account_key) if isinstance(accounts, dict) else None,
+                        'buy_authority_errors': buy_authority_sync.get('errors') or [],
+                    }
+                )
+                if not permitted:
+                    continue
+                dispatch_rows = permitted
+                eligible_rows = already_dispatched_rows + dispatch_rows
 
             delta_batch_key = (
                 _delta_dispatch_batch_key(dispatch_rows)
@@ -6622,6 +6619,43 @@ class SignalDeciderExecIntegrationService:
                 trigger=trigger,
             ),
         )
+
+    def monitoring_priority(self) -> dict[str, Any] | None:
+        """Read today's published ranks without starting a dashboard build or calling Exec."""
+        today = _utcnow().astimezone(MARKET_TIME_ZONE).date()
+        key = self._dashboard_cache_key(DASHBOARD_ENDPOINT_MONITORED_SYMBOLS, today, None)
+        record = self._dashboard_cache.get(key)
+        if record is None or record.payload.get('market_date') != today.isoformat():
+            return None
+        payload = record.payload
+        subscription = payload['realtime_subscription']
+        observation_symbols = set(subscription.get('observation_only_symbols') or ())
+        # Retain duplicate and contradictory rows so Exec can reject ambiguous evidence.
+        evidence_fields = (
+            'symbol', 'monitoring_statuses', 'exec_monitoring_active', 'exec_agent_approved',
+            'planned_intents', 'tactical_actions', 'handoff_intents', 'trigger_price',
+            'chase_limit_price', 'exec_runtime_exclusion_reason',
+        )
+        return {
+            'market_date': payload['market_date'],
+            'realtime_subscription': {
+                field: subscription[field]
+                for field in ('desired_symbols', 'observation_only_symbols', 'max_subscriptions')
+                if field in subscription
+            },
+            'source_coverage': {
+                'membership_complete': (payload.get('source_coverage') or {}).get('membership_complete'),
+            },
+            'freshness': {
+                field: payload['freshness'].get(field)
+                for field in ('market_date', 'generated_at')
+            },
+            'items': [
+                {field: item[field] for field in evidence_fields if field in item}
+                for item in payload['items']
+                if item['symbol'].strip() in observation_symbols
+            ],
+        }
 
     async def list_runtime_monitored_symbols(
         self,
@@ -8907,7 +8941,8 @@ class SignalDeciderExecIntegrationService:
             board_lock = asyncio.Lock()
             self._dashboard_build_locks[board_cache_key] = board_lock
         async with board_lock:
-            board = self._build_runtime_daily_board_payload(
+            board = await asyncio.to_thread(
+                self._build_runtime_daily_board_payload,
                 market_date=market_date,
                 refresh=True,
                 overview=overview,
@@ -8935,7 +8970,8 @@ class SignalDeciderExecIntegrationService:
                 monitored_lock
             )
         async with monitored_lock:
-            monitored = self._build_runtime_monitored_symbols_payload(
+            monitored = await asyncio.to_thread(
+                self._build_runtime_monitored_symbols_payload,
                 board=board,
                 refresh=True,
                 refresh_state=refresh_state,
@@ -9743,6 +9779,12 @@ class SignalDeciderExecIntegrationService:
             validation=validation,
             traceability=traceability,
         )
+        # Exec must read the same listing as the dispatch gate. Regime labels
+        # are advisory and cannot supply a missing or ambiguous listing.
+        market = _bound_krx_market(row, snapshot)
+        market_regime_context = {key: value for key, value in market_regime_context.items() if key != 'market'}
+        if market is not None:
+            market_regime_context = {'market': market, **market_regime_context}
         request_payload = _strip_signal_decider_only_labels(
             request_payload,
             decision_agent_name=row_decision_agent_name,
@@ -10251,6 +10293,7 @@ class SignalDeciderExecIntegrationService:
                 max_bytes=4 * 1024,
                 label='exec_market_regime_context',
                 essential_keys=(
+                    'market',
                     'schema_version',
                     'market_regime',
                     'posture',

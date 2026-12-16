@@ -43,11 +43,21 @@ holdings. Missing, ambiguous or mismatched evidence permits no new BUY allowance
 the normal plan/monitoring handoff, daily pipeline and protective SELL flow remain
 independent. Failed account evidence is retried after the event debounce below.
 
-Domestic account/ledger GETs also use
-`KIS_LEDGER_READ_MIN_INTERVAL_SECONDS` (default 1 second, per Core client) to
-spread simultaneous balance, asset and buying-power reads. This local pacing
-setting complements the general REST interval; broker quotas also cover other
-clients. Quote GETs and order POSTs retain their existing transport rules.
+One sizing pass derives both the account summary and positions from one
+paginated domestic balance. Both readings use the start time of that query.
+Asset and buying-power inquiries remain separate. Each pass requires fresh
+account evidence and complete holdings.
+
+Core and Exec jointly enforce a one-second floor on domestic trading GETs
+under `/uapi/domestic-stock/v1/trading/` to reduce KIS ledger rejections
+(`EGW00215`). This internal floor is checked together with the general
+REST budget. The checksummed `ledger_valid_until_ns` timestamp survives
+intervening quote reads and order POSTs, which use only general pacing.
+Setting `KIS_LEDGER_READ_MIN_INTERVAL_SECONDS` to zero disables only the
+additional per-client pacing. Both services need the same private cache,
+environment and application key. Update both writers together because
+legacy state can only identify the last general grant, which newer writers
+conservatively treat as a possible ledger read.
 
 An outside Core row with missing dispatch acceptance proof can still describe
 the same allowance already reported by Exec. Accounting matches exactly one
@@ -99,9 +109,13 @@ are excluded before replay; their entry window is never shifted. It retains
 non-entry, timeout, immature and missing-path records, instead of training only
 on completed winners and losers. Incomplete paths cannot become zero returns.
 An isolated read-only DB transaction has a bounded statement timeout; no new
-provider, agent or order call is introduced. A single background replay has a
-two-second caller wait limit; a slow replay continues filling the cache without
-blocking handoff or starting duplicate loads for another cohort. The stored daily
+provider, agent or order call is introduced. Both initial and renewed quantities
+overlap the shared replay with mandatory account reads. Initial preparation
+also overlaps the replay with optional strength collection.
+The calculator uses the original evidence cutoff and waits at most two more
+seconds for the replay before validating account freshness. A slow replay
+continues filling the cache without blocking handoff or starting duplicate
+loads for another cohort. The stored daily
 evidence cache keeps its original load cutoff and is reused only forward in time
 for at least fifteen minutes, or the configured event debounce plus five minutes
 when larger. This lets the first debounced retry consume a completed slow replay

@@ -228,37 +228,44 @@ class CoreQuantityRefreshService:
             'entry_closed': execution.get('entry_closed') is True,
         }
 
-    async def _attach_expectancy(self, candidates: list[dict], now: datetime, cost_bps: Decimal) -> None:
+    @staticmethod
+    def _reusable_expectancy(cutoff: datetime, now: datetime) -> bool:
+        ttl = timedelta(seconds=max(900, settings.core_quantity_event_refresh_seconds + 300))
+        return timedelta(0) <= now - cutoff < ttl
+
+    def _start_expectancy(self, candidates: list[dict], now: datetime) -> tuple[datetime, asyncio.Task | dict] | None:
         if not settings.core_quantity_expectancy_enabled:
-            return
-        eligible = []
+            return None
         for candidate in candidates:
-            if candidate.get('entry_expectancy_eligible') is True:
-                eligible.append(candidate)
-            else:
+            if candidate.get('entry_expectancy_eligible') is not True:
                 candidate['entry_expectancy'] = {
                     'schema_version': 'entry_expectancy_v1', 'status': 'unsupported_contract',
                     'allocation_multiplier': 1, 'expected_net_return_pct': None,
                     'reasons': ['not_original_trigger_wait'],
                 }
-        if not eligible:
+        if not any(candidate.get('entry_expectancy_eligible') is True for candidate in candidates):
+            return None
+        cached = self._expectancy_cache
+        if cached is not None and self._reusable_expectancy(cached[0], now):
+            return cached
+        pending = self._expectancy_load
+        if pending is None or pending[1].done():
+            task = asyncio.create_task(self._load_expectancy(now))
+            task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+            pending = self._expectancy_load = (now, task)
+        return pending
+
+    async def _attach_expectancy(self, candidates: list[dict], now: datetime, cost_bps: Decimal,
+                                 replay: tuple[datetime, asyncio.Task | dict] | None) -> None:
+        if replay is None:
             return
+        eligible = [candidate for candidate in candidates if candidate.get('entry_expectancy_eligible') is True]
+        cutoff, data = replay
         try:
-            cache_ttl = timedelta(seconds=max(900, settings.core_quantity_event_refresh_seconds + 300))
-            cached = self._expectancy_cache
-            if cached is not None and timedelta(0) <= now - cached[0] < cache_ttl:
-                data = cached[1]
-            else:
-                pending = self._expectancy_load
-                if pending is None or pending[1].done():
-                    task = asyncio.create_task(self._load_expectancy(now))
-                    task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
-                    pending = self._expectancy_load = (now, task)
-                if not timedelta(0) <= now - pending[0] < cache_ttl:
-                    raise ValueError('expectancy_evidence_cutoff_mismatch')
-                # One bounded background replay serves all cohorts. A slow DB read
-                # must not hold initial handoff or spawn duplicate replay threads.
-                data = await asyncio.wait_for(asyncio.shield(pending[1]), _EXPECTANCY_LOAD_TIMEOUT_SECONDS)
+            if not self._reusable_expectancy(cutoff, now):
+                raise ValueError('expectancy_evidence_cutoff_mismatch')
+            if isinstance(data, asyncio.Task):
+                data = await asyncio.wait_for(asyncio.shield(data), _EXPECTANCY_LOAD_TIMEOUT_SECONDS)
             if _object(data.get('audit')).get('reason') == 'stored_evidence_unavailable':
                 raise ValueError('stored_expectancy_evidence_unavailable')
             for candidate in eligible:
@@ -389,7 +396,9 @@ class CoreQuantityRefreshService:
         portfolio_risk, portfolio_audit = Decimal(0), {}
         cost_bps = Decimal(str(settings.signal_decider_next_open_non_spread_round_trip_cost_bps))
         cost_rate = cost_bps / 10000
-        await self._attach_expectancy(candidates, now, cost_bps)
+        # Overlap the optional stored replay with mandatory I/O. Keep its original
+        # cutoff and join before checking account freshness, including on renewal.
+        replay = self._start_expectancy(candidates, now)
         stock_strength = stock_strength_packets if stock_strength_packets is not None else await self._stock_strength(
             rows, snapshots, _elapsed_now(now, started), stock_strength_deadline or started + STOCK_STRENGTH_WAIT_SECONDS,
         )
@@ -461,12 +470,13 @@ class CoreQuantityRefreshService:
             usable = next(item for item in candidates if _decimal(item['chase_limit_price']) is not None
                           and _decimal(item['chase_limit_price']) > 0)
             account = rows[0].account_reference
-            summary, positions, buying_power = await asyncio.gather(
-                self.account_service.get_account_summary(account_reference=account),
-                self.account_service.get_positions(account_reference=account),
+            (summary, positions), buying_power = await asyncio.gather(
+                self.account_service.get_sizing_snapshot(account_reference=account),
                 self.account_service.get_buying_power(account_reference=account, symbol=usable['symbol'],
                                                      price=usable['chase_limit_price'], order_type='limit'),
             )
+            await self._attach_expectancy(candidates, now, cost_bps, replay)
+            replay = None
             checked_at = _elapsed_now(now, started)
             if not timedelta(0) <= checked_at - runtime_at <= timedelta(seconds=300):
                 raise ValueError('quantity_exec_account_state_stale')
@@ -524,6 +534,8 @@ class CoreQuantityRefreshService:
             account_error = _error_code(exc)
             # Incomplete portfolio evidence cannot fall through as a zero-risk account.
             cash, portfolio_risk = None, Decimal(0)
+            if replay is not None:
+                await self._attach_expectancy(candidates, now, cost_bps, replay)
         reserved_by_symbol = defaultdict(Decimal)
         for context in context_rows:
             execution = executions.get(context.id)

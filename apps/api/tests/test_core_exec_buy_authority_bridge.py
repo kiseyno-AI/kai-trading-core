@@ -74,6 +74,27 @@ def _route_authority(
     }
 
 
+def _independent_route(*, blocked: str | None = None, seconds: int = 0):
+    observed_at = OBSERVED_AT + timedelta(seconds=seconds)
+    route = _route_authority(observed_at=observed_at)
+    route['market_policy'] = 'observed_only_per_market_v1'
+    route['evaluated_at'] = (observed_at + timedelta(seconds=1)).isoformat()
+    evidence = route['market_evidence']
+    assert isinstance(evidence, list)
+    for item in evidence:
+        item['market_breadth'] = {
+            'up_count': 300, 'down_count': 600, 'flat_count': 100,
+            'market_symbol_count': 1000,
+        } if item['market'] == blocked else {
+            'up_count': 600, 'down_count': 300, 'flat_count': 100,
+            'market_symbol_count': 1000,
+        }
+        if item['market'] == blocked:
+            item.update(action='block_new_buy', reason_code='risk_off')
+            route.update(action='block_new_buy', reason_codes=['risk_off'])
+    return route
+
+
 class _FakeClient:
     def __init__(
         self,
@@ -81,7 +102,9 @@ class _FakeClient:
         fail: bool = False,
         fence_active: bool = False,
         scope_fingerprint: str = 'a' * 64,
+        allowed_markets: list[str] | None = None,
     ) -> None:
+        self.allowed_markets = allowed_markets
         self.fail = fail
         self.fence_active = fence_active
         self.scope_fingerprint = scope_fingerprint
@@ -106,6 +129,7 @@ class _FakeClient:
             'healthy_observation_count': 0,
             'changed_item_count': 0,
             'accepted_source_observed_at': payload['source_observed_at'],
+            **({'allowed_markets': self.allowed_markets} if self.allowed_markets is not None else {}),
         }
 
     async def post_execution_plan(
@@ -341,6 +365,7 @@ class CoreExecBuyAuthorityBridgeTests(unittest.IsolatedAsyncioTestCase):
             account_reference=ACCOUNT_REFERENCE,
         )
 
+        self.assertNotIn('market_policy', observation.model_dump(mode='json'))
         self.assertEqual(observation.action, 'allow')
         self.assertEqual(observation.scope.account_reference, ACCOUNT_REFERENCE)
         self.assertEqual(
@@ -455,6 +480,8 @@ class CoreExecBuyAuthorityBridgeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(route['action'], 'block_new_buy')
         self.assertEqual(route['status'], 'unavailable')
+        self.assertEqual(route['market_policy'], 'observed_only_per_market_v1')
+        self.assertEqual(route['reason_codes'], ['market_snapshot_unavailable'])
         self.assertFalse(route['authoritative'])
         self.assertIsNone(route['observed_at'])
 
@@ -979,6 +1006,133 @@ class CoreExecBuyAuthorityBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(outbox.status, 'acknowledged')
             self.assertEqual(state.delivery_status, 'acknowledged')
             self.assertFalse(state.remote_fence_active)
+
+        self.assertEqual(result.allowed_markets, ())
+        assert result.ack is not None
+        self.assertNotIn('allowed_markets', result.ack.model_dump(mode='json'))
+
+    async def test_independent_markets_require_matching_latest_ack_and_evidence(self) -> None:
+        observation = build_core_buy_authority_observation(
+            route_authority=_independent_route(blocked='KOSDAQ'),
+            runtime_mode='live', account_reference=ACCOUNT_REFERENCE,
+        )
+        staged = self.bridge.stage(observation)
+        client = _FakeClient(fence_active=True, allowed_markets=['KOSPI'])
+        result = await self.bridge.flush_scope(scope_key=staged.scope_key, client=client)
+        self.assertFalse(result.dispatch_allowed)
+        self.assertEqual(result.allowed_markets, ('KOSPI',))
+        self.assertEqual(client.payloads[0]['market_policy'], 'observed_only_per_market_v1')
+
+        with self.factory.begin() as session:
+            row = session.get(CoreExecBuyAuthorityOutbox, staged.observation_id)
+            assert row is not None and row.ack_payload is not None
+            previous = row.ack_payload
+        for updates in (
+            {'scope_fingerprint': 'f' * 64}, {'status': 'rejected_stale'},
+            {'observation_id': 'stale'}, {'material_fingerprint': 'f' * 64},
+            {'projection_pending': True}, {'allowed_markets': ['KOSDAQ']},
+            {'allowed_markets': ['KOSPI', 'KOSPI']}, {'allowed_markets': None},
+        ):
+            with self.subTest(updates=updates):
+                with self.factory.begin() as session:
+                    row = session.get(CoreExecBuyAuthorityOutbox, staged.observation_id)
+                    assert row is not None
+                    row.ack_payload = {**previous, **updates}
+                result = await self.bridge.flush_scope(scope_key=staged.scope_key, client=client)
+                self.assertEqual(result.allowed_markets, ())
+                self.assertFalse(result.dispatch_allowed)
+        with self.factory.begin() as session:
+            row = session.get(CoreExecBuyAuthorityOutbox, staged.observation_id)
+            assert row is not None
+            row.ack_payload = previous
+            row.payload = {**row.payload, 'reason_codes': ['tampered']}
+        result = await self.bridge.flush_scope(scope_key=staged.scope_key, client=client)
+        self.assertEqual(result.allowed_markets, ())
+        self.assertTrue(result.errors)
+
+    async def test_independent_markets_cannot_reuse_old_or_missing_proof(self) -> None:
+        for seconds, markets, expected in (
+            (0, ['KOSPI', 'KOSDAQ'], ('KOSPI', 'KOSDAQ')),
+            (1, None, ()),
+        ):
+            observation = build_core_buy_authority_observation(
+                route_authority=_independent_route(seconds=seconds),
+                runtime_mode='live', account_reference=ACCOUNT_REFERENCE,
+            )
+            staged = self.bridge.stage(observation)
+            pending = self.bridge._result(scope_key=staged.scope_key, errors=[])
+            self.assertFalse(pending.dispatch_allowed)
+            self.assertEqual(pending.allowed_markets, ())
+            result = await self.bridge.flush_scope(
+                scope_key=staged.scope_key, client=_FakeClient(allowed_markets=markets),
+            )
+            self.assertEqual(result.allowed_markets, expected)
+            self.assertEqual(result.dispatch_allowed, bool(expected))
+
+    async def test_only_latest_mixed_authority_can_release_the_opposite_market(self) -> None:
+        for seconds, blocked in enumerate(('KOSDAQ', 'KOSPI')):
+            observation = build_core_buy_authority_observation(
+                route_authority=_independent_route(blocked=blocked, seconds=seconds),
+                runtime_mode='live', account_reference=ACCOUNT_REFERENCE,
+            )
+            staged = self.bridge.stage(observation)
+            if not seconds:
+                failed = await self.bridge.flush_scope(
+                    scope_key=staged.scope_key, client=_FakeClient(fail=True),
+                )
+                self.assertEqual(failed.allowed_markets, ())
+        client = _FakeClient(fence_active=True, allowed_markets=['KOSDAQ'])
+        result = await self.bridge.flush_scope(scope_key=staged.scope_key, client=client)
+        self.assertEqual([p['observation_id'] for p in client.payloads], [staged.observation_id])
+        self.assertEqual(result.allowed_markets, ('KOSDAQ',))
+        self.assertFalse(result.dispatch_allowed)
+
+        # A healthy Core observation does not bypass Exec's remaining fence.
+        new = self.bridge.stage(build_core_buy_authority_observation(
+            route_authority=_independent_route(seconds=2),
+            runtime_mode='live', account_reference=ACCOUNT_REFERENCE,
+        ))
+        result = await self.bridge.flush_scope(scope_key=new.scope_key, client=client)
+        self.assertEqual(result.allowed_markets, ('KOSDAQ',))
+        self.assertFalse(result.dispatch_allowed)
+        self.assertEqual(
+            self.bridge._result(scope_key=new.scope_key, errors=['delivery busy']).allowed_markets,
+            (),
+        )
+        with self.factory.begin() as session:
+            state = session.get(CoreExecBuyAuthorityState, new.scope_key)
+            assert state is not None
+            state.account_reference = 'KIS:12345679-01'
+        self.assertEqual(self.bridge._result(scope_key=new.scope_key, errors=[]).allowed_markets, ())
+
+    async def test_regressed_market_does_not_suppress_fresh_peer(self) -> None:
+        recent = build_core_buy_authority_observation(
+            route_authority=_independent_route(blocked='KOSPI', seconds=10),
+            runtime_mode='live', account_reference=ACCOUNT_REFERENCE,
+        )
+        self.bridge.stage(recent)
+        for seconds in (11, 12):
+            route = _independent_route(seconds=seconds)
+            route['observed_at'] = OBSERVED_AT.isoformat()
+            route['market_evidence'][0]['observed_at'] = OBSERVED_AT.isoformat()
+            observation = build_core_buy_authority_observation(
+                route_authority=route, runtime_mode='live', account_reference=ACCOUNT_REFERENCE,
+            )
+            staged = self.bridge.stage(observation)
+            self.assertNotEqual(staged.observation_id, recent.observation_id)
+            self.assertFalse(staged.superseded)
+            self.assertEqual(self.bridge.stage(observation), staged)
+            client = _FakeClient(fence_active=True, allowed_markets=['KOSDAQ'])
+            result = await self.bridge.flush_scope(scope_key=staged.scope_key, client=client)
+            self.assertEqual(result.allowed_markets, ('KOSDAQ',))
+            self.assertFalse(result.dispatch_allowed)
+            evidence = client.payloads[-1]['market_evidence']
+            assert isinstance(evidence, list)
+            stale, fresh = evidence
+            self.assertEqual(stale['status'], 'unavailable')
+            self.assertIsNone(stale['observed_at'])
+            self.assertEqual(fresh['action'], 'allow')
+        self.assertTrue(self.bridge.stage(recent).superseded)
 
     def test_ack_schema_version_is_required_and_exact(self) -> None:
         base_ack = {

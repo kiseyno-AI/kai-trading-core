@@ -601,7 +601,7 @@ class MarketRegimeContextTests(unittest.TestCase):
         self.assertEqual(result['observed_at'], '2026-04-29T09:10:00+09:00')
         self.assertAlmostEqual(result['trading_value_expansion_ratio'], 1.5, places=4)
         self.assertEqual(result['market_breadth_context']['up_count'], 700)
-        self.assertEqual(result['market_breadth_context']['down_count'], 220)
+        self.assertEqual(result['market_breadth_context']['down_count'], 200)
         self.assertEqual(result['provenance']['baseline_source'], 'kis_market_snapshot_v1')
         self.assertEqual(result['provenance']['baseline_provider_field'], 'prdy_tr_pbmn')
         self.assertEqual(result['provenance']['baseline_relative_session'], 'previous')
@@ -678,7 +678,7 @@ class MarketRegimeContextTests(unittest.TestCase):
                 self.assertEqual(regime['market_regime'], 'normal')
                 self.assertLessEqual(regime['quantity_multiplier'], 1.0)
 
-    def test_build_market_open_drive_context_derives_conservative_provider_evidence(self) -> None:
+    def test_build_market_open_drive_context_derives_observed_provider_breadth(self) -> None:
         result = _build_market_open_drive_context(
             requested_market_date=date(2026, 4, 29),
             market='KOSPI',
@@ -697,7 +697,7 @@ class MarketRegimeContextTests(unittest.TestCase):
         self.assertAlmostEqual(result['early_continuation_pct'], 0.5587, places=4)
         self.assertAlmostEqual(result['trading_value_expansion_ratio'], 1.5, places=4)
         self.assertEqual(result['market_breadth_context']['up_count'], 700)
-        self.assertEqual(result['market_breadth_context']['down_count'], 220)
+        self.assertEqual(result['market_breadth_context']['down_count'], 200)
         self.assertEqual(result['market_breadth_context']['flat_count'], 50)
         self.assertEqual(result['market_breadth_context']['coverage_ratio'], round(950 / 970, 6))
         self.assertEqual(result['provenance']['baseline_coverage_ratio'], 1.0)
@@ -759,7 +759,7 @@ class MarketRegimeContextTests(unittest.TestCase):
         self.assertEqual(breadth['status'], 'unavailable')
         self.assertEqual(breadth['reason'], 'breadth_completeness_unverified')
 
-    def test_bounded_breadth_has_no_95_percent_cliff_and_counts_missing_as_declining(self) -> None:
+    def test_bounded_breadth_counts_only_observed_symbols_across_95_percent_coverage(self) -> None:
         for observed in (1746, 1747, 1748, 1838):
             with self.subTest(observed=observed):
                 snapshot = _stored_market_snapshot_context(
@@ -776,7 +776,7 @@ class MarketRegimeContextTests(unittest.TestCase):
                     expected_symbol_count=1838, observed_symbol_count=observed,
                     coverage_ratio=round(observed / 1838, 6),
                     unobserved_symbol_count=1838 - observed,
-                    risk_count_basis='unobserved_as_decliners',
+                    risk_count_basis='observed_only',
                 )
                 proof['expected_universe']['symbol_count'] = 1838
 
@@ -787,16 +787,16 @@ class MarketRegimeContextTests(unittest.TestCase):
                 )
                 breadth = context['market_breadth_context']
                 self.assertEqual(breadth['status'], 'available')
-                self.assertEqual(breadth['market_symbol_count'], 1838)
+                self.assertEqual(breadth['market_symbol_count'], observed)
                 self.assertEqual(breadth['up_count'], 985)
-                self.assertEqual(breadth['down_count'], 760)
+                self.assertEqual(breadth['down_count'], observed - 1078)
                 self.assertEqual(breadth['flat_count'], 93)
                 self.assertEqual(breadth['unobserved_symbol_count'], 1838 - observed)
-                self.assertEqual(breadth['risk_count_basis'], 'unobserved_as_decliners')
+                self.assertEqual(breadth['risk_count_basis'], 'observed_only')
                 self.assertEqual(breadth['raw_buckets']['decliners'], observed - 1078)
-                self.assertAlmostEqual(breadth['advance_decline_ratio'], 985 / 760)
+                self.assertAlmostEqual(breadth['advance_decline_ratio'], 985 / (observed - 1078))
 
-    def test_master_upper_bound_larger_than_provider_breadth_counts_missing_as_declining(self) -> None:
+    def test_legacy_master_upper_bound_is_only_used_for_coverage(self) -> None:
         snapshot = _stored_market_snapshot_context(
             as_of='2026-04-29T09:10:00+09:00'
         )
@@ -814,11 +814,11 @@ class MarketRegimeContextTests(unittest.TestCase):
         breadth = open_drive['market_breadth_context']
 
         self.assertEqual(breadth['status'], 'available')
-        self.assertEqual(breadth['market_symbol_count'], 970)
+        self.assertEqual(breadth['market_symbol_count'], 950)
         self.assertEqual(breadth['expected_symbol_count'], 970)
         self.assertEqual(breadth['observed_symbol_count'], 950)
         self.assertEqual(breadth['up_count'], 700)
-        self.assertEqual(breadth['down_count'], 220)
+        self.assertEqual(breadth['down_count'], 200)
         self.assertEqual(breadth['flat_count'], 50)
 
     def test_breadth_contract_rejects_subset_violation_and_observed_above_master(self) -> None:
@@ -1941,7 +1941,11 @@ class AgentContextReadServiceTests(unittest.TestCase):
                 self.assertEqual(item['market_regime_context']['recommended_exec_action'], 'reject')
                 self.assertEqual(item['market_breadth_context']['source'], 'kis_market_snapshot_v1')
                 self.assertEqual(item['market_breadth_context']['up_count'], 250)
-                self.assertEqual(item['market_breadth_context']['down_count'], 700)
+                self.assertEqual(item['market_breadth_context']['down_count'], 680)
+                breadth = item['market_regime_context']['market_breadth']
+                self.assertEqual(breadth['market_symbol_count'], 950)
+                self.assertEqual(breadth['down_ratio'], round(680 / 950, 4))
+                self.assertEqual(breadth['unobserved_symbol_count'], 20)
                 self.assertEqual(
                     item['context_provenance']['market_breadth_context']['source_provider'],
                     'kis_market_snapshot_v1',

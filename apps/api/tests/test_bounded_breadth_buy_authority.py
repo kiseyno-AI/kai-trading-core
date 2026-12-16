@@ -10,6 +10,7 @@ from app.orders.buy_authority_bridge import build_core_buy_authority_observation
 from app.orders.buy_authority_contract import (
     CoreBuyAuthorityObservationV1,
     core_buy_authority_material_fingerprint,
+    market_breadth_material_fingerprint,
 )
 from app.orders.next_open_execution import _current_route_live_market_buy_authority
 
@@ -21,11 +22,12 @@ OBSERVED_AT = '2026-12-08T11:50:00+09:00'
 def _snapshot_context(
     *,
     kosdaq_counts: tuple[int, int, int],
+    kospi_counts: tuple[int, int, int] = (639, 34, 235),
     observed_at: str = OBSERVED_AT,
 ) -> dict[str, Any]:
     markets = {}
     for key, expected, counts in (
-        ('kospi', 935, (639, 34, 235)),
+        ('kospi', 935, kospi_counts),
         ('kosdaq', 1838, kosdaq_counts),
     ):
         up, flat, down = counts
@@ -54,7 +56,7 @@ def _snapshot_context(
                 'observed_symbol_count': observed,
                 'unobserved_symbol_count': expected - observed,
                 'coverage_ratio': round(observed / expected, 6),
-                'risk_count_basis': 'unobserved_as_decliners',
+                'risk_count_basis': 'observed_only',
                 'limit_bucket_semantics': 'included_in_direction_counts',
                 'verification_basis': (
                     'kis_directional_buckets_with_same_date_completed_master_upper_bound'
@@ -173,6 +175,23 @@ def test_regular_session_normal_breadth_delivers_allow_after_strategy_window(
     assert all(item.reason_code == 'market_regime_normal' for item in observation.market_evidence)
 
 
+def test_observed_declines_above_60_percent_only_block_the_affected_market() -> None:
+    # KOSPI 561/909 is severe. KOSDAQ 1035/1745 is weak but below the same threshold.
+    observation = _observation(_snapshot_context(
+        kospi_counts=(306, 42, 561),
+        kosdaq_counts=(629, 81, 1035),
+    ))
+
+    assert observation.market_policy == 'observed_only_per_market_v1'
+    kospi, kosdaq = observation.market_evidence
+    assert (kospi.market, kospi.action, kospi.reason_code) == (
+        'KOSPI', 'block_new_buy', 'severe_market_breadth',
+    )
+    assert (kosdaq.market, kosdaq.action, kosdaq.reason_code) == (
+        'KOSDAQ', 'allow', 'weak_market_breadth',
+    )
+
+
 def test_same_time_breadth_correction_changes_authority_identity() -> None:
     before = _observation(_snapshot_context(kosdaq_counts=(650, 100, 996)))
     corrected = _observation(_snapshot_context(kosdaq_counts=(651, 100, 995)))
@@ -188,6 +207,7 @@ def test_same_time_breadth_correction_changes_authority_identity() -> None:
 def test_legacy_observation_fingerprint_survives_optional_breadth_proof() -> None:
     current = _observation(_snapshot_context(kosdaq_counts=(650, 100, 996)))
     legacy = current.model_dump(mode='python')
+    legacy.pop('market_policy', None)
     for evidence in legacy['market_evidence']:
         evidence.pop('breadth_fingerprint')
     # Captured from the original v1 encoder before adding numerical evidence.
@@ -216,23 +236,26 @@ def test_bounded_normal_markets_deliver_allow_across_former_95_percent_cliff(
 
 
 @pytest.mark.parametrize('session_time', ['11:50:00', '15:00:00'])
-def test_unknown_members_that_can_make_breadth_severe_deliver_explicit_block(
-    session_time: str,
+@pytest.mark.parametrize('basis', ['observed_only', 'unobserved_as_decliners'])
+def test_unknown_members_do_not_create_a_severe_decline_in_new_or_cached_proof(
+    session_time: str, basis: str,
 ) -> None:
-    # The observed sample advances 60%; assigning its 838 unknown members to
-    # declines exceeds the unchanged 60% severe decline threshold.
+    # Observed declines are 30.7%. Adding all 838 unknown members would exceed 60%.
     observed_at = f'2026-12-08T{session_time}+09:00'
-    observation = _observation(
-        _snapshot_context(kosdaq_counts=(600, 93, 307), observed_at=observed_at),
-        server_time=observed_at,
-    )
+    snapshot = _snapshot_context(kosdaq_counts=(600, 93, 307), observed_at=observed_at)
+    snapshot['payload']['markets']['kosdaq']['breadth_completeness']['risk_count_basis'] = basis
+    observation = _observation(snapshot, server_time=observed_at)
 
-    assert observation.action == 'block_new_buy'
+    assert observation.action == 'allow'
     assert observation.source_status == 'available'
     kosdaq = next(item for item in observation.market_evidence if item.market == 'KOSDAQ')
     assert kosdaq.authoritative is True
-    assert kosdaq.action == 'block_new_buy'
-    assert kosdaq.reason_code == 'severe_market_breadth'
+    assert kosdaq.action == 'allow'
+    assert kosdaq.reason_code == 'market_regime_normal'
+    assert kosdaq.breadth_fingerprint == market_breadth_material_fingerprint(
+        market='KOSDAQ', observed_at=datetime.fromisoformat(observed_at),
+        breadth={'up_count': 600, 'flat_count': 93, 'down_count': 307, 'market_symbol_count': 1000},
+    )
 
 
 @pytest.mark.parametrize(
@@ -241,6 +264,7 @@ def test_unknown_members_that_can_make_breadth_severe_deliver_explicit_block(
         'missing_digest', 'wrong_master_day', 'future_master', 'stale_quote',
         'wrong_provider_day', 'wrong_unobserved_count', 'wrong_risk_basis',
         'legacy_wrong_unobserved_count', 'legacy_wrong_risk_basis',
+        'verified_with_gap', 'verified_missing_unobserved_count', 'too_few_observations',
         'noninteger_directional_count', 'noninteger_master_count',
         'invalid_source', 'invalid_source_table', 'wrong_index',
         'cross_session_quote', 'future_quote', 'missing_index_proof',
@@ -257,7 +281,16 @@ def test_bounded_market_evidence_failures_still_deliver_block(
     )
     row = snapshot['payload']['markets']['kosdaq']
     master = row['breadth_completeness']['expected_universe']
-    if invalid_proof == 'missing_digest':
+    if invalid_proof == 'verified_with_gap':
+        row['breadth_completeness']['status'] = 'verified'
+    elif invalid_proof == 'verified_missing_unobserved_count':
+        proof = row['breadth_completeness']
+        proof.update(status='verified', expected_symbol_count=1746, coverage_ratio=1.0)
+        master['symbol_count'] = 1746
+        proof.pop('unobserved_symbol_count')
+    elif invalid_proof == 'too_few_observations':
+        snapshot = _snapshot_context(kosdaq_counts=(17, 1, 1), observed_at=observed_at.isoformat())
+    elif invalid_proof == 'missing_digest':
         master.pop('membership_sha256')
     elif invalid_proof == 'wrong_master_day':
         master['market_date'] = '2026-12-07'
@@ -292,6 +325,7 @@ def test_bounded_market_evidence_failures_still_deliver_block(
         proof = row['breadth_completeness']
         if invalid_proof.startswith('legacy_'):
             proof['status'] = 'verified'
+            proof.pop('risk_count_basis')
         if invalid_proof.endswith('unobserved_count'):
             proof['unobserved_symbol_count'] = 0
         else:

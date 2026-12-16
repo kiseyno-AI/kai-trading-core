@@ -10082,6 +10082,59 @@ class PykrxBackfillServiceTests(TestCase):
             'piotroski_filter_stage_debt_manifest_invalid',
         )
 
+    def test_residual_debt_preopen_pins_interrupted_decider_source(self) -> None:
+        service = PykrxBackfillService()
+        day = '2026-04-03'
+        cohort = ['000660', '005930']
+        prior, debt, eod = _residual_debt_terminal_progression_fixture(
+            factor_cohort=cohort, market_date=day,
+        )
+        prior.update(
+            status='failed', current_stage='signal_decider',
+            error_message='feedback retry lease ownership lost for prior at before_parent_finalization: heartbeat_refresh_grace_exceeded',
+        )
+        prior['run_metadata'].update(
+            resolved_stages=list(TERMINAL_FOLLOWUP_CONTINUATION_STAGES),
+            symbols=cohort, point_in_time_recovery=False,
+        )
+        prior['stages'] = {
+            'agent_feedback_summaries': {'status': 'completed'},
+            'signal_decider': {'status': 'failed'},
+        }
+        module = 'app.eod.pykrx_backfill.'
+        with (
+            patch(module + '_current_krx_calendar_date', return_value=date(2026, 4, 6)),
+            patch(module + 'get_market_state') as market,
+            patch(module + 'daily_pipeline_run_state_service.get_latest_run_for_context', return_value=prior),
+            patch(module + 'daily_pipeline_run_state_service.count_runs', return_value=1),
+            patch(module + '_resolve_followup_stage_debt_state', return_value={
+                'required': True, 'ready': True, 'state': debt, 'source': 'persisted_stage_debt',
+            }),
+            patch.object(service, '_persist_followup_stage_debt_state', return_value={'updated': True}),
+            patch(module + '_resolve_dart_followup_recovery_scope', return_value={'required': False}),
+            patch('app.eod.daily_pipeline_stages.daily_pipeline_stage_service.run',
+                  return_value={'triggered': False, 'status': 'blocked'}) as suffix,
+        ):
+            market.return_value.state = 'PREOPEN'
+            service._resume_auto_daily_followups_if_due(
+                market_date=day, latest_available_trade_date=day, latest_eod_run=eod,
+                markets=('KOSPI',), point_in_time_recovery=True, provider_admission_fence_owned=True,
+            )
+            prior['run_metadata']['interrupted_decider_pipeline_run_id'] = 606
+            prior['current_stage'] = 'next_open_execution_plan'
+            blocked = service._resume_auto_daily_followups_if_due(
+                market_date=day, latest_available_trade_date=day, latest_eod_run=eod,
+                markets=('KOSPI',), point_in_time_recovery=True, provider_admission_fence_owned=True,
+            )
+            self.assertEqual(blocked['reason'], 'interrupted_decider_recovery_incomplete')
+            suffix.assert_called_once()
+        request = suffix.call_args.kwargs
+        self.assertEqual(request['interrupted_decider_pipeline_run_id'], prior['id'])
+        self.assertEqual(request['stages'], list(TERMINAL_FOLLOWUP_CONTINUATION_STAGES))
+        self.assertEqual(request['symbols'], cohort)
+        self.assertTrue(request['reuse_existing_feedback'])
+        self.assertFalse(request['force'])
+
     def test_prior_date_residual_debt_runs_terminal_suffix_for_factor_cohort(
         self,
     ) -> None:
