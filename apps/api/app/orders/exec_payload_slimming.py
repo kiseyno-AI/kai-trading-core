@@ -1272,8 +1272,17 @@ def slim_signal_decider_exec_submission_payload(
     if max_bytes is None:
         max_bytes = SIGNAL_DECIDER_EXEC_SUBMISSION_MAX_BYTES
         # Reserve only the exact replay bytes. Diagnostics cannot consume the reserve.
-        if base_size <= max_bytes and proof_size - base_size <= _QUANTITY_REPLAY_MAX_BYTES:
-            max_bytes = max(max_bytes, proof_size)
+        replay_size = proof_size - base_size
+        if base_size <= max_bytes and 0 < replay_size <= _QUANTITY_REPLAY_MAX_BYTES:
+            # Fill reconciliation and event-driven sizing use the current readback.
+            # It must fit the ordinary budget independently of quantity evidence.
+            readback = optional_exec.get('readback')
+            if readback:
+                _with_field_if_fits(
+                    slimmed_payload, 'exec_dispatch', {**critical_exec, 'readback': readback},
+                    max_bytes=max_bytes + replay_size,
+                )
+            max_bytes = max(max_bytes, json_size_bytes(slimmed_payload))
     latest = _shallow_slim(payload.get('latest'))
     if proof_size > max_bytes:
         raise ValueError(

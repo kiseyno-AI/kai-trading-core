@@ -100,6 +100,23 @@ def test_quantity_replay_and_revocation_keep_distinct_bounded_proof_budgets() ->
         assert payload['revocation_history'] == history
         assert json_size_bytes(payload) <= 60 * 1024
 
+    readback = {
+        'last_synced_at': '2026-04-30T00:00:00+00:00',
+        'derived_state': {'open_quantity': '1', 'entry_filled_quantity': '1'},
+        'executions': {'status': 'ok', 'count': 1, 'items': [
+            {'id': 'fill-1', 'execution_plan_item_id': 'entry-1', 'quantity': '1', 'price': '50000'},
+        ]},
+    }
+    payload['exec_dispatch']['readback'] = readback
+    payload['latest'] = {'diagnostics': 'x' * 70_000}
+    for _ in range(2):
+        payload = slim_signal_decider_exec_submission_payload(payload).payload
+        assert payload['exec_dispatch']['readback'] == compact_exec_readback(readback)
+        assert payload['revision_history'] == [retirement]
+        assert payload['core_quantity_sizing'] == sizing
+        assert 'latest' not in payload
+        assert json_size_bytes(payload) <= 60 * 1024
+
     # A replacement can lose its HTTP response. Keep the binding needed
     # to prove the remote ACK before retrying anything.
     request = {
