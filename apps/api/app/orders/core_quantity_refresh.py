@@ -470,9 +470,8 @@ class CoreQuantityRefreshService:
             usable = next(item for item in candidates if _decimal(item['chase_limit_price']) is not None
                           and _decimal(item['chase_limit_price']) > 0)
             account = rows[0].account_reference
-            summary, positions, buying_power = await asyncio.gather(
-                self.account_service.get_account_summary(account_reference=account),
-                self.account_service.get_positions(account_reference=account),
+            (summary, positions), buying_power = await asyncio.gather(
+                self.account_service.get_sizing_snapshot(account_reference=account),
                 self.account_service.get_buying_power(account_reference=account, symbol=usable['symbol'],
                                                      price=usable['chase_limit_price'], order_type='limit'),
             )

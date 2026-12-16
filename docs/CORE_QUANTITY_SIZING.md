@@ -43,11 +43,21 @@ holdings. Missing, ambiguous or mismatched evidence permits no new BUY allowance
 the normal plan/monitoring handoff, daily pipeline and protective SELL flow remain
 independent. Failed account evidence is retried after the event debounce below.
 
-Domestic account/ledger GETs also use
-`KIS_LEDGER_READ_MIN_INTERVAL_SECONDS` (default 1 second, per Core client) to
-spread simultaneous balance, asset and buying-power reads. This local pacing
-setting complements the general REST interval; broker quotas also cover other
-clients. Quote GETs and order POSTs retain their existing transport rules.
+One sizing pass derives both the account summary and positions from one
+paginated domestic balance. Both readings use the start time of that query.
+Asset and buying-power inquiries remain separate. Each pass requires fresh
+account evidence and complete holdings.
+
+Core and Exec jointly enforce a one-second floor on domestic trading GETs
+under `/uapi/domestic-stock/v1/trading/` to reduce KIS ledger rejections
+(`EGW00215`). This internal floor is checked together with the general
+REST budget. The checksummed `ledger_valid_until_ns` timestamp survives
+intervening quote reads and order POSTs, which use only general pacing.
+Setting `KIS_LEDGER_READ_MIN_INTERVAL_SECONDS` to zero disables only the
+additional per-client pacing. Both services need the same private cache,
+environment and application key. Update both writers together because
+legacy state can only identify the last general grant, which newer writers
+conservatively treat as a possible ledger read.
 
 An outside Core row with missing dispatch acceptance proof can still describe
 the same allowance already reported by Exec. Accounting matches exactly one
