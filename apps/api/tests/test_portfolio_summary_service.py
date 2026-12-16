@@ -4,8 +4,9 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from app.brokers.kis.client import KISClientError
 from app.core.settings import settings
-from app.orders.account_inquiry_service import TradingAccountInquiryUpstreamError
+from app.orders.account_inquiry_service import TradingAccountInquiryService, TradingAccountInquiryUpstreamError
 from app.orders.portfolio_summary_service import PortfolioSummaryService
 
 
@@ -17,6 +18,13 @@ class FakePortfolioInquiryService:
         self.positions_results: dict[str, dict] = {}
         self.summary_exceptions: dict[str, Exception] = {}
         self.positions_exceptions: dict[str, Exception] = {}
+
+    async def get_portfolio_snapshot(self, **kwargs):
+        positions = await self.get_positions(**kwargs)
+        try:
+            return await self.get_account_summary(**kwargs), positions
+        except TradingAccountInquiryUpstreamError as exc:
+            return exc, positions
 
     async def get_account_summary(self, **kwargs):
         account_reference = kwargs['account_reference']
@@ -193,6 +201,43 @@ class PortfolioSummaryServiceTests(unittest.IsolatedAsyncioTestCase):
                 'returnedCount': 1,
             },
         )
+
+    async def test_dashboard_uses_one_fresh_balance_per_account_even_when_assets_fail(self) -> None:
+        client = SimpleNamespace(
+            fetch_domestic_account_balance=AsyncMock(return_value={
+                'output1': [{'pdno': '005930', 'hldg_qty': '10', 'prpr': '57200'}],
+                'output2': {'tot_evlu_amt': '3072000'},
+            }),
+            fetch_domestic_account_asset_summary=AsyncMock(return_value={'output2': {}}),
+        )
+        service = self._build_service()
+        service.account_inquiry_service = TradingAccountInquiryService(client=client)
+        first = await service.get_portfolio_summary()
+        self.assertEqual(client.fetch_domestic_account_balance.await_count, 1)
+        self.assertEqual(first['accounts'][0]['status'], 'synced')
+        self.assertEqual(first['accounts'][0]['holdings'][0]['symbol'], '005930')
+
+        client.fetch_domestic_account_asset_summary.side_effect = KISClientError('asset unavailable')
+        service = self._build_service()
+        service.account_inquiry_service = TradingAccountInquiryService(client=client)
+        partial = await service.get_portfolio_summary()
+        self.assertEqual(client.fetch_domestic_account_balance.await_count, 2)
+        account = partial['accounts'][0]
+        self.assertNotEqual(account['status'], 'synced')
+        self.assertNotIn('summary', account)
+        self.assertEqual(account['holdings'][0]['symbol'], '005930')
+        with self.assertRaises(TradingAccountInquiryUpstreamError):
+            await service.account_inquiry_service.get_sizing_snapshot(account_reference=account['id'])
+
+        client.fetch_domestic_account_balance.side_effect = KISClientError('balance unavailable')
+        service = self._build_service()
+        service.account_inquiry_service = TradingAccountInquiryService(client=client)
+        failed = await service.get_portfolio_summary()
+        self.assertEqual(client.fetch_domestic_account_balance.await_count, 4)
+        self.assertEqual(client.fetch_domestic_account_asset_summary.await_count, 3)
+        self.assertNotIn('holdings', failed['accounts'][0])
+        self.assertNotIn('summary', failed['accounts'][0])
+        self.assertNotEqual(failed['accounts'][0]['status'], 'synced')
 
     async def test_incomplete_holdings_coverage_degrades_authoritative_snapshot(self) -> None:
         account_reference = 'KIS:12345678-01'

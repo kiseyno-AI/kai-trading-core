@@ -125,13 +125,26 @@ class TradingAccountInquiryService:
     async def get_sizing_snapshot(
         self, *, account_reference: str,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        summary, positions = await self.get_portfolio_snapshot(account_reference=account_reference)
+        if isinstance(summary, TradingAccountInquiryError):
+            raise summary
+        return summary, positions
+
+    async def get_portfolio_snapshot(
+        self, *, account_reference: str,
+    ) -> tuple[dict[str, Any] | TradingAccountInquiryError, dict[str, Any]]:
+        """Preserve observed holdings if only the supplementary asset read fails."""
         scope = self._parse_account_scope(account_reference)
         # Bound both views by the start of the first balance page, even when
         # pagination or the supplementary asset inquiry takes time.
         as_of = _utc_now().isoformat()
         balance = await self._get_balance(scope)
-        summary = await self._summary_from_balance(scope, balance, as_of=as_of)
-        return summary, self._positions_from_balance(scope, balance, as_of=as_of)
+        positions = self._positions_from_balance(scope, balance, as_of=as_of)
+        try:
+            summary = await self._summary_from_balance(scope, balance, as_of=as_of)
+        except TradingAccountInquiryError as exc:
+            return exc, positions
+        return summary, positions
 
     async def _get_balance(self, scope: AccountScope) -> dict[str, Any]:
         try:
