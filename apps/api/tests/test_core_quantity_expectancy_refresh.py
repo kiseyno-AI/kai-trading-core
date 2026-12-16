@@ -61,6 +61,37 @@ def test_initial_quantity_precomputes_probability_evidence_without_rerunning_dec
     assert baseline['close'] == '100'
 
 
+def test_initial_wait_uses_replay_completed_during_required_account_reads(monkeypatch):
+    monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_expectancy_enabled', True)
+    monkeypatch.setattr(core_quantity_refresh, '_EXPECTANCY_LOAD_TIMEOUT_SECONDS', 0.05)
+    reading, finished = Event(), Event()
+    calls = []
+
+    def delayed(**kwargs):
+        calls.append(kwargs['as_of'])
+        assert reading.wait(timeout=2)
+        data = evidence(**kwargs)
+        data['audit']['as_of'] = kwargs['as_of'].isoformat()
+        finished.set()
+        return data
+
+    class ConcurrentAccounts(Accounts):
+        async def get_account_summary(self, **kwargs):
+            reading.set()
+            assert await asyncio.to_thread(finished.wait, 2)
+            return await super().get_account_summary(**kwargs)
+
+    row = plan_row()
+    service = CoreQuantityRefreshService(Integration(), ConcurrentAccounts(), expectancy_loader=delayed)
+    result = asyncio.run(service.prepare_initial([row], {1: watched_source()}, now=NOW, dry_run=True))
+
+    assert result['prepared_count'] == 1
+    forecast = row.submission_payload['core_quantity_sizing']['policy']['sizing_inputs']['entry_expectancy']
+    assert forecast['status'] == 'available'
+    assert len(calls) == 1
+    assert forecast['evidence_cutoff'] == calls[0].isoformat()
+
+
 def test_optional_evidence_failure_preserves_quantity_and_delivery(monkeypatch):
     monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_expectancy_enabled', True)
 

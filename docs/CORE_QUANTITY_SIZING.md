@@ -99,9 +99,12 @@ are excluded before replay; their entry window is never shifted. It retains
 non-entry, timeout, immature and missing-path records, instead of training only
 on completed winners and losers. Incomplete paths cannot become zero returns.
 An isolated read-only DB transaction has a bounded statement timeout; no new
-provider, agent or order call is introduced. A single background replay has a
-two-second caller wait limit; a slow replay continues filling the cache without
-blocking handoff or starting duplicate loads for another cohort. The stored daily
+provider, agent or order call is introduced. Both initial and renewed quantities
+start one shared replay alongside the existing strength and account reads.
+The calculator uses the original evidence cutoff and waits at most two more
+seconds for the replay before validating account freshness. A slow replay
+continues filling the cache without blocking handoff or starting duplicate
+loads for another cohort. The stored daily
 evidence cache keeps its original load cutoff and is reused only forward in time
 for at least fifteen minutes, or the configured event debounce plus five minutes
 when larger. This lets the first debounced retry consume a completed slow replay
