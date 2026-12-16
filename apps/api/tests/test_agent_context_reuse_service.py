@@ -52,7 +52,7 @@ class _EmptyScalars:
 
 class _ReuseExecuteResult:
     def all(self):
-        return [SimpleNamespace(id=101, symbol='005930')]
+        return [SimpleNamespace(id=101, symbol='005930', market='KOSPI', name_ko='삼성전자')]
 
     def scalars(self):
         return _EmptyScalars()
@@ -294,7 +294,7 @@ class _AuthoritativeSummarySession:
         self._results = iter(
             (
                 _FlexibleRowsResult(
-                    [SimpleNamespace(id=101, symbol='005930')]
+                    [SimpleNamespace(id=101, symbol='005930', market='KOSPI', name_ko='삼성전자')]
                 ),
                 _FlexibleRowsResult([feedback]),
                 _FlexibleRowsResult([failure]),
@@ -393,7 +393,7 @@ class _FundamentalCutoffReuseSession:
         )
         self._results = iter(
             (
-                _RowsResult([SimpleNamespace(id=101, symbol='005930')]),
+                _RowsResult([SimpleNamespace(id=101, symbol='005930', market='KOSPI', name_ko='삼성전자')]),
                 _RowsResult([feedback]),
                 _RowsResult(),
                 _RowsResult([run]),

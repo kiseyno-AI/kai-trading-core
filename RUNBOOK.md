@@ -501,6 +501,18 @@ Before the next KRX open, a delayed daily run rebuilds required DART evidence fo
 
 An exact inherited summary retry keeps its original point-in-time mode as part of the parent reuse contract, even when the surrounding next-day pipeline uses point-in-time recovery. Source/cutoff/scope validation, current-only collection guards and execution expiry remain in force; this does not authorize replaying unrelated stages.
 
+During an owned previous-session preopen recovery, a completed decision
+cohort may already cover the successful subset of a partial summary. Keep
+the original model input mode only when the original decision proof and
+the repaired summary agree on the exact source lineage, cutoff, policy day,
+financial division and frozen role assignments. Restrict reuse to the proven
+role, symbol, snapshot ID and child run ID. The existing freshness checks
+still reject changed inputs. Bind new work to the repaired summary. The
+pipeline remains in historical recovery and retains its execution window
+and admission checks. For KRX preferred shares, retry fingerprints apply
+the same DART exclusion as the original prompt while retaining valuation
+inputs.
+
 Recovery selects unresolved stages instead of replaying every later stage. It keeps source-valid feedback reuse enabled, including after prerequisite repair. Generic downstream retry metadata alone cannot reopen completed enrichment or certify completion. `followup_recovery_scope_unavailable` means the stage/symbol repair proof is missing; inspect that proof rather than forcing the full daily process. Published nulls and terminal optional degradation retain their existing meaning.
 
 Automatic recovery discovery charges the normal five-attempt limit only for runs that did not make verified progress. Once the raw count reaches the limit, Core validates the saved stage partitions and checks the source date, EOD ID, recovery run ID, single stage, terminal run status and selected symbols. A completed or partial attempt with verified success or terminal exclusions preserves retry capacity. Invalid evidence receives no credit. The separate one-time continuation and repair checks retain their original raw attempt counts.

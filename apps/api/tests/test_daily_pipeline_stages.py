@@ -8206,6 +8206,100 @@ class DailyPipelineStageServiceTests(unittest.TestCase):
             ].point_in_time_recovery
         )
 
+    def test_exact_summary_repair_preserves_only_proven_decider_input_mode(self) -> None:
+        from app.agent_context.run_modes import DAILY_RETRY_CYCLE_MODE
+        from app.eod.pykrx_backfill import _retryable_feedback_rearm_config
+
+        day = '2026-04-14'
+        cutoff = datetime.fromisoformat(day + 'T08:30:00+00:00')
+        symbols = ['000660', '005930']
+        frozen = {role: symbols for role in DECISION_SUPPORT_AGENT_NAMES}
+        scopes = {role: symbols for role in SUMMARIZER_AGENT_NAMES}
+        mode = FEEDBACK_SCOPE_MODE_DECIDER_SCOPE_FAST_PATH
+        common = {
+            'mode': DAILY_RETRY_CYCLE_MODE, 'fs_div': 'CFS', 'feedback_scope_mode': mode,
+            'point_in_time_recovery': False, 'knowledge_cutoff_at': cutoff.isoformat(),
+            'outer_batch_size': 20, 'policy_context_as_of_date': day,
+        }
+        summary = dict(common, roles=list(scopes), role_symbol_scopes=scopes,
+                       requested_symbols=symbols, prepared_decider_role_symbol_scopes=frozen)
+        decision = dict(common, roles=list(frozen), source_summary_run_id='original',
+                        role_symbol_scopes={role: symbols[:1] for role in frozen})
+        repaired = dict(summary, resumed_from_run_id='original')
+        parents = {'original': summary, 'prior': decision, 'fake-feedback-run': repaired}
+
+        def get_run(*, run_id):
+            return {'market_date': day, 'run_id': run_id, 'request_payload': parents[run_id],
+                    'status': 'partial' if run_id == 'original' else 'completed'}
+
+        proof = _terminal_decider_completion_proof(
+            symbols=symbols[:1], cutoff_at=cutoff, source_summary_run_id='original', run_id='prior',
+        )
+        self.assertNotIn('role_symbol_scopes', proof)
+        pipeline = {'market_date': day, 'stages': {
+            'agent_feedback_summaries': {'status': 'partial', 'details': {'result_summary': {
+                'run_id': 'original', 'prerequisites': {'ready': True},
+                'progress': {'summary': {'run_status': 'partial', 'failed_items': 1,
+                    'role_progress': {'eod-summarizer': {'retry_pending_symbols': 1}}}},
+            }}},
+            'signal_decider': {'status': 'completed', 'details': {'completion_scope_proof': proof},
+                               'source_run_ids': {'agent_feedback_run_id': 'prior'}},
+        }}
+        resolution = {
+            'ready': True, 'source_run_id': 'fake-feedback-run', 'knowledge_cutoff_at': cutoff,
+            'feedback_scope_mode': mode, 'requested_symbols': symbols,
+            'completed_scope_proof': {'schema_version': 'completed_summarizer_intersection_v1',
+                                      'completed_symbols': symbols, 'admitted_symbols': symbols},
+        }
+        for row, changes, expected_mode in (
+            (decision, {}, False),
+            (decision, {'policy_context_as_of_date': '2026-04-15'}, True),
+            (decision, {'point_in_time_recovery': True}, True),
+            (decision, {'source_summary_run_id': 'unrelated'}, True),
+            (decision, {'role_symbol_scopes': frozen}, True),
+            (proof, {'proof_digest': 'tampered'}, True),
+            (repaired, {'resumed_from_run_id': 'other'}, True),
+            (repaired, {'prepared_decider_role_symbol_scopes': {}}, True),
+        ):
+            with (
+                self.subTest(changes=changes), patch.dict(row, changes),
+                patch('app.eod.daily_pipeline_stages.get_market_state', return_value=MagicMock(
+                    state='PREOPEN', server_time='2026-04-15T05:10:00+09:00')),
+                patch('app.orders.next_open_execution.normalize_next_open_target_trade_date',
+                      return_value=date(2026, 4, 15)),
+                patch('app.agent_context.run_state_service.agent_context_feedback_run_state_service.get_run',
+                      side_effect=get_run),
+                patch('app.eod.daily_pipeline_stages.resolve_latest_completed_summary_knowledge_cutoff',
+                      return_value=resolution),
+                patch('app.orders.next_open_execution.signal_decider_next_open_execution_service.refresh_plan_items',
+                      return_value={'status': 'completed'}),
+            ):
+                config = _retryable_feedback_rearm_config(pipeline, market_date=day)
+                self.assertIsNotNone(config)
+                feedback = _FakeFeedbackRetryService()
+                DailyPipelineStageService(feedback_retry_service=feedback).run(
+                    market_date=day, symbols=symbols, stages=[
+                        'agent_feedback_summaries', 'signal_decider', 'next_open_execution_plan',
+                    ], resume_from_stage='agent_feedback_summaries', trigger='auto_eod_followup_resume',
+                    point_in_time_recovery=True, reuse_existing_feedback=True,
+                    provider_admission_fence_owned=True,
+                    inherit_feedback_prerequisite_admission=True, reused_eod_collection_run_id=7,
+                    inherited_feedback_retry_config=config,
+                )
+                decision_config = feedback.calls[1]['config']
+                self.assertIs(decision_config.point_in_time_recovery, expected_mode)
+                pins = decision_config.reusable_decision_identities
+                if expected_mode:
+                    self.assertIsNone(pins)
+                else:
+                    self.assertEqual(pins, frozenset(
+                        (item['decision_agent_name'], item['symbol'], item['decision_snapshot_id'],
+                         item['decision_run_id']) for item in proof['decision_identities']
+                    ))
+                self.assertIsNone(decision_config.reuse_parent_run_id)
+                self.assertEqual(decision_config.source_summary_run_id, 'fake-feedback-run')
+                self.assertTrue(self.run_state_service.runs[-1]['run_metadata']['point_in_time_recovery'])
+
     def test_feedback_rearm_keeps_parent_prerequisite_admission(self) -> None:
         feedback_retry_service = _FakeFeedbackRetryService()
         evaluation_service = _FakeSignalDeciderEvaluationService()

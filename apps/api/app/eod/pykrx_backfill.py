@@ -6453,6 +6453,64 @@ def _retryable_feedback_rearm_source_run_id(
     return inherited_source_run_id or None
 
 
+def _completed_decider_inputs_before_summary_retry(
+    pipeline_run: Mapping[str, Any], *, market_date: str,
+    summary_id: str, summary: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Only a proven earlier decision cohort can carry its model mode across midnight."""
+    from app.eod.daily_pipeline_stages import DailyPipelineStageService
+
+    stages = pipeline_run.get('stages')
+    stage = stages.get('signal_decider') if isinstance(stages, Mapping) else None
+    frozen = summary.get('prepared_decider_role_symbol_scopes')
+    if not (
+        isinstance(stage, Mapping) and stage.get('status') == 'completed'
+        and isinstance(stage.get('details'), Mapping)
+        and isinstance(stage.get('source_run_ids'), Mapping)
+        and _to_iso_date(pipeline_run.get('market_date')) == market_date
+        and summary.get('point_in_time_recovery') is False
+        and isinstance(frozen, dict) and set(frozen) == set(DECISION_SUPPORT_AGENT_NAMES)
+    ):
+        return None
+    proof = DailyPipelineStageService.validated_stage_completion_scope_proof(
+        'signal_decider', stage['details'].get('completion_scope_proof'),
+    )
+    if not (
+        proof and proof['source_summary_run_id'] == summary_id
+        and proof['source_run_id'] == stage['source_run_ids'].get('agent_feedback_run_id')
+        and proof['knowledge_cutoff_at'] == summary.get('knowledge_cutoff_at')
+        and proof['failed_items'] == 0 and proof['completed_items'] > 0
+    ):
+        return None
+    prior = agent_context_feedback_run_state_service.get_run(run_id=proof['source_run_id'])
+    request = prior.get('request_payload') if isinstance(prior, Mapping) else None
+    if not (
+        prior and prior.get('status') == 'completed' and prior.get('run_id') == proof['source_run_id']
+        and _to_iso_date(prior.get('market_date')) == market_date
+        and isinstance(request, Mapping) and request.get('mode') == DAILY_RETRY_CYCLE_MODE
+        and request.get('source_summary_run_id') == summary_id
+        and request.get('point_in_time_recovery') is False
+        and request.get('knowledge_cutoff_at') == proof['knowledge_cutoff_at']
+        and request.get('policy_context_as_of_date') == summary.get('policy_context_as_of_date') == market_date
+        and request.get('fs_div') == summary.get('fs_div')
+        and isinstance(request.get('role_symbol_scopes'), dict)
+        and set(request['role_symbol_scopes']) == set(frozen)
+    ):
+        return None
+    # Equal role scopes are omitted from the compact proof. Completed
+    # membership is explicit for both equal and independent cohorts.
+    for role, expected in proof['completed_symbols_by_role'].items():
+        actual = request['role_symbol_scopes'][role]
+        if not (
+            isinstance(actual, list) and isinstance(frozen[role], list)
+            and all(isinstance(code, str) for code in actual)
+            and sorted(actual) == sorted(expected)
+            and all(code in frozen[role] for code in actual)
+        ):
+            return None
+    return {'frozen_scopes': frozen, 'identities': proof['decision_identities']}
+
+
 def _retryable_feedback_rearm_config(
     pipeline_run: object,
     *,
@@ -6601,7 +6659,11 @@ def _retryable_feedback_rearm_config(
     idempotency_key = str(
         request_payload.get('idempotency_key') or ''
     ).strip() or None
+    prior_decisions = _completed_decider_inputs_before_summary_retry(
+        pipeline_run, market_date=market_date, summary_id=source_run_id, summary=request_payload,
+    ) if isinstance(pipeline_run, Mapping) else None
     return {
+        **({'completed_decider_inputs': prior_decisions} if prior_decisions else {}),
         'source_run_id': source_run_id,
         'roles': list(roles),
         'requested_symbols': list(requested_symbols),

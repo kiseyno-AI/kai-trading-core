@@ -3056,6 +3056,7 @@ class FeedbackRetryCycleConfig:
     progress_callback: Callable[..., Any] | None = None
     technical_codex_enabled: bool = False
     daily_codex_enabled: bool = False
+    reusable_decision_identities: frozenset[tuple[str, str, int, str]] | None = None
 
 
 def _prepared_summary_decider_scopes(
@@ -4582,6 +4583,16 @@ class AgentFeedbackRetryService:
             if decision is None:
                 return False
             reuse_evidence = self._reuse_feedback_evidence(decision)
+            if reuse_static_inputs is not None and role in DECISION_SUPPORT_AGENT_NAMES:
+                allowed = reuse_static_inputs.reusable_decision_identities
+                if allowed is not None:
+                    if decision.should_dispatch or not reuse_evidence:
+                        return False
+                    identity = (
+                        role, symbol, reuse_evidence['decision_snapshot_id'], reuse_evidence['feedback_run_id'],
+                    )
+                    if identity not in allowed:
+                        return False
             failure_shadowed_by_latest_lineage = bool(
                 decision.should_dispatch
                 and str(getattr(decision, 'reason', '') or '')
@@ -6403,7 +6414,9 @@ class AgentFeedbackRetryService:
             ),
         }
         reuse_static_inputs = (
-            FeedbackReuseStaticInputs()
+            FeedbackReuseStaticInputs(
+                reusable_decision_identities=getattr(config, 'reusable_decision_identities', None),
+            )
             if config.reuse_existing
             else None
         )

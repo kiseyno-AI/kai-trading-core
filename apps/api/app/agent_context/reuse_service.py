@@ -36,6 +36,7 @@ from app.db_models import (
     SignalDeciderDecisionSnapshot,
     Symbol,
 )
+from app.market.symbol_codes import is_krx_preferred_share
 
 
 FUNDAMENTAL_SUMMARIZER_AGENT_NAME = 'fundamental-summarizer'
@@ -106,6 +107,7 @@ class FeedbackReuseStaticInputs:
         tuple[str, str],
         Any | None,
     ] = field(default_factory=dict)
+    reusable_decision_identities: frozenset[tuple[str, str, int, str]] | None = None
 
 
 ROLE_TO_AGENT = {
@@ -614,14 +616,17 @@ class AgentContextReuseService:
         normalized_symbol = normalized_symbols[0]
 
         with session_scope() as session:
-            symbol_id = session.execute(
-                select(Symbol.id).where(Symbol.symbol == normalized_symbol)
-            ).scalar_one_or_none()
+            row = session.execute(
+                select(Symbol.id, Symbol.name_ko, Symbol.market).where(Symbol.symbol == normalized_symbol)
+            ).one_or_none()
             return self._build_fundamental_input_fingerprint_payload(
                 session=session,
                 market_date=normalized_market_date,
                 symbol=normalized_symbol,
-                symbol_id=int(symbol_id) if symbol_id is not None else None,
+                symbol_id=row.id if row is not None else None,
+                preferred_share=row is not None and is_krx_preferred_share(
+                    normalized_symbol, row.name_ko, row.market,
+                ),
                 fs_div=_resolve_fingerprint_db_fs_div(fs_div),
                 disclosures_limit=int(disclosures_limit),
                 knowledge_cutoff_at=(
@@ -688,11 +693,15 @@ class AgentContextReuseService:
 
         with session_scope() as session:
             symbol_rows = session.execute(
-                select(Symbol.id, Symbol.symbol)
+                select(Symbol.id, Symbol.symbol, Symbol.name_ko, Symbol.market)
                 .where(Symbol.symbol.in_(normalized_symbols))
             ).all()
             symbol_id_map = {str(row.symbol): int(row.id) for row in symbol_rows}
 
+            preferred_shares = {
+                row.symbol for row in symbol_rows
+                if is_krx_preferred_share(row.symbol, row.name_ko, row.market)
+            } if FUNDAMENTAL_SUMMARIZER_AGENT_NAME in requested_roles else set()
             if static_inputs is not None:
                 self._refresh_latest_source_updated_at_cache(
                     session=session,
@@ -1111,6 +1120,7 @@ class AgentContextReuseService:
                                     market_date=normalized_market_date,
                                     symbol=symbol,
                                     symbol_id=symbol_id,
+                                    preferred_share=symbol in preferred_shares,
                                     fs_div=normalized_fs_div,
                                     disclosures_limit=(
                                         normalized_disclosures_limit
@@ -2033,6 +2043,7 @@ class AgentContextReuseService:
         market_date: date,
         symbol: str,
         symbol_id: int | None,
+        preferred_share: bool,
         fs_div: str | None,
         disclosures_limit: int,
         knowledge_cutoff_at: datetime | None,
@@ -2041,6 +2052,7 @@ class AgentContextReuseService:
             _build_fundamentals_summary,
             _build_recent_dart_events_context,
             _build_valuation_context,
+            _preferred_share_not_applicable,
             _serialize_disclosure,
         )
         from app.dart.fundamentals_store import (
@@ -2049,7 +2061,9 @@ class AgentContextReuseService:
         from app.dart.store import _serialize_event
 
         fundamentals_items = (
-            dart_fundamentals_repository.list_stored_fundamentals_summary(
+            []
+            if preferred_share
+            else dart_fundamentals_repository.list_stored_fundamentals_summary(
                 stock_codes=[symbol],
                 fs_div=fs_div,
                 captured_before=knowledge_cutoff_at,
@@ -2080,7 +2094,7 @@ class AgentContextReuseService:
                     DartDisclosureEvent.rcept_no.desc(),
                 ).limit(disclosures_limit)
             ).scalars().all()
-            if disclosures_limit > 0
+            if not preferred_share and disclosures_limit > 0
             else []
         )
         disclosure_payloads = [
@@ -2092,6 +2106,10 @@ class AgentContextReuseService:
             fundamentals=fundamentals,
             storage_unavailable=False,
         )
+        if preferred_share:
+            not_applicable = _preferred_share_not_applicable()
+            fundamentals.update(not_applicable)
+            recent_dart_events.update(not_applicable)
 
         valuation_rows_by_category: dict[str, dict[str, Any]] = {}
         if symbol_id is not None:
