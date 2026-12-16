@@ -61,6 +61,83 @@ def test_initial_quantity_precomputes_probability_evidence_without_rerunning_dec
     assert baseline['close'] == '100'
 
 
+def test_initial_wait_uses_replay_completed_during_required_account_reads(monkeypatch):
+    monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_expectancy_enabled', True)
+    monkeypatch.setattr(core_quantity_refresh, '_EXPECTANCY_LOAD_TIMEOUT_SECONDS', 0.05)
+    reading, finished = Event(), Event()
+    calls = []
+
+    def delayed(**kwargs):
+        calls.append(kwargs['as_of'])
+        assert reading.wait(timeout=2)
+        data = evidence(**kwargs)
+        data['audit']['as_of'] = kwargs['as_of'].isoformat()
+        finished.set()
+        return data
+
+    class ConcurrentAccounts(Accounts):
+        async def get_account_summary(self, **kwargs):
+            reading.set()
+            assert await asyncio.to_thread(finished.wait, 2)
+            return await super().get_account_summary(**kwargs)
+
+    row = plan_row()
+    service = CoreQuantityRefreshService(Integration(), ConcurrentAccounts(), expectancy_loader=delayed)
+    result = asyncio.run(service.prepare_initial([row], {1: watched_source()}, now=NOW, dry_run=True))
+
+    assert result['prepared_count'] == 1
+    forecast = row.submission_payload['core_quantity_sizing']['policy']['sizing_inputs']['entry_expectancy']
+    assert forecast['status'] == 'available'
+    assert len(calls) == 1
+    assert forecast['evidence_cutoff'] == calls[0].isoformat()
+
+
+def test_renewal_uses_replay_and_preserves_prices_when_optional_strength_fails(persisted_runtime, monkeypatch):
+    integration, accounts, accept = persisted_runtime
+    source = watched_source()
+    monkeypatch.setattr(integration, '_load_snapshots', lambda rows: {1: source})
+    monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_expectancy_enabled', True)
+    monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_stock_strength_enabled', True)
+
+    class UnavailableStrength:
+        async def collect(self, *args, **kwargs):
+            raise TimeoutError('optional history unavailable')
+
+    service = CoreQuantityRefreshService(
+        integration, accounts, expectancy_loader=evidence, stock_strength_evidence=UnavailableStrength(),
+    )
+    rows = integration._load_next_open_rows(target_trade_date=NOW.date())
+    result = asyncio.run(service.prepare_initial(rows, {1: source}, now=NOW))
+    assert result['prepared_count'] == 1
+    accept()
+    accounts.now = NOW + timedelta(hours=2)
+    renewed = asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))
+
+    assert renewed['updated_count'] == 1
+    request = integration.client.calls[0]['items'][0]
+    assert request['sizing_inputs']['entry_expectancy']['status'] == 'available'
+    assert not {'trigger_price', 'chase_limit_price', 'target_price', 'stop_loss_price'} & request.keys()
+    assert request['revision'] == 2
+
+
+def test_completed_replay_cannot_fund_a_watch_when_account_read_fails(monkeypatch):
+    monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_expectancy_enabled', True)
+
+    class UnavailableAccounts(Accounts):
+        async def get_buying_power(self, **kwargs):
+            raise TimeoutError('unavailable')
+
+    row = plan_row()
+    service = CoreQuantityRefreshService(Integration(), UnavailableAccounts(), expectancy_loader=evidence)
+    result = asyncio.run(service.prepare_initial([row], {1: watched_source()}, now=NOW, dry_run=True))
+    policy = row.submission_payload['core_quantity_sizing']['policy']
+
+    assert result['prepared_count'] == 1
+    assert policy['target_quantity'] == 0
+    assert policy['sizing_inputs']['account_error'] == 'TimeoutError'
+    assert policy['sizing_inputs']['entry_expectancy']['status'] == 'available'
+
+
 def test_optional_evidence_failure_preserves_quantity_and_delivery(monkeypatch):
     monkeypatch.setattr(core_quantity_refresh.settings, 'core_quantity_expectancy_enabled', True)
 
