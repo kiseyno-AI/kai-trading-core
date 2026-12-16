@@ -51,6 +51,8 @@ evidence older than 300 seconds are rejected rather than treated as risk-free.
 Role-specific numeric entry-pattern planning and its exact final-decider-only
 refresh procedure are documented in [ENTRY_PATTERN_PLANNING.md](docs/ENTRY_PATTERN_PLANNING.md).
 
+See [weekly numeric research](docs/WEEKLY_NUMERIC_REVIEW.md) for the isolated Saturday screen and its summary-only review.
+
 ## Goal
 Run `kai-trading-core` as a 24/7 local service.
 
