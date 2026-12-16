@@ -51,7 +51,7 @@ from app.eod.scope_outcomes import (
 )
 from app.eod.stage_heartbeat import PeriodicStageHeartbeat
 from app.market.clock import get_market_state
-from app.market.daily_bar import daily_bar_integer, valid_daily_ohlcv
+from app.market.daily_bar import daily_bar_integer, valid_daily_ohlcv, verified_daily_turnover
 from app.market.session import previous_krx_trading_date
 from app.market.symbol_codes import normalize_krx_short_code
 from app.market_data_store import (
@@ -2913,13 +2913,6 @@ def _frame_value(frame: Any, symbol: str, column: str) -> Any:
     return None
 
 
-def _to_int_or_none(value: Any) -> int | None:
-    try:
-        return daily_bar_integer(value) or None
-    except ValueError:
-        return None
-
-
 def _exact_daily_bars(
     bars: Sequence[Mapping[str, Any]],
     *,
@@ -2973,6 +2966,8 @@ def _summarize_turnover_coverage(counters: Mapping[str, Any]) -> dict[str, Any]:
         'provider_turnover_bars': provider_turnover_bars,
         'zero_volume_bars': zero_volume_bars,
         'invalid_turnover_bars': invalid_turnover_bars,
+        **({'unpaired_turnover_bars': counters['unpaired_turnover_bars']}
+           if counters.get('unpaired_turnover_bars') else {}),
         'market_fetch_attempts': int(counters.get('market_fetch_attempts') or 0),
         'market_fetch_failures': market_fetch_failures,
         'coverage_ratio': (
@@ -2983,6 +2978,22 @@ def _summarize_turnover_coverage(counters: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _compatible_turnover(bar: Mapping[str, Any], frame: Any, symbol: str) -> int | None:
+    """Keep per-symbol OHLCV authoritative even when the market frame includes other trades."""
+    volume = bar.get('volume')
+    low, high = bar.get('low_price'), bar.get('high_price')
+    direct = verified_daily_turnover(
+        low=low, high=high, volume=volume, source_volume=volume, amount=bar.get('turnover'),
+    )
+    if direct is not None:
+        return direct
+    return verified_daily_turnover(
+        low=low, high=high, volume=volume,
+        source_volume=_frame_value(frame, symbol, '거래량'),
+        amount=_frame_value(frame, symbol, '거래대금'),
+    )
+
+
 def _enrich_bars_with_market_turnover(
     *,
     bars: list[dict[str, Any]],
@@ -2991,6 +3002,7 @@ def _enrich_bars_with_market_turnover(
     dependencies: PykrxPipelineDependencies,
     market_turnover_cache: dict[tuple[str, str], Any],
     turnover_coverage: dict[str, int] | None = None,
+    unpaired_by_date: dict[str, dict[str, int]] | None = None,
     run_id: int | None,
 ) -> list[dict[str, Any]]:
     coverage = turnover_coverage
@@ -3032,7 +3044,8 @@ def _enrich_bars_with_market_turnover(
                     error_type=type(exc).__name__,
                     error_message=str(exc),
                 )
-        provider_turnover = _to_int_or_none(_frame_value(market_turnover_cache.get(cache_key), symbol, '거래대금'))
+        frame = market_turnover_cache.get(cache_key)
+        provider_turnover = _compatible_turnover(bar, frame, symbol)
         updated = dict(bar)
         if provider_turnover is not None:
             updated['turnover'] = provider_turnover
@@ -3041,16 +3054,22 @@ def _enrich_bars_with_market_turnover(
             enriched.append(updated)
             continue
         updated['turnover'] = 0
-        raw_volume = bar.get('volume')
-        try:
-            volume = int(raw_volume) if raw_volume is not None else None
-        except (TypeError, ValueError):
-            volume = None
+        volume = bar.get('volume')
+        # Distinct valid sessions cannot be reconciled by retrying the same request.
+        market_bar = _bar_from_exact_market_frame(frame, symbol=symbol, market_date=trade_date) if volume else None
+        if not volume:
+            counter = 'zero_volume_bars'
+        elif bar.get('turnover') == 0 and market_bar and market_bar['volume'] != volume and verified_daily_turnover(
+            low=market_bar['low_price'], high=market_bar['high_price'], volume=market_bar['volume'],
+            source_volume=market_bar['volume'], amount=market_bar['turnover'],
+        ) is not None:
+            counter = 'unpaired_turnover_bars'
+            if unpaired_by_date is not None:
+                unpaired_by_date.setdefault(trade_date, {})[symbol] = int(volume)
+        else:
+            counter = 'invalid_turnover_bars'
         if coverage is not None:
-            if volume == 0:
-                coverage['zero_volume_bars'] += 1
-            else:
-                coverage['invalid_turnover_bars'] += 1
+            coverage[counter] = coverage.get(counter, 0) + 1
         enriched.append(updated)
     return enriched
 
@@ -3989,6 +4008,7 @@ def run_market_data_pipeline(
     try:
         market_turnover_cache: dict[tuple[str, str], Any] = {}
         turnover_coverage_counters: dict[str, int] = {}
+        turnover_unpaired_by_date: dict[str, dict[str, int]] = {}
         turnover_invalid_symbols: list[str] = []
         for index, item in enumerate(symbols):
             symbol_started_at = time.perf_counter()
@@ -4126,6 +4146,7 @@ def run_market_data_pipeline(
                     dependencies=dependencies,
                     market_turnover_cache=market_turnover_cache,
                     turnover_coverage=turnover_coverage_counters,
+                    unpaired_by_date=turnover_unpaired_by_date,
                     run_id=run_id,
                 )
                 if (
@@ -4133,6 +4154,8 @@ def run_market_data_pipeline(
                     > invalid_turnover_before
                 ):
                     turnover_invalid_symbols.append(item.symbol)
+                if turnover_unpaired_by_date:
+                    run_metadata['turnover_unpaired_by_date'] = turnover_unpaired_by_date
                 persisted_count = dependencies.persist_daily_price_bars(
                     item.symbol,
                     bars,

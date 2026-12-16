@@ -21,6 +21,7 @@ from app.db_models import DailyPriceBar, DailyPykrxEnrichmentRow, Symbol
 from app.eod.finality import validate_finalized_krx_write_date
 from app.eod.market_membership import validate_market_membership_snapshot
 from app.eod.pykrx_import import import_pykrx_stock, pykrx_request_context
+from app.market.daily_bar import daily_bar_integer
 from app.market.session import previous_krx_trading_date
 from app.market_data_store import (
     load_daily_market_relative_contexts,
@@ -565,6 +566,13 @@ def _prepare_rows_for_persistence(
         }
         for row in rows
     ]
+
+
+def _daily_total(value: Any) -> int | None:
+    try:
+        return daily_bar_integer(value)
+    except ValueError:
+        return None
 
 
 def _to_int(value: Any) -> int | None:
@@ -2718,8 +2726,8 @@ class PykrxEnrichmentService:
                             'market': market,
                             'close_price': _to_int(_frame_value(market_cap_frame, symbol, '종가')),
                             'market_cap': _to_int(_frame_value(market_cap_frame, symbol, '시가총액')),
-                            'volume': _to_int(_frame_value(market_cap_frame, symbol, '거래량')),
-                            'trading_value': _to_int(_frame_value(market_cap_frame, symbol, '거래대금')),
+                            'volume': _daily_total(_frame_value(market_cap_frame, symbol, '거래량')),
+                            'trading_value': _daily_total(_frame_value(market_cap_frame, symbol, '거래대금')),
                             'listed_shares': _to_int(_frame_value(market_cap_frame, symbol, '상장주식수')),
                             **valuation_metrics,
                             'valuation_availability_status': (

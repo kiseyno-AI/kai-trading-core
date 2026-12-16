@@ -336,6 +336,7 @@ class DailyTurnoverRepairService:
         markets: Sequence[str] = DEFAULT_TURNOVER_REPAIR_MARKETS,
         apply: bool = False,
         allow_partial_verified: bool = False,
+        fill_missing_turnover_only: bool = False,
     ) -> dict[str, Any]:
         normalized_date = _normalize_market_date(market_date)
         normalized_markets = _normalize_markets(markets)
@@ -514,6 +515,8 @@ class DailyTurnoverRepairService:
                 if allow_partial_verified
                 else {}
             )
+            if fill_missing_turnover_only:
+                patcher_options['fill_missing_turnover_only'] = True
             try:
                 repair_result = self.turnover_patcher(
                     market_date=iso_date,

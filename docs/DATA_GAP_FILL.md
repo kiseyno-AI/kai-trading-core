@@ -42,7 +42,7 @@ Out of scope, by design:
 |---|---|---|---|
 | `signal_features_missing` | symbols with a bar on a session but no signal-feature row | A | `stored_signal_feature_backfill.apply_backfill` |
 | `participation_context_missing` | session has signal-feature rows but no participation-context row, or its recorded `captured_symbol_count` differs from the row count | A | rebuild from the stored signal-feature rows (after the fixer above) |
-| `turnover_incomplete` | active KOSPI/KOSDAQ bars with `volume > 0` and `turnover = 0` | A | `turnover_repair` with `allow_partial_verified` (provider OHLC must equal stored OHLC; volume and turnover may only increase) |
+| `turnover_incomplete` | active KOSPI/KOSDAQ bars with `volume > 0` and `turnover = 0`, excluding a volume difference documented by the same run, date and symbol | A | `turnover_repair` with `allow_partial_verified` and `fill_missing_turnover_only` (OHLC and volume must match, and the cash total must fit the daily range) |
 | `provisional_bars` | not wired since 2026-11-08: the market-wide frame is not the KRX regular session, so its differences from stored bars are not defects (see RUNBOOK "Daily bar reconciliation") | B | — |
 | `missing_bars` | official frame lists a symbol with no stored bar (same sessions) | B | report only |
 
@@ -67,8 +67,8 @@ All of the following must hold, otherwise the tick is a no-op:
 * Only sessions **strictly before today's KRX date** and passing
   `validate_finalized_krx_write_date`.
 * Only the last `DATA_GAP_FILL_LOOKBACK_TRADING_DAYS` sessions (default 10).
-* Fixers only **add** missing rows or **raise** volume/turnover to
-  provider-verified values. They never delete and never lower a value.
+* Fixers add missing rows or fill a missing turnover with a verified
+  amount. They preserve volume and existing positive turnover.
 
 ## Execution model
 

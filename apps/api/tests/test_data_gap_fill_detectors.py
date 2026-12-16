@@ -172,6 +172,26 @@ class DetectorSqlTests(unittest.TestCase):
             self._with_session(lambda session: None, lambda: gap_fill.detect_participation_context_missing(D1.isoformat()))
         )
 
+    def test_only_verified_session_differences_avoid_gap_fill(self) -> None:
+        from app.db_models import EODCollectionRun
+
+        def setup(session):
+            for proof_day, volume in ((D1, 100), (D1, 101), (D2, 100)):
+                symbol = self._symbol(session)
+                run = EODCollectionRun(
+                    trade_date=D1, source='pykrx',
+                    run_metadata={'turnover_unpaired_by_date': {proof_day.isoformat(): {symbol.symbol: volume}}},
+                )
+                session.add(run)
+                session.flush()
+                session.add(DailyPriceBar(
+                    symbol_id=symbol.id, trade_date=D1, eod_run_id=run.id, open_price=100, high_price=110,
+                    low_price=90, close_price=105, volume=100, turnover=0, source='pykrx',
+                ))
+
+        gap = self._with_session(setup, lambda: gap_fill.detect_turnover_incomplete(D1.isoformat()))
+        self.assertEqual(gap.count, 2)
+
     def test_turnover_incomplete_counts_only_active_domestic_traded_zero_turnover_bars(self) -> None:
         def setup(session):
             counted = self._symbol(session)
@@ -188,6 +208,57 @@ class DetectorSqlTests(unittest.TestCase):
         gap = self._with_session(setup, lambda: gap_fill.detect_turnover_incomplete(D1.isoformat()))
 
         self.assertEqual((gap.kind, gap.count), ('turnover_incomplete', 1))
+
+    def test_auto_turnover_fill_only_patches_traded_gaps_with_identical_volume(self) -> None:
+        from contextlib import nullcontext
+
+        import pandas as pd
+
+        from app.eod import turnover_repair
+
+        codes: dict[str, str] = {}
+
+        def setup(session):
+            for name, market, active, volume, cash in (
+                ('gap', 'KOSPI', True, 100, 0),
+                ('different', 'KOSDAQ', True, 99, 0),
+                ('complete', 'KOSDAQ', True, 100, 9_900),
+                ('inactive', 'KOSDAQ', False, 100, 0),
+            ):
+                symbol = self._symbol(session, market=market, active=active)
+                codes[name] = symbol.symbol
+                self._bar(session, symbol, D1, volume=volume, turnover=cash)
+
+        def frame(_day, market):
+            names = ['gap'] if market == 'KOSPI' else ['different', 'complete', 'inactive']
+            return pd.DataFrame(
+                {'시가': 100, '고가': 110, '저가': 90, '종가': 105, '거래량': 100, '거래대금': 10_000},
+                index=[codes[name] for name in names],
+            )
+
+        def check():
+            repair = turnover_repair.DailyTurnoverRepairService(
+                trade_date_resolver=lambda **kw: D1,
+                market_ohlcv_loader=frame,
+                lock_factory=lambda **kw: nullcontext(True),
+                minimum_market_membership={'KOSPI': 1, 'KOSDAQ': 1},
+            )
+            with (
+                patch.object(turnover_repair, 'daily_turnover_repair_service', repair),
+                patch.object(turnover_repair, 'validate_finalized_krx_write_date'),
+            ):
+                service = gap_fill.build_default_service()
+                result = service.fixers['turnover_incomplete'](D1.isoformat())
+                self.assertEqual(result['updated_count'], 1)
+                self.assertEqual(result['unverified_symbol_count'], 1)
+                self.assertEqual(result['partial_skipped_reasons'], ['provider_stored_volume_mismatch'])
+                self.assertEqual(result['stored_volume_changed_symbols'], [codes['different']])
+                gap = gap_fill.detect_turnover_incomplete(D1.isoformat())
+                self.assertEqual(gap.count if gap else 0, 1)
+                manual = repair.repair_for_market_date(market_date=D1, apply=True)
+                self.assertEqual(manual['updated_count'], 3)
+
+        self._with_session(setup, check)
 
     def test_provider_comparison_observes_bars_repaired_between_checks(self) -> None:
         state = {}

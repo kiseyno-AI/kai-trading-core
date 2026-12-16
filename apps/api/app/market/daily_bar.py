@@ -19,6 +19,21 @@ def daily_bar_integer(value: Any) -> int:
     return result
 
 
+def verified_daily_turnover(
+    *, low: Any, high: Any, volume: Any, source_volume: Any, amount: Any,
+) -> int | None:
+    """A cash total must describe the same traded quantity within the daily range."""
+    try:
+        low, high, volume, source_volume, amount = map(
+            daily_bar_integer, (low, high, volume, source_volume, amount),
+        )
+    except ValueError:
+        return None
+    if not low or not volume or source_volume != volume:
+        return None
+    return amount if low * volume <= amount <= high * volume else None
+
+
 def valid_daily_ohlcv(row: Mapping[str, Any]) -> bool:
     try:
         opening, high, low, close, volume, turnover = (

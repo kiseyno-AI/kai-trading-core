@@ -517,6 +517,22 @@ def advisory_eod_collection_locks(
                     )
 
 
+def load_unpaired_turnover_volumes(
+    session: Any, *, day: date, run_ids: set[int],
+) -> dict[tuple[int, str], int]:
+    """Identify valid quantity differences only under the originating collection run."""
+    if not run_ids:
+        return {}
+    rows = session.execute(select(
+        EODCollectionRun.id, EODCollectionRun.run_metadata['turnover_unpaired_by_date'][day.isoformat()],
+    ).where(EODCollectionRun.id.in_(run_ids), EODCollectionRun.source == 'pykrx'))
+    return {
+        (run_id, symbol): volume
+        for run_id, evidence in rows if isinstance(evidence, dict)
+        for symbol, volume in evidence.items() if type(volume) is int and volume > 0
+    }
+
+
 def _serialize_eod_collection_run(row: EODCollectionRun) -> dict[str, Any]:
     return {
         'id': row.id,

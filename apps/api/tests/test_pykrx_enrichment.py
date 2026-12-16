@@ -3485,6 +3485,22 @@ class PykrxEnrichmentServiceTests(unittest.TestCase):
 
     @patch('app.eod.pykrx_enrichment.stock.get_market_fundamental_by_ticker')
     @patch('app.eod.pykrx_enrichment.stock.get_market_cap_by_ticker')
+    def test_valuation_turnover_does_not_truncate_fractional_provider_data(self, cap, fundamental):
+        cap.return_value = pd.DataFrame(
+            {'종가': [100], '시가총액': [1000000], '거래량': [10.5], '거래대금': [1000.5]},
+            index=['005930'],
+        )
+        fundamental.return_value = pd.DataFrame({'PER': [12.5]}, index=['005930'])
+        rows, _ = PykrxEnrichmentService()._collect_valuation_snapshot_rows(
+            market_date_iso='2026-06-09', market_date_yyyymmdd='20260609', markets=['KOSPI'],
+            symbol_filter={'005930'}, symbol_meta={'005930': {'market': 'KOSPI'}}, cache={},
+        )
+        self.assertIsNone(rows[0]['payload']['volume'])
+        self.assertIsNone(rows[0]['payload']['trading_value'])
+        self.assertEqual(rows[0]['payload']['per'], 12.5)
+
+    @patch('app.eod.pykrx_enrichment.stock.get_market_fundamental_by_ticker')
+    @patch('app.eod.pykrx_enrichment.stock.get_market_cap_by_ticker')
     def test_collect_valuation_snapshot_keeps_market_cap_rows_when_fundamentals_fail(
         self,
         get_market_cap_by_ticker_mock,

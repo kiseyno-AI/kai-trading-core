@@ -44,6 +44,7 @@ from app.external_news.provider import NAVER_NEWS_PROVIDER, NaverNewsSearchProvi
 from app.external_news.store import list_recent_external_news_for_symbols
 from app.macro_context.service import macro_context_service
 from app.market.clock import get_market_state
+from app.market.daily_bar import verified_daily_turnover
 from app.market.krx_intraday_context import KIS_BREADTH_RISK_BASIS, LEGACY_KIS_BREADTH_RISK_BASIS
 from app.market.session import build_market_session_metadata
 from app.market.symbol_codes import is_krx_preferred_share
@@ -1652,6 +1653,16 @@ def _resolve_turnover_candidate(price_context: dict[str, Any] | None) -> dict[st
         and raw_turnover > 0
     ):
         provider_turnover_krw = raw_turnover
+    issue_codes = list(price_bar_quality.get('issue_codes') or [])
+    if price_context.get('low_price') is not None and price_context.get('high_price') is not None and any(
+        value and verified_daily_turnover(
+            low=price_context['low_price'], high=price_context['high_price'], volume=volume,
+            source_volume=volume, amount=value,
+        ) is None for value in (raw_turnover, provider_turnover_krw, reported_turnover_krw)
+    ):
+        # Older stored bars can carry an amount from a different trading session.
+        raw_turnover = provider_turnover_krw = reported_turnover_krw = derived_turnover_krw = None
+        issue_codes.append('turnover_outside_daily_range')
     if (
         derived_turnover_krw in (None, 0)
         and close_price is not None
@@ -1708,43 +1719,26 @@ def _resolve_turnover_candidate(price_context: dict[str, Any] | None) -> dict[st
         'trading_value_source_detail': trading_value_source_detail,
         'status': status,
         'reason': reason,
-        'price_bar_issue_codes': list(price_bar_quality.get('issue_codes') or []),
+        'price_bar_issue_codes': issue_codes,
     }
 
 
 def _resolve_valuation_trading_value_candidate(
     valuation_context: dict[str, Any] | None,
-    valuation_context_freshness_provenance: dict[str, Any] | None = None,
+    valuation_context_freshness_provenance: dict[str, Any] | None,
+    price_context: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
     payload = _maybe_dict(_maybe_dict(valuation_context).get('valuation_snapshot'))
-    raw_trading_value_krw = _to_int(payload.get('trading_value'))
+    price = _maybe_dict(price_context)
+    raw_trading_value_krw = verified_daily_turnover(
+        low=price.get('low_price'), high=price.get('high_price'), volume=price.get('volume'),
+        source_volume=payload.get('volume'), amount=payload.get('trading_value'),
+    )
+    if raw_trading_value_krw is None:
+        return None
     provenance = _maybe_dict(valuation_context_freshness_provenance) or _maybe_dict(
         _maybe_dict(valuation_context).get('freshness_provenance')
     )
-    if raw_trading_value_krw in (None, 0):
-        return None
-    if raw_trading_value_krw < 0:
-        return {
-            'trade_date': provenance.get('as_of_market_date') or provenance.get('latest_available_market_date'),
-            'source': provenance.get('source_provider') or 'pykrx',
-            'captured_at': provenance.get('latest_available_timestamp'),
-            'close_price': _to_int(payload.get('close_price')),
-            'volume': _to_int(payload.get('volume')),
-            'turnover': None,
-            'turnover_krw': None,
-            'trading_value_krw': None,
-            'provider_turnover_krw': None,
-            'derived_turnover_krw': None,
-            'raw_trading_value_krw': None,
-            'estimated_trading_value_krw': None,
-            'turnover_source': None,
-            'trading_value_source': TRADING_VALUE_SOURCE_MISSING,
-            'trading_value_source_detail': None,
-            'status': LIQUIDITY_TURNOVER_STATUS_MISSING_PRICE_OR_VOLUME,
-            'reason': 'nonpositive_turnover_value',
-            'price_bar_issue_codes': ['nonpositive_turnover_value'],
-            'provenance': provenance,
-        }
     return {
         'trade_date': provenance.get('as_of_market_date') or provenance.get('latest_available_market_date'),
         'source': provenance.get('source_provider') or 'pykrx',
@@ -1790,6 +1784,7 @@ def _build_turnover_context(
     valuation_candidate = _resolve_valuation_trading_value_candidate(
         valuation_context,
         valuation_context_freshness_provenance,
+        price_context,
     )
     price_candidate_is_current = bool(
         price_candidate
