@@ -495,10 +495,7 @@ class PortfolioSummaryService:
         *,
         as_of: str,
     ) -> dict[str, Any]:
-        summary_result, positions_result = await asyncio.gather(
-            self._capture_account_summary(account.account_reference),
-            self._capture_positions(account.account_reference),
-        )
+        summary_result, positions_result = await self._capture_account_snapshot(account.account_reference)
         activity_result = await self._capture_recent_activity(account.account_reference)
 
         status = 'synced'
@@ -563,51 +560,53 @@ class PortfolioSummaryService:
             'notices': notices,
         }
 
-    async def _capture_account_summary(self, account_reference: str) -> dict[str, Any]:
+    async def _capture_account_snapshot(
+        self, account_reference: str,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         try:
-            data = await self.account_inquiry_service.get_account_summary(account_reference=account_reference)
-            return {'data': data, 'error': None, 'as_of': data.get('as_of')}
+            summary, positions = await self.account_inquiry_service.get_portfolio_snapshot(
+                account_reference=account_reference,
+            )
         except TradingAccountInquiryError as exc:
-            return {'data': None, 'error': self._normalize_inquiry_error(exc), 'as_of': None}
+            # A failed common balance is unknown for both views, never a flat account.
+            failed = {'data': None, 'error': self._normalize_inquiry_error(exc), 'as_of': None}
+            return failed, {**failed, 'observed_data': None, 'completeness': None}
 
-    async def _capture_positions(self, account_reference: str) -> dict[str, Any]:
-        try:
-            data = await self.account_inquiry_service.get_positions(account_reference=account_reference)
-            completeness = data.get('completeness')
-            if isinstance(completeness, dict) and completeness.get('status') != 'complete':
-                malformed_row_count = completeness.get('malformed_row_count')
-                detail = (
-                    f'Holdings incomplete: KIS returned {malformed_row_count} malformed position row(s).'
-                    if isinstance(malformed_row_count, int) and malformed_row_count > 0
-                    else 'Holdings incomplete: KIS positions response did not establish complete coverage.'
-                )
-                return {
-                    'data': None,
-                    'observed_data': data,
-                    'error': {
-                        'configured': True,
-                        'detail': detail,
-                        'retryable': True,
-                        'upstream_error_type': 'TradingAccountPositionsCompletenessError',
-                    },
-                    'as_of': data.get('as_of'),
-                    'completeness': completeness,
-                }
-            return {
-                'data': data,
-                'observed_data': None,
-                'error': None,
-                'as_of': data.get('as_of'),
-                'completeness': completeness if isinstance(completeness, dict) else None,
-            }
-        except TradingAccountInquiryError as exc:
+        if isinstance(summary, TradingAccountInquiryError):
+            result = {'data': None, 'error': self._normalize_inquiry_error(summary), 'as_of': None}
+        else:
+            result = {'data': summary, 'error': None, 'as_of': summary.get('as_of')}
+        return result, self._classify_positions(positions)
+
+    @staticmethod
+    def _classify_positions(data: dict[str, Any]) -> dict[str, Any]:
+        completeness = data.get('completeness')
+        if isinstance(completeness, dict) and completeness.get('status') != 'complete':
+            malformed_row_count = completeness.get('malformed_row_count')
+            detail = (
+                f'Holdings incomplete: KIS returned {malformed_row_count} malformed position row(s).'
+                if isinstance(malformed_row_count, int) and malformed_row_count > 0
+                else 'Holdings incomplete: KIS positions response did not establish complete coverage.'
+            )
             return {
                 'data': None,
-                'observed_data': None,
-                'error': self._normalize_inquiry_error(exc),
-                'as_of': None,
-                'completeness': None,
+                'observed_data': data,
+                'error': {
+                    'configured': True,
+                    'detail': detail,
+                    'retryable': True,
+                    'upstream_error_type': 'TradingAccountPositionsCompletenessError',
+                },
+                'as_of': data.get('as_of'),
+                'completeness': completeness,
             }
+        return {
+            'data': data,
+            'observed_data': None,
+            'error': None,
+            'as_of': data.get('as_of'),
+            'completeness': completeness if isinstance(completeness, dict) else None,
+        }
 
     async def _capture_recent_activity(self, account_reference: str) -> dict[str, Any]:
         try:
