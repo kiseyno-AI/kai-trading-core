@@ -100,6 +100,25 @@ def test_quantity_replay_and_revocation_keep_distinct_bounded_proof_budgets() ->
         assert payload['revocation_history'] == history
         assert json_size_bytes(payload) <= 60 * 1024
 
+    # A replacement can lose its HTTP response. Keep the binding needed
+    # to prove the remote ACK before retrying anything.
+    request = {
+        'total_item_count': 15, 'row_item_count': 3,
+        'metadata': {'dispatch_material_fingerprint': 'e' * 64},
+        'row_items': [{'core_item_key': str(i), 'decision_snapshot_id': '7'} for i in range(3)],
+    }
+    payload['exec_dispatch'] = {
+        'plan_id': 'replacement', 'dispatch_status': 'pending_remote_ack',
+        'item_links': [{'core_item_key': str(i)} for i in range(3)],
+        'last_request_summary': {**request, 'diagnostics': 'x' * 80_000},
+    }
+    for _ in range(2):
+        payload = slim_signal_decider_exec_submission_payload(payload).payload
+        assert payload['exec_dispatch']['last_request_summary'] == request
+        assert payload['revision_history'] == [retirement]
+        assert payload['revocation_history'] == history
+        assert payload['core_quantity_sizing'] == sizing
+
 
 def test_current_readback_precedes_optional_dispatch_diagnostics() -> None:
     derived = {

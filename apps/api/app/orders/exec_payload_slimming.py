@@ -1165,18 +1165,18 @@ def slim_signal_decider_exec_submission_payload(
         _normalize_text(core_activation.get('status'), lowercase=True)
         == 'pending'
     )
-    preserve_acceptance_evidence = pending_activation or (
-        _normalize_text(exec_dispatch.get('dispatch_status'), lowercase=True) == 'accepted'
-    )
-    if preserve_acceptance_evidence:
+    dispatch_status = _normalize_text(exec_dispatch.get('dispatch_status'), lowercase=True)
+    preserve_acceptance_evidence = pending_activation or dispatch_status == 'accepted'
+    if preserve_acceptance_evidence or dispatch_status == 'pending_remote_ack':
         compact_request_summary = _compact_pending_activation_request_summary(
             request_summary
         )
+        if compact_request_summary is not None:
+            critical_exec['last_request_summary'] = compact_request_summary
+    if preserve_acceptance_evidence:
         compact_response_summary = _compact_pending_activation_response_summary(
             response_summary
         )
-        if compact_request_summary is not None:
-            critical_exec['last_request_summary'] = compact_request_summary
         if compact_response_summary is not None:
             critical_exec['last_response_summary'] = compact_response_summary
 
