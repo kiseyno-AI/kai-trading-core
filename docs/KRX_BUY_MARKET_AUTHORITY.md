@@ -2,69 +2,85 @@
 
 Core owns the market-admission decision for Core-managed v4 KIS/KRX/KRW buys.
 Exec enforces the accepted decision against the exact runtime/account scope,
-current source evidence, durable projection and final broker controls. Exec's
-allocation posture is not a second market-admission policy.
+current source evidence, durable projection and final broker controls. Allocation
+and individual stock strength affect quantity separately.
 
 ## Numerical policy
 
-Both KOSPI and KOSDAQ require independently validated regular-session index
-evidence. Core blocks when either market has any of:
+Core evaluates KOSPI and KOSDAQ separately. Each market's denominator is the
+sum of advancing, declining and unchanged issues reported by KIS. Upper and
+lower limit issues are already included in their direction counts. Any of these
+readings blocks new buys on that market.
 
-- advancing issues / universe **<= 0.30**;
-- conservative declining issues / universe **>= 0.60**;
-- advancing issues / conservative declining issues **<= 0.50**.
+- Advancing issues / observed issues **<= 0.30**
+- Declining issues / observed issues **>= 0.60**
+- Advancing issues / declining issues **<= 0.50** when declines exist
 
-These are the existing Core severe-breadth thresholds, not newly calibrated
-profit estimates. The implementation remains shared with Core's regime context
-in `app/agent_context/read_service.py`; route aggregation lives in
+The same-day completed KIS master supplies an upper bound. Unobserved issues
+contribute to neither direction counts nor the denominator. Core tracks the
+expected, observed and unobserved counts and coverage for audit. For example,
+600 advances, 93 unchanged and 307 declines out of a master count of 1,838 give
+a sample of 1,000 and a decline share of 30.7%. The remaining 838 are unknown.
+Proof still requires a fresh index, valid raw buckets, at least 20 observations
+and a consistent master for the trading date. Missing or invalid proof blocks
+that market. A shared source failure can block both. Optional daily FX fallback
+does not invalidate verified index evidence.
+
+The implementation is shared with Core's regime context in
+`app/agent_context/read_service.py`. Route aggregation lives in
 `app/orders/next_open_execution.py`.
 
-For bounded coverage, unknown universe members remain explicitly recorded and
-are assigned to declines for this conservative risk calculation. They are not
-reported as observed declining issues. Missing or invalid provider/master proof
-remains `unavailable`; optional daily FX fallback does not invalidate independently
-verified index evidence.
+## Market authority and dispatch
+
+The `core_exec_buy_authority_observation_v1` contract retains one KRX envelope
+per runtime and account. New observations bind
+`market_policy: observed_only_per_market_v1` into the material fingerprint.
+Each market supplies its own action, observation time, reason and, when
+available, a `breadth_fingerprint` binding that market, UTC observation time and
+the four observed counts. Exec verifies the same counts from the Core snapshot.
+The aggregate action is `allow` only when both markets allow. A block lists only
+the affected reasons. The aggregate source time is the older market time, or
+null if either is unavailable.
+
+The matching `core_exec_buy_authority_ack_v1` lists `allowed_markets` under the
+new policy. A mixed result keeps the aggregate fence active. For instance, with
+KOSPI blocked and KOSDAQ permitted, `allowed_markets` is `["KOSDAQ"]`.
+An empty list permits neither market. Core uses only the intersection of the
+latest acknowledged evidence and the markets Exec permits. Missing ACK proof,
+superseded observations, mismatched scope or identity, delivery errors and a
+pending projection grant no new dispatch authority.
+
+Core filters new ordinary BUY rows by the listing market in their decision
+snapshots. Missing or conflicting market claims fail closed. Retries and
+activations of an existing plan ID require all ordinary KRX buys in that plan
+to remain permitted. Monitor-only WAIT rows can still be delivered. Exec checks
+the listed market again before entry. A stock's strength cannot override a
+block on its own market. Allocation can still reduce quantity to zero.
 
 ## Data-driven release
 
-The existing `core_exec_buy_authority_observation_v1` contract carries both
-markets' decision, source time and reason, exact scope and canonical material
-fingerprint. Each market also carries `breadth_fingerprint`, binding its market,
-UTC observation time and exact conservative advancing/declining/unchanged/universe
-counts. Exec computes the same digest from verified cached counts. Changed
-numbers supersede an older allow even when provider timestamps are identical.
-A fresh advancing allow releases the scoped fence through its
-existing persisted state, item projection and matching ACK. No 15-minute recovery
-cooldown or two-observation streak applies to Core-managed market admission.
-The ACK retains `healthy_observation_count` for compatibility and diagnostics;
-it is not a recovery waiting condition.
+Each market's latest trusted source time survives missing samples. A regressed
+market becomes unavailable while its fresh peer can still advance. Core binds
+that change into a new observation ID. A newer cached observation or corrected
+count fingerprint supersedes older authority for the affected market. A later
+evaluation can release a block at the same provider time when validated counts
+change. A fresher peer alone cannot release that block. An aggregate block
+supersedes older unsent observations so an obsolete allow cannot be replayed.
 
-Exec must not use the legacy hourly risk-flag latch or the allocation-only
-35%/0.70 thresholds to overrule this market decision. Allocation can still reduce
-quantity, including to zero when whole-share or capital limits require it.
-
-If either cached index observation is newer than its corresponding accepted
-Core evidence, admission waits for the new Core observation. Compare each
-market's source watermark independently; the route's oldest timestamp alone
-cannot detect a newer observation in the other market. A changed valid count
-fingerprint with later trusted Core evaluation also permits same-time correction
-of a block. Old, replayed, conflicting
-or incomplete evidence cannot release a newer block.
-
-Source times continue to establish freshness, same-session membership and
-ordering. The current quote proof limit remains 360 seconds; this is not a
-recovery waiting period. Existing collection cadence and broker request budgets
-are unchanged. Release occurs when the next validated current observation and
-its ACK are processed, not when a wall-clock timer expires.
-
+Release follows validated evidence, durable projection and the matching ACK.
+The 360-second quote proof limit checks freshness. There is no recovery timer,
+two-sample streak or daily agent rerun. The ACK retains
+`healthy_observation_count` for compatibility and diagnostics. The legacy hourly
+risk latch and allocation-only 35%/0.70 thresholds do not decide Core admission.
 Account risk, runtime pause/kill, current prices, full costs, order ownership,
-quantity commitments and protective exits retain their own controls. No daily
-agent rerun is necessary for market recovery.
+quantity commitments and protective exits retain their own controls.
 
-Deploy the compatible Exec receiver before the Core emitter. The new digest is
-an optional v1 field so old packets still parse with their original identity;
-they cannot authorize a proven Core entry against fresh cached numerical
-evidence until a matching new Core observation supplies the digest. No database
+Deploy the compatible Exec receiver before the Core emitter. Legacy packets
+omit the new policy and ACK field and retain their original material identity.
+They cannot authorize a partial release. Core normalizes legacy raw KIS proof
+to `risk_count_basis: observed_only` on snapshot read and discards incompatible
+trend history. Exec requires the new basis for bounded coverage. Wait for a
+matching fresh observation and snapshot when switching policies. No database
 migration is required.
 
 ## Collection and delivery
@@ -86,8 +102,10 @@ the existing correlation recheck is necessary; 15-second polling averages
 300-second cadence and FX its existing 3600-second cadence. An optional refresh
 publishes only optional fields under the cache lock, preserving newer index
 observations and index failure state. Failed index collection cannot authorize
-recovery from an older cached allow. An unfinished collection publishes no new
-authority, and transport failure retains the pending durable outbox and fence.
+recovery from an older cached allow. During an unfinished collection, Core
+suppresses cached all-allow observations and converts a mixed observation to a
+block while retaining the blocked market's original reason. Transport failure
+retains the pending durable outbox and fence.
 The independent task retries next cycle without the main runner's 600-second
 failure cooldown. Stop cancels this publisher before stopping other runtime work.
 

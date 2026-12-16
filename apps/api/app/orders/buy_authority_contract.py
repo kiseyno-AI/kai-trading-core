@@ -15,6 +15,7 @@ OBSERVATION_SCHEMA_VERSION = 'core_exec_buy_authority_observation_v1'
 ACK_SCHEMA_VERSION = 'core_exec_buy_authority_ack_v1'
 AUTHORITY_SCHEMA_VERSION = 'current_live_market_buy_authority_v1'
 OBSERVATION_ID_PREFIX = 'buy-authority-v1:'
+OBSERVED_ONLY_MARKET_POLICY = 'observed_only_per_market_v1'
 _REQUIRED_MARKETS = ('KOSPI', 'KOSDAQ')
 _SEOUL = ZoneInfo('Asia/Seoul')
 
@@ -58,6 +59,8 @@ def core_buy_authority_material_fingerprint(payload: dict[str, Any]) -> str:
     material = dict(payload)
     material.pop('observation_id', None)
     material.pop('material_fingerprint', None)
+    if material.get('market_policy') is None:
+        material.pop('market_policy', None)
     if isinstance(material.get('market_evidence'), list):
         material['market_evidence'] = [
             {key: value for key, value in item.items()
@@ -172,6 +175,9 @@ class CoreBuyAuthorityObservationV1(BaseModel):
     authoritative: bool
     source_status: Literal['available', 'unavailable']
     reason_codes: list[str] = Field(min_length=1, max_length=16)
+    market_policy: Literal['observed_only_per_market_v1'] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     required_markets: list[Literal['KOSPI', 'KOSDAQ']] = Field(min_length=2, max_length=2)
     market_evidence: list[CoreBuyAuthorityMarketEvidenceV1] = Field(min_length=2, max_length=2)
 
@@ -276,6 +282,16 @@ class CoreBuyAuthorityAckV1(BaseModel):
     healthy_observation_count: int = Field(ge=0)
     changed_item_count: int = Field(ge=0)
     accepted_source_observed_at: datetime | None = None
+    allowed_markets: list[Literal['KOSPI', 'KOSDAQ']] | None = Field(
+        default=None, max_length=2, exclude_if=lambda value: value is None,
+    )
+
+    @field_validator('allowed_markets')
+    @classmethod
+    def reject_duplicate_markets(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None and len(set(value)) != len(value):
+            raise ValueError('allowed_markets must not contain duplicates')
+        return value
 
     @field_validator('accepted_source_observed_at')
     @classmethod

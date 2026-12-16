@@ -206,7 +206,7 @@ class MarketRouteTests(unittest.TestCase):
                 'observed_symbol_count': up + flat + down,
                 'unobserved_symbol_count': expected - up - flat - down,
                 'coverage_ratio': round((up + flat + down) / expected, 6),
-                'risk_count_basis': 'unobserved_as_decliners',
+                'risk_count_basis': 'observed_only',
                 'limit_bucket_semantics': 'included_in_direction_counts',
                 'verification_basis': 'kis_directional_buckets_with_same_date_completed_master_upper_bound',
                 'master_count_relation': 'upper_bound',
