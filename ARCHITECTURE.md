@@ -41,6 +41,7 @@
 - **`app/quotes/`**, **`app/market/`**, **`app/scanner/`**, **`app/eod/`**, **`app/signals/`** — domain services and background behavior, including pykrx-based historical EOD backfill and daily KIS ranking signal features.
 - **`app/analytics/`** — read-only signal evaluation and deterministic improvement findings; the opt-in weekly improvement script proposes bounded contract-note PRs or code issues, with merge and deployment remaining separate (see [signal lab](docs/architecture/README.md#signal-lab) and [improvement loop](docs/architecture/README.md#agent-improvement)).
 - **`app/analytics/monitor_learning.py`** — independent weekly stored WAIT analysis, role-specific advisory evidence in both decider inputs, and a descriptive adjacent-score shadow comparison. Existing execution gates remain authoritative. See [observed learning](docs/MONITOR_LEARNING.md).
+- **[Numeric research](docs/WEEKLY_NUMERIC_REVIEW.md)** — offline KRX feature subsets, purged weekly comparisons, and sealed paper baskets independent of agent decisions.
 
 ## Documentation
 
