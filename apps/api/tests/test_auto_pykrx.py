@@ -7094,6 +7094,34 @@ class PykrxBackfillServiceTests(TestCase):
         self.assertFalse(result['triggered'])
         self.assertEqual(result['reason'], 'followup_recovery_scope_unavailable')
 
+    def test_scheduled_recovery_rejects_empty_or_non_numeric_dispatch(self) -> None:
+        service = PykrxBackfillService()
+        for scope in ([], ['intraday_snapshots', 'signal_decider']):
+            with (
+                self.subTest(scope=scope),
+                patch.object(service, 'resolve_latest_trade_date', return_value='2026-04-03'),
+                patch('app.eod.pykrx_backfill.advisory_eod_collection_lock', return_value=_lock()),
+                patch('app.eod.pykrx_backfill.load_latest_eod_collection_run',
+                      return_value={'id': 7, 'status': 'completed', 'symbols_failed': 0}),
+                patch('app.eod.pykrx_backfill.daily_pipeline_run_state_service') as state,
+                patch('app.eod.pykrx_backfill._resolve_followup_recovery_stages', return_value=scope),
+                patch('app.eod.daily_pipeline_stages.daily_pipeline_stage_service.run') as dispatch,
+                patch.object(service, '_run_market_data_pipeline') as collect,
+            ):
+                state.get_latest_run_for_context.return_value = {
+                    'id': 91, 'status': 'partial', 'trigger': 'auto_close_scheduler',
+                    'updated_at': '2026-04-03T08:00:00+00:00',
+                    'run_metadata': {'resolved_stages': ['intraday_snapshots'], 'eod_collection_run_id': 7},
+                    'stages': {'intraday_snapshots': {'status': 'failed'}},
+                }
+                state.count_runs.return_value = 0
+                with self.assertRaisesRegex(ValueError, 'explicit numeric stage scope'):
+                    service.run_daily_pipeline_if_due(
+                        market_date='2026-04-03', trigger='auto_close_scheduler',
+                    )
+                dispatch.assert_not_called()
+                collect.assert_not_called()
+
     def test_scheduled_recovery_leaves_agent_gaps_without_dispatch_or_convergence(self) -> None:
         service = PykrxBackfillService()
         for stage in (*TERMINAL_FOLLOWUP_CONTINUATION_STAGES, 'external_news_enrich'):

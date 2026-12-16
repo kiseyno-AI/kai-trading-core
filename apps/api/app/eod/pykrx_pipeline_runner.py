@@ -158,7 +158,7 @@ SUCCESS_COHORT_MANIFEST_VERSIONS: dict[str, frozenset[str]] = {
 AUTO_NUMERIC_RECOVERY_STAGES: frozenset[str] = frozenset({
     'pykrx_enrichment',
     'technical_snapshots',
-    'action_summaries',
+    'action_summaries',  # Deterministic scores from technical snapshots, no agent.
     'trending_ranks',
     'market_risk_filter',
     'fundamentals_daily_refresh',
