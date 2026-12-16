@@ -10223,7 +10223,20 @@ class SignalDeciderNextOpenExecutionService:
             and current_live_market_authority.get('applies') is True
             and current_live_market_authority.get('authoritative') is True
             and current_live_market_authority.get('status') == 'available'
-            and current_live_market_authority.get('action') == 'allow'
+            and (
+                current_live_market_authority.get('action') == 'allow'
+                or (
+                    # Restore only a trigger watch. Exec still enforces the market fence.
+                    current_live_market_authority.get('action') == 'reject'
+                    and now.astimezone(KST).date() == row.target_trade_date
+                    and _row_has_intraday_watch_intent(row)
+                    and _is_bounded_intraday_watch_snapshot(snapshot)
+                    and (
+                        decision_agent_name == SHORT_TERM_DECIDER_AGENT_NAME
+                        or _is_direct_exec_wait_snapshot(snapshot)
+                    )
+                )
+            )
             and current_live_market_authority.get('market_date')
             == row.target_trade_date.isoformat()
         )
