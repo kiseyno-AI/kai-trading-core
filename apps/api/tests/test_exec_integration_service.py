@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+import threading
 import unittest
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -18538,6 +18539,26 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         release_replacement.set()
         await replacement
+
+    async def test_background_dashboard_builds_leave_priority_reader_responsive(self) -> None:
+        loop = asyncio.get_running_loop()
+        responsive = []
+
+        def build(**kwargs):
+            # The loop must be able to serve another callback before this builder exits.
+            served = threading.Event()
+            loop.call_soon_threadsafe(served.set)
+            responsive.append(served.wait(timeout=1))
+            return {'market_date': self.target_trade_date.isoformat(), 'items': []}
+
+        with (
+            patch.object(self.service, '_build_runtime_daily_board_payload', side_effect=build),
+            patch.object(self.service, '_build_runtime_monitored_symbols_payload', side_effect=build),
+        ):
+            await self.service._store_dashboard_caches_from_overview(
+                market_date=self.target_trade_date, symbol=None, overview={}, refresh_state={},
+            )
+        self.assertEqual(responsive, [True, True])
 
     async def test_background_refresh_cannot_be_overwritten_by_old_foreground_build(
         self,
