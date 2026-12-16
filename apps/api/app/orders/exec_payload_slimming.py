@@ -15,6 +15,8 @@ from app.db import session_scope
 from app.db_models import SignalDeciderExecutionPlanItem
 
 SIGNAL_DECIDER_EXEC_SUBMISSION_MAX_BYTES = 24 * 1024
+# Initial, current and pending quantity revisions can coexist with one retired watch.
+_QUANTITY_REPLAY_MAX_BYTES = 36 * 1024
 SIGNAL_DECIDER_EXEC_CLEANUP_MIN_BYTES = 64 * 1024
 DEFAULT_CLEANUP_BATCH_SIZE = 100
 _MAX_SUMMARY_ITEMS = 8
@@ -877,6 +879,8 @@ def _compact_revision_record(value: Any) -> dict[str, Any] | None:
                 _json_safe(dispatch.get('item_links'))
             )
         compact['dispatch_evidence'] = compact_dispatch
+        if compact_dispatch.get('retirement_reason') == 'exec_contract_quarantine_recovered':
+            compact.update(_selected_json_fields(value, ('retired_core_quantity_policy', 'row_authority_fingerprint')))
     return compact or None
 
 
@@ -908,6 +912,7 @@ def _compact_revocation_record(value: Any) -> dict[str, Any] | None:
             'revoked_row_authority_fingerprint',
             'quarantine_observed_at',
             'quarantine_trigger',
+            'recovery',
         ),
     )
     if isinstance(value.get('item_links'), list):
@@ -1081,7 +1086,7 @@ def _with_field_if_fits(
 def slim_signal_decider_exec_submission_payload(
     payload: Any,
     *,
-    max_bytes: int = SIGNAL_DECIDER_EXEC_SUBMISSION_MAX_BYTES,
+    max_bytes: int | None = None,
 ) -> SubmissionPayloadSlimmingResult:
     original_size = json_size_bytes(payload)
     if not isinstance(payload, dict):
@@ -1249,17 +1254,28 @@ def slim_signal_decider_exec_submission_payload(
         'mode': payload.get('mode') or 'exec_dispatch',
         'exec_dispatch': critical_exec,
     }
-    if isinstance(payload.get('core_quantity_sizing'), dict):
-        # Quantity replay/CAS evidence must survive diagnostic payload trimming.
-        slimmed_payload['core_quantity_sizing'] = copy.deepcopy(_json_safe(payload['core_quantity_sizing']))
     if critical_revocation is not None:
         slimmed_payload['revocation'] = critical_revocation
     if critical_revocation_history is not None:
         slimmed_payload['revocation_history'] = critical_revocation_history
     if reconciliation is not None:
         slimmed_payload['dispatch_reconciliation'] = reconciliation
+    base_size = json_size_bytes(slimmed_payload)
+    if isinstance(payload.get('core_quantity_sizing'), dict):
+        slimmed_payload['core_quantity_sizing'] = copy.deepcopy(_json_safe(payload['core_quantity_sizing']))
+        revisions = raw_lifecycle_payload.get('revision_history')
+        if revisions:
+            retired = _compact_revision_record(revisions[-1])
+            if retired and 'retired_core_quantity_policy' in retired:
+                slimmed_payload['revision_history'] = [retired]
+    proof_size = json_size_bytes(slimmed_payload)
+    if max_bytes is None:
+        max_bytes = SIGNAL_DECIDER_EXEC_SUBMISSION_MAX_BYTES
+        # Reserve only the exact replay bytes. Diagnostics cannot consume the reserve.
+        if base_size <= max_bytes and proof_size - base_size <= _QUANTITY_REPLAY_MAX_BYTES:
+            max_bytes = max(max_bytes, proof_size)
     latest = _shallow_slim(payload.get('latest'))
-    if json_size_bytes(slimmed_payload) > max_bytes:
+    if proof_size > max_bytes:
         raise ValueError(
             'active exec dispatch, activation replay, or lifecycle terminal proof '
             f'exceeds the submission payload budget ({max_bytes} bytes)'
@@ -1341,7 +1357,7 @@ def cleanup_signal_decider_exec_submission_payloads(
     dry_run: bool,
     target_trade_date: str | date | None = None,
     min_payload_bytes: int = SIGNAL_DECIDER_EXEC_CLEANUP_MIN_BYTES,
-    max_payload_bytes: int = SIGNAL_DECIDER_EXEC_SUBMISSION_MAX_BYTES,
+    max_payload_bytes: int | None = None,
     batch_size: int = DEFAULT_CLEANUP_BATCH_SIZE,
     limit: int | None = None,
 ) -> dict[str, Any]:

@@ -174,7 +174,7 @@ def slim_signal_decider_exec_payloads(
     dry_run: bool = True,
     target_trade_date: str | None = None,
     min_payload_bytes: int = 64 * 1024,
-    max_payload_bytes: int = 24 * 1024,
+    max_payload_bytes: int | None = None,
     batch_size: int = 100,
     limit: int | None = None,
 ) -> dict[str, Any]:
@@ -2821,7 +2821,7 @@ def _build_parser() -> argparse.ArgumentParser:
     slim_exec_payloads_parser.add_argument('--dry-run', choices=('true', 'false'), default='true')
     slim_exec_payloads_parser.add_argument('--target-trade-date')
     slim_exec_payloads_parser.add_argument('--min-payload-bytes', type=int, default=64 * 1024)
-    slim_exec_payloads_parser.add_argument('--max-payload-bytes', type=int, default=24 * 1024)
+    slim_exec_payloads_parser.add_argument('--max-payload-bytes', type=int)
     slim_exec_payloads_parser.add_argument('--batch-size', type=int, default=100)
     slim_exec_payloads_parser.add_argument('--limit', type=int)
 

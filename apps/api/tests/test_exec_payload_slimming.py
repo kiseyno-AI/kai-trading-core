@@ -33,6 +33,74 @@ def test_quantity_write_ahead_survives_diagnostic_payload_slimming():
     assert json_size_bytes(result.payload) <= 1500
 
 
+def test_quantity_replay_and_revocation_keep_distinct_bounded_proof_budgets() -> None:
+    def policy(revision, size):
+        return {'type': 'core_sized', 'revision': revision, 'target_quantity': 2,
+                'sizing_inputs': {'price_contract_digest': 'a' * 64, 'audit': 'x' * size}}
+
+    sizing = {'initial_policy': policy(1, 4800), 'policy': policy(5, 6100)}
+    proof = {'dispatch_material_fingerprint': 'a' * 64, 'contract_ack': {'status': 'accepted'},
+             'accepted_item_bindings': [{'core_item_key': str(i), 'proof': 'p' * 700} for i in range(3)]}
+    links = [{'core_item_key': str(i), 'exec_plan_item_id': str(i), 'exec_plan_id': 'exec',
+              'current_state': {'status': 'revoked', 'terminal': True, 'reason': 'x' * 250}}
+             for i in range(3)]
+    revocation = {'status': 'acknowledged', 'ack_status': 'revoked', 'plan_id': 'old',
+                  'reason_code': 'exec_contract_quarantined', 'item_links': links,
+                  'revoked_row_authority_fingerprint': 'b' * 64}
+    history = [{'request': {'items': links}, 'response': {'item_acks': links}}]
+    payload = {
+        'exec_dispatch': {
+            'plan_id': 'old', 'dispatch_status': 'accepted', 'contract_proof': proof, 'item_links': links,
+            'last_request_summary': {'metadata': {'dispatch_material_fingerprint': 'a' * 64}},
+            'last_response_summary': {'contract_ack': proof['contract_ack']},
+        },
+        'core_quantity_sizing': sizing, 'revocation': revocation, 'revocation_history': history,
+        'latest': {'optional': 'x' * 2000},
+    }
+    sizing['pending_request'] = {'expected_revision': 5, **policy(6, 6100)}
+    for _ in range(2):
+        payload = slim_signal_decider_exec_submission_payload(payload).payload
+        assert SIGNAL_DECIDER_EXEC_SUBMISSION_MAX_BYTES < json_size_bytes(payload) <= 60 * 1024
+        assert payload['core_quantity_sizing'] == sizing
+        assert payload['revocation'] == revocation
+        assert payload['revocation_history'] == history
+        assert payload['exec_dispatch']['contract_proof'] == proof
+        assert payload['exec_dispatch']['item_links'] == links
+        assert 'latest' not in payload
+    with pytest.raises(ValueError, match='budget'):
+        slim_signal_decider_exec_submission_payload(payload, max_bytes=SIGNAL_DECIDER_EXEC_SUBMISSION_MAX_BYTES)
+    with pytest.raises(ValueError, match='budget'):
+        slim_signal_decider_exec_submission_payload({**payload, 'core_quantity_sizing': {
+            **sizing, 'policy': policy(5, 60_000),
+        }})
+    with pytest.raises(ValueError, match='budget'):
+        slim_signal_decider_exec_submission_payload({**payload, 'exec_dispatch': {
+            **payload['exec_dispatch'], 'contract_proof': {'oversized': 'p' * 25_000},
+        }})
+
+    recovery = {'recovery_generation': 'c' * 64, 'status': 'authority_revalidated'}
+    retirement = {
+        'frozen_prior_row_authority_fingerprint': 'd' * 64,
+        'frozen_revoked_row_authority_fingerprint': 'b' * 64,
+        'retired_core_quantity_policy': policy(3, 6100),
+        'dispatch_evidence': {
+            'plan_id': 'old', 'item_links': links, 'contract_proof': proof,
+            'retirement_reason': 'exec_contract_quarantine_recovered',
+            'recovery_generation': recovery['recovery_generation'],
+        },
+    }
+    payload['exec_dispatch']['plan_id'] = 'replacement'
+    payload['revocation']['recovery'] = recovery
+    payload['revision_history'] = [{**retirement, 'optional_diagnostics': 'x' * 70_000}]
+    for _ in range(2):
+        payload = slim_signal_decider_exec_submission_payload(payload).payload
+        assert payload['revision_history'] == [retirement]
+        assert payload['core_quantity_sizing'] == sizing
+        assert payload['revocation']['recovery'] == recovery
+        assert payload['revocation_history'] == history
+        assert json_size_bytes(payload) <= 60 * 1024
+
+
 def test_current_readback_precedes_optional_dispatch_diagnostics() -> None:
     derived = {
         'derived_status': 'pending', 'matched_order_count': 1,

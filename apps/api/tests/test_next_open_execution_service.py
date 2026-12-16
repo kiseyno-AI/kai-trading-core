@@ -3740,6 +3740,24 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_short_term_quarantine_recovers_only_trigger_watch_during_risk_off(self):
         await self._assert_compacted_quarantine_public_planner_recovery(short_term=True, risk_off=True)
 
+    async def test_risk_off_does_not_recover_watch_with_invalid_price_bounds(self):
+        _, row_id, _, _ = await self._compacted_quarantine_terminal_readback_fixture()
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, row_id)
+            snapshot = session.get(SignalDeciderDecisionSnapshot, row.decision_snapshot_id)
+            snapshot.target_price = 50_000  # below the original trigger
+        with patch('app.orders.next_open_execution._utcnow',
+                   return_value=datetime(2026, 4, 30, 0, 10, 30, tzinfo=timezone.utc)):
+            result = self._refresh_with_live_snapshot(
+                service=self._service(state='OPEN', server_time='2026-04-30T09:10:30+09:00'),
+                snapshot_context=self._live_market_snapshot_context(
+                    observed_at=datetime(2026, 4, 30, 9, 10, 10, tzinfo=timezone(timedelta(hours=9))),
+                ),
+                trigger='invalid_watch_during_risk_off',
+            )
+        self.assertEqual(result['execution_status'], EXECUTION_STATUS_REVOKED)
+        self.assertNotIn('recovery', result['submission']['revocation'])
+
     def test_risk_off_does_not_recover_quarantined_immediate_buy(self):
         settings.signal_decider_exec_integration_mode = 'dispatch'
         service, _, old_plan_id, _ = self._stage_contract_quarantine_fixture(short_term=False)

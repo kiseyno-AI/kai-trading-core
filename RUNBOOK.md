@@ -1029,6 +1029,7 @@ Internal ops commands from `apps/api`:
 - `python3.11 -m app.internal.ops trading-intraday-auto-sell-run-if-due --account-reference KIS:12345678-01 --symbol 005930 --force`
 - `python3.11 -m app.internal.ops trading-next-open-execution-run-if-due --target-trade-date 2026-04-30 --dry-run true --force`
 - `python3.11 -m app.internal.ops trading-signal-decider-slim-exec-payloads --dry-run true --target-trade-date 2026-05-22`
+  The default submission budget is 24 KiB. If the mandatory proof exceeds that budget solely due to quantity replay, storage reserves only the extra bytes needed for the initial, current and pending revisions and the latest recovered watch retirement, up to 36 KiB of replay data and 60 KiB total. Optional diagnostics cannot use that reserve. An explicit `--max-payload-bytes` sets a hard total limit. Oversized mandatory evidence fails closed.
 - `python3.11 -m app.internal.ops dart-fundamentals-daily-run-if-due --market-date 2026-04-14 --symbol-limit 250 --capture-limit 500`
 - `.venv/bin/python -m app.internal.ops dart-audit-signals-backfill --market-date 2026-09-15 --limit 25 --after-event-id 0 --dry-run`
 - `python3.11 -m app.internal.ops agent-feedback-retry-cycles --market-date 2026-04-14 --symbols 005930`
