@@ -3680,13 +3680,13 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
                 'exec_terminal_state_sync']['authority_preimage'], original_preimage)
         return service, row_id, payload, integration
 
-    async def _assert_compacted_quarantine_public_planner_recovery(self, *, short_term):
+    async def _assert_compacted_quarantine_public_planner_recovery(self, *, short_term, risk_off=False):
         _service, row_id, original_payload, integration = await self._compacted_quarantine_terminal_readback_fixture(
             short_term=short_term,
         )
         live = self._live_market_snapshot_context(
             observed_at=datetime(2026, 4, 30, 9, 10, 10, tzinfo=timezone(timedelta(hours=9))),
-            advancers=650, unchanged=50, decliners=250,
+            advancers=250 if risk_off else 650, unchanged=50, decliners=650 if risk_off else 250,
         )
         open_service = self._service(state='OPEN', server_time='2026-04-30T09:10:30+09:00')
         with patch('app.orders.next_open_execution._utcnow',
@@ -3696,6 +3696,12 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recovered['eligibility_status'], ELIGIBILITY_MONITOR_CANDIDATE)
         self.assertEqual(recovered['execution_status'], EXECUTION_STATUS_AWAITING_TRIGGER)
         self.assertNotIn('exec_dispatch', recovered['submission'])
+        if risk_off:
+            self.assertEqual(recovered['validation']['current_live_market_authority']['action'], 'reject')
+            self.assertIn(
+                'current_live_market_buy_authority_delegated_to_exec_watch',
+                {reason['code'] for reason in recovered['validation']['warnings']},
+            )
         with session_scope() as session:
             row = session.get(SignalDeciderExecutionPlanItem, row_id)
             snapshot = session.get(SignalDeciderDecisionSnapshot, row.decision_snapshot_id)
@@ -3703,6 +3709,7 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
                 rows=[row], snapshots={snapshot.id: snapshot}, trigger='new_generation',
             )
         self.assertEqual(recovered['decision_snapshot_id'], int(original_payload['items'][0]['decision_snapshot_id']))
+        self.assertEqual(replacement['items'][0]['intent'], 'intraday_watch_buy')
         self.assertNotEqual(replacement['plan_id'], original_payload['plan_id'])
         self.assertNotEqual((replacement['plan_id'], replacement['items'][0]['core_item_key']),
                             (original_payload['plan_id'], original_payload['items'][0]['core_item_key']))
@@ -3726,6 +3733,30 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_compacted_short_term_quarantine_readback_rearms_public_planner(self):
         await self._assert_compacted_quarantine_public_planner_recovery(short_term=True)
+
+    async def test_signal_quarantine_recovers_only_trigger_watch_during_risk_off(self):
+        await self._assert_compacted_quarantine_public_planner_recovery(short_term=False, risk_off=True)
+
+    async def test_short_term_quarantine_recovers_only_trigger_watch_during_risk_off(self):
+        await self._assert_compacted_quarantine_public_planner_recovery(short_term=True, risk_off=True)
+
+    def test_risk_off_does_not_recover_quarantined_immediate_buy(self):
+        settings.signal_decider_exec_integration_mode = 'dispatch'
+        service, _, old_plan_id, _ = self._stage_contract_quarantine_fixture(short_term=False)
+        pending = service.list_plan_items(target_trade_date=self.target_trade_date)['items'][0]
+        self._ack_pending_revocation(service=service, item=pending)
+        with patch('app.orders.next_open_execution._utcnow',
+                   return_value=datetime(2026, 4, 30, 0, 10, 30, tzinfo=timezone.utc)):
+            result = self._refresh_with_live_snapshot(
+                service=self._service(state='OPEN', server_time='2026-04-30T09:10:30+09:00'),
+                snapshot_context=self._live_market_snapshot_context(
+                    observed_at=datetime(2026, 4, 30, 9, 10, 10, tzinfo=timezone(timedelta(hours=9))),
+                ),
+                trigger='quarantined_immediate_buy_during_risk_off',
+            )
+        self.assertEqual(result['execution_status'], EXECUTION_STATUS_REVOKED)
+        self.assertEqual(result['submission']['exec_dispatch']['plan_id'], old_plan_id)
+        self.assertNotIn('recovery', result['submission']['revocation'])
 
     async def test_terminal_preimage_survives_clock_rollback_until_public_planner_recovery(self):
         _service, row_id, original_payload, integration = await self._compacted_quarantine_terminal_readback_fixture()
