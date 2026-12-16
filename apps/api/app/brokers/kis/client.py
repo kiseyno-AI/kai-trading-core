@@ -175,7 +175,9 @@ class KISClient:
         if delay > 0:
             await asyncio.sleep(delay)
 
-    async def _wait_for_shared_request_slot(self, *, timeout_seconds: float = 10.0) -> None:
+    async def _wait_for_shared_request_slot(
+        self, *, timeout_seconds: float = 10.0, ledger_read: bool = False,
+    ) -> None:
         try:
             interval = (
                 settings.kis_shared_rest_demo_interval_seconds if self.use_mock
@@ -189,7 +191,9 @@ class KISClient:
             deadline = limiter.deadline_after(timeout_seconds)
             while True:
                 limiter.remaining_seconds(deadline)
-                admission = await run_token_cache_io(limiter.try_acquire_lease, deadline_ns=deadline)
+                admission = await run_token_cache_io(
+                    limiter.try_acquire_lease, deadline_ns=deadline, ledger_read=ledger_read,
+                )
                 remaining = limiter.remaining_seconds(deadline)
                 if admission.delay_seconds == 0 and admission.is_current():
                     limiter.remaining_seconds(deadline)
@@ -784,10 +788,7 @@ class KISClient:
             if hashkey:
                 headers['hashkey'] = hashkey
 
-        ledger_read = (
-            method.upper() == 'GET' and path.startswith('/uapi/domestic-stock/v1/trading/')
-            and settings.kis_ledger_read_min_interval_seconds > 0
-        )
+        ledger_read = method.upper() == 'GET' and path.startswith('/uapi/domestic-stock/v1/trading/')
         if not ledger_read:
             await self._wait_for_request_slot()
         async def check_request_deadline(_request: httpx.Request) -> None:
@@ -795,7 +796,10 @@ class KISClient:
                 await self._wait_for_request_slot(ledger_read=True)
             if deadline_guard is not None:
                 deadline_guard()
-            await self._wait_for_shared_request_slot()
+            if ledger_read:
+                await self._wait_for_shared_request_slot(ledger_read=True)
+            else:
+                await self._wait_for_shared_request_slot()
             if deadline_guard is not None:
                 deadline_guard()
 

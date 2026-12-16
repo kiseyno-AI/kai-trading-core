@@ -6753,8 +6753,10 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(integration._row_is_dispatchable(rows[0]))
         account_base = {'account_reference': self.account_reference, 'as_of': now.isoformat()}
         accounts = SimpleNamespace(
-            get_account_summary=AsyncMock(return_value={**account_base, 'valuation': {'total_asset_value': 1000000}}),
-            get_positions=AsyncMock(return_value={**account_base, 'completeness': {'status': 'complete'}, 'items': []}),
+            get_sizing_snapshot=AsyncMock(return_value=(
+                {**account_base, 'valuation': {'total_asset_value': 1000000}},
+                {**account_base, 'completeness': {'status': 'complete'}, 'items': []},
+            )),
             get_buying_power=AsyncMock(return_value={**account_base, 'buying_power': {'orderable_cash': 100000}}),
         )
         quantity_service = CoreQuantityRefreshService(integration, account_service=accounts)

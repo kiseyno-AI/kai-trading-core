@@ -12,9 +12,10 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from app.db_models import SignalDeciderExecutionPlanItem
-from app.orders import core_quantity_refresh
+from app.orders import account_inquiry_service, core_quantity_refresh
 from app.orders.core_quantity_refresh import CoreQuantityRefreshService
 from app.orders.exec_integration import _row_has_accepted_exec_dispatch
+from tests.test_trading_account_inquiry_service import FakeKISAccountClient
 
 
 NOW = datetime(2026, 11, 11, 0, 0, tzinfo=timezone.utc)
@@ -74,6 +75,12 @@ def snapshot(key=1):
 class Accounts:
     now = NOW
 
+    async def get_sizing_snapshot(self, *, account_reference):
+        return (
+            await self.get_account_summary(account_reference=account_reference),
+            await self.get_positions(account_reference=account_reference),
+        )
+
     async def get_account_summary(self, *, account_reference):
         return {'account_reference': account_reference, 'as_of': self.now.isoformat(),
                 'valuation': {'total_asset_value': 100000}}
@@ -95,6 +102,27 @@ class Integration:
 
     def _accepted_execution_plan_id_for_rows(self, rows):
         return None
+
+
+def test_sizing_reads_one_fresh_balance_for_summary_and_positions_each_run(monkeypatch):
+    client = FakeKISAccountClient()
+    client.balance_payload['output1'] = []
+    monkeypatch.setattr(account_inquiry_service, '_utc_now', lambda: NOW)
+    accounts = account_inquiry_service.TradingAccountInquiryService(client=client)
+    service = CoreQuantityRefreshService(Integration(), accounts)
+
+    def preview():
+        row = plan_row()
+        asyncio.run(service.prepare_initial([row], {1: snapshot()}, now=NOW, dry_run=True))
+        return row.submission_payload['core_quantity_sizing']['initial_policy']
+
+    assert preview()['target_quantity'] > 0
+    assert len(client.balance_calls) == 1
+    client.balance_payload['max_pages_reached'] = True
+    incomplete = preview()
+    assert incomplete['target_quantity'] == 0
+    assert incomplete['sizing_inputs']['account_error'] == 'quantity_positions_incomplete'
+    assert len(client.balance_calls) == len(client.asset_summary_calls) == len(client.buying_power_calls) == 2
 
 
 def test_initial_preview_sizes_from_real_account_inputs_without_mutating_price_contract():
@@ -789,7 +817,7 @@ def test_outside_authority_changes_trigger_reallocation_without_per_tick_broker_
     integration, accounts, accept = persisted_runtime
     changed = False
     reads = []
-    for name in ('get_account_summary', 'get_positions', 'get_buying_power'):
+    for name in ('get_sizing_snapshot', 'get_buying_power'):
         original = getattr(accounts, name)
 
         async def counted(_name=name, _original=original, **kwargs):
@@ -814,21 +842,21 @@ def test_outside_authority_changes_trigger_reallocation_without_per_tick_broker_
     asyncio.run(service.prepare_initial(integration._load_next_open_rows(target_trade_date=NOW.date()), {1: snapshot()}, now=NOW))
     accept()
     integration.client.execution.update(target_quantity=99, filled_quantity=0, open_quantity=0)
-    assert len(reads) == 3
+    assert len(reads) == 2
     for seconds in (1, 2, 30, 60, 299):
         accounts.now = NOW + timedelta(seconds=seconds)
         assert asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))['skipped_count'] == 1
-    assert len(reads) == 3
+    assert len(reads) == 2
     changed = True
     accounts.now = NOW + timedelta(minutes=5)
     result = asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))
     assert result['updated_count'] == 1
     assert integration.client.calls[0]['items'][0]['sizing_inputs']['refresh_reason'] == 'portfolio_execution_event'
-    assert len(reads) == 6
+    assert len(reads) == 4
     restarted = CoreQuantityRefreshService(integration, accounts)
     accounts.now += timedelta(minutes=5)
     assert asyncio.run(restarted.refresh_if_due(NOW.date(), now=accounts.now))['skipped_count'] == 1
-    assert len(reads) == 6
+    assert len(reads) == 4
 
 
 def test_lost_ack_retries_identical_write_ahead_request_after_restart(persisted_runtime):

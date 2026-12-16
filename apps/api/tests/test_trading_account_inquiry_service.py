@@ -1,5 +1,7 @@
 import unittest
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from unittest.mock import patch
 
 from app.orders.account_inquiry_service import (
     TradingAccountInquiryService,
@@ -96,6 +98,25 @@ class TradingAccountInquiryServiceTests(unittest.IsolatedAsyncioTestCase):
         self.client = FakeKISAccountClient()
         self.service = TradingAccountInquiryService(client=self.client)
         self.account_reference = 'KIS:12345678-01'
+
+    async def test_sizing_snapshot_keeps_the_original_balance_time_for_both_views(self) -> None:
+        started = datetime(2026, 11, 11, tzinfo=timezone.utc)
+
+        def now():
+            return started + timedelta(minutes=6) if self.client.balance_calls else started
+
+        with patch('app.orders.account_inquiry_service._utc_now', now):
+            summary, positions = await self.service.get_sizing_snapshot(account_reference=self.account_reference)
+
+        self.assertEqual(summary['as_of'], started.isoformat())
+        self.assertEqual(positions['as_of'], started.isoformat())
+        self.assertEqual(summary['account_reference'], self.account_reference)
+        self.assertEqual(positions['account_reference'], self.account_reference)
+        self.assertEqual(summary['valuation']['total_asset_value'], 3072000)
+        self.assertEqual(positions['items'][0]['quantity'], 10)
+        self.assertEqual(positions['items'][0]['weight_pct'], 572000 / 3072000)
+        self.assertEqual(len(self.client.balance_calls), 1)
+        self.assertEqual(len(self.client.asset_summary_calls), 1)
 
     async def test_get_account_summary_normalizes_balance_and_asset_totals(self) -> None:
         result = await self.service.get_account_summary(account_reference=self.account_reference)

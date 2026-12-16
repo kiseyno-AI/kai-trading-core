@@ -102,6 +102,68 @@ def _limiter(cache: Path, *, key='test-app', environment='real', interval=.1):
     )
 
 
+def test_ledger_window_accepts_legacy_state_and_rejects_invalid_clock(monkeypatch, tmp_path):
+    import hashlib
+    import json
+
+    now = [10_000_000_000]
+    monkeypatch.setattr(rate_module.time, 'monotonic_ns', lambda: now[0])
+    monkeypatch.setattr(rate_module, '_boot_identity', lambda: 'boot')
+    limiter = _limiter(tmp_path)
+    assert limiter.try_acquire() == 0
+    path = tmp_path / limiter.filename
+    record = json.loads(path.read_text())
+    record.pop('ledger_valid_until_ns')
+
+    def write_record():
+        record.pop('checksum')
+        encoded = json.dumps(record, sort_keys=True, separators=(',', ':')).encode()
+        record['checksum'] = hashlib.sha256(encoded).hexdigest()
+        path.write_text(json.dumps(record))
+
+    write_record()
+    now[0] += 120_000_000
+    assert limiter.try_acquire_lease(ledger_read=True).delay_seconds == pytest.approx(.89)
+    record['ledger_valid_until_ns'] = record['valid_until_ns'] + 1
+    write_record()
+    with pytest.raises(rate_module.KISRequestRateLimitError):
+        limiter.try_acquire()
+
+
+def test_ledger_window_survives_other_traffic_without_reserving_quote_slots(monkeypatch, tmp_path):
+    now = [10_000_000_000]
+    monkeypatch.setattr(rate_module.time, 'monotonic_ns', lambda: now[0])
+    monkeypatch.setattr(rate_module, '_boot_identity', lambda: 'boot')
+    core, execution = _limiter(tmp_path), _limiter(tmp_path)
+    assert core.try_acquire_lease(ledger_read=True).delay_seconds == 0
+    now[0] += 110_000_000
+    assert execution.try_acquire_lease(ledger_read=True).delay_seconds == pytest.approx(.90)
+    assert execution.try_acquire() == 0
+    now[0] += 110_000_000
+    assert core.try_acquire() == 0
+    assert execution.try_acquire_lease(ledger_read=True).delay_seconds == pytest.approx(.79)
+    now[0] += 790_000_000
+    assert execution.try_acquire_lease(ledger_read=True).delay_seconds == 0
+    assert core.try_acquire() == pytest.approx(.11)
+    assert _limiter(tmp_path, key='independent').try_acquire_lease(ledger_read=True).delay_seconds == 0
+
+
+def test_ledger_window_spans_core_clients_even_with_local_pacing_disabled(monkeypatch, core_http_boundary):
+    _, starts = core_http_boundary
+    monkeypatch.setattr(settings, 'kis_ledger_read_min_interval_seconds', 0)
+
+    async def run():
+        first = KISClient(use_mock=False)
+        second = KISClient(use_mock=False)
+        await first.fetch_domestic_account_balance(account_number='test', account_product_code='01')
+        await second.fetch_domestic_quote('005930')
+        await second.fetch_domestic_account_asset_summary(account_number='test', account_product_code='01')
+
+    asyncio.run(run())
+    assert len(starts) == 3
+    assert starts[2][0] - starts[0][0] >= 1
+
+
 def test_real_demo_keys_and_stricter_limits_have_explicit_scopes(monkeypatch, tmp_path: Path):
     now = [10_000_000_000]
     monkeypatch.setattr(rate_module.time, 'monotonic_ns', lambda: now[0])

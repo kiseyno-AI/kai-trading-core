@@ -122,13 +122,35 @@ class TradingAccountInquiryService:
     def __init__(self, *, client: KISClient | None = None) -> None:
         self.client = client or kis_client
 
-    async def get_account_summary(self, *, account_reference: str) -> dict[str, Any]:
+    async def get_sizing_snapshot(
+        self, *, account_reference: str,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         scope = self._parse_account_scope(account_reference)
+        # Bound both views by the start of the first balance page, even when
+        # pagination or the supplementary asset inquiry takes time.
+        as_of = _utc_now().isoformat()
+        balance = await self._get_balance(scope)
+        summary = await self._summary_from_balance(scope, balance, as_of=as_of)
+        return summary, self._positions_from_balance(scope, balance, as_of=as_of)
+
+    async def _get_balance(self, scope: AccountScope) -> dict[str, Any]:
         try:
-            balance = await self.client.fetch_domestic_account_balance(
+            return await self.client.fetch_domestic_account_balance(
                 account_number=scope.account_number,
                 account_product_code=scope.account_product_code,
             )
+        except KISClientError as exc:
+            raise self._map_upstream_error(exc, account_reference=scope.account_reference) from exc
+
+    async def get_account_summary(self, *, account_reference: str) -> dict[str, Any]:
+        scope = self._parse_account_scope(account_reference)
+        balance = await self._get_balance(scope)
+        return await self._summary_from_balance(scope, balance)
+
+    async def _summary_from_balance(
+        self, scope: AccountScope, balance: dict[str, Any], *, as_of: str | None = None,
+    ) -> dict[str, Any]:
+        try:
             asset_summary = await self.client.fetch_domestic_account_asset_summary(
                 account_number=scope.account_number,
                 account_product_code=scope.account_product_code,
@@ -166,7 +188,7 @@ class TradingAccountInquiryService:
         return {
             'account_reference': scope.account_reference,
             'broker_name': 'kis',
-            'as_of': _utc_now().isoformat(),
+            'as_of': as_of or _utc_now().isoformat(),
             'cash': {
                 'settled_cash': _to_json_number(
                     self._first_decimal(balance_totals, ('dnca_tot_amt',), asset_totals, ('dncl_amt', 'tot_dncl_amt'))
@@ -217,14 +239,20 @@ class TradingAccountInquiryService:
     ) -> dict[str, Any]:
         scope = self._parse_account_scope(account_reference)
         normalized_symbol = _normalize_optional_text(symbol, uppercase=True)
-        try:
-            balance = await self.client.fetch_domestic_account_balance(
-                account_number=scope.account_number,
-                account_product_code=scope.account_product_code,
-            )
-        except KISClientError as exc:
-            raise self._map_upstream_error(exc, account_reference=scope.account_reference) from exc
+        balance = await self._get_balance(scope)
+        return self._positions_from_balance(
+            scope, balance, normalized_symbol=normalized_symbol, include_zero=include_zero,
+        )
 
+    def _positions_from_balance(
+        self,
+        scope: AccountScope,
+        balance: dict[str, Any],
+        *,
+        normalized_symbol: str | None = None,
+        include_zero: bool = False,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
         balance_totals = _ensure_mapping(balance.get('output2'))
         total_asset_value = self._first_decimal(balance_totals, ('tot_evlu_amt',))
         source_rows: list[Any] = []
@@ -330,7 +358,7 @@ class TradingAccountInquiryService:
         return {
             'account_reference': scope.account_reference,
             'broker_name': 'kis',
-            'as_of': _utc_now().isoformat(),
+            'as_of': as_of or _utc_now().isoformat(),
             'count': len(items),
             'items': items,
             'completeness': {
