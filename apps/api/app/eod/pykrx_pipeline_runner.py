@@ -155,6 +155,19 @@ SUCCESS_COHORT_MANIFEST_VERSIONS: dict[str, frozenset[str]] = {
         {'signal_features_scope_outcomes_v1'}
     ),
 }
+AUTO_NUMERIC_RECOVERY_STAGES: frozenset[str] = frozenset({
+    'pykrx_enrichment',
+    'technical_snapshots',
+    'action_summaries',  # Deterministic scores from technical snapshots, no agent.
+    'trending_ranks',
+    'market_risk_filter',
+    'fundamentals_daily_refresh',
+    'piotroski_filter',
+    *FACTOR_FOLLOWUP_STAGE_ORDER,
+    'signal_features',
+    'macro_context_refresh',
+    'intraday_snapshots',
+})
 AUTO_DAILY_FOLLOWUP_STAGE_ORDER: tuple[str, ...] = (
     'fundamentals_daily_refresh',
     'piotroski_filter',
@@ -3741,6 +3754,21 @@ def run_market_data_pipeline(
         selected_stages=resolved_selected_stages,
         chain_fundamentals_followup=chain_fundamentals_followup,
     )
+    # A first preopen run can still prepare the upcoming session. A price
+    # retry (even with empty metadata) must never restart that work.
+    numeric_recovery = mode == 'daily_auto' and (
+        retry_context is not None
+        or (
+            point_in_time_recovery
+            and trigger.startswith('auto_')
+            and not preopen_stored_signal_recovery_admitted
+        )
+    )
+    omitted_followups = (
+        set(AUTO_DAILY_FOLLOWUP_STAGE_ORDER) - AUTO_NUMERIC_RECOVERY_STAGES
+        if numeric_recovery else set()
+    )
+    tracked_stages = [stage for stage in tracked_stages if stage not in omitted_followups]
     # Keep the intended stage contract on the EOD row itself so restart
     # recovery can prove which follow-ups remain after EOD finalization.
     run_metadata['expected_daily_pipeline_stages'] = list(tracked_stages)
@@ -5926,12 +5954,27 @@ def run_market_data_pipeline(
 
     terminal_completion_details: dict[str, dict[str, Any]] = {}
 
+    def omitted_followup(stage_id: str) -> dict[str, Any]:
+        return {
+            'triggered': False,
+            'status': 'skipped',
+            'reason': 'numeric_recovery_only',
+            'market_date': latest_trade_date,
+            'stage': stage_id,
+        }
+
     def record_followup_result(
         stage_id: str,
         stage_result: dict[str, Any],
         *,
         default_total: int = 0,
     ) -> None:
+        if stage_id in omitted_followups:
+            # Blocked and historical paths also build synthetic outcomes.
+            # Keep the skip visible in the response, outside the retry ledger.
+            stage_result.clear()
+            stage_result.update(omitted_followup(stage_id))
+            return
         stage_status = _resolve_result_status(
             stage_result,
             stage_id=stage_id,
@@ -6020,6 +6063,8 @@ def run_market_data_pipeline(
         call: Callable[[], dict[str, Any]],
         default_total: int = 0,
     ) -> dict[str, Any]:
+        if stage_id in omitted_followups:
+            return omitted_followup(stage_id)
         if (
             point_in_time_recovery
             and stage_id in POINT_IN_TIME_RECOVERY_CURRENT_ONLY_STAGE_IDS

@@ -328,6 +328,7 @@ class AutoPykrxEODScheduler:
                 load_oldest_outstanding_auto_eod_recovery_target,
                 on_or_after=recovery_window_start_date,
                 on_or_before=current_market_date,
+                numeric_only=True,
             )
             if (
                 recovery_only and market.state in {'PREOPEN', 'OPEN'}
@@ -344,6 +345,7 @@ class AutoPykrxEODScheduler:
                 admission = await asyncio.to_thread(
                     load_active_auto_eod_recovery_admission,
                     on_or_after=recovery_window_start_date, on_or_before=current_market_date,
+                    numeric_only=True,
                     allow_expired_current_only_debt=True, target_trade_date=current_market_date,
                     source_market_date=source_date, source_eod_run_id=(source_run or {}).get('id'),
                 )
@@ -377,6 +379,7 @@ class AutoPykrxEODScheduler:
                         load_oldest_outstanding_auto_eod_recovery_target,
                         on_or_after=previous_date,
                         on_or_before=previous_date,
+                        numeric_only=True,
                     )
                     if previous_target is not None:
                         recovery_target = previous_target

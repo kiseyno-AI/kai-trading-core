@@ -197,20 +197,25 @@ def test_completed_primary_cohort_retries_only_three_dart_failures(restarted, sc
                 market_date=DAY, latest_available_trade_date=DAY, latest_eod_run=eod,
                 markets=('KOSPI',), point_in_time_recovery=True,
             )
-    if invalid == 'unfinished':
+    # Scheduled repair owns only the three proven DART gaps. Missing or
+    # corrupted agent evidence can neither block those nor start an agent.
+    if not scheduled and invalid == 'unfinished':
         assert result['followup_recovery']['stages'] == [
             'agent_feedback_summaries', 'signal_decider', 'next_open_execution_plan',
         ]
         assert execute.call_args.kwargs['symbols'] == eod['run_metadata']['requested_symbols'][:-3]
         return
-    if invalid:
+    if not scheduled and invalid:
         assert not execute.called
         assert result['reason'] == 'followup_completed_primary_authority_unavailable'
         assert result['followup_recovery']['stage_debt_preserved'] is True
         return
     assert execute.called, (result.get('reason'), result.get('followup_recovery'))
     assert result['followup_recovery']['stages'] == ['fundamentals_daily_refresh']
+    execute.assert_called_once()
     request = execute.call_args.kwargs
+    assert request['stages'] == ['fundamentals_daily_refresh']
+    assert 'inherited_feedback_retry_config' not in request
     assert request['symbols'] == debt
     assert request['reuse_existing_feedback'] is True
     assert request['recovery_stage_scope_outcome']['retry_debt_stock_codes'] == debt

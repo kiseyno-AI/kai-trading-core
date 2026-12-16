@@ -100,6 +100,7 @@ from app.eod.action_summaries import daily_action_summary_service
 from app.eod.pykrx_pipeline_runner import (
     AUTO_DAILY_FOLLOWUP_STAGE_ORDER,
     AUTO_DAILY_TRACKED_STAGE_ORDER,
+    AUTO_NUMERIC_RECOVERY_STAGES,
     FACTOR_FOLLOWUP_STAGE_DEPENDENCIES,
     FACTOR_FOLLOWUP_STAGE_ORDER,
     HISTORICAL_BACKFILL_STAGE_ORDER,
@@ -8008,8 +8009,9 @@ class PykrxBackfillService:
         allow_safe_downstream_scope_with_price_failures: bool = False,
         point_in_time_recovery: bool = False,
         provider_admission_fence_owned: bool = False,
+        numeric_only: bool = False,
     ) -> dict | None:
-        """Resume failed post-collection stages without downloading prices again."""
+        """Resume proven post-collection gaps within the permitted stage list."""
 
         latest_eod_metadata = (
             latest_eod_run.get('run_metadata')
@@ -8225,7 +8227,7 @@ class PykrxBackfillService:
             )
         )
         needs_prior_signal_rearm_evidence = bool(
-            (
+            not numeric_only and (
                 summary_cutoff_proof is None
                 or transparent_rearm_restart
                 or post_signal_rearm_restart
@@ -8358,7 +8360,7 @@ class PykrxBackfillService:
             ):
                 incomplete_stages.append(stage_id)
         stale_feedback_ordering = (
-            _feedback_suffix_has_stale_prerequisite_ordering(
+            not numeric_only and _feedback_suffix_has_stale_prerequisite_ordering(
                 stage_rows=stage_rows,
                 point_in_time_recovery=point_in_time_recovery,
             )
@@ -8389,7 +8391,7 @@ class PykrxBackfillService:
             )
         ):
             incomplete_stages.insert(0, ordering_repair_stage)
-        if ordering_repair_stage is not None:
+        if ordering_repair_stage is not None and not numeric_only:
             incomplete_stages = [
                 stage_id for stage_id in recovery_scope
                 if stage_id in incomplete_stages
@@ -8550,7 +8552,7 @@ class PykrxBackfillService:
         stage_debt_terminal_progression_basis: str | None = None
         stage_debt_terminal_progression_symbols: list[str] = []
         deferred_stage_debt_request = stage_debt_request
-        if stage_debt_state is not None:
+        if stage_debt_state is not None and not numeric_only:
             raw_terminal_marker = latest_eod_metadata.get(
                 FOLLOWUP_STAGE_DEBT_TERMINAL_PROGRESSION_METADATA_KEY
             )
@@ -8895,6 +8897,30 @@ class PykrxBackfillService:
             incomplete_stages = [debt_stage_id]
             if debt_stage_id not in recovery_scope:
                 recovery_scope.append(debt_stage_id)
+        if numeric_only and incomplete_stages:
+            # Filter after numeric debt resolution. A missing summary must neither
+            # supersede a pending numeric repair nor converge as a successful run.
+            excluded = [
+                stage for stage in incomplete_stages if stage not in AUTO_NUMERIC_RECOVERY_STAGES
+            ]
+            incomplete_stages = [
+                stage for stage in incomplete_stages if stage in AUTO_NUMERIC_RECOVERY_STAGES
+            ]
+            if not incomplete_stages:
+                if price_retry_symbols:
+                    return None
+                result = build_daily_skip_result(
+                    reason='numeric_recovery_no_work',
+                    market_date=market_date,
+                    latest_available_trade_date=latest_available_trade_date,
+                    existing_run=latest_eod_run,
+                )
+                result['followup_recovery'] = {
+                    'status': 'skipped', 'retry_scheduled': False,
+                    'attempt_started': False, 'consumes_retry_budget': False,
+                    'excluded_stages': excluded,
+                }
+                return result
         if not incomplete_stages:
             expired_retirement = _expired_terminal_followup_retirement(
                 latest_eod_run=latest_eod_run,
@@ -9367,7 +9393,7 @@ class PykrxBackfillService:
         )
 
         cutoff_contract_repair_eligible = (
-            not prior_signal_rearm_evidence_used
+            not numeric_only and not prior_signal_rearm_evidence_used
             and _is_summary_cutoff_contract_repair_candidate(
                 pipeline_run=pipeline_run,
                 summary_cutoff_proof=summary_cutoff_proof,
@@ -9384,7 +9410,7 @@ class PykrxBackfillService:
             'summary_cutoff_contract_repair_proof'
         )
         cutoff_contract_repair_resume = bool(
-            recovery_attempts
+            not numeric_only and recovery_attempts
             == MAX_AUTO_FOLLOWUP_RECOVERY_RUNS_PER_TRADE_DATE + 1
             and repair_checkpoint is None
             and is_resumable_summary_cutoff_contract_repair(pipeline_run)
@@ -9397,7 +9423,7 @@ class PykrxBackfillService:
             or summary_cutoff_contract_repair_marker_is_valid(run_metadata)
         )
         terminal_continuation_in_place = bool(
-            recovery_attempts
+            not numeric_only and recovery_attempts
             == MAX_AUTO_FOLLOWUP_RECOVERY_RUNS_PER_TRADE_DATE + 1
             and repair_checkpoint is None
             and _is_terminal_followup_continuation_candidate(pipeline_run)
@@ -9408,7 +9434,7 @@ class PykrxBackfillService:
             and _is_dart_provider_outage_rearm_candidate(pipeline_run)
         )
         retryable_feedback_rearm_detected = (
-            _is_retryable_feedback_rearm_candidate(
+            not numeric_only and _is_retryable_feedback_rearm_candidate(
                 feedback_rearm_evidence_run,
                 summary_cutoff_proof=summary_cutoff_proof,
             )
@@ -9452,7 +9478,7 @@ class PykrxBackfillService:
             feedback_rearm_evidence_run
         )
         if (
-            feedback_circuit_marker_present
+            not numeric_only and feedback_circuit_marker_present
             and not retryable_feedback_rearm_detected
         ):
             marker_valid = (
@@ -10438,6 +10464,10 @@ class PykrxBackfillService:
                     'resume_from_stage': incomplete_stages[0],
                 }
                 return result
+        if numeric_only and (
+            not recovery_stages or not AUTO_NUMERIC_RECOVERY_STAGES.issuperset(recovery_stages)
+        ):
+            raise ValueError('Automatic recovery requires an explicit numeric stage scope')
         terminal_rearm_expiry_block: dict[str, Any] | None = None
         try:
             recovery_result = dict(
@@ -11920,6 +11950,7 @@ class PykrxBackfillService:
                         ),
                         point_in_time_recovery=point_in_time_recovery,
                         provider_admission_fence_owned=True,
+                        numeric_only=True,
                     )
                     recovery_exhausted = bool(
                         recovery_result is not None
@@ -11961,6 +11992,14 @@ class PykrxBackfillService:
                     )
                     _log_pykrx_fetch('run_daily_pipeline_if_due', 'skipped', **result)
                     return result
+                if _is_auto_daily_trigger(trigger) and not is_automatic_retryable_run:
+                    # An existing lineage cannot fall through to a fresh agent run.
+                    return build_daily_skip_result(
+                        reason='followup_recovery_scope_unavailable',
+                        market_date=market_date_iso,
+                        latest_available_trade_date=latest_trade_date,
+                        existing_run=latest_run,
+                    )
                 if is_automatic_retryable_run:
                     if automatic_run_count is None:
                         automatic_run_count = count_eod_collection_runs(
@@ -12256,6 +12295,7 @@ class PykrxBackfillService:
                                     markets=markets,
                                     point_in_time_recovery=True,
                                     provider_admission_fence_owned=True,
+                                    numeric_only=True,
                                 )
                             )
                             if recovery_result is not None:
