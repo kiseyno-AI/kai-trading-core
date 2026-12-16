@@ -1183,7 +1183,10 @@ the proposed volume after verifying the stored prices. Automatic gap
 fill can only add a missing amount to an active, traded bar when both
 OHLC and volume match. For manual paired corrections, use the existing
 dry run and exact evidence requirements before considering a correction.
-This change does not rewrite historical data.
+Indicator reads also check the range on historical bars. An incompatible
+amount becomes unknown for derived calculations and invalidates any
+20-session liquidity window containing it. Keep the price, volume and
+position of that session in the window. Raw history remains unchanged.
 
 Migration `20261215_0092` enforces OHLCV shape on new PostgreSQL rows
 and price or lineage changes, including direct SQL. It rejects a

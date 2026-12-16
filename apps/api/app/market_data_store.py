@@ -1705,6 +1705,13 @@ def load_recent_price_bars_by_symbol(
         # Preserve recent windows without manufacturing a return across a legacy zero close.
         for bars in grouped.values():
             for index, bar in enumerate(bars):
+                # Older bars can pair market-wide cash with regular-session volume.
+                # Keep the price and the window position when only the cash is unusable.
+                if bar['turnover']:
+                    bar['turnover'] = verified_daily_turnover(
+                        low=bar['low_price'], high=bar['high_price'], volume=bar['volume'],
+                        source_volume=bar['volume'], amount=bar['turnover'],
+                    )
                 if not bar['close_price'] or bar['close_price'] < 0:
                     del bars[index:]
                     break
