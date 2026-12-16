@@ -100,7 +100,8 @@ non-entry, timeout, immature and missing-path records, instead of training only
 on completed winners and losers. Incomplete paths cannot become zero returns.
 An isolated read-only DB transaction has a bounded statement timeout; no new
 provider, agent or order call is introduced. Both initial and renewed quantities
-start one shared replay alongside the existing strength and account reads.
+overlap the shared replay with mandatory account reads. Initial preparation
+also overlaps the replay with optional strength collection.
 The calculator uses the original evidence cutoff and waits at most two more
 seconds for the replay before validating account freshness. A slow replay
 continues filling the cache without blocking handoff or starting duplicate
