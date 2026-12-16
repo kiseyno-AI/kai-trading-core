@@ -6623,6 +6623,43 @@ class SignalDeciderExecIntegrationService:
             ),
         )
 
+    def monitoring_priority(self) -> dict[str, Any] | None:
+        """Read today's published ranks without starting a dashboard build or calling Exec."""
+        today = _utcnow().astimezone(MARKET_TIME_ZONE).date()
+        key = self._dashboard_cache_key(DASHBOARD_ENDPOINT_MONITORED_SYMBOLS, today, None)
+        record = self._dashboard_cache.get(key)
+        if record is None or record.payload.get('market_date') != today.isoformat():
+            return None
+        payload = record.payload
+        subscription = payload['realtime_subscription']
+        observation_symbols = set(subscription.get('observation_only_symbols') or ())
+        # Retain duplicate and contradictory rows so Exec can reject ambiguous evidence.
+        evidence_fields = (
+            'symbol', 'monitoring_statuses', 'exec_monitoring_active', 'exec_agent_approved',
+            'planned_intents', 'tactical_actions', 'handoff_intents', 'trigger_price',
+            'chase_limit_price', 'exec_runtime_exclusion_reason',
+        )
+        return {
+            'market_date': payload['market_date'],
+            'realtime_subscription': {
+                field: subscription[field]
+                for field in ('desired_symbols', 'observation_only_symbols', 'max_subscriptions')
+                if field in subscription
+            },
+            'source_coverage': {
+                'membership_complete': (payload.get('source_coverage') or {}).get('membership_complete'),
+            },
+            'freshness': {
+                field: payload['freshness'].get(field)
+                for field in ('market_date', 'generated_at')
+            },
+            'items': [
+                {field: item[field] for field in evidence_fields if field in item}
+                for item in payload['items']
+                if item['symbol'].strip() in observation_symbols
+            ],
+        }
+
     async def list_runtime_monitored_symbols(
         self,
         *,
@@ -8907,7 +8944,8 @@ class SignalDeciderExecIntegrationService:
             board_lock = asyncio.Lock()
             self._dashboard_build_locks[board_cache_key] = board_lock
         async with board_lock:
-            board = self._build_runtime_daily_board_payload(
+            board = await asyncio.to_thread(
+                self._build_runtime_daily_board_payload,
                 market_date=market_date,
                 refresh=True,
                 overview=overview,
@@ -8935,7 +8973,8 @@ class SignalDeciderExecIntegrationService:
                 monitored_lock
             )
         async with monitored_lock:
-            monitored = self._build_runtime_monitored_symbols_payload(
+            monitored = await asyncio.to_thread(
+                self._build_runtime_monitored_symbols_payload,
                 board=board,
                 refresh=True,
                 refresh_state=refresh_state,

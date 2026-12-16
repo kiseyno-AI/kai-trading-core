@@ -79,6 +79,7 @@
 - `GET /trading/orders/exec/signal-decider?target_trade_date=YYYY-MM-DD&account_reference=KIS:12345678-01&symbol=005930&refresh=false`
 - `GET /execution/runtime/status?refresh=false`
 - `GET /execution/runtime/monitored-symbols?market_date=YYYY-MM-DD&refresh=true`
+- `GET /execution/runtime/monitoring-priority` reads today’s cached KST ranks and observation evidence for Exec, with HTTP 204 before publication. It never starts a refresh, publishes subscriptions, or calls Exec or a broker. See the [response fields](../.codex/skills/fastapi-trading-api/references/api/execution-runtime-monitoring-priority.md).
 - `GET /execution/runtime/monitoring-session-results?market_date=YYYY-MM-DD`
 - `GET /execution/runtime/daily-board?market_date=YYYY-MM-DD&refresh=true`
 - `GET /execution/runtime/symbols/005930?market_date=YYYY-MM-DD&refresh=true`
