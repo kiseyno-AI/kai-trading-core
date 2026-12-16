@@ -345,3 +345,17 @@ def test_zero_volume_without_corroborated_halt_does_not_break_history(july_price
     july_prices.commit()
     [ranked] = rank(27)
     assert ranked['metric']['value'] == 5.0
+
+
+def test_after_close_update_cannot_turn_an_intraday_halt_into_close_evidence(july_prices):
+    july_prices.execute(DailyPriceBar.__table__.update().where(DailyPriceBar.id == 24).values(
+        open_price=0, high_price=0, low_price=0, close_price=120, volume=0, turnover=0,
+    ))
+    _record_halt(july_prices, datetime.fromisoformat('2026-07-24T10:00:00+09:00'), 120)
+    july_prices.execute(DailyMarketRiskSnapshot.__table__.update().where(DailyMarketRiskSnapshot.id == 12).values(
+        updated_at=datetime.fromisoformat('2026-07-24T20:00:00+09:00'),
+    ))
+    july_prices.commit()
+
+    [ranked] = rank(27)
+    assert ranked['metric']['value'] == 5.0

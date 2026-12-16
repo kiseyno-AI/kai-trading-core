@@ -23,10 +23,14 @@ def _verified_quote(risk, symbol: str, close_price: int, *, halted: bool) -> dic
             or raw.get('trht_yn') != ('Y' if halted else 'N') or raw.get('stck_prpr') != str(close_price)
             or risk.captured_at.astimezone(KST).date() < risk.market_date):
         return None
-    # Some legacy captures have a wall-clock offset or weekend refresh.
     close = KRX_EXCHANGE_CALENDAR.session_close(risk.market_date.isoformat())
+    next_open = KRX_EXCHANGE_CALENDAR.next_open(close)
+    # A late update cannot certify an intraday halt at the close.
+    if halted and not close <= risk.captured_at < next_open:
+        return None
+    # Preserve the recorded-time rule for legacy resumption evidence.
     recorded = max(risk.captured_at, risk.created_at, risk.updated_at)
-    return raw if close <= recorded < KRX_EXCHANGE_CALENDAR.next_open(close) else None
+    return raw if close <= recorded < next_open else None
 
 
 def trim_reference_resets(
