@@ -44,6 +44,7 @@ from app.external_news.provider import NAVER_NEWS_PROVIDER, NaverNewsSearchProvi
 from app.external_news.store import list_recent_external_news_for_symbols
 from app.macro_context.service import macro_context_service
 from app.market.clock import get_market_state
+from app.market.krx_intraday_context import KIS_BREADTH_RISK_BASIS, LEGACY_KIS_BREADTH_RISK_BASIS
 from app.market.session import build_market_session_metadata
 from app.market.symbol_codes import is_krx_preferred_share
 from app.market_data_store import (
@@ -3141,22 +3142,20 @@ def _build_market_open_drive_context(
     )
     unobserved_proof = completeness.get('unobserved_symbol_count')
     risk_count_basis = completeness.get('risk_count_basis')
-    bounded_metadata_valid = bool(
-        (
-            completeness_status != 'bounded'
-            or (
-                unobserved_symbol_count is not None
-                and unobserved_symbol_count > 0
-                and unobserved_proof is not None
-                and risk_count_basis is not None
-            )
-        )
-        and (
+    # Older verified snapshots can lack both fields. Rebuild every accepted
+    # version from checked raw buckets, regardless of the previous risk policy.
+    if risk_count_basis is None:
+        bounded_metadata_valid = completeness_status == 'verified' and (
             unobserved_proof is None
             or (type(unobserved_proof) is int and unobserved_proof == unobserved_symbol_count)
         )
-        and (risk_count_basis is None or risk_count_basis == 'unobserved_as_decliners')
-    )
+    else:
+        bounded_metadata_valid = (
+            risk_count_basis in (KIS_BREADTH_RISK_BASIS, LEGACY_KIS_BREADTH_RISK_BASIS)
+            and type(unobserved_proof) is int
+            and unobserved_proof == unobserved_symbol_count
+            and completeness_status == ('bounded' if unobserved_proof else 'verified')
+        )
     breadth_proven = bool(
         completeness_status in {'verified', 'bounded'}
         and bounded_metadata_valid
@@ -3193,25 +3192,19 @@ def _build_market_open_drive_context(
         assert unchanged is not None
         assert decliners is not None
         assert unobserved_symbol_count is not None
-        # The full master is an upper bound; unknown members must not improve BUY evidence.
-        conservative_decliners = decliners + unobserved_symbol_count
         market_breadth_context = {
             'status': 'available',
             'market': normalized_market,
-            'market_symbol_count': expected_symbol_count,
+            'market_symbol_count': observed_symbol_count,
             'up_count': advancers,
-            'down_count': conservative_decliners,
+            'down_count': decliners,
             'flat_count': unchanged,
-            'advance_decline_ratio': (
-                advancers / conservative_decliners
-                if conservative_decliners > 0
-                else float(advancers)
-            ),
+            'advance_decline_ratio': advancers / decliners if decliners > 0 else float(advancers),
             'raw_buckets': raw_breadth_buckets,
             'expected_symbol_count': expected_symbol_count,
             'observed_symbol_count': observed_symbol_count,
             'unobserved_symbol_count': unobserved_symbol_count,
-            'risk_count_basis': 'unobserved_as_decliners',
+            'risk_count_basis': KIS_BREADTH_RISK_BASIS,
             'completeness_status': 'bounded' if unobserved_symbol_count else 'verified',
             'coverage_ratio': coverage_ratio,
             'limit_bucket_semantics': limit_bucket_semantics,
@@ -3239,7 +3232,7 @@ def _build_market_open_drive_context(
             'authoritative': False,
             'reason': 'breadth_completeness_unverified',
             'market': normalized_market,
-            'market_symbol_count': expected_symbol_count,
+            'market_symbol_count': observed_symbol_count,
             'up_count': advancers,
             'down_count': decliners,
             'flat_count': unchanged,

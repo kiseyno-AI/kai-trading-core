@@ -122,6 +122,7 @@ from app.market_data_store import (
     load_daily_pykrx_enrichment_rows,
 )
 from app.orders.account_scope import parse_kis_account_reference
+from app.orders.buy_authority_contract import OBSERVED_ONLY_MARKET_POLICY
 from app.orders.entry_pattern_entry_score import (
     ENTRY_SELECTION_POLICY_FINGERPRINT, resolve_snapshot_entry_selection,
 )
@@ -1618,7 +1619,7 @@ def _current_route_live_market_buy_authority(
         dict.fromkeys(
             str(item['reason_code'])
             for item in evidence
-            if item['action'] != 'allow' or not complete
+            if item['action'] != 'allow'
         )
     )
     if not reason_codes:
@@ -1642,6 +1643,7 @@ def _current_route_live_market_buy_authority(
             else None
         ),
         'evaluated_at': max([evaluated_at, *observed_at_values]).isoformat(),
+        'market_policy': OBSERVED_ONLY_MARKET_POLICY,
         'required_markets': ['KOSPI', 'KOSDAQ'],
         'market_evidence': evidence,
     }

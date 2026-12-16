@@ -529,8 +529,10 @@ class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
                 '2026-04-29T10:05:00+09:00', '2026-04-29T10:10:00+09:00',
                 '2026-04-29T10:15:00+09:00',
             ])
-            self.assertEqual(context['observations'][-1]['up_ratio'], 512 / 940)
-            self.assertEqual(context['observations'][-1]['up_ratio_upper'], 516 / 940)
+            self.assertEqual(context['risk_count_basis'], 'observed_only')
+            self.assertEqual(context['observations'][-1]['up_ratio'], 512 / 936)
+            self.assertEqual(context['observations'][-1]['up_ratio_upper'], 512 / 936)
+            self.assertEqual(context['up_ratio_delta'], 0.0)
             self.assertEqual(len(client.index_time_calls), 6)
             # Repeated reads of one provider bar never manufacture independent history.
             snapshot = await restarted.refresh_market_snapshot_if_due(trigger='duplicate', force=True)
@@ -760,12 +762,38 @@ class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kosdaq['breadth_completeness']['expected_symbol_count'], 1838)
         self.assertEqual(kosdaq['breadth_completeness']['observed_symbol_count'], 1638)
         self.assertEqual(kosdaq['breadth_completeness']['unobserved_symbol_count'], 200)
-        self.assertEqual(kosdaq['breadth_completeness']['risk_count_basis'], 'unobserved_as_decliners')
+        self.assertEqual(kosdaq['breadth_completeness']['risk_count_basis'], 'observed_only')
         self.assertEqual(kosdaq['decliners'], 716)
         self.assertEqual(
             kospi['breadth_completeness']['expected_universe']['provider'],
             'kis_master',
         )
+
+        # Old cache rows have raw KIS counts but their trend history used master bounds.
+        assert isinstance(service.cache_store, InMemoryCacheStore)
+        assert service.cache_store.record and service.cache_store.record.payload
+        cached = service.cache_store.record.payload['markets']['kospi']
+        cached['breadth_completeness']['risk_count_basis'] = 'unobserved_as_decliners'
+        cached['intraday_context'].pop('risk_count_basis', None)
+        cached['intraday_context']['observations'][0].update(
+            up_ratio=512 / 940, up_ratio_upper=516 / 940,
+        )
+        restored = (await service.get_market_snapshot())['markets']['kospi']
+        self.assertEqual(restored['breadth_completeness']['risk_count_basis'], 'observed_only')
+        self.assertEqual(restored['breadth_raw_buckets'], kospi['breadth_raw_buckets'])
+        self.assertIsNone(restored.get('intraday_context'))
+        self.assertEqual(cached['breadth_completeness']['risk_count_basis'], 'unobserved_as_decliners')
+        with (
+            patch('app.market.snapshot.master_refresh_state', master_state),
+            patch.object(service, '_now', return_value=datetime.fromisoformat('2026-04-29T10:10:20+09:00')),
+            patch.object(service.kis_api_client, 'provider_session_time', '101000'),
+        ):
+            refreshed = await service.refresh_market_snapshot_if_due(trigger='test', force=True)
+        assert refreshed is not None
+        trend = refreshed['markets']['kospi']['intraday_context']
+        self.assertEqual(trend['status'], 'warming')
+        self.assertEqual(len(trend['observations']), 1)
+        self.assertEqual(trend['observations'][0]['up_ratio'], 512 / 936)
 
     async def test_breadth_completeness_rejects_limit_bucket_subset_violations(self) -> None:
         service = MarketSnapshotService(
