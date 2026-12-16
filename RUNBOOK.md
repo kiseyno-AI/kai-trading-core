@@ -1233,6 +1233,16 @@ A no-trade bar carries a close but cannot establish an intraday low
 or true range. ATR needs 14 consecutive ranges between traded
 sessions after a suspension.
 
+Price contexts, technical snapshots, action summaries and daily ranks
+are computed before the KIS risk stage. If a stored post-close KIS J
+snapshot confirms a halt on the previous KRX session and that candle
+has zero open, high, low and volume, keep the first traded bar but
+withhold comparisons across the halt until its reference is verified.
+Zero volume alone does not establish a halt. A verified unchanged
+reference restores the longer window on the next computation. A changed
+reference keeps the shorter window. This check does not collect quotes
+or rewrite previously published snapshots.
+
 Raw quote history and frozen forecast replay retain their original
 source versions. Compare derived results off-line with the original
 symbol and ranking universe. Include peers in beta benchmarks,

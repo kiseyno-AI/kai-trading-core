@@ -1688,7 +1688,7 @@ def load_recent_price_bars_by_symbol(
                 if not bar['close_price'] or bar['close_price'] < 0:
                     del bars[index:]
                     break
-        trim_reference_resets(grouped, list(grouped), _utcnow())
+        trim_reference_resets(grouped, list(grouped), _utcnow(), guard_pending_resumptions=True)
     return grouped
 
 
