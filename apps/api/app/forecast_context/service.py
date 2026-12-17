@@ -24,7 +24,7 @@ from app.core.settings import settings
 from app.eod.finality import validate_finalized_krx_write_date
 from app.forecast_context.close_projection import SOURCE as VERIFIED_CLOSE_SOURCE, project_closes
 from app.forecast_context.mlx_runner import MAX_INPUT_POINTS, MODEL_ID, MODEL_REVISION, PACKAGE_VERSION
-from app.market.price_basis import RESET_SOURCE, trim_reference_resets
+from app.market.price_basis import RESET_SOURCE, SECTOR_RESET_SOURCE, trim_reference_resets, trim_sector_breaks
 from app.market.session import KRX_EXCHANGE_CALENDAR, KRX_EXCHANGE_CALENDAR_SOURCE
 from app.market_data_store import load_stored_price_bars_by_symbol
 
@@ -92,7 +92,7 @@ def _prepare_window(
             'trade_date': trade_date.isoformat(), 'close_price': close,
             'captured_at': captured_at.isoformat(), 'source': str(row.get('source') or ''),
         })
-        if row.get('source') in (VERIFIED_CLOSE_SOURCE, RESET_SOURCE):
+        if row.get('source') in (VERIFIED_CLOSE_SOURCE, RESET_SOURCE, SECTOR_RESET_SOURCE):
             normalized[-1]['close_proof'] = row['close_proof']
     dates = [row['trade_date'] for row in normalized]
     if len(set(dates)) != len(dates):
@@ -196,6 +196,7 @@ class TimesFMForecastService:
             )
             project_closes(histories, market_date, cutoff, symbols)
             trim_reference_resets(histories, symbols, cutoff)
+            trim_sector_breaks(histories, symbols, cutoff)
         except Exception as exc:
             reason = str(exc) if isinstance(exc, ForecastUnavailable) else 'source_history_unavailable'
             return {s: unavailable_evidence(s, market_date, reason) for s in symbols}
@@ -351,13 +352,16 @@ class TimesFMForecastService:
             )
             # Historical evidence predating the projection retains its original source hash.
             projected = [s for s, (item, _, _) in available.items()
-                         if {VERIFIED_CLOSE_SOURCE, RESET_SOURCE}.intersection(item.get('input_sources', []))]
+                         if {VERIFIED_CLOSE_SOURCE, RESET_SOURCE, SECTOR_RESET_SOURCE}.intersection(item.get('input_sources', []))]
             if projected:
                 # Every accepted symbol already matched this batch's admission cutoff above.
                 project_closes(histories, market_date, _aware_datetime(knowledge_cutoff_at), projected)
             reset = [s for s, (item, _, _) in available.items() if RESET_SOURCE in item.get('input_sources', [])]
             if reset:
                 trim_reference_resets(histories, reset, _aware_datetime(knowledge_cutoff_at))
+            sector = [s for s, (item, _, _) in available.items() if SECTOR_RESET_SOURCE in item.get('input_sources', [])]
+            if sector:
+                trim_sector_breaks(histories, sector, _aware_datetime(knowledge_cutoff_at))
             for symbol, (evidence, cutoff, length) in available.items():
                 try:
                     window = _prepare_window(

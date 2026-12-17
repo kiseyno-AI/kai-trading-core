@@ -1,14 +1,16 @@
-"""Keep price comparisons on a consistent basis when trading resumes."""
+"""Keep price comparisons on a consistent basis across changes in reference price."""
 
 from datetime import date, datetime, timezone
 
 from sqlalchemy import Date, String, select, text
 
+from app.core.numbers import finite_float
 from app.market.clock import KST
 from app.market.session import KRX_EXCHANGE_CALENDAR
 
 
 RESET_SOURCE = 'kis_resume_reference_v1'
+SECTOR_RESET_SOURCE = 'pykrx_reference_break_v1'
 
 
 def _verified_quote(risk, symbol: str, close_price: int, *, halted: bool) -> dict | None:
@@ -118,3 +120,74 @@ def trim_reference_resets(
         bars[i - 1] = dict(resumed, source=RESET_SOURCE, close_proof=proof,
                            captured_at=known.astimezone(timezone.utc).isoformat())
         del bars[i:]
+
+
+def sector_reference_breaks(symbols: list[str], start: date, end: date, cutoff: datetime) -> dict:
+    """Detect incomparable sessions before KIS risk collection, without repricing a candle."""
+    from app.db import session_scope
+
+    if not symbols or start >= end:
+        return {}
+    # Compare both sides within the same PyKRX series. Its close may differ
+    # from the regular-session bar even when no corporate action occurred.
+    query = text("""
+        WITH observations AS (
+            SELECT e.scope_key AS symbol, e.market_date, e.market, e.id, e.captured_at,
+                   greatest(e.captured_at, e.created_at, e.updated_at) AS observed,
+                   CASE WHEN json_typeof(e.payload->'close_price') = 'number'
+                        THEN (e.payload->>'close_price')::numeric END AS price,
+                   CASE WHEN json_typeof(e.payload->'change') = 'number'
+                        THEN (e.payload->>'change')::numeric END AS delta,
+                   e.payload->>'change_pct' AS pct
+            FROM daily_pykrx_enrichment_rows e
+            JOIN symbols s ON s.id = e.symbol_id AND s.symbol = e.scope_key
+            WHERE e.category = 'sector_classification' AND e.scope_type = 'symbol'
+              AND e.source = 'pykrx' AND e.market IN ('KOSPI', 'KOSDAQ')
+              AND e.market_date BETWEEN :start AND :end AND s.symbol = ANY(:symbols)
+              AND e.payload->>'market' = e.market
+              AND e.captured_at < :cutoff AND e.updated_at < :cutoff AND e.created_at < :cutoff
+        ), pairs AS (
+            SELECT *, price - delta AS reference, lag(price) OVER series AS prior,
+                   lag(market_date) OVER series AS previous, lag(id) OVER series AS prior_id,
+                   lag(observed) OVER series AS prior_observed, lag(captured_at) OVER series AS prior_capture
+            FROM observations
+            WINDOW series AS (PARTITION BY symbol, market ORDER BY market_date)
+        )
+        SELECT * FROM pairs WHERE prior > 0 AND price > 0 AND reference > 0 AND reference <> prior
+    """)
+    with session_scope(statement_timeout_ms=15000, lock_timeout_ms=750) as db:
+        rows = db.execute(query, dict(symbols=symbols, start=start, end=end, cutoff=cutoff)).all()
+    breaks = {}
+    for row in rows:
+        if (not KRX_EXCHANGE_CALENDAR.is_session(row.market_date.isoformat())
+                or KRX_EXCHANGE_CALENDAR.previous_session(row.market_date.isoformat()).date() != row.previous
+                or row.captured_at < KRX_EXCHANGE_CALENDAR.session_close(row.market_date.isoformat())
+                or row.prior_capture < KRX_EXCHANGE_CALENDAR.session_close(row.previous.isoformat())
+                or any(price != int(price) for price in (row.price, row.prior, row.reference))
+                or (pct := finite_float(row.pct)) is None
+                or abs(pct - float(100 * row.delta / row.reference)) > 0.00501):
+            continue
+        breaks[row.symbol, row.market_date] = row
+    return breaks
+
+
+def trim_sector_breaks(histories: dict, symbols: list[str], cutoff: datetime) -> None:
+    paired = {symbol: histories[symbol] for symbol in symbols if len(histories.get(symbol, [])) > 1}
+    if not paired:
+        return
+    start = date.fromisoformat(min(bars[-1]['trade_date'] for bars in paired.values()))
+    end = date.fromisoformat(max(bars[0]['trade_date'] for bars in paired.values()))
+    for (symbol, day), row in sector_reference_breaks(list(paired), start, end, cutoff).items():
+        bars = paired[symbol]
+        for i, bar in enumerate(bars[:-1]):
+            if bar['trade_date'] != day.isoformat() or bars[i + 1]['trade_date'] != row.previous.isoformat():
+                continue
+            if (bar.get('volume') or 0) <= 0 or (bars[i + 1].get('volume') or 0) <= 0:
+                continue
+            known = max(row.observed, row.prior_observed, datetime.fromisoformat(bar['captured_at']))
+            proof = dict(source=bar['source'], captured_at=bar['captured_at'], sector_id=row.id,
+                         prior_id=row.prior_id, prior_close=int(row.prior), reference=int(row.reference))
+            bars[i] = dict(bar, source=SECTOR_RESET_SOURCE, close_proof=proof,
+                           captured_at=known.astimezone(timezone.utc).isoformat())
+            del bars[i + 1:]
+            break

@@ -1282,6 +1282,19 @@ A no-trade bar carries a close but cannot establish an intraday low
 or true range. ATR needs 14 consecutive ranges between traded
 sessions after a suspension.
 
+On a traded ex-rights date, comparing regular-session closes can create
+a false gap even when neither day was halted. The scheduled run publishes
+PyKRX enrichment before building price contexts, as in explicit technical
+runs. Compare two adjacent post-close sector-classification observations
+for the same instrument and market. The current close less signed change
+must imply a positive reference consistent with the reported percentage.
+If this differs from that feed's previous close, start a new series.
+Do not mix the sector close with the regular-session candle. Suppress
+returns, gaps, ranks and peer comparisons that would cross the boundary.
+New forecast windows record the source and proof. Validation of previously
+issued forecasts retains their original source selection. A late or
+inconsistent observation cannot prove a reset.
+
 Price contexts, technical snapshots, action summaries and daily ranks
 are computed before the KIS risk stage. If a stored post-close KIS J
 snapshot confirms a halt on the previous KRX session and that candle

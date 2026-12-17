@@ -666,3 +666,37 @@ def test_resume_after_projected_halt_replays_the_same_window(july_batch, monkeyp
     assert instance.validate_evidence(
         market_date=MARKET_DATE, evidence_by_symbol=trimmed, knowledge_cutoff_at=CUTOFF,
     ) == {}
+
+
+def test_ex_rights_window_keeps_earlier_evidence_and_checks_new_proof(july_batch, monkeypatch):
+    from datetime import datetime
+    from app.db_models import DailyPykrxEnrichmentRow as Sector
+
+    instance, histories, worker, connection, _ = july_batch
+    connection.exec_driver_sql('CREATE TEMP TABLE daily_pykrx_enrichment_rows AS '
+                               'SELECT * FROM daily_pykrx_enrichment_rows WITH NO DATA')
+    for day in (27, 28):
+        next(r for r in histories['005930'] if r['trade_date'] == f'2026-07-{day}')['volume'] = 100
+    original = build(instance)
+    for day, price, change, pct in ((27, 17300, 0, 0), (28, 16500, 20, 0.12)):
+        stamp = datetime.fromisoformat(f'2026-07-{day}T19:00:00+09:00')
+        connection.execute(Sector.__table__.insert().values(
+            id=day, symbol_id=7, market_date=stamp.date(), market='KOSPI', scope_key='005930',
+            category='sector_classification', scope_type='symbol', captured_at=stamp, created_at=stamp,
+            updated_at=stamp, payload=dict(market='KOSPI', close_price=price, change=change, change_pct=pct),
+        ))
+    connection.commit()
+    assert build(instance)['005930']['reason'] == 'insufficient_price_history'
+    worker.assert_called_once()
+    monkeypatch.setattr(settings, 'timesfm_min_context_length', 32)
+    trimmed = build(instance)
+    assert trimmed['005930']['input_start_date'] == '2026-07-28'
+
+    def validate(data):
+        return instance.validate_evidence(market_date=MARKET_DATE, evidence_by_symbol=data, knowledge_cutoff_at=CUTOFF)
+
+    assert validate(original) == validate(trimmed) == {}
+    connection.execute(Sector.__table__.update().where(Sector.id == 28).values(updated_at=datetime.fromisoformat(CUTOFF)))
+    connection.commit()
+    assert validate(trimmed) == {'005930': 'forecast_source_changed'}
+    assert build(instance)['005930']['input_fingerprint'] == original['005930']['input_fingerprint']

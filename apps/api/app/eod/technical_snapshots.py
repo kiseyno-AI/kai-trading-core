@@ -8,9 +8,10 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from app.agent_context.derived_contexts import build_price_context
 from app.eod.scope_outcomes import build_exact_symbol_scope_outcome
 from app.market_data_store import (
+    RECENT_PRICE_BARS_SYMBOL_CHUNK_SIZE,
     list_symbols_with_daily_bar_on_date,
-    load_daily_bars_for_symbol,
     load_daily_technical_snapshots,
+    load_recent_price_bars_by_symbol,
     replace_daily_technical_snapshots_exact_scope,
 )
 from app.repositories.eod_run_repository import daily_price_bar_writer_admission
@@ -291,13 +292,15 @@ class DailyTechnicalSnapshotService:
                 }
             )
 
+        histories: dict[str, list[dict]] = {}
         for index, symbol in enumerate(target_symbols):
-            bars = load_daily_bars_for_symbol(
-                symbol,
-                end_date=market_date,
-                limit=self.history_window,
-                for_derived=True,
-            )
+            if index % RECENT_PRICE_BARS_SYMBOL_CHUNK_SIZE == 0:
+                histories = load_recent_price_bars_by_symbol(
+                    symbols=target_symbols[index:index + RECENT_PRICE_BARS_SYMBOL_CHUNK_SIZE],
+                    market_date=market_date,
+                    history_days=self.history_window,
+                )
+            bars = list(reversed(histories.get(symbol, [])))
             try:
                 snapshot = self.compute_snapshot(symbol=symbol, market_date=market_date, bars=bars, source=source)
                 snapshots.append(snapshot.to_row())
