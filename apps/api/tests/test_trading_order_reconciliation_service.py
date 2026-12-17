@@ -142,7 +142,6 @@ class TradingOrderReconciliationInspectTests(unittest.TestCase):
 
     def test_automatic_sweep_ignores_only_proven_fixture_ids_before_batch_limit(self) -> None:
         reconcile = AsyncMock(return_value={'reconcile': {}})
-        self.service.order_service = SimpleNamespace(reconcile_persisted_order=reconcile)
         base = {
             'broker_name': 'kis', 'current_status': 'submitted', 'last_reconcile_status': 'error',
             'account_reference': self.account_reference, 'symbol': self.symbol,
@@ -157,7 +156,10 @@ class TradingOrderReconciliationInspectTests(unittest.TestCase):
         ]
         pending = {**fixtures[-1], 'broker_order_id': '0000000123'}
         unknown = {**base, 'broker_order_id': 'OTHER-ORDER-ID'}
-        with patch('app.orders.reconciliation.list_broker_orders', return_value=[*fixtures, pending, unknown]):
+        with (
+            patch.object(self.service.order_service, 'reconcile_persisted_order', reconcile),
+            patch('app.orders.reconciliation.list_broker_orders', return_value=[*fixtures, pending, unknown]),
+        ):
             for trigger in ('periodic', 'reconnect', 'startup', 'manual'):
                 with self.subTest(trigger=trigger):
                     reconcile.reset_mock()

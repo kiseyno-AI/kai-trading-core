@@ -1,5 +1,6 @@
+import asyncio
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -100,7 +101,7 @@ class TradingAccountInquiryServiceTests(unittest.IsolatedAsyncioTestCase):
         self.account_reference = 'KIS:12345678-01'
 
     async def test_sizing_snapshot_keeps_the_original_balance_time_for_both_views(self) -> None:
-        started = datetime(2026, 11, 11, tzinfo=timezone.utc)
+        started = datetime(2026, 11, 11, tzinfo=UTC)
 
         def now():
             return started + timedelta(minutes=6) if self.client.balance_calls else started
@@ -125,7 +126,7 @@ class TradingAccountInquiryServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.client.asset_summary_calls), 1)
 
     async def test_flat_account_reuse_and_transient_fallback_never_refresh_original_time(self) -> None:
-        now = start = datetime(2026, 12, 17, 2, tzinfo=timezone.utc)
+        now = start = datetime(2026, 12, 17, 2, tzinfo=UTC)
         self.client.balance_payload['output1'] = []
         self.client.balance_payload['output2'].update(scts_evlu_amt='0', thdt_buy_amt='0', thdt_sll_amt='0')
         async def read(account=None):
@@ -169,8 +170,31 @@ class TradingAccountInquiryServiceTests(unittest.IsolatedAsyncioTestCase):
         self.client.balance_payload['output1'] = original
         await self.service.get_positions(account_reference=self.account_reference)
         _, positions = await self.service.get_sizing_snapshot(
-            account_reference=self.account_reference, flat_since=datetime.now(timezone.utc) - timedelta(minutes=1))
+            account_reference=self.account_reference, flat_since=datetime.now(UTC) - timedelta(minutes=1))
         self.assertEqual(len(self.client.balance_calls), 3)
+        self.assertTrue(positions['items'])
+
+    async def test_older_portfolio_response_cannot_overwrite_a_newer_holding(self) -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+        since = datetime.now(UTC)
+
+        async def balance(**kwargs):
+            if started.is_set():
+                return self.client.balance_payload
+            started.set()
+            await release.wait()
+            return {'output1': [], 'output2': {
+                'scts_evlu_amt': '0', 'thdt_buy_amt': '0', 'thdt_sll_amt': '0', 'tot_evlu_amt': '9000',
+            }}
+
+        with patch.object(self.client, 'fetch_domestic_account_balance', side_effect=balance):
+            pending = asyncio.create_task(self.service.get_portfolio_snapshot(account_reference=self.account_reference))
+            await started.wait()
+            await self.service.get_positions(account_reference=self.account_reference)
+            release.set()
+            await pending
+            _, positions = await self.service.get_sizing_snapshot(
+                account_reference=self.account_reference, flat_since=since)
         self.assertTrue(positions['items'])
 
     async def test_get_account_summary_normalizes_balance_and_asset_totals(self) -> None:

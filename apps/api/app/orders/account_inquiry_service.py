@@ -126,6 +126,7 @@ class TradingAccountInquiryService:
         self.client = client or kis_client
         # Only completed dashboard reads can seed this private sizing shortcut.
         self._flat_equity: dict[str, tuple[datetime, Decimal]] = {}
+        self._balance_reads: dict[str, int] = {}
 
     async def get_sizing_snapshot(
         self, *, account_reference: str, flat_since: datetime | None = None,
@@ -177,11 +178,15 @@ class TradingAccountInquiryService:
         # pagination or the supplementary asset inquiry takes time.
         started = _utc_now()
         as_of = started.isoformat()
+        generation = self._balance_reads.get(scope.account_reference, 0)
         balance = await self._get_balance(scope)
         positions = self._positions_from_balance(scope, balance, as_of=as_of)
         totals = _ensure_mapping(balance.get('output2'))
         equity = self._first_decimal(totals, ('tot_evlu_amt',))
-        if (positions['completeness']['status'] == 'complete' and not positions['items']
+        # A newer read may already have observed exposure while this paginated
+        # request was outstanding. Never cache an overlapping older result.
+        if (self._balance_reads.get(scope.account_reference) == generation + 1
+                and positions['completeness']['status'] == 'complete' and not positions['items']
                 and equity is not None and equity.is_finite() and equity > 0
                 and all(self._first_decimal(totals, (key,)) == 0 for key in
                         ('scts_evlu_amt', 'thdt_buy_amt', 'thdt_sll_amt'))):
@@ -193,6 +198,7 @@ class TradingAccountInquiryService:
         return summary, positions
 
     async def _get_balance(self, scope: AccountScope) -> dict[str, Any]:
+        self._balance_reads[scope.account_reference] = self._balance_reads.get(scope.account_reference, 0) + 1
         try:
             balance = await self.client.fetch_domestic_account_balance(
                 account_number=scope.account_number,
