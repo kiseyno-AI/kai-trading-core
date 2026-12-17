@@ -725,6 +725,7 @@ class PykrxEnrichmentService:
         allow_kis_candidate_fallback: bool = False,
         point_in_time_recovery: bool = False,
         use_full_market_coverage: bool = False,
+        publish_requested_symbols_only: bool = False,
         daily_price_bar_lock_owned: bool = False,
     ) -> dict[str, Any]:
         market_date_iso = _normalize_iso_date(market_date)
@@ -736,6 +737,8 @@ class PykrxEnrichmentService:
         )
         normalized_markets = _normalize_markets(markets) or ['KOSPI', 'KOSDAQ', 'KONEX']
         normalized_symbols = _normalize_symbols(symbols)
+        if publish_requested_symbols_only and not normalized_symbols:
+            raise ValueError('A scoped enrichment retry requires explicit symbols.')
         resolved_categories = _normalize_categories(categories)
         if 'valuation_snapshot' in resolved_categories:
             validate_finalized_krx_write_date(
@@ -748,6 +751,18 @@ class PykrxEnrichmentService:
             rows: list[dict[str, Any]],
             replace_scopes: Sequence[dict[str, Any]] | None = None,
         ) -> int:
+            if publish_requested_symbols_only:
+                # Validate against the complete provider frame, then upsert only
+                # the retry symbols. A market replacement would erase siblings.
+                rows = [
+                    row for row in rows
+                    if row.get('scope_type') == 'symbol'
+                    and row.get('symbol') == row.get('scope_key')
+                    and row.get('scope_key') in symbol_filter
+                ]
+                if not rows:
+                    return 0
+                replace_scopes = None
             kwargs: dict[str, Any] = {
                 'rows': rows,
             }
@@ -810,6 +825,11 @@ class PykrxEnrichmentService:
                     'current_step': f'collect_{category}',
                 }
             )
+            if publish_requested_symbols_only and category in MARKET_ENRICHMENT_CATEGORIES:
+                category_results[category] = {
+                    'status': 'skipped', 'reason': 'symbol_retry', 'rows_persisted': 0,
+                }
+                continue
             category_rows: list[dict[str, Any]]
             if category == 'sector_classification':
                 category_rows, details = self._collect_sector_classification_rows(

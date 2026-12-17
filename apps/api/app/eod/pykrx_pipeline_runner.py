@@ -2145,11 +2145,27 @@ def _validated_exact_piotroski_membership_symbols(
     return exact_symbols
 
 
+def _followup_publication_symbols(
+    membership: list[str],
+    admitted: Sequence[str],
+    publication: Sequence[str] | None,
+) -> list[str]:
+    # The first daily calculation clears stale rows across the ranking universe.
+    # A price retry owns only its original request, including failed symbols.
+    if publication is None:
+        return membership
+    scope = _normalize_krx_symbol_sequence(publication)
+    if not scope or not set(admitted) <= set(scope) <= set(membership):
+        raise RuntimeError('Invalid exact publication scope for daily follow-up.')
+    return sorted(set(scope))
+
+
 def _run_daily_piotroski_filter_followup(
     *,
     market_date: str,
     exact_membership_symbols: Sequence[str] | None,
     admitted_symbols: Sequence[str] | None = None,
+    publication_symbols: Sequence[str] | None = None,
     authoritative_market_scope: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     from app.signals.piotroski_filter import daily_piotroski_filter_service
@@ -2184,11 +2200,14 @@ def _run_daily_piotroski_filter_followup(
             'Piotroski admitted scope falls outside exact EOD membership: '
             f'{outside_membership[:20]}'
         )
+    publication = _followup_publication_symbols(
+        normalized_symbols, normalized_admitted_symbols, publication_symbols,
+    )
     result = daily_piotroski_filter_service.rebuild_for_market_date(
         market_date=market_date,
         symbols=normalized_admitted_symbols,
         ranking_symbols=normalized_symbols,
-        exact_scope_symbols=normalized_symbols,
+        exact_scope_symbols=publication,
         authoritative_market_scope=authoritative_market_scope,
     )
     if _validated_atomic_scope_partition(
@@ -2197,7 +2216,7 @@ def _run_daily_piotroski_filter_followup(
         stage_id='piotroski_filter',
         finalization_stage_id='piotroski_filter',
         market_date=market_date,
-        exact_publication_symbols=normalized_symbols,
+        exact_publication_symbols=publication,
     ) is None:
         raise RuntimeError(
             'Piotroski atomic exact-scope proof does not match its stage, '
@@ -2461,6 +2480,7 @@ def _run_daily_factor_followup(
     market_date: str,
     exact_membership_symbols: Sequence[str] | None,
     admitted_symbols: Sequence[str] | None = None,
+    publication_symbols: Sequence[str] | None = None,
     price_admitted_symbols: Sequence[str] | None = None,
     authoritative_market_scope: Mapping[str, Any] | None = None,
     stage_executor: (
@@ -2538,6 +2558,10 @@ def _run_daily_factor_followup(
             set(normalized_price_admitted) | set(initial_admitted_symbols)
         )
 
+    publication = _followup_publication_symbols(
+        normalized_symbols, price_cohort_symbols, publication_symbols,
+    )
+
     def build_stage_call(
         stage_id: str,
         stage_symbols: Sequence[str],
@@ -2546,13 +2570,7 @@ def _run_daily_factor_followup(
             'market_date': market_date,
             'symbols': list(stage_symbols),
             'ranking_symbols': normalized_symbols,
-            # An initial daily follow-up owns the full frozen membership.
-            # Rows excluded by an upstream evidence partition are not valid
-            # current-attempt successes, so atomic publication must remove
-            # their stale same-date factor rows. Exact stage-debt recovery is
-            # routed through DailyPipelineStageService, which publishes only
-            # its retry subset while retaining this full ranking scope.
-            'exact_scope_symbols': normalized_symbols,
+            'exact_scope_symbols': publication,
             'authoritative_market_scope': authoritative_market_scope,
         }
         if stage_id == 'momentum_factors':
@@ -2669,7 +2687,7 @@ def _run_daily_factor_followup(
                 stage_id=stage_id,
                 finalization_stage_id=stage_id,
                 market_date=market_date,
-                exact_publication_symbols=normalized_symbols,
+                exact_publication_symbols=publication,
             )
             if partition is None:
                 raise RuntimeError(
@@ -2683,7 +2701,7 @@ def _run_daily_factor_followup(
                 stage_id=stage_id,
                 finalization_stage_id=stage_id,
                 market_date=market_date,
-                exact_publication_symbols=normalized_symbols,
+                exact_publication_symbols=publication,
             )
             successful_symbols_by_stage[stage_id] = [
                 symbol
@@ -3087,7 +3105,12 @@ def _enrich_bars_with_market_turnover(
     return enriched
 
 
-def _run_daily_intraday_snapshot_followup(*, market_date: str, enabled: bool) -> dict[str, Any]:
+def _run_daily_intraday_snapshot_followup(
+    *,
+    market_date: str,
+    enabled: bool,
+    retry_symbols: Sequence[str] | None = None,
+) -> dict[str, Any]:
     if not enabled:
         return {'triggered': False, 'reason': 'followup_disabled', 'market_date': market_date}
     from datetime import date
@@ -3097,6 +3120,9 @@ def _run_daily_intraday_snapshot_followup(*, market_date: str, enabled: bool) ->
     from app.market.kis_intraday_snapshots import kis_intraday_snapshot_service
 
     symbols = load_agent_feedback_eligible_symbols(market_date=date.fromisoformat(market_date))
+    if retry_symbols is not None:
+        allowed = set(retry_symbols)
+        symbols = [symbol for symbol in symbols if symbol in allowed]
     if not symbols:
         return {'triggered': False, 'reason': 'no_agent_feedback_eligible_symbols', 'market_date': market_date}
     result = asyncio.run(
@@ -3194,10 +3220,12 @@ def _run_terminalized_daily_intraday_snapshot_followup(
     *,
     market_date: str,
     enabled: bool,
+    retry_symbols: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     raw_result = _run_daily_intraday_snapshot_followup(
         market_date=market_date,
         enabled=enabled,
+        **({'retry_symbols': retry_symbols} if retry_symbols is not None else {}),
     )
     return _terminalize_optional_intraday_snapshot_result(
         market_date=market_date,
@@ -3635,9 +3663,16 @@ def run_market_data_pipeline(
             limited_run=limit is not None or symbol is not None,
         )
     )
+    # A price retry can inherit a wider ranking universe. Only a complete
+    # invocation may remove publications outside the requested symbols.
+    partial_invocation = (
+        symbols_override is not None
+        and set(requested_symbol_codes) != set(exact_piotroski_membership_symbols or ())
+    )
     daily_derived_market_scope_authority: dict[str, Any] | None = None
     if (
         exact_piotroski_membership_symbols is not None
+        and not partial_invocation
         and not point_in_time_scope
     ):
         membership_snapshot = (
@@ -4729,6 +4764,8 @@ def run_market_data_pipeline(
                 'use_full_market_coverage': True,
                 'daily_price_bar_lock_owned': True,
             }
+            if partial_invocation:
+                enrichment_kwargs['publish_requested_symbols_only'] = True
             if point_in_time_recovery:
                 enrichment_kwargs['point_in_time_recovery'] = True
             pykrx_enrichment_result = dependencies.pykrx_enrichment_service.collect_for_market_date(
@@ -5506,9 +5543,14 @@ def run_market_data_pipeline(
     if (
         point_in_time_recovery
         and 'market_risk_filter' in requested_stage_set
-        and should_skip_point_in_time_current_only_stage(
-            stage_id='market_risk_filter',
-            market_date=latest_trade_date,
+        and (
+            # A prior-session price retry must not overwrite the original
+            # risk evidence with today's undated, pre-open quote.
+            (mode == 'daily_auto' and retry_context is not None)
+            or should_skip_point_in_time_current_only_stage(
+                stage_id='market_risk_filter',
+                market_date=latest_trade_date,
+            )
         )
     ):
         market_risk_filter_result = _build_point_in_time_current_only_skip(
@@ -5571,6 +5613,13 @@ def run_market_data_pipeline(
                 succeeded=0,
                 failed=0,
             )
+            if not exact_piotroski_membership_symbols or not set(
+                requested_symbol_codes
+            ).issubset(exact_piotroski_membership_symbols):
+                raise RuntimeError(
+                    'Market-risk filter requires validated exact EOD '
+                    'membership proof.'
+                )
             market_risk_filter_result = asyncio.run(
                 dependencies.market_risk_filter_service.rebuild_for_market_date(
                     market_date=latest_trade_date,
@@ -5580,35 +5629,26 @@ def run_market_data_pipeline(
                     progress_callback=partial(
                         persist_stage_progress, stage='market_risk_filter'
                     ),
-                    exact_scope_symbols=(
-                        exact_piotroski_membership_symbols
-                    ),
+                    exact_scope_symbols=requested_symbol_codes,
                     authoritative_market_scope=(
                         daily_derived_market_scope_authority
                     ),
                 )
             )
-            if not exact_piotroski_membership_symbols:
-                raise RuntimeError(
-                    'Market-risk filter requires validated exact EOD '
-                    'membership proof.'
-                )
             market_risk_partition = _validated_atomic_scope_partition(
                 stage_result=market_risk_filter_result,
-                invocation_symbols=exact_piotroski_membership_symbols,
+                invocation_symbols=requested_symbol_codes,
                 stage_id='market_risk_filter',
                 finalization_stage_id='market_risk_filter',
                 market_date=latest_trade_date,
-                exact_publication_symbols=(
-                    exact_piotroski_membership_symbols
-                ),
+                exact_publication_symbols=requested_symbol_codes,
             )
             if market_risk_partition is None:
                 raise RuntimeError(
                     'market_risk_filter did not return a stage-, date-, '
                     'scope-, and success-bound atomic outcome proof'
                 )
-            market_risk_total = len(exact_piotroski_membership_symbols)
+            market_risk_total = len(requested_symbol_codes)
             market_risk_failed = len(
                 market_risk_partition['retry_debt_stock_codes']
             )
@@ -6276,6 +6316,8 @@ def run_market_data_pipeline(
                 'stage_executor': execute_factor_stage,
                 'stage_result_callback': record_incremental_factor_result,
             }
+            if partial_invocation:
+                factor_kwargs['publication_symbols'] = requested_symbol_codes
             if daily_derived_market_scope_authority is not None:
                 factor_kwargs['authoritative_market_scope'] = (
                     daily_derived_market_scope_authority
@@ -6391,6 +6433,7 @@ def run_market_data_pipeline(
                 enabled=bool(
                     dependencies.settings.kis_intraday_snapshot_enabled
                 ),
+                retry_symbols=requested_symbol_codes if partial_invocation else None,
             ),
             default_total=len(requested_symbol_codes),
         )
@@ -6432,7 +6475,7 @@ def run_market_data_pipeline(
         (
             'market_risk_filter',
             market_risk_filter_result,
-            exact_followup_symbols,
+            requested_symbol_codes,
         ),
     ):
         if early_stage_id in requested_stage_set:
@@ -6482,16 +6525,7 @@ def run_market_data_pipeline(
                 stage_id=early_stage_id,
                 finalization_stage_id=finalization_stage_id,
                 market_date=latest_trade_date,
-                exact_publication_symbols=(
-                    requested_symbol_codes
-                    if early_stage_id
-                    in {
-                        'price_collection',
-                        'technical_snapshots',
-                        'action_summaries',
-                    }
-                    else exact_followup_symbols
-                ),
+                exact_publication_symbols=invocation_scope,
             )
             if finalization_stage_id is not None
             else _validated_successful_cohort(
@@ -6784,6 +6818,8 @@ def run_market_data_pipeline(
                         exact_piotroski_membership_symbols
                     ),
                 }
+                if partial_invocation:
+                    pitr_piotroski_kwargs['publication_symbols'] = requested_symbol_codes
                 if set(pitr_piotroski_invocation_symbols) != set(
                     exact_followup_symbols
                 ):
@@ -7002,6 +7038,8 @@ def run_market_data_pipeline(
                             daily_derived_market_scope_authority
                         ),
                     }
+                    if partial_invocation:
+                        piotroski_kwargs['publication_symbols'] = requested_symbol_codes
                     if set(piotroski_invocation_symbols) != set(
                         exact_followup_symbols
                     ):
