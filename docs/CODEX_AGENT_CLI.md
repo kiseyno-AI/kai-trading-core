@@ -58,8 +58,17 @@ both independent deciders in scheduled PyKRX runs, explicit stages, targeted
 recovery and the pre-open weekly policy rebind. It also selects the three
 [supplementary analysts](SIDE_AGENTS.md) in their own jobs. With this flag
 off, `KRX_DAILY_TECHNICAL_CODEX_ENABLED` still controls the original
-technical-only rollout. Both flags default off. Generic manual gateway calls,
-US jobs, score thresholds, trading authority and order logic are unchanged.
+technical-only rollout. Both flags default off.
+
+Full routing also covers DART feedback follow-ups, bounded retries, direct
+KRX symbol dispatch (including background requests) and market EOD summaries.
+The market request produces a single feedback object per summarizer under
+`__MARKET__`. It never enters the symbol batch or decider path. These calls
+use the same versioned contracts and require no gateway or workspace sync.
+The legacy subagent experiment, explicit gateway session maintenance and
+the separate US equity agent pipeline still require OpenClaw. Leave them
+disabled on Codex-only hosts. Score thresholds, trading authority and order
+logic are unchanged.
 
 Core dispatches one symbol in a fresh process, with at most three concurrent
 calls subject to Core's lower parallelism setting. Each role has an independent

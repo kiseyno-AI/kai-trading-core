@@ -2598,6 +2598,17 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
         refresh.assert_awaited_once_with(trigger='background_runner:closed')
         capture.assert_called_once_with(portfolio, datetime.fromisoformat(close_at))
 
+    async def test_codex_tick_leaves_legacy_cleanup_idle_even_with_a_residual_token(self) -> None:
+        runner = EODBackgroundRunner(interval_seconds=0)
+        with (
+            patch.object(runner_module.settings, 'krx_daily_codex_enabled', True),
+            patch.object(runner_module.settings, 'openclaw_gateway_token', 'configured'),
+            patch.object(runner_module.settings, 'openclaw_session_cleanup_enabled', True),
+            patch.object(runner, '_run_blocking_step', new_callable=AsyncMock) as step,
+        ):
+            await runner._run_pending_session_cleanup()
+        step.assert_not_awaited()
+
     async def test_session_cleanup_continues_while_daily_pipeline_is_active(self) -> None:
         runner = EODBackgroundRunner(interval_seconds=0)
         market_state = MarketState(

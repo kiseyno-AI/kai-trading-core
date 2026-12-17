@@ -379,17 +379,25 @@ def dispatch_and_store(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     items: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
+    market_codex = symbol == '__MARKET__' and settings.krx_daily_codex_enabled
     for spec in specs:
         payload = dict(payloads[spec.role])
-        session_key = str(payload.get('session_key') or '').strip()
-        if not session_key:
-            session_key = f'agent:{spec.agent_name}:feedback/{spec.agent_name}/{request_run_id}'
+        session_key = None
+        if not market_codex:
+            session_key = str(payload.get('session_key') or '').strip() or (
+                f'agent:{spec.agent_name}:feedback/{spec.agent_name}/{request_run_id}'
+            )
             payload['session_key'] = session_key
         response: dict[str, Any] | None = None
         stored: dict[str, Any] | None = None
         failure: dict[str, Any] | None = None
         try:
-            response = orchestrator._get_client().dispatch(spec=spec, payload=payload)
+            if market_codex:
+                from app.agent_context.daily_codex import dispatch_market_summary
+
+                response = dispatch_market_summary(role=spec.role, market_date=market_date, payload=payload)
+            else:
+                response = orchestrator._get_client().dispatch(spec=spec, payload=payload)
             normalized_feedback = (
                 response.get('normalized_feedback')
                 if isinstance(response.get('normalized_feedback'), dict)
@@ -464,14 +472,17 @@ def dispatch_and_store(
                 context=payload,
                 session_key=session_key,
             )
-        cleanup_result = cleanup_single_dispatch_session(
-            orchestrator,
-            market_date=market_date,
-            symbol=symbol,
-            agent_name=spec.agent_name,
-            request_run_id=request_run_id,
-            session_key=session_key,
-        )
+        if session_key is None:
+            cleanup_result = {'status': 'skipped', 'reason': 'ephemeral'}
+        else:
+            cleanup_result = cleanup_single_dispatch_session(
+                orchestrator,
+                market_date=market_date,
+                symbol=symbol,
+                agent_name=spec.agent_name,
+                request_run_id=request_run_id,
+                session_key=session_key,
+            )
         if failure is not None:
             failure['diagnostics'] = {'session_cleanup': cleanup_result}
             failures.append(failure)

@@ -2,6 +2,8 @@
 
 ## Summary
 
+With `KRX_DAILY_CODEX_ENABLED=true` the KRX follow-up uses Codex and preserves the existing retry and reuse rules.
+
 Runs the same bounded retry engine and returns the same response contract as
 `POST /agent-context/feedback/retry-cycles`. It is the follow-up recovery
 surface for automatic or operator-initiated retries. Its

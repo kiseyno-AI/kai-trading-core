@@ -758,7 +758,8 @@ class EODBackgroundRunner:
 
     async def _run_pending_session_cleanup(self) -> None:
         if (
-            not settings.openclaw_session_cleanup_enabled
+            settings.krx_daily_codex_enabled
+            or not settings.openclaw_session_cleanup_enabled
             or not settings.openclaw_gateway_token
         ):
             return

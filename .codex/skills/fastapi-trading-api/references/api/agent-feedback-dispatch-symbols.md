@@ -1,6 +1,9 @@
 # POST /agent-context/feedback/dispatch/symbols
 
 ## Summary
+
+With `KRX_DAILY_CODEX_ENABLED=true` both synchronous and queued KRX dispatch use a separate Codex profile per role and one symbol per call.
+
 Dispatches symbol-level summarizer feedback collection with optional freshness-aware reuse.
 
 When `TIMESFM_ENABLED=true`, final `short-term-decider` and `signal-decider`

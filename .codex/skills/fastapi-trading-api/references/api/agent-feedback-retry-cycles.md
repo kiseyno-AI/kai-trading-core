@@ -1,6 +1,9 @@
 # POST /agent-context/feedback/retry-cycles
 
 ## Summary
+
+With `KRX_DAILY_CODEX_ENABLED=true` the retry engine uses Codex for KRX roles and keeps the existing scope and reuse checks.
+
 Runs bounded retry passes over incomplete symbol-level agent feedback.
 
 The retry universe starts with the persisted active-pre-filter intersection for the requested `market_date`. By default `feedback_scope_mode` is `decider_scope_fast_path`: Core computes the decider candidate scope first, uses that same symbol set for `eod-summarizer`, `technical-summarizer`, and `fundamental-summarizer`, and only then runs `short-term-decider` / `signal-decider` after required summarizer coverage exists for that scope.

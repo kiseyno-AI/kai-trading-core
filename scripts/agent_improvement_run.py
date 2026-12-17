@@ -6,8 +6,7 @@ default: it only prints what it would do. With ``--apply`` it
 
 * asks the Codex CLI to edit ONLY the calibration block of the affected decider contract
   and append a changelog line,
-* works in a throwaway git worktree of origin/main, so the live checkout (which Core and
-  the OpenClaw contract sync read) never changes branch and needs no restore,
+* works in a throwaway git worktree of origin/main, so the live Core checkout stays on its deployed revision,
 * commits on ``bot/agent-rules-<run>`` there and runs **origin/main's copy** of
   ``scripts/agent_rules_guard.py``, saved outside the worktree before the model runs, so the
   candidate branch cannot weaken the check that judges it; it aborts without pushing if the
@@ -119,8 +118,8 @@ def pr_body(findings: Sequence[Mapping[str, Any]], *, run_id: str) -> str:
     lines += [
         '',
         'Scope enforced by `scripts/agent_rules_guard.py`: only the AUTO-CALIBRATION block of the decider contracts and the',
-        'append-only changelog may change. After merge the live workspace copies must be re-installed with',
-        '`scripts/sync_openclaw_runtime_contract.py`.',
+        'append-only changelog may change. Deploy the reviewed release so Codex reads its versioned contracts.',
+        'See the Core runbook for legacy gateway deployments.',
         '',
         FOOTER,
     ]

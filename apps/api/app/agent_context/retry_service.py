@@ -3055,7 +3055,7 @@ class FeedbackRetryCycleConfig:
     role_symbol_scopes: Mapping[str, Sequence[str]] | None = None
     progress_callback: Callable[..., Any] | None = None
     technical_codex_enabled: bool = False
-    daily_codex_enabled: bool = False
+    daily_codex_enabled: bool = field(default_factory=lambda: settings.krx_daily_codex_enabled)
 
 
 def _prepared_summary_decider_scopes(
