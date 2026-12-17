@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import unittest
 from copy import deepcopy
 from datetime import date, datetime
@@ -1490,6 +1491,49 @@ class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.index_calls.count('0001'), 2)
         self.assertEqual(client.index_calls.count('1001'), 2)
         self.assertEqual(client.index_time_calls, ['0001', '1001'])
+
+    async def test_cache_reads_continue_during_index_write_even_if_waiter_cancels(self) -> None:
+        settings.kis_use_mock = False
+        settings.market_snapshot_kis_use_real = True
+        for operation in ('try_claim_refresh_bucket', 'save'):
+            with self.subTest(operation=operation):
+                cache = InMemoryCacheStore()
+                client = FakeKISClient()
+                service = MarketSnapshotService(
+                    kis_api_client=client, koreaexim_service=FakeFXService(),
+                    cache_store=cache, fx_snapshot_store_instance=self.fx_snapshot_store,
+                )
+                await service.refresh_market_indices_if_due(trigger='seed', force=True)
+                service._now = lambda: datetime.fromisoformat('2026-04-29T10:06:20+09:00')
+                loop = asyncio.get_running_loop()
+                started = asyncio.Event()
+                release = threading.Event()
+                write = getattr(cache, operation)
+
+                def blocked_write(**kwargs):
+                    loop.call_soon_threadsafe(started.set)
+                    if not release.wait(timeout=2):
+                        raise AssertionError('Cache writer blocked the API event loop')
+                    return write(**kwargs)
+
+                with patch.object(cache, operation, side_effect=blocked_write):
+                    first = asyncio.create_task(service.refresh_market_indices_if_due(trigger='first'))
+                    try:
+                        await asyncio.wait_for(started.wait(), timeout=3)
+                        cached = await service.get_market_snapshot()
+                        self.assertEqual(cached['markets']['kospi']['provider_session_time'], '10:05:00')
+                        first.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await first
+                        follower = asyncio.create_task(service.refresh_market_indices_if_due(trigger='second'))
+                        await asyncio.sleep(0)
+                        self.assertFalse(follower.done())
+                    finally:
+                        release.set()
+                        await asyncio.gather(first, return_exceptions=True)
+                    self.assertIsNotNone(await follower)
+                self.assertEqual(len(cache.claim_calls), 1)
+                self.assertEqual(client.token_calls, 2)  # Seed plus one shared refresh.
 
     async def test_fast_index_refresh_does_not_wait_for_slow_optional_refresh(self) -> None:
         settings.kis_use_mock = False
