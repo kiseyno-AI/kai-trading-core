@@ -304,17 +304,20 @@ class PykrxPipelineResultStatusTests(TestCase):
 
         rebuild.assert_not_called()
 
-    def test_piotroski_rejects_admitted_symbol_outside_retry_before_writing(self) -> None:
+    def test_piotroski_rejects_invalid_retry_scope_before_writing(self) -> None:
         with patch(
             'app.signals.piotroski_filter.daily_piotroski_filter_service.rebuild_for_market_date'
         ) as rebuild:
-            with self.assertRaisesRegex(RuntimeError, 'Invalid exact publication scope'):
-                _run_daily_piotroski_filter_followup(
-                    market_date='2026-10-30',
-                    exact_membership_symbols=['000660', '005930'],
-                    admitted_symbols=['005930'],
-                    publication_symbols=['000660'],
-                )
+            for publication in (['000660'], ['005930', '035420']):
+                with self.subTest(publication=publication), self.assertRaisesRegex(
+                    RuntimeError, 'Invalid exact publication scope',
+                ):
+                    _run_daily_piotroski_filter_followup(
+                        market_date='2026-10-30',
+                        exact_membership_symbols=['000660', '005930'],
+                        admitted_symbols=['005930'],
+                        publication_symbols=publication,
+                    )
         rebuild.assert_not_called()
 
     def test_minor_market_risk_gap_is_completed_and_audited(self) -> None:

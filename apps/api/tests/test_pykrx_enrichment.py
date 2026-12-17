@@ -408,6 +408,16 @@ class PykrxEnrichmentServiceTests(unittest.TestCase):
         self.assertFalse(frame.empty)
         self.assertEqual(observed_timeouts, [9])
 
+    def test_scoped_retry_rejects_empty_symbols_before_collecting(self):
+        service = PykrxEnrichmentService()
+        with patch.object(service, '_collect_sector_classification_rows') as collect:
+            with self.assertRaisesRegex(ValueError, 'requires explicit symbols'):
+                service.collect_for_market_date(
+                    market_date='2026-09-18', markets=['KOSPI'], symbols=[],
+                    categories=['sector_classification'], publish_requested_symbols_only=True,
+                )
+        collect.assert_not_called()
+
     @patch('app.eod.pykrx_enrichment.stock.get_market_ticker_list')
     def test_market_ticker_membership_frame_is_nonempty_for_normal_ticker_list(
         self,
