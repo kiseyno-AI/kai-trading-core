@@ -151,8 +151,8 @@ class DailyTechnicalSnapshotServiceTests(unittest.TestCase):
                 return_value=['005930'],
             ),
             patch(
-                'app.eod.technical_snapshots.load_daily_bars_for_symbol',
-                return_value=_bars(),
+                'app.eod.technical_snapshots.load_recent_price_bars_by_symbol',
+                return_value={'005930': _bars()[::-1], '000660': _bars()[::-1]},
             ),
         ):
             with self.assertRaisesRegex(
@@ -175,7 +175,7 @@ class DailyTechnicalSnapshotServiceTests(unittest.TestCase):
         symbols = [f'{index:06d}' for index in range(60)]
 
         with (
-            patch('app.eod.technical_snapshots.load_daily_bars_for_symbol', return_value=[]),
+            patch('app.eod.technical_snapshots.load_recent_price_bars_by_symbol', return_value={}),
         ):
             result = service.rebuild_for_market_date(
                 market_date='2026-04-29',
@@ -193,12 +193,25 @@ class DailyTechnicalSnapshotServiceTests(unittest.TestCase):
             run_id=None,
         )
 
+    def test_rebuild_loads_bounded_newest_first_windows_in_symbol_order(self):
+        service = DailyTechnicalSnapshotService()
+        symbols = ['005930', '000660', '012345']
+        with (
+            patch('app.eod.technical_snapshots.RECENT_PRICE_BARS_SYMBOL_CHUNK_SIZE', 2),
+            patch('app.eod.technical_snapshots.load_recent_price_bars_by_symbol',
+                  side_effect=lambda **kw: {s: _bars()[::-1] for s in kw['symbols']}) as read,
+        ):
+            result = service.rebuild_for_market_date(market_date='2026-04-29', symbols=symbols)
+
+        self.assertEqual([c.kwargs['symbols'] for c in read.call_args_list], [symbols[:2], symbols[2:]])
+        self.assertEqual(result['successful_stock_codes'], symbols)
+
     def test_rebuild_propagates_bar_load_infrastructure_failure(self):
         service = DailyTechnicalSnapshotService()
         db_error = OperationalError('SELECT 1', {}, RuntimeError('db down'))
 
         with patch(
-            'app.eod.technical_snapshots.load_daily_bars_for_symbol',
+            'app.eod.technical_snapshots.load_recent_price_bars_by_symbol',
             side_effect=db_error,
         ):
             with self.assertRaises(OperationalError):
@@ -214,8 +227,8 @@ class DailyTechnicalSnapshotServiceTests(unittest.TestCase):
 
         with (
             patch(
-                'app.eod.technical_snapshots.load_daily_bars_for_symbol',
-                return_value=_bars(),
+                'app.eod.technical_snapshots.load_recent_price_bars_by_symbol',
+                return_value={'005930': _bars()[::-1], '000660': _bars()[::-1]},
             ),
             patch.object(
                 service,
@@ -240,8 +253,8 @@ class DailyTechnicalSnapshotServiceTests(unittest.TestCase):
 
         with (
             patch(
-                'app.eod.technical_snapshots.load_daily_bars_for_symbol',
-                return_value=_bars(),
+                'app.eod.technical_snapshots.load_recent_price_bars_by_symbol',
+                return_value={'005930': _bars()[::-1], '000660': _bars()[::-1]},
             ),
             patch.object(
                 service,

@@ -4288,8 +4288,8 @@ class DerivedAttemptFinalizationIntegrationTests(unittest.TestCase):
             )
 
         with patch(
-            'app.eod.technical_snapshots.load_daily_bars_for_symbol',
-            return_value=self._technical_bars(),
+            'app.eod.technical_snapshots.load_recent_price_bars_by_symbol',
+            return_value={symbol: self._technical_bars()[::-1] for symbol in selected},
         ):
             snapshot_result = (
                 DailyTechnicalSnapshotService().rebuild_for_market_date(

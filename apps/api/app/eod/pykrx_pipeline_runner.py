@@ -4660,85 +4660,6 @@ def run_market_data_pipeline(
         if failed_symbols
         else {}
     )
-    price_context_result: dict
-    price_context_error_message: str | None = None
-    current_context_successes: list[str] = []
-    context_scope_is_exact = False
-    if requested_symbol_codes:
-        try:
-            price_context_result = dependencies.price_context_service.rebuild_for_market_date(
-                market_date=latest_trade_date,
-                symbols=price_context_symbols,
-                exact_scope_symbols=requested_symbol_codes,
-                source='pykrx',
-                run_id=run_id,
-                include_retry_metadata=True,
-                authoritative_market_scope=(
-                    daily_derived_market_scope_authority
-                ),
-            )
-            if failed_symbols:
-                price_context_result.update(causal_price_skip)
-        except DailyPipelineTrackingWriteError:
-            raise
-        except SQLAlchemyError as exc:
-            terminalize_run_failure(exc)
-            raise
-        except Exception as exc:
-            price_context_result = build_stage_failure_result(
-                market_date=latest_trade_date,
-                source='pykrx',
-                error=exc,
-                totals={
-                    'requested_symbols': len(price_context_symbols),
-                    'contexts_persisted': 0,
-                    'contexts_failed': len(price_context_symbols),
-                },
-                failed_symbols=price_context_symbols,
-                items_key='items',
-            )
-            price_context_result['_retry_metadata'] = {
-                'failed_symbols': list(price_context_symbols),
-            }
-            price_context_error_message = f'Price context persistence failed: {exc}'
-    else:
-        price_context_result = {
-            'skipped': True,
-            'status': 'skipped',
-            'reason': 'no_fresh_price_rows',
-            'market_date': latest_trade_date,
-            'source': 'pykrx',
-            'requested_symbols': 0,
-            'contexts_persisted': 0,
-            'contexts_failed': 0,
-            **causal_price_skip,
-        }
-
-    if requested_symbol_codes:
-        context_successful_symbols = _validated_atomic_successful_cohort(
-            stage_result=price_context_result,
-            invocation_symbols=requested_symbol_codes,
-            stage_id='price_collection',
-            finalization_stage_id='price_contexts',
-            market_date=latest_trade_date,
-            exact_publication_symbols=requested_symbol_codes,
-        )
-        context_scope_is_exact = context_successful_symbols is not None
-        current_context_successes = (
-            context_successful_symbols
-            if context_scope_is_exact
-            else []
-        )
-        if (
-            not context_scope_is_exact
-            and price_context_error_message is None
-        ):
-            price_context_error_message = (
-                'Price context persistence did not return an exact '
-                'atomically finalized scope; dependent derived stages '
-                'were blocked.'
-            )
-
     pykrx_enrichment_result: dict
     pykrx_enrichment_error_message: str | None = None
     if 'pykrx_enrichment' in requested_stage_set:
@@ -4982,6 +4903,87 @@ def run_market_data_pipeline(
             'market_date': latest_trade_date,
             'source': 'pykrx_enrichment',
         }
+
+    # The scheduled price context needs the same session reference evidence
+    # as the explicit technical stage. The enrichment step reads raw bars.
+    price_context_result: dict
+    price_context_error_message: str | None = None
+    current_context_successes: list[str] = []
+    context_scope_is_exact = False
+    if requested_symbol_codes:
+        try:
+            price_context_result = dependencies.price_context_service.rebuild_for_market_date(
+                market_date=latest_trade_date,
+                symbols=price_context_symbols,
+                exact_scope_symbols=requested_symbol_codes,
+                source='pykrx',
+                run_id=run_id,
+                include_retry_metadata=True,
+                authoritative_market_scope=(
+                    daily_derived_market_scope_authority
+                ),
+            )
+            if failed_symbols:
+                price_context_result.update(causal_price_skip)
+        except DailyPipelineTrackingWriteError:
+            raise
+        except SQLAlchemyError as exc:
+            terminalize_run_failure(exc)
+            raise
+        except Exception as exc:
+            price_context_result = build_stage_failure_result(
+                market_date=latest_trade_date,
+                source='pykrx',
+                error=exc,
+                totals={
+                    'requested_symbols': len(price_context_symbols),
+                    'contexts_persisted': 0,
+                    'contexts_failed': len(price_context_symbols),
+                },
+                failed_symbols=price_context_symbols,
+                items_key='items',
+            )
+            price_context_result['_retry_metadata'] = {
+                'failed_symbols': list(price_context_symbols),
+            }
+            price_context_error_message = f'Price context persistence failed: {exc}'
+    else:
+        price_context_result = {
+            'skipped': True,
+            'status': 'skipped',
+            'reason': 'no_fresh_price_rows',
+            'market_date': latest_trade_date,
+            'source': 'pykrx',
+            'requested_symbols': 0,
+            'contexts_persisted': 0,
+            'contexts_failed': 0,
+            **causal_price_skip,
+        }
+
+    if requested_symbol_codes:
+        context_successful_symbols = _validated_atomic_successful_cohort(
+            stage_result=price_context_result,
+            invocation_symbols=requested_symbol_codes,
+            stage_id='price_collection',
+            finalization_stage_id='price_contexts',
+            market_date=latest_trade_date,
+            exact_publication_symbols=requested_symbol_codes,
+        )
+        context_scope_is_exact = context_successful_symbols is not None
+        current_context_successes = (
+            context_successful_symbols
+            if context_scope_is_exact
+            else []
+        )
+        if (
+            not context_scope_is_exact
+            and price_context_error_message is None
+        ):
+            price_context_error_message = (
+                'Price context persistence did not return an exact '
+                'atomically finalized scope; dependent derived stages '
+                'were blocked.'
+            )
 
     technical_snapshot_result: dict
     snapshot_error_message: str | None = None

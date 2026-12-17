@@ -4640,7 +4640,7 @@ class PykrxBackfillServiceTests(TestCase):
                     'update_eod_collection_run_progress'
                 )
             )
-            stack.enter_context(
+            rebuild_prices = stack.enter_context(
                 patch(
                 'app.eod.pykrx_backfill.daily_price_context_service.'
                 'rebuild_for_market_date',
@@ -4760,6 +4760,10 @@ class PykrxBackfillServiceTests(TestCase):
             stack.enter_context(
                 patch('app.eod.pykrx_backfill.complete_eod_collection_run')
             )
+            # The price context must see the just-published comparison basis.
+            order = []
+            collect_enrichment.side_effect = lambda **_: order.append('enrichment') or collect_enrichment.return_value
+            rebuild_prices.side_effect = lambda **_: order.append('context') or rebuild_prices.return_value
             result = service._run_market_data_pipeline(
                 start_date='20260911',
                 end_date='20260911',
@@ -4775,6 +4779,7 @@ class PykrxBackfillServiceTests(TestCase):
                 chain_fundamentals_followup=True,
                 point_in_time_recovery=True,
             )
+            self.assertEqual(order, ['enrichment', 'context'])
 
             partial_factor_call = rebuild_factors.call_args
             partial_feedback_call = feedback_followup.call_args

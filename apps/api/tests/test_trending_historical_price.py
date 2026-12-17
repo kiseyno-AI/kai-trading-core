@@ -11,7 +11,8 @@ from app.db_models import DailyMarketRiskSnapshot, DailyPriceBar, Symbol
 def july_prices(monkeypatch):
     with db.isolated_engine.connect() as connection:
         for table in ('symbols', 'daily_price_bars', 'daily_technical_snapshots',
-                      'daily_action_summaries', 'daily_trending_ranks', 'daily_market_risk_snapshots'):
+                      'daily_action_summaries', 'daily_trending_ranks', 'daily_market_risk_snapshots',
+                      'daily_pykrx_enrichment_rows'):
             connection.exec_driver_sql(f'CREATE TEMP TABLE {table} AS SELECT * FROM {table} WITH NO DATA')
         connection.exec_driver_sql(
             'ALTER TABLE daily_trending_ranks ALTER COLUMN id SET NOT NULL, '
@@ -195,6 +196,8 @@ def test_reference_change_on_resumption_does_not_create_a_gain(july_prices):
 
 
 def test_unchanged_reference_after_a_halt_keeps_a_comparable_return(july_prices):
+    # A sector break cannot override a verified KIS resumption after a zero-volume session.
+    _record_sector_break(july_prices)
     july_prices.execute(DailyPriceBar.__table__.update().where(DailyPriceBar.id == 24).values(
         open_price=0, high_price=0, low_price=0, close_price=120, volume=0, turnover=0,
     ))
@@ -359,3 +362,101 @@ def test_after_close_update_cannot_turn_an_intraday_halt_into_close_evidence(jul
 
     [ranked] = rank(27)
     assert ranked['metric']['value'] == 5.0
+
+
+def test_ex_rights_does_not_create_a_reliable_gap_or_a_loss(july_prices):
+    from app.db_models import DailyPykrxEnrichmentRow
+    from app.eod.technical_snapshots import DailyTechnicalSnapshotService
+
+    # Regular-session closes and the sector feed's closes can legitimately differ.
+    # The reference changed from 2420 to 1874 even though both sessions traded.
+    for day, close, sector, change, pct in ((24, 2380, 2420, -75, -3.01), (27, 1999, 1983, 109, 5.82)):
+        stamp = datetime.fromisoformat(f'2026-07-{day}T18:00:00+09:00')
+        july_prices.execute(DailyPriceBar.__table__.update().where(DailyPriceBar.id == day).values(
+            open_price=2050 if day == 27 else close, high_price=max(2050, close), low_price=close,
+            close_price=close, turnover=close * 100,
+        ))
+        july_prices.execute(DailyPykrxEnrichmentRow.__table__.insert().values(
+            id=day, symbol_id=7, market='KOSPI', market_date=stamp.date(), category='sector_classification',
+            scope_key='005930', scope_type='symbol', captured_at=stamp, created_at=stamp, updated_at=stamp,
+            payload=dict(market='KOSPI', close_price=sector, change=change, change_pct=pct),
+        ))
+    july_prices.commit()
+    day = '2026-07-27'
+    bars = store.load_daily_bars_for_symbol('005930', end_date=day, limit=2, for_derived=True)
+    snapshot = DailyTechnicalSnapshotService().compute_snapshot(symbol='005930', market_date=day, bars=bars)
+    assert snapshot.signal_payload['price_bar_context']['gap']['reliable'] is False
+    assert [bar['close_price'] for bar in bars] == [1999]
+    assert [bar['close_price'] for bar in store.load_daily_bars_for_symbol(
+        '005930', end_date=day, limit=2,
+    )] == [2380, 1999]
+    assert rank(27) == []
+    [item] = store.load_daily_market_relative_contexts(market_date=day, symbols=['005930'])
+    assert item['relative_strength']['return_pct'] is None
+    assert item['breadth']['down_count'] == 0
+
+
+@pytest.mark.parametrize('prior_time,change,pct', [
+    ('14:00', 10, 10.0),  # A later edit cannot turn an intraday quote into a closing price.
+    ('18:00', -15, -12.0),  # Same basis in this series even though the regular close differs.
+    ('18:00', 10, -12.0),  # The stated change disagrees with its percentage.
+])
+def test_unconfirmed_basis_change_keeps_comparable_bars(july_prices, prior_time, change, pct):
+    from app.db_models import DailyPykrxEnrichmentRow as Sector
+
+    for day, at, price, amount, rate in ((24, prior_time, 125, 0, 0), (27, '18:00', 110, change, pct)):
+        stamp = datetime.fromisoformat(f'2026-07-{day}T{at}:00+09:00')
+        july_prices.execute(Sector.__table__.insert().values(
+            id=day, symbol_id=7, market='KOSPI', market_date=stamp.date(), category='sector_classification',
+            scope_key='005930', scope_type='symbol', captured_at=stamp, created_at=stamp, updated_at=stamp.replace(hour=20),
+            payload=dict(market='KOSPI', close_price=price, change=amount, change_pct=rate),
+        ))
+    july_prices.commit()
+    [item] = rank(27)
+    assert item['metric']['value'] == 0
+
+
+def _record_sector_break(connection, *, late_day=None):
+    from app.db_models import DailyPykrxEnrichmentRow as Sector
+
+    for day, price, delta, next_day in ((24, 125, 0, 27), (27, 110, 10, 28)):
+        stamp = datetime.fromisoformat(f'2026-07-{day}T18:00:00+09:00')
+        updated = datetime.fromisoformat(f'2026-07-{next_day}T09:00:00+09:00') if day == late_day else stamp
+        connection.execute(Sector.__table__.insert().values(
+            id=day, symbol_id=7, market='KOSPI', market_date=stamp.date(), category='sector_classification',
+            scope_key='005930', scope_type='symbol', captured_at=stamp, created_at=stamp, updated_at=updated,
+            payload=dict(market='KOSPI', close_price=price, change=delta, change_pct=delta),
+        ))
+    connection.commit()
+
+
+@pytest.mark.parametrize('late_day', [24, 27])
+def test_late_sector_edit_cannot_change_a_historical_comparison(july_prices, monkeypatch, late_day):
+    _record_sector_break(july_prices, late_day=late_day)
+    for at in ('2026-07-27T21:00:00+09:00', '2026-07-29T12:00:00+09:00'):
+        monkeypatch.setattr(store, '_utcnow', lambda at=at: datetime.fromisoformat(at))
+        bars = store.load_recent_price_bars_by_symbol(market_date='2026-07-27', symbols=['005930'])
+        assert [bar['trade_date'] for bar in bars['005930']] == ['2026-07-27', '2026-07-24']
+        [item] = rank(27)
+        assert item['metric']['value'] == 0
+        [peer] = store.load_daily_market_relative_contexts(market_date='2026-07-27', symbols=['005930'])
+        assert peer['relative_strength']['return_pct'] == 0
+
+
+def test_sector_percentage_errors_emit_one_count_without_payloads(july_prices, caplog):
+    from app.db_models import DailyPykrxEnrichmentRow as Sector
+    from app.market.price_basis import sector_reference_breaks
+
+    for day, price, delta, pct in ((24, 125, 0, 0), (27, 110, 10, -12), (28, 135, 15, 'NaN')):
+        stamp = datetime.fromisoformat(f'2026-07-{day}T18:00:00+09:00')
+        july_prices.execute(Sector.__table__.insert().values(
+            id=day, symbol_id=7, market='KOSPI', market_date=stamp.date(), category='sector_classification',
+            scope_key='005930', scope_type='symbol', captured_at=stamp, created_at=stamp, updated_at=stamp,
+            payload=dict(market='KOSPI', close_price=price, change=delta, change_pct=pct),
+        ))
+    july_prices.commit()
+    assert sector_reference_breaks(
+        ['005930'], date(2026, 7, 24), date(2026, 7, 28), datetime.fromisoformat('2026-07-28T20:00:00+09:00'),
+    ) == {}
+    messages = [r.getMessage() for r in caplog.records if r.name == 'app.market.price_basis']
+    assert messages == ['Ignored 2 PyKRX sector reference candidates with invalid change_pct']

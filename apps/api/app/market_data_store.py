@@ -1695,7 +1695,7 @@ def load_recent_price_bars_by_symbol(
 ) -> dict[str, list[dict]]:
     """Indicator inputs. Forecast validation separately chooses its original source version."""
     from app.forecast_context.close_projection import project_derived_history
-    from app.market.price_basis import trim_reference_resets
+    from app.market.price_basis import trim_reference_resets, trim_sector_breaks
 
     grouped = load_stored_price_bars_by_symbol(
         market_date=market_date, symbols=symbols, history_days=history_days,
@@ -1715,7 +1715,9 @@ def load_recent_price_bars_by_symbol(
                 if not bar['close_price'] or bar['close_price'] < 0:
                     del bars[index:]
                     break
-        trim_reference_resets(grouped, list(grouped), _utcnow(), guard_pending_resumptions=True)
+        cutoff = _utcnow()
+        trim_reference_resets(grouped, list(grouped), cutoff, guard_pending_resumptions=True)
+        trim_sector_breaks(grouped, list(grouped), cutoff)
     return grouped
 
 
@@ -1827,6 +1829,17 @@ def load_stored_price_bars_by_symbol(
     return grouped
 
 
+def _sector_breaks_on(market_date: date, prior_dates: dict[str, date]) -> set[str]:
+    from app.market.price_basis import sector_reference_breaks
+    from app.market.session import KRX_EXCHANGE_CALENDAR
+
+    if not KRX_EXCHANGE_CALENDAR.is_session(market_date.isoformat()):
+        return set()
+    prior = KRX_EXCHANGE_CALENDAR.previous_session(market_date.isoformat()).date()
+    symbols = [s for s, day in prior_dates.items() if day == prior]
+    return {symbol for symbol, _ in sector_reference_breaks(symbols, prior, market_date, _utcnow())}
+
+
 def _incomparable_resumptions(market_date: date, prior_dates: dict[str, date]) -> set[str]:
     """Recheck only possible halt resumptions through the shared price-basis guard."""
     if not prior_dates:
@@ -1919,6 +1932,10 @@ def load_daily_market_relative_contexts(
         symbol: bars[1]['trade_date'] for symbol, bars in history_by_symbol.items()
         if len(bars) == 2 and bars[1]['volume'] == 0 and (bars[0]['volume'] or 0) > 0
     })
+    excluded.update(_sector_breaks_on(normalized_market_date, {
+        symbol: bars[1]['trade_date'] for symbol, bars in history_by_symbol.items()
+        if len(bars) == 2 and (bars[1]['volume'] or 0) > 0 and (bars[0]['volume'] or 0) > 0
+    }))
     market_entries: dict[str, list[dict[str, Any]]] = {}
     requested_entry_by_symbol: dict[str, dict[str, Any]] = {}
     for symbol, bars in history_by_symbol.items():
@@ -3125,6 +3142,7 @@ def _load_trending_stocks_from_daily_price_bars(
         ).all()
         previous_closes = {row.symbol_id: row.close_price for row in previous_rows}
         stopped_ids = {row.symbol_id for row in previous_rows if row.volume == 0}
+        traded_ids = {row.symbol_id for row in previous_rows if (row.volume or 0) > 0}
         if not previous_closes:
             return []
 
@@ -3183,68 +3201,72 @@ def _load_trending_stocks_from_daily_price_bars(
             stmt = stmt.where(Symbol.market.in_(markets))
         rows = session.execute(stmt).all()
 
-        # The ranking query selects raw columns directly, bypassing historical bar validation.
-        historical = None
-        if SESSION in (normalized_market_date, previous_trade_date):
-            historical = load_recent_price_bars_by_symbol(
-                market_date=SESSION, symbols=[row.symbol for row in rows], history_days=1,
-            )
-        excluded = _incomparable_resumptions(normalized_market_date, {
-            row.symbol: previous_trade_date for row in rows
-            if row.symbol_id in stopped_ids and (row.volume or 0) > 0
-        })
-        items: list[dict] = []
-        for row in rows:
-            previous_close_price = previous_closes.get(row.symbol_id)
-            if historical is not None:
-                bars = historical.get(row.symbol)
-                if not bars or bars[0]['trade_date'] != SESSION.isoformat():
-                    continue
-                bar = bars[0]
-                if previous_trade_date == SESSION:
-                    previous_close_price = bar['close_price']
-                else:
-                    row = SimpleNamespace(**{
-                        **row._mapping,
-                        **{k: bar[k] for k in ('open_price', 'high_price', 'low_price', 'close_price', 'volume', 'turnover')},
-                        'price_source': bar['source'],
-                        'price_captured_at': datetime.fromisoformat(bar['captured_at']) if bar['captured_at'] else None,
-                    })
-            if (row.symbol in excluded or previous_close_price is None
-                    or previous_close_price <= 0 or (row.close_price or 0) <= 0):
+    # The ranking query selects raw columns directly, bypassing historical bar validation.
+    historical = None
+    if SESSION in (normalized_market_date, previous_trade_date):
+        historical = load_recent_price_bars_by_symbol(
+            market_date=SESSION, symbols=[row.symbol for row in rows], history_days=1,
+        )
+    excluded = _incomparable_resumptions(normalized_market_date, {
+        row.symbol: previous_trade_date for row in rows
+        if row.symbol_id in stopped_ids and (row.volume or 0) > 0
+    })
+    excluded.update(_sector_breaks_on(normalized_market_date, {
+        row.symbol: previous_trade_date for row in rows
+        if row.symbol_id in traded_ids and (row.volume or 0) > 0
+    }))
+    items: list[dict] = []
+    for row in rows:
+        previous_close_price = previous_closes.get(row.symbol_id)
+        if historical is not None:
+            bars = historical.get(row.symbol)
+            if not bars or bars[0]['trade_date'] != SESSION.isoformat():
                 continue
-            change_value = row.close_price - previous_close_price
-            metric_value = _round_float((Decimal(change_value) / Decimal(previous_close_price)) * Decimal(100))
-            items.append(
-                {
-                    'symbol': row.symbol,
-                    'name_ko': row.name_ko,
-                    'market': row.market,
-                    'market_date': row.market_date.isoformat(),
-                    'trend_direction': _trend_direction(metric_value),
-                    'metric': {
-                        'period': '1d',
-                        'name': 'daily_change_pct',
-                        'value': metric_value,
-                    },
-                    'price': {
-                        'open_price': int(row.open_price),
-                        'high_price': int(row.high_price),
-                        'low_price': int(row.low_price),
-                        'close_price': int(row.close_price),
-                        'previous_close_price': int(previous_close_price),
-                        'change': int(change_value),
-                        'change_pct': metric_value,
-                        'volume': int(row.volume),
-                        'turnover': int(row.turnover) if row.turnover is not None else None,
-                        'source': row.price_source,
-                        'captured_at': row.price_captured_at.isoformat() if row.price_captured_at else None,
-                    },
-                    'technical': _trending_technical_context(row),
-                    'action_summary': _trending_action_summary(row),
-                }
-            )
-        return _sort_trending_items(items, direction=direction, limit=limit)
+            bar = bars[0]
+            if previous_trade_date == SESSION:
+                previous_close_price = bar['close_price']
+            else:
+                row = SimpleNamespace(**{
+                    **row._mapping,
+                    **{k: bar[k] for k in ('open_price', 'high_price', 'low_price', 'close_price', 'volume', 'turnover')},
+                    'price_source': bar['source'],
+                    'price_captured_at': datetime.fromisoformat(bar['captured_at']) if bar['captured_at'] else None,
+                })
+        if (row.symbol in excluded or previous_close_price is None
+                or previous_close_price <= 0 or (row.close_price or 0) <= 0):
+            continue
+        change_value = row.close_price - previous_close_price
+        metric_value = _round_float((Decimal(change_value) / Decimal(previous_close_price)) * Decimal(100))
+        items.append(
+            {
+                'symbol': row.symbol,
+                'name_ko': row.name_ko,
+                'market': row.market,
+                'market_date': row.market_date.isoformat(),
+                'trend_direction': _trend_direction(metric_value),
+                'metric': {
+                    'period': '1d',
+                    'name': 'daily_change_pct',
+                    'value': metric_value,
+                },
+                'price': {
+                    'open_price': int(row.open_price),
+                    'high_price': int(row.high_price),
+                    'low_price': int(row.low_price),
+                    'close_price': int(row.close_price),
+                    'previous_close_price': int(previous_close_price),
+                    'change': int(change_value),
+                    'change_pct': metric_value,
+                    'volume': int(row.volume),
+                    'turnover': int(row.turnover) if row.turnover is not None else None,
+                    'source': row.price_source,
+                    'captured_at': row.price_captured_at.isoformat() if row.price_captured_at else None,
+                },
+                'technical': _trending_technical_context(row),
+                'action_summary': _trending_action_summary(row),
+            }
+        )
+    return _sort_trending_items(items, direction=direction, limit=limit)
 
 
 def _load_trending_stocks_from_snapshots(
