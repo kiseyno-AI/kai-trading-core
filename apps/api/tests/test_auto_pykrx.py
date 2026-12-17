@@ -304,6 +304,19 @@ class PykrxPipelineResultStatusTests(TestCase):
 
         rebuild.assert_not_called()
 
+    def test_piotroski_rejects_admitted_symbol_outside_retry_before_writing(self) -> None:
+        with patch(
+            'app.signals.piotroski_filter.daily_piotroski_filter_service.rebuild_for_market_date'
+        ) as rebuild:
+            with self.assertRaisesRegex(RuntimeError, 'Invalid exact publication scope'):
+                _run_daily_piotroski_filter_followup(
+                    market_date='2026-10-30',
+                    exact_membership_symbols=['000660', '005930'],
+                    admitted_symbols=['005930'],
+                    publication_symbols=['000660'],
+                )
+        rebuild.assert_not_called()
+
     def test_minor_market_risk_gap_is_completed_and_audited(self) -> None:
         self.assertEqual(
             _completion_status_for_gap(
@@ -24167,6 +24180,60 @@ class PykrxBackfillServiceTests(TestCase):
             'pykrx_enrichment',
         )
 
+    def test_daily_risk_rejects_limited_or_unproven_membership_before_writing(self) -> None:
+        service = PykrxBackfillService()
+        target = PykrxSymbol('000660', 'KOSPI', 'Target')
+        peer = PykrxSymbol('005930', 'KOSPI', 'Peer')
+        bar = dict(trade_date='2026-04-03', open_price=1, high_price=2,
+                   low_price=1, close_price=2, volume=3, turnover=4)
+        for request in (
+            {'limit': 1},
+            {'symbol': target.symbol},
+            {'symbols_override': [target], 'retry_context': {
+                'retry_of_run_id': 7,
+                'inherited_universe_snapshot': _stored_daily_universe_snapshot([peer]),
+            }},
+        ):
+            with (
+                self.subTest(request=request),
+                patch.multiple(settings, kis_app_key='test', kis_app_secret='test'),
+                patch.object(service, '_persist_universe', return_value=1),
+                patch.object(service, 'fetch_recent_universe_snapshot', return_value=(
+                    _point_in_time_universe_snapshot([target] if 'limit' in request else [target, peer])
+                )),
+                patch.object(service, 'resolve_latest_trade_date', return_value='2026-04-03'),
+                patch.object(service, '_map_symbol_bars', return_value=[bar]),
+                patch.multiple(
+                    'app.eod.pykrx_backfill',
+                    create_eod_collection_run=MagicMock(return_value=8),
+                    _get_market_ohlcv_by_date=MagicMock(return_value=SimpleNamespace(empty=False)),
+                    _get_market_ohlcv_by_ticker=MagicMock(return_value=None),
+                    persist_daily_price_bars=MagicMock(return_value=1),
+                    update_eod_collection_run_progress=MagicMock(),
+                ),
+                patch('app.eod.pykrx_backfill.complete_eod_collection_run') as complete,
+                patch('app.eod.pykrx_backfill.daily_price_context_service.rebuild_for_market_date',
+                      return_value={
+                          'contexts_persisted': 1, 'contexts_failed': 0,
+                          **_atomic_exact_scope_proof(
+                              manifest_version='price_contexts_scope_outcomes_v1',
+                              selected_symbols=[target.symbol],
+                          ),
+                      }),
+                patch('app.eod.pykrx_backfill.daily_market_risk_filter_service.rebuild_for_market_date') as risk,
+            ):
+                result = service._run_market_data_pipeline(
+                    start_date='20260403', end_date='20260403', markets=('KOSPI',),
+                    trigger='test', refresh_universe=True, mode='daily_auto',
+                    selected_stages=('price_collection', 'market_risk_filter'),
+                    chain_fundamentals_followup=False, **request,
+                )
+                risk.assert_not_called()
+                metadata = complete.call_args.kwargs['run_metadata']
+                self.assertEqual(metadata['stage_progress']['market_risk_filter']['status'], 'failed')
+                self.assertIn('membership proof', result['market_risk_filter']['error'])
+                self.assertEqual(result['downstream_retry_symbols'], [target.symbol])
+
     def test_price_retry_only_replaces_risk_evidence_for_invoked_symbols(self) -> None:
         for preopen in (False, True):
             with self.subTest(preopen=preopen):
@@ -24186,6 +24253,11 @@ class PykrxBackfillServiceTests(TestCase):
         peer = PykrxSymbol('035420', 'KOSDAQ', 'Prior success')
         membership = _stored_daily_universe_snapshot([retry, peer])
         symbols = [retry.symbol]
+        enrichment = _ready_pykrx_enrichment_result(symbols=tuple(symbols))
+        for category in ('market_breadth', 'investor_flow_market'):
+            enrichment['categories'][category] = {
+                'status': 'skipped', 'reason': 'symbol_retry', 'rows_persisted': 0,
+            }
         bar = dict(trade_date='2026-04-03', open_price=1, high_price=2,
                    low_price=1, close_price=2, volume=3, turnover=4)
         client = AsyncMock()
@@ -24219,7 +24291,7 @@ class PykrxBackfillServiceTests(TestCase):
                       ),
                   }) as price,
             patch('app.eod.pykrx_backfill.pykrx_enrichment_service.collect_for_market_date',
-                  return_value=_ready_pykrx_enrichment_result(symbols=tuple(symbols))) as enrich,
+                  return_value=enrichment) as enrich,
             patch('app.eod.pykrx_backfill.dart_fundamentals_capture_service.run_daily_incremental_refresh',
                   return_value={'status': 'completed', **build_exact_symbol_scope_outcome(
                       manifest_version='dart_daily_data_scope_outcomes_v1',
@@ -24286,6 +24358,9 @@ class PykrxBackfillServiceTests(TestCase):
             self.assertEqual(result['market_risk_filter']['status'], 'completed')
             self.assertEqual(intraday.await_args.kwargs['symbols'], symbols)
         self.assertTrue(enrich.call_args.kwargs['publish_requested_symbols_only'])
+        self.assertEqual(result['pykrx_enrichment']['status'], 'completed')
+        self.assertEqual(result['pykrx_enrichment']['retry_debt_stock_codes'], [])
+        self.assertEqual(result['retry_symbols'], [])
         self.assertIsNone(price.call_args.kwargs['authoritative_market_scope'])
         self.assertEqual(result['followup_admission']['successful_stock_codes'], symbols)
         self.assertEqual(result['downstream_retry_symbols_count'], 0)

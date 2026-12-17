@@ -757,7 +757,8 @@ class PykrxEnrichmentService:
                 rows = [
                     row for row in rows
                     if row.get('scope_type') == 'symbol'
-                    and row.get('symbol') == row.get('scope_key') in symbol_filter
+                    and row.get('symbol') == row.get('scope_key')
+                    and row.get('scope_key') in symbol_filter
                 ]
                 if not rows:
                     return 0

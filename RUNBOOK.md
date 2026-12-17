@@ -359,7 +359,11 @@ Piotroski and factor tables. Ranking and enrichment coverage still use the
 market universe. A narrow retry only upserts the requested enrichment rows
 and leaves market-wide rows untouched. The optional intraday snapshot stage
 uses only eligible symbols in that request. Check risk completion against
-the retry list, including any failures in that list.
+the retry list, including any failures in that list. A skipped market-wide
+category adds no symbol debt. The stored coverage of required symbol
+categories still gates completion. A first run restricted by `limit` or
+`symbol` cannot prove full membership and fails the risk stage before
+any risk write. Only the requested symbols are marked for retry.
 
 A missing summary, decision, news item or next-open plan never schedules a
 model call or plan rebuild. Mixed failures retain the numeric scope only.

@@ -747,7 +747,10 @@ class PykrxEnrichmentServiceTests(unittest.TestCase):
                 self.assertFalse(call.kwargs.get('replace_scopes'))
                 self.assertEqual([row['symbol'] for row in call.kwargs['rows']], ['005930'])
             self.assertEqual(retry['coverage']['categories']['sector_classification']['expected_rows'], 2)
-            self.assertEqual(retry['categories']['investor_flow_market']['rows_persisted'], 0)
+            self.assertEqual(retry['status'], 'completed')
+            self.assertEqual(retry['categories']['investor_flow_market'], {
+                'status': 'skipped', 'reason': 'symbol_retry', 'rows_persisted': 0,
+            })
 
         self.assertEqual(result['categories']['sector_classification']['rows_persisted'], 2)
         self.assertEqual(result['categories']['short_selling']['rows_persisted'], 2)
