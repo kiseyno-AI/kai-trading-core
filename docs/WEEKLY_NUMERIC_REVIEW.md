@@ -32,3 +32,79 @@ Use up to 26 earlier non-overlapping weekly baskets for selection. The report we
 The exploratory screen requires positive relative R², rank IC and stressed returns, mean benchmark improvement above 0.05 percentage points excluding the best week, drawdown below 3% at basket exits, deployed exposure, complete comparisons and at least eight non-tied weekly differences. A one-sided weekly sign test multiplies the tail probability by all 774 hypotheses. The 0.05 limit requires at least 14 winning weeks even without a loss. Autocorrelation, repeated weekly selection and shared inputs limit this diagnostic. It is not investment evidence by itself.
 
 Only the selected subset faces the reserved week. Positive rank IC, positive excess and positive stressed performance with exposure are required for review. Refit that same specification for the next available paper basket. A hold still permits diagnostic shadow forecasts. No result changes a decider, risk threshold, size or order. For forward evaluation use only a verified preceding report sealed before the first open. Replay its frozen symbols and dates from price evidence even if features have since changed. Record late or absent prior reports and unresolved paths without reconstructing missed plans.
+
+## V2 cost checks and prospective decider evidence
+
+Use a separate private research root R. Keep v1 files immutable. Export the
+completed week's aggregate with Exec's export_weekly_slippage.py to
+`$R/slippage` first. Supply the existing preopen trial contract SHA-256 as
+PIN and the Core watch-audit directory as WATCH. Run from apps/api.
+
+```sh
+umask 077
+DB_AUTO_UPGRADE=false python -B -m app.internal.weekly_numeric_review \
+  --week-start "$W" --v2 --output-dir "$R/numeric-v2" --watch-root "$WATCH" --trial-pin "$PIN"
+DB_AUTO_UPGRADE=false python -B -m app.internal.decider_shadow --review-root "$R" --trial-pin "$PIN"
+```
+
+The first command runs weekly after the weekly opportunity review. The second
+runs on KRX mornings after the daily preopen trial capture, beginning on
+2026-12-21. It requires a verified preceding weekly report sealed before the
+first session, the same contract and the same day's preopen plans. Record the
+first frozen forecast, then refresh only the cross-sectional inputs to the
+fixed model on later mornings. Never backfill missed snapshots or re-run
+agents. The shadow and its captures have no authority in live code.
+
+V2 keeps the 0.51% predicted gross hurdle and prices historical comparisons
+with fixed audited sample commission rates, sell tax and 15 bp of assumed
+slippage per side. Stress adds 50 bp per side. The benchmark invests the same
+fraction of capital. A verified conservative Exec upper scenario can raise a
+future simulated cost only when the regular-session cohorts have sufficient
+support. A missing measurement is unknown. These scenarios are neither a
+reconstruction of actual auction costs nor a forecast of profitability.
+
+Rank on the weaker economic results across net return, excess against the
+benchmark, stress and exclusions of the best week or best contributing name.
+Require positive two-standard-error lower estimates and check drawdown,
+concentration, rank IC, multiplicity and the reserved week. The two-error
+diagnostic does not adjust for all dependence or multiple model searches.
+Screen status alone cannot authorize promotion.
+
+The role comparison is separate from the weekly baskets. Use only eligible
+WAIT plans, with each decision identity kept separate. Compare the frozen
+baseline with removal of reviewed out-of-basket plans, keeping unused cash.
+Missing evidence leaves a plan unchanged. HOLD exclusions are exploratory
+only. Both arms replay existing verified ask and bid observations and ledger
+costs with the same initial 10 million KRW per role and date, plus a separate
+100 bp stress run. Short-term uses one session and signal uses three. Do not
+compound overlapping windows. Report right-censored windows, missing plans,
+missing forecasts and unresolved fills. Gross open marks stay separate from
+closed returns. The experiment estimates incremental selection value and
+does not claim a decider saw the evidence.
+
+Keep symbol evidence private. It records as-of, horizon, features, gross and
+net predictions, uncertainty, board rank, relative R², rank IC and hold reasons.
+No prompt, score, authority or order changes follow from this experiment.
+
+## Historical correction boundary
+
+After Exec confirms the one-off legacy fill correction, preview with
+`DB_AUTO_UPGRADE=false python -m scripts.repair_kis_fill_readbacks --plan PRIVATE_JSON --sha256 DIGEST`.
+The private Exec manifest is the before-image. Check the counts and supply
+`--apply PREVIEW_DIGEST --backup NEW_PRIVATE_PATH` once to correct only matching
+price fields in historical readbacks. A changed identity, linked outcome or
+write guard stops the transaction. Recheck for zero pending changes. No
+decision prompt, feedback, monitoring state or weekly evidence is regenerated.
+
+A supported high cost on either order type raises the scenario for that side,
+even when the other order type has sparse evidence. This is a stress floor.
+Read the position count with forward and holdout performance. A cash-only
+basket has no executed trades. The weekly report must bind the observed
+sessions before a decider comparison is measured. Conflicting decision
+fingerprints, missing known gates or drift in the paper inputs prevent a
+verified comparison. If the weekly report is unavailable the numeric screen
+can still publish and the decider experiment stays unavailable.
+
+The operator backup is a minimal change list written before the first UPDATE.
+A rollback can leave that file in place. Check the dry run again, preserve
+the file and use a fresh backup path on the next attempt.
