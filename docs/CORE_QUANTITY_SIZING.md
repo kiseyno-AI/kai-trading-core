@@ -45,8 +45,23 @@ independent. Failed account evidence is retried after the event debounce below.
 
 One sizing pass derives both the account summary and positions from one
 paginated domestic balance. Both readings use the start time of that query.
-Asset and buying-power inquiries remain separate. Each pass requires fresh
-account evidence and complete holdings.
+Sizing uses the balance total directly and only needs a supplementary asset
+inquiry when that total is missing. Buying power is still checked separately.
+On renewal, an existing watch may reuse the same account's complete, flat
+portfolio balance from this session for up to 90 seconds. A KIS EGW00215,
+timeout or transport error permits the same proof up to 240 seconds old.
+The proof requires zero securities value and zero daily buys and sells.
+Exec must independently report no holdings, fills, open orders, uncertain
+submissions or unacknowledged capital. A later balance read invalidates the
+proof. Sizing records its source and original timestamp, and the 300-second
+freshness limit still applies after collection. No cash is inferred from
+local fills. An unresolved read failure permits quote observation only.
+
+Only verified historical pre-dispatch rejections are omitted from the
+execution-event fingerprint. Fills, open exposure and active order changes
+still trigger recalculation. Automated order reconciliation skips legacy
+test orders only when the fixture source and synthetic order ID agree.
+Manual reconciliation remains available.
 
 Core and Exec jointly enforce a 1.1-second floor on domestic trading GETs
 under `/uapi/domestic-stock/v1/trading/` to reduce KIS ledger rejections

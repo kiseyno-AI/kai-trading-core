@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -8,6 +8,9 @@ from app.brokers.kis.client import (
     KISClient,
     KISClientError,
     KISConfigurationError,
+    KISHTTPError,
+    KISTimeoutError,
+    KISTransportError,
 )
 from app.brokers.kis.provider import kis_client
 from app.market.symbol_codes import is_canonical_krx_short_code
@@ -121,14 +124,49 @@ class TradingAccountInquiryUpstreamError(TradingAccountInquiryError):
 class TradingAccountInquiryService:
     def __init__(self, *, client: KISClient | None = None) -> None:
         self.client = client or kis_client
+        # Only completed dashboard reads can seed this private sizing shortcut.
+        self._flat_equity: dict[str, tuple[datetime, Decimal]] = {}
 
     async def get_sizing_snapshot(
-        self, *, account_reference: str,
+        self, *, account_reference: str, flat_since: datetime | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        summary, positions = await self.get_portfolio_snapshot(account_reference=account_reference)
-        if isinstance(summary, TradingAccountInquiryError):
-            raise summary
-        return summary, positions
+        scope = self._parse_account_scope(account_reference)
+        started = _utc_now()
+
+        def recent_flat(seconds: int, source: str):
+            cached = self._flat_equity.get(scope.account_reference)
+            if flat_since is None or not cached or cached[0] < flat_since:
+                return None
+            at, equity = cached
+            if not timedelta(0) <= _utc_now() - at <= timedelta(seconds=seconds):
+                return None
+            evidence = {'account_reference': scope.account_reference, 'as_of': at.isoformat()}
+            return (
+                {**evidence, 'valuation': {'total_asset_value': _to_json_number(equity)}, 'balance_source': source},
+                {**evidence, 'completeness': {'status': 'complete'}, 'items': []},
+            )
+
+        cached = recent_flat(90, 'recent_flat')
+        if cached:
+            return cached
+        try:
+            balance = await self._get_balance(scope)
+        except TradingAccountInquiryUpstreamError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, (KISTimeoutError, KISTransportError)) or (
+                isinstance(cause, KISHTTPError) and cause.status_code == 500 and cause.payload.get('msg_cd') == 'EGW00215'
+            ):
+                cached = recent_flat(240, 'recent_flat_after_read_error')
+                if cached:
+                    return cached
+            raise
+        at = started.isoformat()
+        positions = self._positions_from_balance(scope, balance, as_of=at)
+        equity = self._first_decimal(_ensure_mapping(balance.get('output2')), ('tot_evlu_amt',))
+        if equity is None:
+            return await self._summary_from_balance(scope, balance, as_of=at), positions
+        return {'account_reference': scope.account_reference, 'as_of': at, 'balance_source': 'balance',
+                'valuation': {'total_asset_value': _to_json_number(equity)}}, positions
 
     async def get_portfolio_snapshot(
         self, *, account_reference: str,
@@ -137,9 +175,17 @@ class TradingAccountInquiryService:
         scope = self._parse_account_scope(account_reference)
         # Bound both views by the start of the first balance page, even when
         # pagination or the supplementary asset inquiry takes time.
-        as_of = _utc_now().isoformat()
+        started = _utc_now()
+        as_of = started.isoformat()
         balance = await self._get_balance(scope)
         positions = self._positions_from_balance(scope, balance, as_of=as_of)
+        totals = _ensure_mapping(balance.get('output2'))
+        equity = self._first_decimal(totals, ('tot_evlu_amt',))
+        if (positions['completeness']['status'] == 'complete' and not positions['items']
+                and equity is not None and equity.is_finite() and equity > 0
+                and all(self._first_decimal(totals, (key,)) == 0 for key in
+                        ('scts_evlu_amt', 'thdt_buy_amt', 'thdt_sll_amt'))):
+            self._flat_equity[scope.account_reference] = (started, equity)
         try:
             summary = await self._summary_from_balance(scope, balance, as_of=as_of)
         except TradingAccountInquiryError as exc:
@@ -148,10 +194,12 @@ class TradingAccountInquiryService:
 
     async def _get_balance(self, scope: AccountScope) -> dict[str, Any]:
         try:
-            return await self.client.fetch_domestic_account_balance(
+            balance = await self.client.fetch_domestic_account_balance(
                 account_number=scope.account_number,
                 account_product_code=scope.account_product_code,
             )
+            self._flat_equity.pop(scope.account_reference, None)
+            return balance
         except KISClientError as exc:
             raise self._map_upstream_error(exc, account_reference=scope.account_reference) from exc
 

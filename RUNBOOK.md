@@ -25,7 +25,7 @@ after normal rearming; generic and permanent rejections remain fenced.
 Verified historical pre-broker rejections stay in order history/counts, while
 the overview and daily board classify the proven recovered current watch.
 
-For an already active, accepted KRX watch, a temporary hashkey, account or
+For an already active, accepted KRX watch, a stop-price, account or
 liquidity check can leave a rejected attempt in Exec order history. Core
 requires matching plan, item, current quantity and no-exposure evidence plus
 an explicit pre-dispatch safety fence before separating such history from

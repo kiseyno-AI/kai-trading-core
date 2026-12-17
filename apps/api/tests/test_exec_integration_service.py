@@ -13319,10 +13319,10 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
             'symbol': self.symbol, 'side': 'buy', 'status': 'rejected', 'quantity': 1,
             'broker_name': 'kis', 'venue': 'kis', 'asset_class': 'stock',
             'submitted_at': None, 'broker_order_id': None, 'last_broker_sync_at': None,
-            'last_error_code': 'kis_hashkey_unavailable',
+            'last_error_code': 'live_buy_stop_geometry_invalid',
             'last_error_classification': 'runtime_safety_control', 'last_error_retryable': True,
             'request_metadata': {'runtime_safety_fence': {
-                'broker_call_started': False, 'block_reason': 'kis_hashkey_unavailable',
+                'broker_call_started': False, 'block_reason': 'live_buy_stop_geometry_invalid',
                 'observed_at': (now - timedelta(seconds=10)).isoformat(),
             }},
             'source_identity': {'source_plan_item_id': entry['core_item_key']},
@@ -13354,7 +13354,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
 
         order = self.client.order_response['items'][0]
         for code, status in (
-            ('kis_hashkey_unavailable', 'watch_buy_triggered_blocked'),
+            ('live_buy_stop_geometry_invalid', 'watch_buy_triggered_blocked'),
             ('account_drawdown_snapshot_unavailable', 'watch_monitoring_pending'),
             ('live_buy_liquidity_usage_unavailable', 'watch_monitoring_active'),
             ('live_buy_liquidity_usage_unavailable', 'watch_buy_triggered'),

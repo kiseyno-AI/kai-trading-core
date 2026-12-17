@@ -36,6 +36,21 @@ def _normalize_text(value: Any) -> str:
     return str(value or '').strip()
 
 
+def _is_synthetic_kis_order(row: dict[str, Any]) -> bool:
+    # Legacy fixtures can even have a submitted status. Require both fixture
+    # provenance and its synthetic identifier, never age or a failed read alone.
+    payload = row.get('raw_latest_payload')
+    if row.get('broker_name') != 'kis' or not isinstance(payload, dict):
+        return False
+    order_id = _normalize_text(row.get('broker_order_id'))
+    if payload.get('from') == 'seed-next-open-entry':
+        return order_id.startswith('B-BUY-')
+    if payload.get('from') == 'fake-intraday-auto-sell-service':
+        symbol = row.get('symbol')
+        return order_id == f'REJECT-{symbol}' or order_id.startswith(f'SELL-{symbol}-')
+    return False
+
+
 def _normalize_decimal(value: Any) -> Decimal | None:
     if value is None or value == '':
         return None
@@ -281,6 +296,7 @@ class TradingOrderReconciliationService:
             self._mark_running(trigger=trigger, started_at=started_at)
 
             selected_orders = self._select_candidate_orders(
+                automatic=trigger in {'startup', 'reconnect', 'periodic'},
                 account_reference=account_reference,
                 symbol=symbol,
                 limit=limit,
@@ -368,6 +384,7 @@ class TradingOrderReconciliationService:
     def _select_candidate_orders(
         self,
         *,
+        automatic: bool,
         account_reference: str | None,
         symbol: str | None,
         limit: int,
@@ -382,6 +399,8 @@ class TradingOrderReconciliationService:
         recent_cutoff = _utc_now() - timedelta(days=max(1, int(settings.kis_order_reconcile_recent_days)))
 
         for row in candidates:
+            if automatic and _is_synthetic_kis_order(row):
+                continue
             if self._should_reconcile_order(row, recent_cutoff=recent_cutoff):
                 selected.append(row)
             if len(selected) >= limit:

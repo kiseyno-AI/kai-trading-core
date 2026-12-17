@@ -2,7 +2,7 @@ import asyncio
 import unittest
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from sqlalchemy import delete
@@ -139,6 +139,34 @@ class TradingOrderReconciliationInspectTests(unittest.TestCase):
         self.assertEqual(result['stale_pending_orders']['items'][0]['client_order_id'], 'STALE-1')
         self.assertEqual(result['missing_fill_detail_orders']['count'], 1)
         self.assertEqual(result['missing_fill_detail_orders']['items'][0]['client_order_id'], 'MISSING-FILL-1')
+
+    def test_automatic_sweep_ignores_only_proven_fixture_ids_before_batch_limit(self) -> None:
+        reconcile = AsyncMock(return_value={'reconcile': {}})
+        self.service.order_service = SimpleNamespace(reconcile_persisted_order=reconcile)
+        base = {
+            'broker_name': 'kis', 'current_status': 'submitted', 'last_reconcile_status': 'error',
+            'account_reference': self.account_reference, 'symbol': self.symbol,
+        }
+        fixtures = [
+            {**base, 'broker_order_id': order_id, 'raw_latest_payload': {'from': marker}}
+            for order_id, marker in (
+                ('B-BUY-0123456789', 'seed-next-open-entry'),
+                ('REJECT-005930', 'fake-intraday-auto-sell-service'),
+                ('SELL-005930-1', 'fake-intraday-auto-sell-service'),
+            )
+        ]
+        pending = {**fixtures[-1], 'broker_order_id': '0000000123'}
+        unknown = {**base, 'broker_order_id': 'OTHER-ORDER-ID'}
+        with patch('app.orders.reconciliation.list_broker_orders', return_value=[*fixtures, pending, unknown]):
+            for trigger in ('periodic', 'reconnect', 'startup', 'manual'):
+                with self.subTest(trigger=trigger):
+                    reconcile.reset_mock()
+                    result = asyncio.run(self.service.reconcile_recent_orders(trigger=trigger, limit=2))
+                    self.assertEqual(result['reconciled_count'], 2)
+                    self.assertEqual(
+                        [call.kwargs['order_row'] for call in reconcile.await_args_list],
+                        fixtures[:2] if trigger == 'manual' else [pending, unknown],
+                    )
 
     def test_previously_matched_partial_fill_remains_eligible_for_reconciliation(self) -> None:
         self._seed_order(

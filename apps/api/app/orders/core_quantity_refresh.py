@@ -108,9 +108,12 @@ def _execution_event_fingerprint(rows: list) -> str:
     for row in sorted(rows, key=lambda item: item.id):
         readback = _object(_object(_object(row.submission_payload).get('exec_dispatch')).get('readback'))
         derived = _object(readback.get('derived_state'))
-        events.append([row.id, {key: derived.get(key) for key in (
+        event = {key: derived.get(key) for key in (
             'entry_filled_quantity', 'exit_filled_quantity', 'open_quantity', 'order_status_counts',
-        )}])
+        )}
+        if derived.get('historical_prebroker_rejection_count') and isinstance(derived.get('current_order_status_counts'), dict):
+            event['order_status_counts'] = derived['current_order_status_counts']
+        events.append([row.id, event])
     # Own quantity revisions and readback timestamps must not trigger a refresh loop.
     return hashlib.sha256(json.dumps(events, sort_keys=True).encode()).hexdigest()
 
@@ -470,8 +473,16 @@ class CoreQuantityRefreshService:
             usable = next(item for item in candidates if _decimal(item['chase_limit_price']) is not None
                           and _decimal(item['chase_limit_price']) > 0)
             account = rows[0].account_reference
+            flat_since = None
+            if (not uncertain and local_reserved == 0 and executions and requested_ids <= executions.keys()
+                    and risk_evidence.get('status') == 'complete' and risk_evidence.get('account_reference') == account
+                    and risk_evidence.get('positions') == [] and isinstance(risk_evidence.get('commitments'), list)
+                    and all(isinstance(item, dict) and _whole(item.get('open_quantity')) == 0
+                            and _whole(item.get('filled_quantity')) == 0
+                            for item in [*executions.values(), *risk_evidence['commitments']])):
+                flat_since = KRX_EXCHANGE_CALENDAR.session_open(rows[0].target_trade_date.isoformat()).to_pydatetime()
             (summary, positions), buying_power = await asyncio.gather(
-                self.account_service.get_sizing_snapshot(account_reference=account),
+                self.account_service.get_sizing_snapshot(account_reference=account, flat_since=flat_since),
                 self.account_service.get_buying_power(account_reference=account, symbol=usable['symbol'],
                                                      price=usable['chase_limit_price'], order_type='limit'),
             )
@@ -519,6 +530,8 @@ class CoreQuantityRefreshService:
             )
             portfolio_risk = max(portfolio['available_risk_krw'] - outside_local_risk, Decimal(0))
             portfolio_audit = portfolio['audit']
+            portfolio_audit['balance_source'] = summary.get('balance_source', 'account_summary')
+            portfolio_audit['balance_as_of'] = summary['as_of']
             portfolio_audit['portfolio_local_commitment_risk_krw'] = str(outside_local_risk)
             portfolio_audit['portfolio_committed_risk_over_budget'] |= outside_local_risk > portfolio['available_risk_krw']
             for symbol, amount in portfolio['extra_virtual_by_symbol'].items():
