@@ -10,7 +10,12 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from app.brokers.kis.request_rate_limit import KISRequestRateLimitError, KISRequestRateLimiter
+from app.brokers.kis.request_rate_limit import (
+    KISRequestAdmissionTimeout,
+    KISRequestRateLimitError,
+    KISRequestRateLimiter,
+    KISRequestWindowExpired,
+)
 from app.brokers.kis.token_cache import (
     CachedKISToken,
     CachedKISTokenFailure,
@@ -189,17 +194,28 @@ class KISClient:
                 interval_seconds=max(interval, settings.kis_min_request_interval_seconds),
             )
             deadline = limiter.deadline_after(timeout_seconds)
+            retried_expired_window = False
             while True:
                 limiter.remaining_seconds(deadline)
-                admission = await run_token_cache_io(
-                    limiter.try_acquire_lease, deadline_ns=deadline, ledger_read=ledger_read,
-                )
+                try:
+                    admission = await run_token_cache_io(
+                        limiter.try_acquire_lease, deadline_ns=deadline, ledger_read=ledger_read,
+                    )
+                except KISRequestWindowExpired:
+                    if retried_expired_window:
+                        raise
+                    retried_expired_window = True
+                    continue
                 remaining = limiter.remaining_seconds(deadline)
                 if admission.delay_seconds == 0 and admission.is_current():
                     limiter.remaining_seconds(deadline)
                     return
                 if admission.delay_seconds > 0:
                     await asyncio.sleep(min(remaining, admission.delay_seconds))
+        except KISRequestWindowExpired as exc:
+            raise KISClientError('Shared KIS REST request budget windows expired during storage', retryable=True) from exc
+        except KISRequestAdmissionTimeout as exc:
+            raise KISClientError('Shared KIS REST request budget admission timed out', retryable=True) from exc
         except KISRequestRateLimitError as exc:
             raise KISClientError('Shared KIS REST request budget is unavailable', retryable=True) from exc
 

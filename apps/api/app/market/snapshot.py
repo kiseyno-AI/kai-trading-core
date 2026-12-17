@@ -555,8 +555,15 @@ class MarketSnapshotService:
         refresh_status = 'success' if snapshot.get('status') == 'ready' else 'degraded'
         refresh_error = None
         if refresh_status == 'degraded':
+            index_errors = [
+                f"{row['label']}: {leg['error']}"
+                for row in snapshot['markets'].values()
+                if (leg := row.get('index_leg')) and leg.get('status') == 'unavailable' and leg.get('error')
+            ]
             usd_krw_snapshot = snapshot.get('usd_krw')
-            if isinstance(usd_krw_snapshot, Mapping):
+            if index_errors:
+                refresh_error = ', '.join(index_errors)
+            elif isinstance(usd_krw_snapshot, Mapping):
                 refresh_error = str(usd_krw_snapshot.get('detail') or snapshot.get('stale_reason') or 'snapshot degraded')
             else:
                 refresh_error = str(snapshot.get('stale_reason') or 'snapshot degraded')
@@ -612,7 +619,7 @@ class MarketSnapshotService:
                 include_investor_flow=include_investor_flow,
             )
             for target in MARKET_SNAPSHOT_TARGETS
-        ))
+        ), return_exceptions=include_indices)
         usd_krw_task = (
             asyncio.create_task(
                 self._fetch_usd_krw_snapshot(cache_record=cache_record, refreshed_at=refreshed_at)
@@ -622,7 +629,31 @@ class MarketSnapshotService:
         )
 
         try:
-            market_rows = await market_rows_task
+            market_rows = []
+            for target, result in zip(MARKET_SNAPSHOT_TARGETS, await market_rows_task, strict=True):
+                if isinstance(result, KISClientError):
+                    reason = f'index_price_unavailable: {type(result.__cause__ or result).__name__}'
+                elif isinstance(result, BaseException):
+                    raise result
+                elif include_indices and result.get('provider_observed_at') is None:
+                    reason = result['index_leg']['error']
+                else:
+                    market_rows.append(result)
+                    continue
+
+                # Only the ordering floor survives. A failed read supplies no current price or authority.
+                logger.warning('Market snapshot index unavailable for %s: %s', target.label, reason)
+                previous = cached_markets.get(target.key) or {}
+                previous_leg = previous.get('index_leg') or {}
+                market_rows.append({
+                    'label': target.label, 'index_code': target.index_code,
+                    'index_leg': {
+                        'status': 'unavailable', 'error': reason,
+                        'last_provider_observed_at': (
+                            previous.get('provider_observed_at') or previous_leg.get('last_provider_observed_at')
+                        ),
+                    },
+                })
             if usd_krw_task is not None:
                 usd_krw_snapshot = await usd_krw_task
                 fx_leg_status = str(usd_krw_snapshot.get('status') or 'unavailable')
@@ -887,7 +918,8 @@ class MarketSnapshotService:
             provider_observed_at: datetime | None = None
             observation_payload_match: bool | None = None
             if isinstance(index_time_result, BaseException):
-                provider_observation_error = str(index_time_result)
+                cause = index_time_result.__cause__ or index_time_result
+                provider_observation_error = f'index_bar_unavailable: {type(cause).__name__}'
             else:
                 try:
                     provider_observed_at = self._extract_provider_index_observed_at(index_time_result)

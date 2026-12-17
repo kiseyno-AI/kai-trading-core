@@ -144,6 +144,10 @@ def _payload_market_observations(
             return None
         seen_market_keys.add(market_key)
         raw_observed_at = raw_market.get('provider_observed_at')
+        leg = raw_market.get('index_leg')
+        if raw_observed_at is None and isinstance(leg, dict) and leg.get('status') == 'unavailable':
+            # This is only an ordering floor. No prior quote or timestamp is current proof.
+            raw_observed_at = leg.get('last_provider_observed_at')
         if raw_observed_at in (None, ''):
             continue
         observed_at = _comparable_datetime(raw_observed_at)

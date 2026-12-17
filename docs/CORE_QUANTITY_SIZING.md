@@ -48,9 +48,13 @@ paginated domestic balance. Both readings use the start time of that query.
 Asset and buying-power inquiries remain separate. Each pass requires fresh
 account evidence and complete holdings.
 
-Core and Exec jointly enforce a one-second floor on domestic trading GETs
+Core and Exec jointly enforce a 1.1-second floor on domestic trading GETs
 under `/uapi/domestic-stock/v1/trading/` to reduce KIS ledger rejections
-(`EGW00215`). This internal floor is checked together with the general
+(`EGW00215`). The extra 100ms cushions variation in transport delay.
+If all three durable write windows expire before dispatch, a waiter can
+re-enter admission once under its original deadline and persisted interval.
+Invalid state, storage errors and deadline exhaustion still prevent dispatch.
+This internal floor is checked together with the general
 REST budget. The checksummed `ledger_valid_until_ns` timestamp survives
 intervening quote reads and order POSTs, which use only general pacing.
 Setting `KIS_LEDGER_READ_MIN_INTERVAL_SECONDS` to zero disables only the
