@@ -18,12 +18,13 @@ Runtime requirements:
 - KIS reads resolve to the real domain by default through `MARKET_SNAPSHOT_KIS_USE_REAL=true`, because the selected KIS index and investor-flow APIs are real-domain only
 - required secrets: `KIS_APP_KEY`, `KIS_APP_SECRET`, `KOREAEXIM_API_KEY`
 - the normal full-snapshot and FX cadence is controlled by `MARKET_SNAPSHOT_REFRESH_INTERVAL_SECONDS` (default `3600`)
-- on a KRX trading day, the half-open `08:50:00`–`15:31:00` KST open-drive window refreshes both the index and investor-flow legs in independently claimed buckets controlled by `MARKET_SNAPSHOT_OPEN_DRIVE_REFRESH_INTERVAL_SECONDS` (default `300`); FX remains on its normal cadence
+- on a KRX trading day, the half-open `08:50:00`–`15:31:00` KST open-drive window refreshes indices every `MARKET_SNAPSHOT_OPEN_DRIVE_REFRESH_INTERVAL_SECONDS` (default `15`) and investor flow every `MARKET_SNAPSHOT_INVESTOR_FLOW_REFRESH_INTERVAL_SECONDS` (default `300`). FX retains its normal cadence
 - `MARKET_SNAPSHOT_OPEN_DRIVE_MAX_AGE_SECONDS` (default `360`) is the maximum provider-observation age accepted by the open-drive decision path; the refresh interval cannot exceed it
 - a timed-out background refresh remains single-flight and shielded from cancellation. A later successful completion clears its timeout cooldown instead of allowing a duplicate provider request
 - `GET /broker/kis/health` exposes `market_snapshot_runtime` for readiness/debugging
 
 Degradation behavior:
+- A missing market in a partial refresh has `index_leg.status=unavailable`, a diagnostic error and null price and provider time. The other market can have valid evidence. Check each row independently. The internal ordering timestamp is excluded.
 - request-time reads do not call KIS or Korea Exim directly; Core serves the last persisted snapshot
 - the KIS index time-series request includes prior-session rows so a pre-open refresh can retain the latest provider business-date/time proof instead of relying on the collection clock
 - Core never persists or serves a newly built snapshot without a timezone-aware provider `as_of`. A failed refresh preserves a valid last-good snapshot as stale; without one, the route returns `503` until provider evidence is available

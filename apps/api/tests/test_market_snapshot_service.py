@@ -1744,6 +1744,8 @@ class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
 
             async def fetch_market_index_price(self, *, index_code: str) -> dict:
                 payload = await super().fetch_market_index_price(index_code=index_code)
+                if self.failure == 'malformed' and index_code == '1001':
+                    return {}
                 if self.failure == 'price' and index_code == '1001':
                     raise KISClientError('private provider detail')
                 return payload
@@ -1800,7 +1802,10 @@ class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(persisted['status'], 'partial')
                     self.assertEqual(persisted['as_of'], '2026-12-08T11:51:00+09:00')
                     response = MarketSnapshotResponse.model_validate(persisted)
-                    self.assertIsNone(response.markets[failed.lower()].value)
+                    public_row = response.markets[failed.lower()].model_dump()
+                    self.assertIsNone(public_row['value'])
+                    self.assertIsNone(public_row['provider_observed_at'])
+                    self.assertNotIn('last_provider_observed_at', public_row['index_leg'])
                     row = persisted['markets'][failed.lower()]
                     self.assertIsNone(row.get('value'))
                     self.assertIsNone(row.get('provider_observed_at'))
@@ -1833,6 +1838,13 @@ class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
                 current = current.replace(minute=52, second=5)
                 recovered = await service.refresh_market_indices_if_due(trigger='next_bucket')
                 self.assertEqual(recovered['legs']['index']['status'], 'ready')
+
+                client.failure = 'malformed'
+                current = current.replace(second=21)
+                partial = await service.refresh_market_indices_if_due(trigger='malformed')
+                self.assertEqual(partial['markets']['kospi']['index_leg']['status'], 'ready')
+                self.assertEqual(partial['markets']['kosdaq']['index_leg']['status'], 'unavailable')
+                self.assertIsNone(partial['markets']['kosdaq'].get('value'))
         finally:
             with session_scope() as session:
                 session.execute(delete(CurrentMarketSnapshotCache))

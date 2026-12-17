@@ -631,12 +631,13 @@ class MarketSnapshotService:
         try:
             market_rows = []
             for target, result in zip(MARKET_SNAPSHOT_TARGETS, await market_rows_task, strict=True):
-                if isinstance(result, KISClientError):
+                if isinstance(result, (KISClientError, MarketSnapshotUpstreamError)):
                     reason = f'index_price_unavailable: {type(result.__cause__ or result).__name__}'
                 elif isinstance(result, BaseException):
                     raise result
                 elif include_indices and result.get('provider_observed_at') is None:
-                    reason = result['index_leg']['error']
+                    leg = result.get('index_leg')
+                    reason = (leg.get('error') if isinstance(leg, Mapping) else None) or 'index_bar_unavailable'
                 else:
                     market_rows.append(result)
                     continue
