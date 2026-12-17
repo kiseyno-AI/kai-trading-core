@@ -53,7 +53,9 @@ timeout or transport error permits the same proof up to 240 seconds old.
 The proof requires zero securities value and zero daily buys and sells.
 Exec must independently report no holdings, fills, open orders, uncertain
 submissions or unacknowledged capital. A later balance read invalidates the
-proof. Sizing records its source and original timestamp, and the 300-second
+proof. Core rechecks the Exec ledger after the buying-power inquiry. The error
+fallback cannot raise any existing target and schedules a fresh check at the
+next event interval. Sizing records the source and original timestamp, and the 300-second
 freshness limit still applies after collection. No cash is inferred from
 local fills. An unresolved read failure permits quote observation only.
 

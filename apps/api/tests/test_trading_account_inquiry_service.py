@@ -142,11 +142,17 @@ class TradingAccountInquiryServiceTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(TradingAccountInquiryUpstreamError):
                 await read('KIS:87654321-01')
             with self.assertRaises(TradingAccountInquiryUpstreamError):
+                await self.service.get_sizing_snapshot(
+                    account_reference=self.account_reference, flat_since=start + timedelta(seconds=1))
+            with self.assertRaises(TradingAccountInquiryUpstreamError):
                 await self.service.get_sizing_snapshot(account_reference=self.account_reference)
             now = start + timedelta(seconds=120)
             summary, positions = await read()
             self.assertEqual(positions['as_of'], start.isoformat())
             self.assertEqual(summary['balance_source'], 'recent_flat_after_read_error')
+            self.client.balance_exception = KISHTTPError('other', status_code=500, payload={'msg_cd': 'OTHER'})
+            with self.assertRaises(TradingAccountInquiryUpstreamError):
+                await read()
             self.client.balance_exception = KISConfigurationError('disabled')
             with self.assertRaises(TradingAccountInquiryUpstreamError):
                 await read()

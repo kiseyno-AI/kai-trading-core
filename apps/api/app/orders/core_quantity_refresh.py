@@ -488,6 +488,20 @@ class CoreQuantityRefreshService:
             )
             await self._attach_expectancy(candidates, now, cost_bps, replay)
             replay = None
+            if summary.get('balance_source') in ('recent_flat', 'recent_flat_after_read_error'):
+                # Buying power can queue behind other ledger reads. Check the local
+                # Exec ledger again before using the earlier flat observation.
+                latest = _object((await self.integration.client.get_runtime_status()).get('core_quantity_account'))
+                latest_risk = _object(latest.get('portfolio_risk'))
+                latest_at = _datetime(latest.get('as_of'))
+                if (latest_at is None or latest_at < runtime_at
+                        or latest.get('account_submission_uncertain') is not False
+                        or _decimal(latest.get('account_local_unacknowledged_buy_notional_krw')) != 0
+                        or latest.get('limits') != limits
+                        or any(latest_risk.get(key) != risk_evidence.get(key) for key in
+                               ('account_reference', 'schema_version', 'status', 'positions', 'commitments'))):
+                    raise ValueError('quantity_flat_evidence_changed')
+                runtime_at = latest_at
             checked_at = _elapsed_now(now, started)
             if not timedelta(0) <= checked_at - runtime_at <= timedelta(seconds=300):
                 raise ValueError('quantity_exec_account_state_stale')
@@ -600,6 +614,15 @@ class CoreQuantityRefreshService:
             item['audit']['outside_cohort_unsubmitted_notional_krw'] = str(sum(outside_virtual.values(), Decimal(0)))
             item['audit']['portfolio_accounting_version'] = PORTFOLIO_ACCOUNTING_VERSION
             item['audit'].update(portfolio_audit)
+            if portfolio_audit.get('balance_source') == 'recent_flat_after_read_error':
+                previous = executions[item['core_plan_item_id']]['target_quantity']
+                item['audit']['balance_fallback_increase_blocked'] = item['target_quantity'] > previous
+                if item['target_quantity'] > previous:
+                    # This path requires zero fills and open orders. Keep the
+                    # allocator's pre-cap estimate identifiable in the audit.
+                    item['audit']['balance_fallback_uncapped_target'] = item['target_quantity']
+                    item.update(target_quantity=previous, remaining_buy_quantity=previous,
+                                additional_buy_quantity=previous, status='ready' if previous else 'observation_only')
             item['audit']['execution_event_fingerprint'] = _execution_event_fingerprint(rows)
             ceiling = _decimal(source['chase_limit_price'])
             if ceiling is not None and ceiling > 0:
@@ -836,6 +859,7 @@ class CoreQuantityRefreshService:
                         last_ack is not None
                         and now - last_ack >= timedelta(seconds=settings.core_quantity_event_refresh_seconds)
                         and (inputs.get('account_error')
+                             or inputs.get('balance_source') == 'recent_flat_after_read_error'
                              or _object(inputs.get('entry_expectancy')).get('status') == 'load_error'
                              or row.id in ready_strength and inputs.get('krx_stock_strength') != ready_strength[row.id]
                              or inputs.get('execution_event_fingerprint')

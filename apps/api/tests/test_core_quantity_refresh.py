@@ -169,6 +169,45 @@ def test_only_settled_open_session_renewal_may_reuse_flat_portfolio(
     assert reads == [None, NOW if may_reuse else None]
 
 
+@pytest.mark.parametrize('changed', [False, True])
+def test_cached_balance_rechecks_exec_after_buying_power_and_error_fallback_cannot_raise_target(
+    persisted_runtime, monkeypatch, changed,
+):
+    integration, accounts, accept = persisted_runtime
+    service = CoreQuantityRefreshService(integration, accounts)
+    rows = integration._load_next_open_rows(target_trade_date=NOW.date())
+    asyncio.run(service.prepare_initial(rows, {1: snapshot()}, now=NOW))
+    accept()
+    integration.client.execution.update(filled_quantity=0, open_quantity=0, target_quantity=3)
+    accounts.now = NOW + timedelta(minutes=6)
+    read = accounts.get_sizing_snapshot
+    runtime = integration.client.get_runtime_status
+    checked = []
+
+    async def cached(**kwargs):
+        assert kwargs['flat_since'] == NOW
+        summary, positions = await read(**kwargs)
+        summary['balance_source'] = 'recent_flat_after_read_error'
+        return summary, positions
+
+    async def recheck():
+        packet = await runtime()
+        if checked and changed:
+            packet['core_quantity_account']['portfolio_risk']['positions'] = [{'symbol': '005930', 'quantity': 1}]
+        checked.append(True)
+        return packet
+
+    monkeypatch.setattr(accounts, 'get_sizing_snapshot', cached)
+    monkeypatch.setattr(integration.client, 'get_runtime_status', recheck)
+    rows = integration._load_next_open_rows(target_trade_date=NOW.date())
+    targets, _, _ = asyncio.run(service._calculate(rows, {1: snapshot()}, accounts.now))
+    assert len(checked) == 2
+    assert targets[0]['target_quantity'] == (0 if changed else 3)
+    assert targets[0]['remaining_buy_quantity'] == targets[0]['additional_buy_quantity'] == targets[0]['target_quantity']
+    if not changed:
+        assert targets[0]['audit']['balance_fallback_increase_blocked'] is True
+
+
 def test_initial_preview_sizes_from_real_account_inputs_without_mutating_price_contract():
     row = plan_row()
     service = CoreQuantityRefreshService(Integration(), account_service=Accounts())
