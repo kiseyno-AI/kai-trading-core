@@ -441,3 +441,22 @@ def test_late_sector_edit_cannot_change_a_historical_comparison(july_prices, mon
         assert item['metric']['value'] == 0
         [peer] = store.load_daily_market_relative_contexts(market_date='2026-07-27', symbols=['005930'])
         assert peer['relative_strength']['return_pct'] == 0
+
+
+def test_sector_percentage_errors_emit_one_count_without_payloads(july_prices, caplog):
+    from app.db_models import DailyPykrxEnrichmentRow as Sector
+    from app.market.price_basis import sector_reference_breaks
+
+    for day, price, delta, pct in ((24, 125, 0, 0), (27, 110, 10, -12), (28, 135, 15, 'NaN')):
+        stamp = datetime.fromisoformat(f'2026-07-{day}T18:00:00+09:00')
+        july_prices.execute(Sector.__table__.insert().values(
+            id=day, symbol_id=7, market='KOSPI', market_date=stamp.date(), category='sector_classification',
+            scope_key='005930', scope_type='symbol', captured_at=stamp, created_at=stamp, updated_at=stamp,
+            payload=dict(market='KOSPI', close_price=price, change=delta, change_pct=pct),
+        ))
+    july_prices.commit()
+    assert sector_reference_breaks(
+        ['005930'], date(2026, 7, 24), date(2026, 7, 28), datetime.fromisoformat('2026-07-28T20:00:00+09:00'),
+    ) == {}
+    messages = [r.getMessage() for r in caplog.records if r.name == 'app.market.price_basis']
+    assert messages == ['Ignored 2 PyKRX sector reference candidates with invalid change_pct']

@@ -1,5 +1,6 @@
 """Keep price comparisons on a consistent basis across changes in reference price."""
 
+import logging
 from datetime import date, datetime, timezone
 
 from sqlalchemy import Date, String, select, text
@@ -8,6 +9,8 @@ from app.core.numbers import finite_float
 from app.market.clock import KST
 from app.market.session import KRX_EXCHANGE_CALENDAR
 
+
+logger = logging.getLogger(__name__)
 
 RESET_SOURCE = 'kis_resume_reference_v1'
 SECTOR_RESET_SOURCE = 'pykrx_reference_break_v1'
@@ -166,16 +169,21 @@ def sector_reference_breaks(symbols: list[str], start: date, end: date, cutoff: 
     with session_scope(statement_timeout_ms=15000, lock_timeout_ms=750) as db:
         rows = db.execute(query, dict(symbols=symbols, start=start, end=end, cutoff=cutoff)).all()
     breaks = {}
+    invalid_percentages = 0
     for row in rows:
         if (not KRX_EXCHANGE_CALENDAR.is_session(row.market_date.isoformat())
                 or KRX_EXCHANGE_CALENDAR.previous_session(row.market_date.isoformat()).date() != row.previous
                 or not _sector_close_in_session(row.market_date, row.captured_at, row.observed)
                 or not _sector_close_in_session(row.previous, row.prior_capture, row.prior_observed)
-                or any(price != int(price) for price in (row.price, row.prior, row.reference))
-                or (pct := finite_float(row.pct)) is None
-                or abs(pct - float(100 * row.delta / row.reference)) > SECTOR_PERCENT_TOLERANCE):
+                or any(price != int(price) for price in (row.price, row.prior, row.reference))):
+            continue
+        pct = finite_float(row.pct)
+        if pct is None or abs(pct - float(100 * row.delta / row.reference)) > SECTOR_PERCENT_TOLERANCE:
+            invalid_percentages += 1
             continue
         breaks[row.symbol, row.market_date] = row
+    if invalid_percentages:
+        logger.warning('Ignored %d PyKRX sector reference candidates with invalid change_pct', invalid_percentages)
     return breaks
 
 
