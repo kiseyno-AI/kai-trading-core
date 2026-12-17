@@ -83,6 +83,7 @@ class OutputTests(unittest.TestCase):
         self.assertIn('persistent_inverse_claim:signal_decider_expret|1', body)
         self.assertIn('candidate_inverse', body)
         self.assertIn('streak 3', body)
+        self.assertNotIn('sync_openclaw_runtime_contract', body)
         self.assertNotIn('-0.1', body)
         self.assertNotIn('-5.2', body)
         self.assertIn('Generated with', body)

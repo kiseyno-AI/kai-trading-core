@@ -264,8 +264,15 @@ Install the reviewed Core tree with its runtime contracts. Verify the service
 user has a working Codex CLI and file-backed login. Both daily flags default to
 false. For the full rollout, set `KRX_DAILY_CODEX_ENABLED=true`, keep
 `OPENCLAW_FEEDBACK_TRIGGER_AFTER_FUNDAMENTALS_REFRESH=true` and restart Core
-while idle. The latter still enables the feedback stage. The scheduled market,
-news and daily review processes read the same environment on their next run.
+while idle. The latter still enables the feedback stage.
+
+With the full flag enabled, explicit KRX symbol and market feedback, DART
+follow-ups, retries and the scheduled pipeline use the same Codex runtime.
+Codex reads the tracked `runtime_contracts/openclaw/v1` files in the release.
+Keep that directory alongside `runtime_contracts/codex`. No gateway token,
+user workspace or OpenClaw service is needed. Scheduled gateway cleanup is
+idle in this mode. The scheduled market, news and daily review processes read
+the same environment on their next run.
 
 Use `KRX_CODEX_DECIDER_BINARY` to select a compatible absolute executable if
 the default CLI cannot use the configured models. This path also serves the
@@ -484,7 +491,7 @@ paths and OPEN refreshes keep their normal verification.
 - WAIT recheck/reassessment is retired. A valid WAIT from either decision lane must already contain positive trigger, chase, target, and stop prices ordered as `stop < trigger <= chase < target`. Optional trigger-condition prose is audit explanation only and cannot grant or block execution. Core creates one lane-specific `intraday_watch_buy` handoff from that immutable snapshot; Exec watches live prices and enforces trigger/chase, fresh quote, cost, account/exposure, duplicate-order, pause, kill-switch, and current scoped Core market authority. A touch never invokes a provider or decider, creates a re-arm generation, or uses a dispatch-completion flag. Historical WAIT-recheck DB rows remain audit-only and have no runtime reader or execution authority.
 - Pre-market master refresh uses the KIS master zip files.
 - A background runner checks market state every 60 seconds while the API process is alive.
-- The same runner drains the durable OpenClaw session-cleanup retry queue on every tick, including while the daily pipeline is active, within `OPENCLAW_SESSION_CLEANUP_RUN_BUDGET_SECONDS` (default 40 seconds) so a slow gateway cannot strand the runner thread. Cleanup captures the immutable OpenClaw generation and Codex thread identity before using generation-conditional `sessions.delete`; it never edits OpenClaw SQLite state directly. After every binding owner is gone, online Core only finalizes when both the native Codex row and exact rollout are already absent. If either remains, Core keeps the row retryable as `native_delete_requires_offline_maintenance`; only the external maintenance controller may run the official native hard delete after Gateway is stopped and its port is down. New OpenClaw dispatches fail closed before creating a session when the filesystem containing `OPENCLAW_STATE_DIR` has less than `OPENCLAW_DISPATCH_MIN_FREE_BYTES` free (default 20 GiB); cleanup retries continue so capacity can recover without deleting active state.
+- With full Codex routing disabled, the same runner drains the durable OpenClaw session-cleanup retry queue on every tick, including while the daily pipeline is active, within `OPENCLAW_SESSION_CLEANUP_RUN_BUDGET_SECONDS` (default 40 seconds) so a slow gateway cannot strand the runner thread. Cleanup captures the immutable OpenClaw generation and Codex thread identity before using generation-conditional `sessions.delete`; it never edits OpenClaw SQLite state directly. After every binding owner is gone, online Core only finalizes when both the native Codex row and exact rollout are already absent. If either remains, Core keeps the row retryable as `native_delete_requires_offline_maintenance`; only the external maintenance controller may run the official native hard delete after Gateway is stopped and its port is down. New OpenClaw dispatches fail closed before creating a session when the filesystem containing `OPENCLAW_STATE_DIR` has less than `OPENCLAW_DISPATCH_MIN_FREE_BYTES` free (default 20 GiB); cleanup retries continue so capacity can recover without deleting active state.
 - Role-boundary cleanup also bounds native-identity prequeueing, including filesystem reads before SQL deadlines apply. An unconfirmed prequeue remains a visible cleanup failure with its session keys uncleaned; it does not hold completed model output or the next role. One blocked prequeue worker is allowed per orchestrator until it returns.
 - `GET /eod/status` exposes the runner heartbeat, last tick result, staleness threshold, in-flight steps, and timeout cooldowns. Treat `background_runner.status=stale`, `staleness.is_stale=true`, or `task_alive=false` while enabled as an orchestration-health failure. The `job` block is labeled legacy/manual capture; the current automatic daily pipeline is the separately labeled `pykrx_auto` block.
 - During `PREOPEN`, it refreshes the daily master if needed.
@@ -619,8 +626,9 @@ Notes:
 - The smoke command now exercises `/portfolio/summary` in addition to `/health`, `/eod/freshness`, and `/market/snapshot`, and it fails when portfolio sync is still `not_configured` after restart.
 - The smoke command automatically sends `Authorization: Bearer <token>` when `UPSTREAM_BEARER_TOKEN` is set in the current shell environment.
 
-Before starting Core, verify both versioned OpenClaw instruction contracts from
-the repository root:
+For legacy gateway deployments only, verify both versioned OpenClaw instruction
+contracts from the repository root before starting Core. Skip this gateway check
+when `KRX_DAILY_CODEX_ENABLED=true`.
 
 ```bash
 python3.11 scripts/sync_openclaw_runtime_contract.py --check --agent signal-decider

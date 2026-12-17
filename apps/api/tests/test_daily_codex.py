@@ -1,13 +1,14 @@
 import json
+from contextlib import nullcontext
 from datetime import date
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-
 from app.agent_cli import runner
 from app.agent_context import orchestrator as dispatch
 from app.agent_context.daily_codex import DailyCodex
+
 from tests.test_agent_context_orchestrator import (
     FakeFeedbackService,
     FakeSessionCleanupService,
@@ -35,8 +36,8 @@ def answer(symbol):
     }}]}
 
 
-@pytest.mark.parametrize('role', ['technical-summarizer', 'eod-summarizer', 'fundamental-summarizer'])
-def test_child_publishes_fresh_cli_results_without_gateway_or_cleanup(monkeypatch, role):
+@pytest.fixture
+def isolated_dispatch(monkeypatch):
     store = FakeFeedbackService()
     cleanup = FakeSessionCleanupService()
     engine = dispatch.AgentFeedbackOrchestrator()
@@ -51,6 +52,69 @@ def test_child_publishes_fresh_cli_results_without_gateway_or_cleanup(monkeypatc
                         lambda **kw: _feedback_prerequisites())
     monkeypatch.setattr(dispatch, 'agent_context_read_service', SimpleNamespace(
         get_symbol_day_context=lambda **kw: {'items': [source(s) for s in kw['symbols']]}))
+    return engine, store, cleanup
+
+
+@pytest.mark.parametrize('role', ['eod-summarizer', 'technical-summarizer', 'fundamental-summarizer'])
+@pytest.mark.parametrize('fault', [None, 'wrong_date', 'timeout'])
+def test_market_summary_stays_market_scoped_and_never_uses_gateway(monkeypatch, isolated_dispatch, role, fault):
+    engine, store, cleanup = isolated_dispatch
+    monkeypatch.setattr(dispatch.settings, 'krx_daily_codex_enabled', True)
+    run = SimpleNamespace(id=12, trade_date=DAY)
+    monkeypatch.setattr(dispatch, 'session_scope', lambda: nullcontext(SimpleNamespace(get=lambda *a: run)))
+    payload = {'role': role, 'trade_date': DAY.isoformat(), 'market': 'KRX', 'account_id': 'excluded-secret'}
+    monkeypatch.setattr(dispatch.agent_payload_builder, 'build_payloads', lambda **kw: {role: payload})
+    sent = []
+
+    def send(prompt, **options):
+        sent.append(prompt)
+        if fault == 'timeout':
+            raise runner.AgentError('codex_timeout')
+        output = answer('005930')['items'][0]['feedback']
+        output.pop('symbol')
+        output['role'] = role
+        if fault == 'wrong_date':
+            output['market_date'] = '2026-12-13'
+        return output, {}
+
+    def observed(prompt, **options):
+        assert options['expected_model'] == runner.ANALYST_MODEL and not options.get('schema')
+        return *send(prompt, **options), {}
+
+    monkeypatch.setattr(runner, 'execute_observed', observed)
+    monkeypatch.setattr(runner, 'execute', send if role == ROLE else Mock(side_effect=AssertionError('unverified')))
+    result = engine.dispatch_for_eod_run(eod_run_id=12, roles=[role])
+    assert not cleanup.targets and not cleanup.deferred_batches and not engine._get_client.called
+    assert len(sent) == 1 and 'excluded-secret' not in sent[0] and DAY.isoformat() in sent[0]
+    if fault:
+        assert result['summary']['failed'] == 1 and not store.submitted
+    else:
+        assert result['summary']['completed'] == 1
+        row, = store.submitted
+        assert row['symbol'] == '__MARKET__' and row['feedback']['role'] == role
+        assert row['summary']['request_provenance']['runtime_contract']['provider'] == 'codex_cli'
+        assert 'session_key' not in row['context']
+
+
+def test_direct_symbol_dispatch_uses_separate_codex_profiles_without_a_retry_parent(monkeypatch, isolated_dispatch):
+    engine, store, cleanup = isolated_dispatch
+    monkeypatch.setattr(dispatch.settings, 'krx_daily_codex_enabled', True)
+    monkeypatch.setattr(runner, 'execute', lambda *a, **kw: (answer('005930'), {}))
+    other = answer('005930')
+    other['items'][0]['feedback']['role'] = 'fundamental-summarizer'
+    monkeypatch.setattr(runner, 'execute_observed', lambda *a, **kw: (other, {}, {}))
+    roles = [ROLE, 'fundamental-summarizer']
+    with _patch_feedback_eligibility('005930'):
+        result = engine.dispatch_for_symbols(market_date=DAY, symbols=['005930'], roles=roles, reuse_existing=False)
+    assert result['summary']['completed'] == 2
+    assert not cleanup.targets and not cleanup.deferred_batches and not engine._get_client.called
+    contracts = [row['summary']['decision_provenance']['runtime_contract'] for batch in store.bulk_calls for row in batch]
+    assert {item['role'] for item in contracts if item['provider'] == 'codex_cli'} == set(roles)
+
+
+@pytest.mark.parametrize('role', ['technical-summarizer', 'eod-summarizer', 'fundamental-summarizer'])
+def test_child_publishes_fresh_cli_results_without_gateway_or_cleanup(monkeypatch, role, isolated_dispatch):
+    engine, store, cleanup = isolated_dispatch
     calls = []
 
     def send(prompt, **options):
@@ -162,6 +226,7 @@ def test_decider_proves_identity_and_profile_before_publication(monkeypatch, rol
         expected_decider_model,
     )
     from app.core.settings import Settings
+
     from tests.test_agent_cli_contracts import SYMBOL, example
 
     active = Settings(krx_daily_codex_enabled=True)

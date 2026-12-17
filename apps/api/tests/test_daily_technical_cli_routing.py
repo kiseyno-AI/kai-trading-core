@@ -1,4 +1,4 @@
-"""A daily KRX request opts in explicitly. Generic retry clients stay unchanged."""
+"""Full KRX routing covers direct retries too. The technical pilot remains daily-only."""
 
 from datetime import UTC, date, datetime
 
@@ -53,6 +53,13 @@ def test_default_keeps_existing_runtime(monkeypatch):
     monkeypatch.setenv('KRX_DAILY_TECHNICAL_CODEX_ENABLED', 'true')
     assert Settings().krx_daily_technical_codex_enabled is True
     assert retry.FeedbackRetryCycleConfig(market_date=DAY, roles=(TECH,)).technical_codex_enabled is False
+
+
+def test_unspecified_retry_provider_inherits_service_setting(monkeypatch):
+    monkeypatch.setattr(settings, 'krx_daily_codex_enabled', True)
+    config = retry.FeedbackRetryCycleConfig(market_date=DAY, roles=(TECH,))
+    assert config.daily_codex_enabled is True
+    assert config.reuse_existing is True
 
 
 @pytest.mark.parametrize(('daily', 'enabled'), [(False, False), (False, True), (True, False), (True, True)])

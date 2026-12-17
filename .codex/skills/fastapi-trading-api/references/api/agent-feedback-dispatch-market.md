@@ -1,6 +1,9 @@
 # POST /agent-context/feedback/dispatch
 
 ## Summary
+
+With `KRX_DAILY_CODEX_ENABLED=true` each summarizer returns one market-level Codex result stored under `__MARKET__`. No gateway session is created.
+
 Dispatches market-level agent feedback for a completed or partially completed EOD run.
 
 ## Example request

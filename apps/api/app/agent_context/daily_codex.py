@@ -1,6 +1,7 @@
 """Fresh, singleton KRX role feedback for the daily feedback orchestrator."""
 
 import hashlib
+import json
 import threading
 from datetime import UTC, date, datetime
 
@@ -16,6 +17,54 @@ from app.agent_context.model_identity import (
 from app.agent_context.orchestrator_helpers import correlate_decoded_batch_response
 from app.agent_context.roles import DEFAULT_AGENT_NAMES
 from app.core.settings import settings
+
+
+def dispatch_market_summary(*, role: str, market_date: date, payload: dict) -> dict:
+    """The EOD run has one market-level response, separate from symbol batches."""
+    from app.agent_cli.contracts import build_market_prompt
+    from app.agent_context.orchestrator import AgentDispatchTerminalError
+    from app.agent_context.response_contract import normalize_agent_response
+
+    try:
+        body = build_market_prompt(role, market_date, payload)
+        instructions, options = profile(role)
+        prompt = instructions + '\n\n' + body
+        # The technical profile's batch schema requires a symbol and cannot apply here.
+        budget = min(float(settings.openclaw_agent_batch_timeout_seconds or 300), 300)
+        timeout = min(options['timeout_seconds'], max(1, int(budget) - 5))
+        args = {'timeout': timeout, 'effort': options['reasoning_effort']}
+        if role in codex_contract.VERIFIED_ROLES:
+            before = codex_contract.snapshot(role, instructions, options)
+            model = runner.ANALYST_MODEL
+            output, usage, _ = runner.execute_observed(
+                prompt, expected_model=model, binary=settings.krx_codex_decider_binary, **args,
+            )
+            runtime = codex_contract.verify(before, codex_contract.snapshot(role, instructions, options))
+        else:
+            model = 'codex-cli/default'
+            output, usage = runner.execute(prompt, **args)
+            runtime = {'provider': 'codex_cli', 'role': role, 'profile_sha256': digest([instructions, options])}
+        if (output.get('role') != role or output.get('agent_name', role) != role
+                or output.get('market_date') != market_date.isoformat()
+                or {'items', 'symbol', 'batch'}.intersection(output)):
+            raise ValueError
+        text = json.dumps(output, ensure_ascii=False, allow_nan=False)
+    except runner.AgentError as exc:
+        retry = str(exc) in {'codex_timeout', 'codex_turn_failed', 'codex_invalid_output'}
+        raise AgentDispatchTerminalError(str(exc), details={'retryable': retry}) from None
+    except (OSError, TypeError, KeyError, ValueError):
+        raise AgentDispatchTerminalError('codex_invalid_market_summary') from None
+    return {
+        'response': {'model': model, 'usage': usage},
+        'output_text': text,
+        'normalized_feedback': normalize_agent_response(
+            role=role, market_date=market_date, agent_name=role, output_text=text, raw_response=output,
+        ),
+        'request_provenance': {
+            'runtime_contract': runtime, 'prompt_sha256': 'sha256:' + hashlib.sha256(prompt.encode()).hexdigest(),
+            'prompt_chars': len(prompt),
+        },
+    }
 
 
 class DailyCodex:

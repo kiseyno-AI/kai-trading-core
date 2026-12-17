@@ -20,9 +20,8 @@ capital. Today most signals have none, so the loop also reports honestly when th
 3. **Act** (`scripts/agent_improvement_run.py`):
    * `text_change` (decider agents only): Codex edits only the calibration block of that agent's contract, in a
      `bot/agent-rules-*` branch, and the guard must pass before anything is pushed. One change per agent per run.
-     The work happens in a temporary `git worktree` of `origin/main`, never in the live checkout, so the checkout Core
-     and the OpenClaw contract sync read never changes branch; the worktree and local branch are removed afterwards,
-     also on failure. The guard that runs is `origin/main`'s copy, saved outside the worktree before Codex starts and
+     The work happens in a temporary `git worktree` of `origin/main`, never in the live checkout, so the deployed Core revision stays
+     unchanged. The worktree and local branch are removed even on failure. The guard that runs is `origin/main`'s copy, saved outside the worktree before Codex starts and
      run with `python -I`, so nothing on the candidate branch (including an edited guard) can change the verdict.
    * `code_issue` (summarizers, and deterministic signals worth exposing to the deciders): opens one deduplicated issue
      for the normal Codex/PR flow. The loop never edits code.
@@ -42,10 +41,8 @@ capital. Today most signals have none, so the loop also reports honestly when th
 ## Rollback and deployment
 
 * Revert the PR (a one-block revert). The changelog records every change with its report and finding id.
-* The canonical contract's SHA-256 is compared with the live workspace copy at runtime, so after merging a calibration PR
-  run `python scripts/sync_openclaw_runtime_contract.py --install --agent signal-decider` (and `short-term-decider`) from
-  the main checkout. The first merge of this loop also changes both files (the empty block), so it needs the same step.
-  Auto-deploy is intentionally not wired yet.
+* Deploy the reviewed release after merging a calibration PR. Codex reads the tracked contracts directly.
+  Only legacy gateway deployments need the separate workspace synchronization in [the runbook](../RUNBOOK.md).
 
 ## Setup the owner must do once (cannot be done from the repository)
 
