@@ -3883,7 +3883,14 @@ class DailyPipelineStageService:
                             stage_id,
                             market_date=resolved_market_date,
                             symbols=stage_symbols,
-                            exact_scope_symbols=official_membership_symbols,
+                            # An explicit symbol list can double as stage membership.
+                            # Only frozen or acquired membership proves a full market.
+                            exact_scope_symbols=(
+                                resolved_exact_membership_symbols
+                                if stage_id == 'pykrx_enrichment'
+                                and not grouped_pykrx_requested
+                                else official_membership_symbols
+                            ),
                             ranking_scope_symbols=stage_ranking_scope,
                             publication_scope_symbols=(
                                 list(stage_symbols or [])
@@ -8520,6 +8527,8 @@ class DailyPipelineStageService:
                 'symbols': symbols,
                 'use_full_market_coverage': True,
             }
+            if symbols and set(symbols) != set(exact_scope_symbols or ()):
+                enrichment_kwargs['publish_requested_symbols_only'] = True
             if point_in_time_recovery:
                 enrichment_kwargs['point_in_time_recovery'] = True
             if provider_admission_fence_owned:

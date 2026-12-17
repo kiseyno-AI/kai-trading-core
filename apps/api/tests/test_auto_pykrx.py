@@ -24167,6 +24167,126 @@ class PykrxBackfillServiceTests(TestCase):
             'pykrx_enrichment',
         )
 
+    def test_price_retry_only_replaces_risk_evidence_for_invoked_symbols(self) -> None:
+        for preopen in (False, True):
+            with self.subTest(preopen=preopen):
+                self._assert_retry_preserves_peer_risk(preopen=preopen)
+
+    def _assert_retry_preserves_peer_risk(self, *, preopen: bool) -> None:
+        from sqlalchemy.orm import sessionmaker
+
+        from app import db
+        from app.db_models import DailyMarketRiskFilterResult, DailyMarketRiskSnapshot, Symbol
+        from app.signals.market_risk_filter import DailyMarketRiskFilterService
+        from app.signals.market_risk_snapshot import DailyMarketRiskSnapshotService
+
+        service = PykrxBackfillService()
+        service.symbol_pause_seconds = 0
+        retry = PykrxSymbol('000660', 'KOSPI', 'Retry')
+        peer = PykrxSymbol('035420', 'KOSDAQ', 'Prior success')
+        membership = _stored_daily_universe_snapshot([retry, peer])
+        symbols = [retry.symbol]
+        bar = dict(trade_date='2026-04-03', open_price=1, high_price=2,
+                   low_price=1, close_price=2, volume=3, turnover=4)
+        client = AsyncMock()
+        client.fetch_domestic_quote_risk_status.return_value = {'output': {'trht_yn': 'N'}}
+        risk = DailyMarketRiskFilterService(snapshot_service=DailyMarketRiskSnapshotService(client=client))
+        with (
+            db.isolated_engine.connect() as conn,
+            patch.object(db, 'SessionLocal', sessionmaker(bind=conn)),
+            patch.multiple(settings, dart_api_key='test', kis_app_key='test', kis_app_secret='test',
+                           kis_intraday_snapshot_enabled=True),
+            patch('app.eod.pykrx_pipeline_runner.should_skip_point_in_time_current_only_stage',
+                  return_value=False),
+            patch.object(service, 'resolve_latest_trade_date', return_value='2026-04-03'),
+            patch.object(service, '_map_symbol_bars', return_value=[bar]),
+            patch.multiple(
+                'app.eod.pykrx_backfill',
+                create_eod_collection_run=MagicMock(return_value=8),
+                _get_market_ohlcv_by_date=MagicMock(return_value=SimpleNamespace(empty=False)),
+                _get_market_ohlcv_by_ticker=MagicMock(return_value=None),
+                persist_daily_price_bars=MagicMock(return_value=1),
+                update_eod_collection_run_progress=MagicMock(),
+                complete_eod_collection_run=MagicMock(),
+                daily_market_risk_filter_service=risk,
+            ),
+            patch('app.eod.pykrx_backfill.daily_price_context_service.rebuild_for_market_date',
+                  return_value={
+                      'contexts_persisted': 1, 'contexts_failed': 0,
+                      **_atomic_exact_scope_proof(
+                          manifest_version='price_contexts_scope_outcomes_v1',
+                          selected_symbols=symbols,
+                      ),
+                  }) as price,
+            patch('app.eod.pykrx_backfill.pykrx_enrichment_service.collect_for_market_date',
+                  return_value=_ready_pykrx_enrichment_result(symbols=tuple(symbols))) as enrich,
+            patch('app.eod.pykrx_backfill.dart_fundamentals_capture_service.run_daily_incremental_refresh',
+                  return_value={'status': 'completed', **build_exact_symbol_scope_outcome(
+                      manifest_version='dart_daily_data_scope_outcomes_v1',
+                      selected_symbols=symbols, successful_symbols=symbols, retry_debt_symbols=[],
+                  )}),
+            patch('app.eod.pykrx_pipeline_runner._run_daily_piotroski_filter_followup',
+                  return_value={'status': 'completed', **_atomic_exact_scope_proof(
+                      manifest_version='piotroski_scope_outcomes_v1', selected_symbols=symbols,
+                  )}) as piotroski,
+            patch('app.eod.pykrx_pipeline_runner._run_daily_factor_followup',
+                  return_value={'status': 'failed', 'stages': {}}) as factors,
+            patch('app.eod.pykrx_pipeline_runner._run_daily_macro_context_followup', return_value={}),
+            patch('app.agent_context.eligibility.load_agent_feedback_eligible_symbols',
+                  return_value=[peer.symbol] if preopen else [peer.symbol, retry.symbol]),
+            patch('app.market.kis_intraday_snapshots.kis_intraday_snapshot_service.collect_snapshots',
+                  return_value={'status': 'completed'}) as intraday,
+        ):
+            conn.exec_driver_sql('CREATE TEMP TABLE symbols AS SELECT * FROM symbols WITH NO DATA')
+            for symbol_id, item in enumerate([retry, peer], start=1):
+                conn.execute(Symbol.__table__.insert().values(
+                    id=symbol_id, symbol=item.symbol, market=item.market, name_ko=item.name_ko,
+                ))
+            for model, field in ((DailyMarketRiskSnapshot, 'snapshot_payload'),
+                                 (DailyMarketRiskFilterResult, 'filter_payload')):
+                table = model.__tablename__
+                conn.exec_driver_sql(
+                    f'CREATE TEMP TABLE {table} (LIKE {table} INCLUDING DEFAULTS, '
+                    f'CONSTRAINT uq_{table}_symbol_market_date UNIQUE (symbol_id, market_date))'
+                )
+                conn.execute(model.__table__.insert().values(
+                    symbol_id=2, market_date=date(2026, 4, 3), **{field: {'prior': True}},
+                ))
+            conn.commit()
+
+            result = service._run_market_data_pipeline(
+                start_date='20260403', end_date='20260403', markets=('KOSPI', 'KOSDAQ'),
+                trigger='auto_close_scheduler', refresh_universe=False, mode='daily_auto',
+                symbols_override=[retry], chain_fundamentals_followup=True,
+                point_in_time_recovery=preopen,
+                retry_context={
+                    'retry_of_run_id': 7,
+                    'inherited_universe_snapshot': membership,
+                    'point_in_time_universe_snapshot': membership if preopen else None,
+                },
+                selected_stages=('price_collection', 'pykrx_enrichment', 'market_risk_filter'),
+            )
+
+            for model in (DailyMarketRiskSnapshot, DailyMarketRiskFilterResult):
+                self.assertEqual(conn.exec_driver_sql(
+                    f'SELECT symbol_id, eod_run_id FROM {model.__tablename__} ORDER BY symbol_id'
+                ).all(), [(1, 8), (2, None)])
+
+        client.fetch_domestic_quote_risk_status.assert_awaited_once_with(retry.symbol, market_code='J')
+        if preopen:
+            intraday.assert_not_awaited()
+            self.assertEqual(result['intraday_snapshot_followup']['reason'], 'no_agent_feedback_eligible_symbols')
+        else:
+            self.assertEqual(intraday.await_args.kwargs['symbols'], symbols)
+        self.assertTrue(enrich.call_args.kwargs['publish_requested_symbols_only'])
+        self.assertIsNone(price.call_args.kwargs['authoritative_market_scope'])
+        self.assertEqual(result['market_risk_filter']['status'], 'completed')
+        self.assertEqual(result['followup_admission']['successful_stock_codes'], symbols)
+        self.assertEqual(result['downstream_retry_symbols_count'], 0)
+        for stage in (piotroski, factors):
+            self.assertEqual(stage.call_args.kwargs['exact_membership_symbols'], [retry.symbol, peer.symbol])
+            self.assertEqual(stage.call_args.kwargs['publication_symbols'], symbols)
+
     def test_small_price_retry_blocks_all_followups_while_inherited_scope_remains(
         self,
     ) -> None:

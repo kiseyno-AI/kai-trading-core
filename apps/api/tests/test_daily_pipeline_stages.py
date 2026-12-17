@@ -1342,6 +1342,7 @@ class DailyPipelineStageServiceTests(unittest.TestCase):
         collection_result: dict,
         preflight: dict,
         symbols: list[str] | None = None,
+        exact_scope_symbols: list[str] | None = None,
     ) -> tuple[DailyPipelineStageService, dict]:
         invocation_symbols = symbols or ['005930']
         prepared_result = dict(collection_result)
@@ -1372,6 +1373,7 @@ class DailyPipelineStageServiceTests(unittest.TestCase):
                 stage_id='pykrx_enrichment',
                 market_date='2026-04-14',
                 symbols=invocation_symbols,
+                exact_scope_symbols=exact_scope_symbols,
                 markets=['KOSPI'],
                 force=False,
                 bypass_prerequisite_gate=False,
@@ -2050,6 +2052,7 @@ class DailyPipelineStageServiceTests(unittest.TestCase):
             markets=['KOSPI'],
             symbols=['099999'],
             use_full_market_coverage=True,
+            publish_requested_symbols_only=True,
             point_in_time_recovery=True,
         )
         self.assertEqual(price_derived_result['snapshots_persisted'], 1)
@@ -12132,6 +12135,26 @@ class DailyPipelineStageServiceTests(unittest.TestCase):
         self.assertEqual(result['run_id'], 901)
         self.assertEqual(result['source_run_ids'], {})
 
+    def test_explicit_enrichment_retry_cannot_authorize_its_own_market_scope(self) -> None:
+        enrichment = MagicMock()
+        enrichment.collect_for_market_date.return_value = {
+            'status': 'completed',
+            'coverage': {},
+        }
+        service = DailyPipelineStageService(pykrx_enrichment_service_ref=enrichment)
+        service.run(
+            market_date='2026-04-14',
+            stages=['pykrx_enrichment'],
+            symbols=['005930'],
+            point_in_time_recovery=True,
+            provider_admission_fence_owned=True,
+        )
+        enrichment.collect_for_market_date.assert_called_once()
+        kwargs = enrichment.collect_for_market_date.call_args.kwargs
+        self.assertEqual(kwargs['symbols'], ['005930'])
+        self.assertTrue(kwargs['use_full_market_coverage'])
+        self.assertTrue(kwargs.get('publish_requested_symbols_only'))
+
     def test_grouped_technical_failure_does_not_block_enrichment_after_price_success(self) -> None:
         enrichment_service = MagicMock()
         enrichment_service.collect_for_market_date.return_value = {
@@ -12193,6 +12216,10 @@ class DailyPipelineStageServiceTests(unittest.TestCase):
         self.assertEqual(result['stages']['technical_snapshots']['status'], 'partial')
         self.assertEqual(result['stages']['pykrx_enrichment']['status'], 'completed')
         enrichment_service.collect_for_market_date.assert_called_once()
+        self.assertNotIn(
+            'publish_requested_symbols_only',
+            enrichment_service.collect_for_market_date.call_args.kwargs,
+        )
         self.assertTrue(
             enrichment_service.collect_for_market_date.call_args.kwargs[
                 'use_full_market_coverage'
@@ -12451,11 +12478,15 @@ class DailyPipelineStageServiceTests(unittest.TestCase):
             'zero_coverage_categories': [],
         }
 
-        _, result = self._execute_pykrx_enrichment(
+        service, result = self._execute_pykrx_enrichment(
             collection_result=collection_result,
             preflight=preflight,
             symbols=symbols,
+            exact_scope_symbols=[*symbols, '035420'],
         )
+        kwargs = service.pykrx_enrichment_service.collect_for_market_date.call_args.kwargs
+        self.assertTrue(kwargs['use_full_market_coverage'])
+        self.assertTrue(kwargs['publish_requested_symbols_only'])
 
         self.assertEqual(result['status'], 'partial')
         self.assertEqual(result['selected_stock_codes'], symbols)

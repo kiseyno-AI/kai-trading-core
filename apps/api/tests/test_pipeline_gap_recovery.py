@@ -1722,8 +1722,10 @@ def test_piotroski_quality_only_partial_advances_on_initial_execution(
     }
 
 
-def test_partial_piotroski_followup_keeps_full_membership_authority() -> None:
-    authority = {'scope': 'frozen-market-membership'}
+@pytest.mark.parametrize('retry', [False, True])
+def test_partial_piotroski_followup_separates_price_retry_writes_from_ranking(retry) -> None:
+    publication = SYMBOLS[:1] if retry else SYMBOLS
+    authority = None if retry else {'scope': 'frozen-market-membership'}
     result = _exact_result(
         selected=[SYMBOLS[0]],
         successful=[SYMBOLS[0]],
@@ -1731,7 +1733,7 @@ def test_partial_piotroski_followup_keeps_full_membership_authority() -> None:
         version='piotroski_scope_outcomes_v1',
         status='completed',
         stage_id='piotroski_filter',
-        publication_symbols=SYMBOLS,
+        publication_symbols=publication,
     )
 
     with patch(
@@ -1742,6 +1744,7 @@ def test_partial_piotroski_followup_keeps_full_membership_authority() -> None:
         returned = _run_daily_piotroski_filter_followup(
             market_date='2026-10-30',
             exact_membership_symbols=SYMBOLS,
+            publication_symbols=publication if retry else None,
             admitted_symbols=[SYMBOLS[0]],
             authoritative_market_scope=authority,
         )
@@ -1751,7 +1754,7 @@ def test_partial_piotroski_followup_keeps_full_membership_authority() -> None:
         market_date='2026-10-30',
         symbols=[SYMBOLS[0]],
         ranking_symbols=SYMBOLS,
-        exact_scope_symbols=SYMBOLS,
+        exact_scope_symbols=publication,
         authoritative_market_scope=authority,
     )
 
@@ -2915,8 +2918,10 @@ def test_factor_followup_rejects_manifestless_completed_stage_results() -> None:
     )
 
 
-def test_partial_factor_followup_keeps_full_membership_authority() -> None:
-    authority = {'scope': 'frozen-market-membership'}
+@pytest.mark.parametrize('retry', [False, True])
+def test_partial_factor_followup_separates_price_retry_writes_from_ranking(retry) -> None:
+    publication = SYMBOLS[:1] if retry else SYMBOLS
+    authority = None if retry else {'scope': 'frozen-market-membership'}
     momentum_result = _exact_result(
         selected=[SYMBOLS[0]],
         successful=[SYMBOLS[0]],
@@ -2924,7 +2929,7 @@ def test_partial_factor_followup_keeps_full_membership_authority() -> None:
         version='factor_scope_outcomes_v1',
         status='completed',
         stage_id='momentum_factors',
-        publication_symbols=SYMBOLS,
+        publication_symbols=publication,
     )
 
     def execute(stage_id: str, call) -> tuple[dict, bool]:
@@ -2938,7 +2943,7 @@ def test_partial_factor_followup_keeps_full_membership_authority() -> None:
                 version='factor_scope_outcomes_v1',
                 status='completed',
                 stage_id=stage_id,
-                publication_symbols=SYMBOLS,
+                publication_symbols=publication,
             ),
             True,
         )
@@ -2948,19 +2953,21 @@ def test_partial_factor_followup_keeps_full_membership_authority() -> None:
         'daily_momentum_factor_service.rebuild_for_market_date',
         return_value=momentum_result,
     ) as rebuild:
-        _run_daily_factor_followup(
+        result = _run_daily_factor_followup(
             market_date='2026-10-30',
             exact_membership_symbols=SYMBOLS,
+            publication_symbols=publication if retry else None,
             admitted_symbols=[SYMBOLS[0]],
             authoritative_market_scope=authority,
             stage_executor=execute,
         )
 
+    assert result['status'] == 'completed'
     rebuild.assert_called_once_with(
         market_date='2026-10-30',
         symbols=[SYMBOLS[0]],
         ranking_symbols=SYMBOLS,
-        exact_scope_symbols=SYMBOLS,
+        exact_scope_symbols=publication,
         authoritative_market_scope=authority,
     )
 

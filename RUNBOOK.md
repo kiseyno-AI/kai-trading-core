@@ -353,6 +353,14 @@ action summaries, rankings, market risk, financial statements, factors,
 signal features, macro observations and eligible numeric intraday snapshots.
 Existing exact-scope, attempt, freshness and provider checks still apply.
 
+For a price retry, compare the invocation list with the stored market membership.
+Only requested symbols can be replaced in the risk snapshot, risk filter,
+Piotroski and factor tables. Ranking and enrichment coverage still use the
+market universe. A narrow retry only upserts the requested enrichment rows
+and leaves market-wide rows untouched. The optional intraday snapshot stage
+uses only eligible symbols in that request. Check risk completion against
+the retry list, including any failures in that list.
+
 A missing summary, decision, news item or next-open plan never schedules a
 model call or plan rebuild. Mixed failures retain the numeric scope only.
 A price retry returns `numeric_recovery_only` for omitted steps. A follow-up
