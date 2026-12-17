@@ -24,7 +24,15 @@ def report(status='hold'):
             'status': status,
             'tested': 8,
             'reviewable': 0,
-            'results': [{'market': 'KOSPI', 'horizon': 1, 'features': ['r5'], 'status': 'hold', 'oos_r2': -0.03}],
+            'results': [
+                {
+                    'market': 'KOSPI',
+                    'horizon': 1,
+                    'features': ['r5'],
+                    'status': 'hold',
+                    'oos_r2': -0.03,
+                }
+            ],
         },
     }
 
@@ -128,9 +136,7 @@ def test_no_query_on_incomplete_week_or_closed_week(tmp_path, monkeypatch):
         lambda summary: summary.update(symbol='005930'),
         lambda summary: summary['results'][0].update(plan_name='private'),
         lambda summary: summary['results'][0].update(features=['private']),
-        lambda summary: summary.update(
-            forward=[{'market': 'KOSPI', 'horizon': 1, 'status': 'hold', 'orders': []}]
-        ),
+        lambda summary: summary.update(forward=[{'market': 'KOSPI', 'horizon': 1, 'status': 'hold', 'orders': []}]),
     ],
 )
 def test_advisory_export_rejects_raw_data(tmp_path, monkeypatch, inject):
@@ -158,7 +164,11 @@ def test_cli_hides_database_exception_details(tmp_path, monkeypatch, capsys):
         raise RuntimeError('private details')
 
     monkeypatch.setattr(cli, '_compute', fail)
-    monkeypatch.setattr(sys, 'argv', ['review', '--week-start', '2025-01-06', '--output-dir', str(tmp_path)])
+    monkeypatch.setattr(
+        sys,
+        'argv',
+        ['review', '--week-start', '2025-01-06', '--output-dir', str(tmp_path)],
+    )
     with pytest.raises(SystemExit) as result:
         cli.main()
     captured = capsys.readouterr()
@@ -181,7 +191,8 @@ def test_backfilled_research_never_qualifies_for_forward_review(tmp_path, monkey
 
 
 @pytest.mark.parametrize(
-    'stamp', ['2026-12-18T09:00:00+09:00', '2026-12-19T12:00:00', '2026-12-29T12:00:00+09:00']
+    'stamp',
+    ['2026-12-18T09:00:00+09:00', '2026-12-19T12:00:00', '2026-12-29T12:00:00+09:00'],
 )
 def test_invalid_prior_seal_does_not_publish_a_new_week(tmp_path, monkeypatch, stamp):
     prior = dict(report(), week_start='2026-12-14', sealed_at_kst=stamp)
@@ -211,3 +222,55 @@ def test_agent_only_receives_numeric_coefficients_for_the_selected_features(tmp_
     monkeypatch.setattr(cli, '_compute', lambda *args: doc)
     with pytest.raises(ValueError):
         run(tmp_path / 'exports')
+
+
+def test_v2_binds_exec_costs_and_only_publishes_paper_aggregates(tmp_path, monkeypatch):
+    from app.analytics import weekly_numeric
+    from app.analytics.numeric_costs import REFERENCE
+
+    output = tmp_path / 'numeric-v2'
+    artifact = tmp_path / 'slippage' / f'{WEEK}.slippage.json'
+    artifact.parent.mkdir()
+    artifact.write_text('{"masked":true}')
+    artifact.chmod(0o600)
+    calls = []
+
+    def compute(panel, **kwargs):
+        calls.append(kwargs)
+        body = report()
+        body['schema_version'] = 'krx_numeric_review_v2'
+        body['protocol'] = {
+            'forward_costs': REFERENCE.describe(),
+            'live_promotion': False,
+        }
+        for row in body['summary']['results']:
+            row.update(weeks=26, mean_ex_best_symbol_pp=-0.1)
+        body['summary']['results'].append(dict(body['summary']['results'][0], market='KOSDAQ'))
+        return body
+
+    monkeypatch.setattr(cli, '_load_panel', lambda through: object())
+    monkeypatch.setattr(weekly_numeric, 'build_numeric_review_v2', compute)
+    options = {'v2': True, 'watch_root': tmp_path / 'watch', 'trial_pin': 'c' * 64}
+    assert run(output, **options)['status'] == 'created'
+    brief = json.loads((output / f'{WEEK}.summary.json').read_bytes())
+    assert brief['schema_version'] == 'krx_numeric_summary_v2'
+    assert brief['summary']['decider_shadow']['status'] == 'missing_prior'
+    assert brief['summary']['decider_shadow']['promotion_allowed'] is False
+    assert brief['summary']['paper_costs'] == REFERENCE.describe()
+    assert 'private_rows' not in brief and 'masked' not in json.dumps(brief)
+    assert calls[0]['slippage'] == {'masked': True}
+    artifact.unlink()
+    assert run(output, **options)['status'] == 'reused'
+    assert len(calls) == 1
+    with pytest.raises(ValueError):
+        run(output)
+
+    for key in ('decider_shadow', 'paper_costs'):
+        bad = dict(
+            report(),
+            schema_version='krx_numeric_review_v2',
+            summary=json.loads(json.dumps(brief['summary'])),
+        )
+        bad['summary'][key]['symbol'] = 'private'
+        with pytest.raises(ValueError):
+            cli._validate(bad, str(WEEK), v2=True)

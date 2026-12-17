@@ -19,19 +19,63 @@ from app.market.clock import KST
 from app.market.session import KRX_EXCHANGE_CALENDAR
 
 
-def _compute(week: date, through: date, previous_review: dict | None) -> dict:
+def _load_panel(through: date):
     from sqlalchemy import text
 
     from app.analytics.numeric_panel import load_numeric_panel
-    from app.analytics.weekly_numeric import build_numeric_review
     from app.db import SessionLocal
 
     with SessionLocal() as db:
         db.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))
         db.execute(text("SET LOCAL statement_timeout = '15s'"))
         db.execute(text("SET LOCAL lock_timeout = '1s'"))
-        panel = load_numeric_panel(db, through=through, sessions=200)
-    body = build_numeric_review(panel, week_start=week, previous_review=previous_review)
+        return load_numeric_panel(db, through=through, sessions=200)
+
+
+def _compute(
+    week: date,
+    through: date,
+    previous_review: dict | None,
+    *,
+    review_root: Path | None = None,
+    watch_root: Path | None = None,
+    trial_pin: str | None = None,
+) -> dict:
+    from app.analytics.weekly_numeric import (
+        build_numeric_review,
+        build_numeric_review_v2,
+    )
+
+    panel = _load_panel(through)
+    if review_root is None:
+        body = build_numeric_review(panel, week_start=week, previous_review=previous_review)
+    else:
+        from app.internal.decider_shadow import load_decider_shadow
+
+        if watch_root is None or not trial_pin:
+            raise ValueError('Expected shadow inputs')
+        source = review_root / 'slippage' / f'{week}.slippage.json'
+        if (
+            source.parent.is_symlink()
+            or source.is_symlink()
+            or (source.exists() and (not source.is_file() or source.stat().st_mode & 0o077))
+        ):
+            raise ValueError('Expected private cost artifact')
+        body = build_numeric_review_v2(
+            panel,
+            week_start=week,
+            previous_review=previous_review,
+            slippage=_read(source) if source.exists() else None,
+        )
+        body['summary']['paper_costs'] = body['protocol']['forward_costs']
+        body['summary']['decider_shadow'] = load_decider_shadow(
+            week_start=week,
+            previous_review=previous_review,
+            review_root=review_root,
+            watch_root=watch_root,
+            trial_pin=trial_pin,
+            panel=panel,
+        )
     boards = {row['market'] for row in body['summary']['results'] if row.get('weeks', 0) > 0}
     if boards != {'KOSPI', 'KOSDAQ'}:
         body['summary'].update(status='insufficient', reviewable=0)
@@ -56,9 +100,28 @@ _METRICS = {
 }
 
 
-def _validate(body: dict, week: str) -> None:
+def _validate(body: dict, week: str, *, v2: bool = False) -> None:
+    extra_keys = set()
+    metrics = _METRICS
+    if v2:
+        from app.analytics.decider_shadow import assert_summary_safe
+        from app.analytics.numeric_costs import PaperCosts
+        from app.analytics.weekly_numeric import V2_METRICS
+
+        metrics = set(V2_METRICS) - {'features', 'coefficients', 'partial_r2_drop'}
+        extra_keys = {'paper_costs', 'decider_shadow'}
+        shadow = body['summary']['decider_shadow']
+        assert_summary_safe(shadow)
+        costs = body['summary']['paper_costs']
+        if (
+            shadow['week_start'] != week
+            or PaperCosts.restore(costs).describe() != costs
+            or body['protocol']['live_promotion'] is not False
+            or body['protocol']['forward_costs'] != costs
+        ):
+            raise ValueError('Invalid advisory inputs')
     if (
-        body['schema_version'] != 'krx_numeric_review_v1'
+        body['schema_version'] != ('krx_numeric_review_v2' if v2 else 'krx_numeric_review_v1')
         or body['week_start'] != week
         or body['advisory_only'] is not True
         or 'content_sha256' in body
@@ -68,14 +131,17 @@ def _validate(body: dict, week: str) -> None:
     # Restrict the projection before publishing the file for the reviewer.
     summary = body['summary']
     if (
-        summary.keys() - {'status', 'tested', 'reviewable', 'results', 'forward'}
+        summary.keys() - extra_keys - {'status', 'tested', 'reviewable', 'results', 'forward'}
         or summary['status'] not in ('insufficient', 'hold', 'review')
         or any(type(summary[key]) is not int for key in ('tested', 'reviewable'))
         or not 0 <= summary['reviewable'] <= summary['tested']
     ):
         raise ValueError('Invalid numeric summary')
     forward = summary.get('forward', [])
-    for records in (summary['results'], [forward] if isinstance(forward, dict) else forward):
+    for records in (
+        summary['results'],
+        [forward] if isinstance(forward, dict) else forward,
+    ):
         if not isinstance(records, list) or len(records) > 6:
             raise ValueError('Expected aggregate results only')
         for row in records:
@@ -91,15 +157,22 @@ def _validate(body: dict, week: str) -> None:
                         raise ValueError('Invalid numeric coefficients')
             if (
                 row.keys()
-                - _METRICS
-                - {'market', 'horizon', 'status', 'features', 'coefficients', 'partial_r2_drop'}
+                - metrics
+                - {
+                    'market',
+                    'horizon',
+                    'status',
+                    'features',
+                    'coefficients',
+                    'partial_r2_drop',
+                }
                 or row['market'] not in ('KOSPI', 'KOSDAQ')
                 or row['horizon'] not in HORIZONS
                 or row['status'] not in {'hold', 'review', 'insufficient', 'unresolved', 'measured'}
                 or not isinstance(features, list)
                 or len(features) > 3
                 or any(key not in FEATURES for key in features)
-                or any(row[k] is not None and type(row[k]) not in (int, float) for k in _METRICS & row.keys())
+                or any(row[k] is not None and type(row[k]) not in (int, float) for k in metrics & row.keys())
             ):
                 raise ValueError('Invalid aggregate row')
 
@@ -117,16 +190,34 @@ def _ready(week: date) -> datetime:
     return datetime.combine(week + timedelta(days=5), time(9), KST)
 
 
-def _final(path: Path, week: date, now: datetime) -> dict:
+def _final(path: Path, week: date, now: datetime, *, v2: bool = False) -> dict:
     body = _verified(path)
-    _validate(body, week.isoformat())
+    _validate(body, week.isoformat(), v2=v2)
     sealed = _aware(body['sealed_at_kst'])
     if body['summary']['status'] == 'insufficient' or not _ready(week) <= sealed <= now:
         raise ValueError('Invalid completed evidence')
     return body
 
 
-def run_review(*, week_start: date, output_dir: Path, now: datetime | None = None) -> dict:
+def run_review(
+    *,
+    week_start: date,
+    output_dir: Path,
+    now: datetime | None = None,
+    v2: bool = False,
+    watch_root: Path | None = None,
+    trial_pin: str | None = None,
+) -> dict:
+    if v2:
+        if (
+            output_dir.name != 'numeric-v2'
+            or watch_root is None
+            or not trial_pin
+            or not re.fullmatch('[0-9a-f]{64}', trial_pin)
+        ):
+            raise ValueError('Expected numeric-v2 directory, paper ledger root and trial pin')
+    elif watch_root is not None or trial_pin is not None:
+        raise ValueError('Shadow inputs require v2')
     started = _aware(now or datetime.now(KST))
     if week_start.weekday() or started < _ready(week_start):
         raise ValueError('Expected Monday of a completed KRX week')
@@ -146,27 +237,43 @@ def run_review(*, week_start: date, output_dir: Path, now: datetime | None = Non
         if full.is_symlink() or summary.is_symlink() or (summary.exists() and not reused):
             raise ValueError('Invalid or orphaned weekly files')
         if reused:
-            body = _final(full, week_start, started)
+            body = _final(full, week_start, started, v2=v2)
         else:
             prior = week_start - timedelta(days=7)
             previous = output_dir / f'{prior}.json'
             previous_review = None
             prior_evidence = 'missing'
+            if previous.is_symlink():
+                raise ValueError('Invalid prior report')
             if previous.exists():
-                previous_review = _final(previous, prior, started)
+                previous_review = _final(previous, prior, started, v2=v2)
                 opening = KRX_EXCHANGE_CALENDAR.session_open(days[0].isoformat())
                 if _aware(previous_review['sealed_at_kst']) >= opening:
                     prior_evidence = 'late'
                     previous_review = None
                 else:
                     prior_evidence = 'frozen'
-            body = _compute(week_start, days[-1], previous_review)
-            _validate(body, week)
+            if v2:
+                body = _compute(
+                    week_start,
+                    days[-1],
+                    previous_review,
+                    review_root=output_dir.parent,
+                    watch_root=watch_root,
+                    trial_pin=trial_pin,
+                )
+            else:
+                body = _compute(week_start, days[-1], previous_review)
+            _validate(body, week, v2=v2)
             if body['summary']['status'] == 'insufficient':
                 # Never freeze a missing input week as final or forward it to an agent.
                 digest = _digest(body)
                 save_artifact(body, output_dir / f'{week}.insufficient.{digest}.json')
-                return {'week_start': week, 'status': 'insufficient', 'report_sha256': digest}
+                return {
+                    'week_start': week,
+                    'status': 'insufficient',
+                    'report_sha256': digest,
+                }
             sealed = _aware(now or datetime.now(KST))
             if sealed < started:
                 raise ValueError('Review clock moved backwards')
@@ -175,7 +282,7 @@ def run_review(*, week_start: date, output_dir: Path, now: datetime | None = Non
                 body['prior_sha256'] = _digest(previous_review)
         digest = _digest(body)
         brief = {
-            'schema_version': 'krx_numeric_summary_v1',
+            'schema_version': 'krx_numeric_summary_v2' if v2 else 'krx_numeric_summary_v1',
             'week_start': week,
             'advisory_only': True,
             'source_sha256': body['source_sha256'],
@@ -189,18 +296,28 @@ def run_review(*, week_start: date, output_dir: Path, now: datetime | None = Non
                 raise ValueError('Summary does not match the weekly report')
         else:
             save_artifact(brief, summary)
-        return {'week_start': week, 'status': 'reused' if reused else 'created', 'report_sha256': digest}
+        return {
+            'week_start': week,
+            'status': 'reused' if reused else 'created',
+            'report_sha256': digest,
+        }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--week-start', required=True, type=date.fromisoformat)
     parser.add_argument('--output-dir', required=True, type=Path)
+    parser.add_argument('--v2', action='store_true')
+    parser.add_argument('--watch-root', type=Path)
+    parser.add_argument('--trial-pin')
     args = parser.parse_args()
     try:
         print(json.dumps(run_review(**vars(args)), sort_keys=True))
     except Exception as exc:  # noqa: BLE001 - never leak database parameters or private report contents.
-        parser.exit(1, f'Numeric review failed ({type(exc).__name__}). Check input and cache integrity.\n')
+        parser.exit(
+            1,
+            f'Numeric review failed ({type(exc).__name__}). Check input and cache integrity.\n',
+        )
 
 
 if __name__ == '__main__':
