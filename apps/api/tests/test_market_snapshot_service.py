@@ -1732,6 +1732,123 @@ class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot['markets']['kospi']['flow_leg']['status'], 'cached')
         self.assertEqual(snapshot['markets']['kospi']['flow_leg']['collected_at'], previous['markets']['kospi']['flow_leg']['collected_at'])
 
+    async def test_one_failed_index_read_only_blocks_that_listing_market(self) -> None:
+        from app.schemas.market import MarketSnapshotResponse
+        from tests.test_bounded_breadth_buy_authority import (
+            _observation,
+            _snapshot_context,
+        )
+
+        class PartialClient(FakeKISClient):
+            failure = ''
+
+            async def fetch_market_index_price(self, *, index_code: str) -> dict:
+                payload = await super().fetch_market_index_price(index_code=index_code)
+                if self.failure == 'malformed' and index_code == '1001':
+                    return {}
+                if self.failure == 'price' and index_code == '1001':
+                    raise KISClientError('private provider detail')
+                return payload
+
+            async def fetch_market_index_time_series(self, *, index_code: str) -> dict:
+                payload = await super().fetch_market_index_time_series(index_code=index_code)
+                if self.failure == 'bar' and index_code == '0001':
+                    raise KISClientError('private transport detail') from ConnectionResetError()
+                if self.failure == 'regression' and index_code == '0001':
+                    payload['output2'][0]['stck_cntg_hour'] = '115000'
+                return payload
+
+        settings.kis_use_mock = False
+        settings.market_snapshot_kis_use_real = True
+        client = PartialClient()
+        client.provider_business_date = '20261208'
+        client.provider_session_time = '115100'
+        current = datetime.fromisoformat('2026-12-08T11:51:20+09:00')
+        previous = _snapshot_context(kosdaq_counts=(1000, 100, 600))
+        prior_at = datetime.fromisoformat('2026-12-08T11:50:20+09:00')
+        cache = MarketSnapshotCacheStore()
+        CurrentMarketSnapshotCache.__table__.create(bind=engine, checkfirst=True)
+        with session_scope() as session:
+            session.execute(delete(CurrentMarketSnapshotCache))
+        cache.save(
+            payload=previous['payload'], last_refresh_attempted_at=prior_at,
+            last_refresh_succeeded_at=prior_at,
+            last_refresh_status='success', last_refresh_error=None, refresh_trigger='initial_allow',
+        )
+        service = MarketSnapshotService(
+            kis_api_client=client, koreaexim_service=FakeFXService(), cache_store=cache,
+            fx_snapshot_store_instance=self.fx_snapshot_store,
+        )
+        service._now = lambda: current
+        master = SimpleNamespace(
+            symbols=[SimpleNamespace(symbol=f'{market}{i}', market=market)
+                     for market, count in (('KOSPI', 940), ('KOSDAQ', 1838)) for i in range(count)],
+            snapshot=lambda: {
+                'market_date': '2026-12-08', 'last_status': 'completed',
+                'last_completed_at': '2026-12-08T08:00:00+09:00',
+                'symbol_count': 2778, 'kospi_count': 940, 'kosdaq_count': 1838,
+            },
+        )
+        try:
+            with patch('app.market.snapshot.master_refresh_state', master):
+                for seconds, failure, failed, healthy, cause in (
+                    (20, 'price', 'KOSDAQ', 'KOSPI', 'KISClientError'),
+                    (36, 'bar', 'KOSPI', 'KOSDAQ', 'ConnectionResetError'),
+                ):
+                    current = current.replace(second=seconds)
+                    client.failure = failure
+                    await service.refresh_market_indices_if_due(trigger=failure)
+                    persisted = await service.get_market_snapshot()
+                    self.assertEqual(persisted['status'], 'partial')
+                    self.assertEqual(persisted['as_of'], '2026-12-08T11:51:00+09:00')
+                    response = MarketSnapshotResponse.model_validate(persisted)
+                    public_row = response.markets[failed.lower()].model_dump()
+                    self.assertIsNone(public_row['value'])
+                    self.assertIsNone(public_row['provider_observed_at'])
+                    self.assertNotIn('last_provider_observed_at', public_row['index_leg'])
+                    row = persisted['markets'][failed.lower()]
+                    self.assertIsNone(row.get('value'))
+                    self.assertIsNone(row.get('provider_observed_at'))
+                    self.assertEqual(row['index_leg']['error'], f'index_{failure}_unavailable: {cause}')
+                    self.assertNotIn('private', str(persisted))
+                    self.assertIn(failed, persisted['freshness']['last_refresh_error'])
+                    observation = _observation({
+                        **previous, 'payload': persisted,
+                        'as_of': persisted['as_of'], 'snapshot_status': persisted['status'],
+                        'last_refresh_status': persisted['freshness']['last_refresh_status'],
+                    }, server_time=current.isoformat())
+                    evidence = {item.market: item for item in observation.market_evidence}
+                    self.assertEqual(evidence[healthy].action, 'allow')
+                    self.assertEqual(evidence[healthy].observed_at, datetime.fromisoformat(persisted['as_of']))
+                    self.assertEqual(evidence[failed].action, 'block_new_buy')
+                    self.assertEqual(evidence[failed].reason_code, 'snapshot_index_leg_not_ready')
+                    self.assertIsNone(evidence[failed].observed_at)
+
+                self.assertEqual(len(client.index_calls), 7)
+                self.assertEqual(len(client.index_time_calls), 3)
+
+                # A missing bar cannot erase the last market-specific ordering constraint.
+                client.failure = 'regression'
+                current = current.replace(second=51)
+                rejected = await service.refresh_market_indices_if_due(trigger='regression')
+                self.assertEqual(rejected['freshness']['last_refresh_error'], 'market_snapshot_observation_regressed')
+                self.assertEqual(rejected['markets']['kospi']['index_leg']['status'], 'unavailable')
+
+                client.failure = ''
+                current = current.replace(minute=52, second=5)
+                recovered = await service.refresh_market_indices_if_due(trigger='next_bucket')
+                self.assertEqual(recovered['legs']['index']['status'], 'ready')
+
+                client.failure = 'malformed'
+                current = current.replace(second=21)
+                partial = await service.refresh_market_indices_if_due(trigger='malformed')
+                self.assertEqual(partial['markets']['kospi']['index_leg']['status'], 'ready')
+                self.assertEqual(partial['markets']['kosdaq']['index_leg']['status'], 'unavailable')
+                self.assertIsNone(partial['markets']['kosdaq'].get('value'))
+        finally:
+            with session_scope() as session:
+                session.execute(delete(CurrentMarketSnapshotCache))
+
     async def test_failed_fast_index_proof_stays_unavailable_until_valid_retry(self) -> None:
         settings.kis_use_mock = False
         settings.market_snapshot_kis_use_real = True
