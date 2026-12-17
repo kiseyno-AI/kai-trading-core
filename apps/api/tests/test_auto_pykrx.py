@@ -24250,6 +24250,9 @@ class PykrxBackfillServiceTests(TestCase):
                     f'CONSTRAINT uq_{table}_symbol_market_date UNIQUE (symbol_id, market_date))'
                 )
                 conn.execute(model.__table__.insert().values(
+                    symbol_id=1, market_date=date(2026, 4, 3), eod_run_id=7, **{field: {'prior': True}},
+                ))
+                conn.execute(model.__table__.insert().values(
                     symbol_id=2, market_date=date(2026, 4, 3), **{field: {'prior': True}},
                 ))
             conn.commit()
@@ -24270,17 +24273,20 @@ class PykrxBackfillServiceTests(TestCase):
             for model in (DailyMarketRiskSnapshot, DailyMarketRiskFilterResult):
                 self.assertEqual(conn.exec_driver_sql(
                     f'SELECT symbol_id, eod_run_id FROM {model.__tablename__} ORDER BY symbol_id'
-                ).all(), [(1, 8), (2, None)])
+                ).all(), [(1, 7 if preopen else 8), (2, None)])
 
-        client.fetch_domestic_quote_risk_status.assert_awaited_once_with(retry.symbol, market_code='J')
         if preopen:
+            client.fetch_domestic_quote_risk_status.assert_not_awaited()
+            self.assertTrue(result['market_risk_filter']['safe_skip'])
+            self.assertEqual(result['market_risk_filter']['status'], 'skipped')
             intraday.assert_not_awaited()
             self.assertEqual(result['intraday_snapshot_followup']['reason'], 'no_agent_feedback_eligible_symbols')
         else:
+            client.fetch_domestic_quote_risk_status.assert_awaited_once_with(retry.symbol, market_code='J')
+            self.assertEqual(result['market_risk_filter']['status'], 'completed')
             self.assertEqual(intraday.await_args.kwargs['symbols'], symbols)
         self.assertTrue(enrich.call_args.kwargs['publish_requested_symbols_only'])
         self.assertIsNone(price.call_args.kwargs['authoritative_market_scope'])
-        self.assertEqual(result['market_risk_filter']['status'], 'completed')
         self.assertEqual(result['followup_admission']['successful_stock_codes'], symbols)
         self.assertEqual(result['downstream_retry_symbols_count'], 0)
         for stage in (piotroski, factors):

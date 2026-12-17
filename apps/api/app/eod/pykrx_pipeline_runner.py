@@ -5543,9 +5543,14 @@ def run_market_data_pipeline(
     if (
         point_in_time_recovery
         and 'market_risk_filter' in requested_stage_set
-        and should_skip_point_in_time_current_only_stage(
-            stage_id='market_risk_filter',
-            market_date=latest_trade_date,
+        and (
+            # A prior-session price retry must not overwrite the original
+            # risk evidence with today's undated, pre-open quote.
+            (mode == 'daily_auto' and retry_context is not None)
+            or should_skip_point_in_time_current_only_stage(
+                stage_id='market_risk_filter',
+                market_date=latest_trade_date,
+            )
         )
     ):
         market_risk_filter_result = _build_point_in_time_current_only_skip(
