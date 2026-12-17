@@ -25,6 +25,20 @@ after normal rearming; generic and permanent rejections remain fenced.
 Verified historical pre-broker rejections stay in order history/counts, while
 the overview and daily board classify the proven recovered current watch.
 
+For an already active, accepted KRX watch, a temporary hashkey, account or
+liquidity check can leave a rejected attempt in Exec order history. Core
+requires matching plan, item, current quantity and no-exposure evidence plus
+an explicit pre-dispatch safety fence before separating such history from
+current board status. This readback never reopens a terminal plan or retries
+an order. Inspect the original failure in order history. A broker ID,
+submission timestamp, uncertain submission or incomplete evidence prevents
+this classification.
+
+Market setup evidence now follows the input block order across restarts.
+When rebuilding the same snapshot, Core retains the existing ordering only
+for equivalent setup lists and their matching final-judgment prefixes. Changes
+to evidence still change the plan fingerprint.
+
 When Core quantity sizing is enabled, an account BUY fence still permits Core
 to prepare an initial quantity policy for monitor-only WAIT/watch candidates.
 The policy may validly have zero quantity; the fence and execution-time checks

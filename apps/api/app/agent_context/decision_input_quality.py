@@ -726,9 +726,9 @@ def _market_setup_edge(normalized_blocks: dict[str, dict[str, Any]]) -> dict[str
     confirmations: list[str] = []
     penalties: list[dict[str, Any]] = []
     missing_context: list[str] = []
-    for block_name in MARKET_SETUP_BLOCKS:
-        block = normalized_blocks.get(block_name)
-        if not block:
+    # These lists are part of the plan fingerprint. A set has no stable order across restarts.
+    for block_name, block in normalized_blocks.items():
+        if block_name not in MARKET_SETUP_BLOCKS:
             continue
         if block['decision_effect'] == EFFECT_CONFIRMED:
             confirmations.append(f'{block_name}_confirmed')

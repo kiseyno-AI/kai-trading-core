@@ -13294,6 +13294,121 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
         self.client.plan_response = remote
         return row_ids, remote
 
+    async def test_current_watch_survives_retryable_pre_dispatch_order_history(self) -> None:
+        row_ids, remote = await self._seed_accepted_trigger_group()
+        entry = next(item for item in remote['items'][0]['items']
+                     if item['core_item_key'] == f'core-plan-{row_ids[0]}:intraday_watch_buy')
+        now = datetime.fromisoformat('2026-04-30T00:00:00+00:00')
+        entry.update(status='watch_buy_triggered_blocked', terminal=False,
+                     updated_at=now.isoformat(), side='buy', intent='intraday_watch_buy',
+                     core_quantity_state={'revision': 2, 'target_quantity': 1, 'entry_closed': False,
+                                          'submission_uncertain': False, 'filled_quantity': 0, 'open_quantity': 0})
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, row_ids[0])
+            source = _row_dispatch_revision_fingerprint(row)
+            policy = {'type': 'core_sized', 'target_quantity': 1, 'revision': 2,
+                      'calculated_at': (now - timedelta(minutes=3)).isoformat(),
+                      'valid_until': (now + timedelta(hours=1)).isoformat(),
+                      'sizing_inputs': {'price_contract_digest': 'a' * 64}}
+            row.submission_payload = {**row.submission_payload, 'core_quantity_sizing': {
+                'source_binding': source, 'initial_policy': {**policy, 'revision': 1}, 'policy': policy,
+                'status': 'acknowledged', 'last_ack_at': (now - timedelta(minutes=2)).isoformat(),
+            }}
+        self.client.order_response = {'items': [{
+            'broker_order_pk': 'attempt-1', 'execution_plan_item_id': entry['execution_plan_item_id'],
+            'symbol': self.symbol, 'side': 'buy', 'status': 'rejected', 'quantity': 1,
+            'broker_name': 'kis', 'venue': 'kis', 'asset_class': 'stock',
+            'submitted_at': None, 'broker_order_id': None, 'last_broker_sync_at': None,
+            'last_error_code': 'kis_hashkey_unavailable',
+            'last_error_classification': 'runtime_safety_control', 'last_error_retryable': True,
+            'request_metadata': {'runtime_safety_fence': {
+                'broker_call_started': False, 'block_reason': 'kis_hashkey_unavailable',
+                'observed_at': (now - timedelta(seconds=10)).isoformat(),
+            }},
+            'source_identity': {'source_plan_item_id': entry['core_item_key']},
+        }]}
+
+        async def readback(expected: str, *, active: bool = False):
+            overview = await self.service.list_signal_decider_exec_overview(
+                target_trade_date=self.target_trade_date, refresh=True, trigger='pre_dispatch_watch',
+            )
+            item = next(item for item in overview['items'] if item['plan_item_id'] == row_ids[0])
+            self.assertEqual(item['remote_state']['derived_status'], expected)
+            self.assertCountEqual(
+                [order['status'] for order in item['remote_state']['orders']],
+                [order['status'] for order in self.client.order_response['items']],
+            )
+            self.assertEqual(item['eligibility_status'], 'monitor_candidate')
+            self.assertEqual(item['execution_status'], EXECUTION_STATUS_DELEGATED_FOR_EXEC_AGENT_SIZING)
+            with (
+                patch.object(self.service, '_load_dashboard_read_model_overview', AsyncMock(return_value=overview)),
+                patch.object(self.service, '_load_dashboard_cached_payload', return_value=None),
+            ):
+                board = await self.service.get_runtime_daily_board(
+                    market_date=self.target_trade_date, refresh=False, trigger='pre_dispatch_watch',
+                )
+            card = next(card for card in board['items'] if card['plan_item_id'] == row_ids[0])
+            self.assertEqual(card['status'], 'failed' if expected == 'failed' else 'accepted')
+            self.assertEqual(card['exec_monitoring_active'], active)
+            return board
+
+        order = self.client.order_response['items'][0]
+        for code, status in (
+            ('kis_hashkey_unavailable', 'watch_buy_triggered_blocked'),
+            ('account_drawdown_snapshot_unavailable', 'watch_monitoring_pending'),
+            ('live_buy_liquidity_usage_unavailable', 'watch_monitoring_active'),
+            ('live_buy_liquidity_usage_unavailable', 'watch_buy_triggered'),
+        ):
+            with self.subTest(code=code, status=status):
+                order['last_error_code'] = order['request_metadata']['runtime_safety_fence']['block_reason'] = code
+                entry['status'] = status
+                await readback('working' if status == 'watch_buy_triggered' else 'pending',
+                               active=status in {'watch_monitoring_active', 'watch_buy_triggered'})
+
+        entry['status'] = 'watch_monitoring_active'
+        override: dict
+        for override in (
+            {'request_metadata': {}},
+            {'broker_order_id': 'accepted'},
+            {'last_broker_sync_at': now.isoformat()},
+            {'submitted_at': now.isoformat()},
+            {'last_error_retryable': False},
+            {'last_error_code': ['malformed']},
+            {'source_identity': {'source_plan_item_id': 'other-watch'}},
+            {'request_metadata': {'runtime_safety_fence': {
+                **order['request_metadata']['runtime_safety_fence'], 'broker_call_started': True,
+            }}},
+        ):
+            with self.subTest(order=override):
+                self.client.order_response = {'items': [{**order, **override}]}
+                await readback('failed')
+        self.client.order_response = {'items': [order]}
+        for override in ({'submission_uncertain': True}, {'entry_closed': True}, {'revision': 3}, {'open_quantity': 1}):
+            with self.subTest(quantity=override), patch.dict(entry['core_quantity_state'], override):
+                await readback('failed')
+        # Historical failures without a safety fence stay failed. Direct Exec
+        # membership must still show the watch, without changing its authority.
+        entry['status'] = 'watch_monitoring_pending'
+        self.client.order_response = {'items': [
+            {**order, 'status': status, 'broker_order_pk': status, 'request_metadata': {}}
+            for status in ('failed', 'rejected')
+        ]}
+        board = await readback('failed')
+        membership = ExecRuntimeMonitoredSymbolMembership(symbols=frozenset({self.symbol}), membership_complete=True)
+        with (
+            patch.object(self.service, 'get_runtime_daily_board', AsyncMock(return_value=board)),
+            patch.object(self.service, '_load_dashboard_cached_payload', return_value=None),
+            patch.object(self.service, '_load_live_portfolio_holding_membership', AsyncMock(return_value=None)),
+            patch.object(self.service, '_load_live_exec_monitoring_symbols', AsyncMock(return_value=membership)),
+        ):
+            monitored = await self.service.list_runtime_monitored_symbols(
+                market_date=self.target_trade_date, refresh=False, trigger='restored_watch',
+            )
+        current = next(item for item in monitored['items'] if item['symbol'] == self.symbol)
+        self.assertTrue(current['exec_monitoring_active'])
+        self.assertTrue(current['exec_runtime_showable'])
+        self.assertEqual(len(self.client.post_calls), 1)
+
     async def test_transient_authority_rejection_survives_readback_until_quantity_ack(self) -> None:
         row_ids, remote = await self._seed_accepted_trigger_group()
         now = datetime(2026, 4, 30, 0, 0, tzinfo=timezone.utc)

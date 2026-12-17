@@ -6169,6 +6169,41 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(item['traceability']['core_execution_classification'], EXECUTION_STATUS_DELEGATED_FOR_EXEC_AGENT_SIZING)
 
+    def test_refresh_preserves_legacy_setup_order_only_for_unchanged_evidence(self) -> None:
+        settings.signal_decider_exec_integration_mode = 'dispatch'
+        snapshot_id = self._seed_snapshot(symbol='005930')
+        quality = self._quality_context()
+        quality['blocks']['factor_score_coverage'] = {'status': 'available'}
+        self._attach_modern_quality_envelope(snapshot_id=snapshot_id, decider_data_quality_context=quality)
+        service = self._service(state='PREOPEN', server_time='2026-04-30T08:40:00+09:00')
+
+        def refresh():
+            with patch('app.orders.next_open_execution.load_daily_bars_for_symbol_range',
+                       return_value=[{'trade_date': '2026-04-29', 'close_price': 50000}]):
+                return service.refresh_plan_items(target_trade_date=self.target_trade_date, trigger='test')['items'][0]
+
+        item = refresh()
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, item['plan_item_id'])
+            for column in ('validation_payload', 'traceability_payload'):
+                payload = copy.deepcopy(getattr(row, column))
+                context = payload['decision_input_quality_context']
+                context['market_setup_edge']['positive_confirmations'].reverse()
+                approvals = context['final_judgment']['positive_confirmations']
+                approvals[:2] = reversed(approvals[:2])
+                setattr(row, column, payload)
+            original = _execution_plan_row_authority_fingerprint(row)
+        refresh()
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, item['plan_item_id'])
+            self.assertEqual(_execution_plan_row_authority_fingerprint(row), original)
+
+        quality['blocks']['factor_score_coverage'] = {'status': 'unavailable'}
+        self._attach_modern_quality_envelope(snapshot_id=snapshot_id, decider_data_quality_context=quality)
+        updated = refresh()
+        self.assertEqual(updated['validation']['decision_input_quality_context']['market_setup_edge']
+                         ['positive_confirmations'], ['technical_evidence_confirmed'])
+
     def test_refresh_plan_items_blocks_decision_input_quality_hard_blocks(self) -> None:
         snapshot_id = self._seed_snapshot(symbol='005930')
         with session_scope() as session:
