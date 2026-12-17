@@ -134,6 +134,26 @@ def _envelope_for_quote(quote: dict, *, market_date: str = '2026-04-29') -> dict
 
 
 class DecisionInputQualityTests(unittest.TestCase):
+    def test_market_setup_evidence_follows_the_input_block_order(self) -> None:
+        blocks = {
+            'technical_evidence': {'status': 'available'},
+            'sector_relative_strength': {'status': 'unavailable'},
+            'flows_short_selling': {'status': 'available'},
+            'factor_score_coverage': {'status': 'partial'},
+        }
+        for names in (list(blocks), list(reversed(blocks))):
+            result = build_decision_input_quality_envelope(
+                decider_data_quality_context={'blocks': {name: blocks[name] for name in names}},
+            )
+            confirmed = [f'{name}_confirmed' for name in names if blocks[name]['status'] == 'available']
+            missing = [name for name in names if blocks[name]['status'] != 'available']
+            edge = result['market_setup_edge']
+            self.assertEqual(edge['positive_confirmations'], confirmed)
+            self.assertEqual(edge['missing_context'], missing)
+            self.assertEqual([item['code'] for item in edge['quality_penalties']],
+                             [f'{name}_degraded' for name in missing])
+            self.assertEqual(result['final_judgment']['positive_confirmations'][:2], confirmed)
+
     def test_realtime_price_staleness_setting_rejects_nonfinite_and_unsafe_bounds(
         self,
     ) -> None:

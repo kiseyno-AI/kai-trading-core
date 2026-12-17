@@ -226,15 +226,15 @@ class PortfolioSummaryServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(account['status'], 'synced')
         self.assertNotIn('summary', account)
         self.assertEqual(account['holdings'][0]['symbol'], '005930')
-        with self.assertRaises(TradingAccountInquiryUpstreamError):
-            await service.account_inquiry_service.get_sizing_snapshot(account_reference=account['id'])
+        sizing, _ = await service.account_inquiry_service.get_sizing_snapshot(account_reference=account['id'])
+        self.assertEqual(sizing['valuation']['total_asset_value'], 3072000)
 
         client.fetch_domestic_account_balance.side_effect = KISClientError('balance unavailable')
         service = self._build_service()
         service.account_inquiry_service = TradingAccountInquiryService(client=client)
         failed = await service.get_portfolio_summary()
         self.assertEqual(client.fetch_domestic_account_balance.await_count, 4)
-        self.assertEqual(client.fetch_domestic_account_asset_summary.await_count, 3)
+        self.assertEqual(client.fetch_domestic_account_asset_summary.await_count, 2)
         self.assertNotIn('holdings', failed['accounts'][0])
         self.assertNotIn('summary', failed['accounts'][0])
         self.assertNotEqual(failed['accounts'][0]['status'], 'synced')

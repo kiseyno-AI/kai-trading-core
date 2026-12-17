@@ -2049,6 +2049,39 @@ def _structured_close_price_mismatch(
     }
 
 
+def _preserve_market_setup_order(previous: dict[str, Any], validation: dict[str, Any]) -> None:
+    """Retain a prior plan's evidence order only for an otherwise identical envelope."""
+    key = 'decision_input_quality_context'
+    before, after = previous.get(key), validation.get(key)
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return
+    old, new = before.get('market_setup_edge'), after.get('market_setup_edge')
+    if not isinstance(old, dict) or not isinstance(new, dict) or old == new:
+        return
+    # Older processes iterated a frozenset. Only the setup lists and their
+    # prefixes in the final judgment may move, never the underlying evidence.
+    candidate = copy.deepcopy(after)
+    judgment = candidate.get('final_judgment')
+    if not isinstance(judgment, dict):
+        return
+    for field in ('positive_confirmations', 'quality_penalties', 'missing_context'):
+        old_list, new_list = old.get(field), new.get(field)
+        if not isinstance(old_list, list) or not isinstance(new_list, list):
+            return
+        if Counter(map(_canonical_payload_fingerprint, old_list)) != Counter(map(_canonical_payload_fingerprint, new_list)):
+            return
+        candidate['market_setup_edge'][field] = copy.deepcopy(old_list)
+        if field != 'quality_penalties':
+            values = judgment.get(field)
+            if not isinstance(values, list) or values[:len(new_list)] != new_list:
+                return
+            values[:len(new_list)] = copy.deepcopy(old_list)
+    if _canonical_payload_fingerprint(candidate) == _canonical_payload_fingerprint(before):
+        validation[key] = candidate
+        if isinstance(validation.get('short_term'), dict) and validation['short_term'].get(key) is after:
+            validation['short_term'][key] = candidate
+
+
 def _snapshot_decision_input_quality_context(
     snapshot: SignalDeciderDecisionSnapshot,
     *,
@@ -9628,6 +9661,8 @@ class SignalDeciderNextOpenExecutionService:
                 trigger_entry_price_values['stop_loss_price']
             )
             suggested_holding_period = _short_term_field_text(snapshot, 'expected_holding_period') or snapshot.suggested_holding_period
+        if row.decision_snapshot_id == snapshot.id:
+            _preserve_market_setup_order(_row_validation_payload(row), validation_payload)
         row.decision_snapshot_id = snapshot.id
         row.decision_agent_name = decision_agent_name
         row.broker_name = 'kis'

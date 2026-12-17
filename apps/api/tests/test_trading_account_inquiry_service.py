@@ -1,5 +1,6 @@
+import asyncio
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -8,7 +9,7 @@ from app.orders.account_inquiry_service import (
     TradingAccountInquiryUpstreamError,
     TradingAccountInquiryValidationError,
 )
-from app.brokers.kis.client import KISConfigurationError
+from app.brokers.kis.client import KISConfigurationError, KISHTTPError
 
 
 class FakeKISAccountClient:
@@ -16,7 +17,7 @@ class FakeKISAccountClient:
         self.balance_calls: list[dict] = []
         self.asset_summary_calls: list[dict] = []
         self.buying_power_calls: list[dict] = []
-        self.balance_payload = {
+        self.balance_payload: dict = {
             'output1': [
                 {
                     'pdno': '005930',
@@ -100,7 +101,7 @@ class TradingAccountInquiryServiceTests(unittest.IsolatedAsyncioTestCase):
         self.account_reference = 'KIS:12345678-01'
 
     async def test_sizing_snapshot_keeps_the_original_balance_time_for_both_views(self) -> None:
-        started = datetime(2026, 11, 11, tzinfo=timezone.utc)
+        started = datetime(2026, 11, 11, tzinfo=UTC)
 
         def now():
             return started + timedelta(minutes=6) if self.client.balance_calls else started
@@ -116,7 +117,85 @@ class TradingAccountInquiryServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(positions['items'][0]['quantity'], 10)
         self.assertEqual(positions['items'][0]['weight_pct'], 572000 / 3072000)
         self.assertEqual(len(self.client.balance_calls), 1)
+        self.assertFalse(self.client.asset_summary_calls)
+
+    async def test_sizing_uses_asset_query_only_if_total_missing(self) -> None:
+        del self.client.balance_payload['output2']['tot_evlu_amt']
+        summary, _ = await self.service.get_sizing_snapshot(account_reference=self.account_reference)
+        self.assertEqual(summary['valuation']['total_asset_value'], 3172000)
         self.assertEqual(len(self.client.asset_summary_calls), 1)
+
+    async def test_flat_account_reuse_and_transient_fallback_never_refresh_original_time(self) -> None:
+        now = start = datetime(2026, 12, 17, 2, tzinfo=UTC)
+        self.client.balance_payload['output1'] = []
+        self.client.balance_payload['output2'].update(scts_evlu_amt='0', thdt_buy_amt='0', thdt_sll_amt='0')
+        async def read(account=None):
+            return await self.service.get_sizing_snapshot(
+                account_reference=account or self.account_reference, flat_since=start)
+        with patch('app.orders.account_inquiry_service._utc_now', lambda: now):
+            await self.service.get_portfolio_snapshot(account_reference=self.account_reference)
+            now += timedelta(seconds=70)
+            summary, positions = await read()
+            self.assertEqual(len(self.client.balance_calls), 1)
+            self.assertEqual(summary['as_of'], start.isoformat())
+            self.assertEqual(positions['items'], [])
+            self.client.balance_exception = KISHTTPError('busy', status_code=500, payload={'msg_cd': 'EGW00215'})
+            with self.assertRaises(TradingAccountInquiryUpstreamError):
+                await read('KIS:87654321-01')
+            with self.assertRaises(TradingAccountInquiryUpstreamError):
+                await self.service.get_sizing_snapshot(
+                    account_reference=self.account_reference, flat_since=start + timedelta(seconds=1))
+            with self.assertRaises(TradingAccountInquiryUpstreamError):
+                await self.service.get_sizing_snapshot(account_reference=self.account_reference)
+            now = start + timedelta(seconds=120)
+            summary, positions = await read()
+            self.assertEqual(positions['as_of'], start.isoformat())
+            self.assertEqual(summary['balance_source'], 'recent_flat_after_read_error')
+            self.client.balance_exception = KISHTTPError('other', status_code=500, payload={'msg_cd': 'OTHER'})
+            with self.assertRaises(TradingAccountInquiryUpstreamError):
+                await read()
+            self.client.balance_exception = KISConfigurationError('disabled')
+            with self.assertRaises(TradingAccountInquiryUpstreamError):
+                await read()
+            now = start + timedelta(seconds=301)
+            self.client.balance_exception = KISHTTPError('busy', status_code=500, payload={'msg_cd': 'EGW00215'})
+            with self.assertRaises(TradingAccountInquiryUpstreamError):
+                await read()
+
+    async def test_new_holding_invalidates_flat_reuse(self) -> None:
+        original = self.client.balance_payload['output1']
+        self.client.balance_payload['output1'] = []
+        self.client.balance_payload['output2'].update(scts_evlu_amt='0', thdt_buy_amt='0', thdt_sll_amt='0')
+        await self.service.get_portfolio_snapshot(account_reference=self.account_reference)
+        self.client.balance_payload['output1'] = original
+        await self.service.get_positions(account_reference=self.account_reference)
+        _, positions = await self.service.get_sizing_snapshot(
+            account_reference=self.account_reference, flat_since=datetime.now(UTC) - timedelta(minutes=1))
+        self.assertEqual(len(self.client.balance_calls), 3)
+        self.assertTrue(positions['items'])
+
+    async def test_older_portfolio_response_cannot_overwrite_a_newer_holding(self) -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+        since = datetime.now(UTC)
+
+        async def balance(**kwargs):
+            if started.is_set():
+                return self.client.balance_payload
+            started.set()
+            await release.wait()
+            return {'output1': [], 'output2': {
+                'scts_evlu_amt': '0', 'thdt_buy_amt': '0', 'thdt_sll_amt': '0', 'tot_evlu_amt': '9000',
+            }}
+
+        with patch.object(self.client, 'fetch_domestic_account_balance', side_effect=balance):
+            pending = asyncio.create_task(self.service.get_portfolio_snapshot(account_reference=self.account_reference))
+            await started.wait()
+            await self.service.get_positions(account_reference=self.account_reference)
+            release.set()
+            await pending
+            _, positions = await self.service.get_sizing_snapshot(
+                account_reference=self.account_reference, flat_since=since)
+        self.assertTrue(positions['items'])
 
     async def test_get_account_summary_normalizes_balance_and_asset_totals(self) -> None:
         result = await self.service.get_account_summary(account_reference=self.account_reference)

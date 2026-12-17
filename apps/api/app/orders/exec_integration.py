@@ -420,6 +420,11 @@ EXEC_PLAN_TERMINAL_STATUSES = EXEC_MONITORING_TERMINAL_STATUSES | {
 EXEC_PLAN_WIDE_TERMINAL_OVERRIDE_STATUSES = {
     'contract_quarantined',
 }
+EXEC_WATCH_PRE_DISPATCH_ERRORS = (
+    'live_buy_stop_geometry_invalid',
+    'account_drawdown_snapshot_unavailable',
+    'live_buy_liquidity_usage_unavailable',
+)
 EXEC_RETRYABLE_CORE_BUY_AUTHORITY_REASONS = {
     'core_buy_authority_missing',
     'core_buy_authority_projection_pending',
@@ -12690,12 +12695,13 @@ class SignalDeciderExecIntegrationService:
         )
 
     @classmethod
-    def _retryable_core_authority_readback_keys(
+    def _watch_readback_keys(
         cls, *, row: SignalDeciderExecutionPlanItem, exec_dispatch: dict[str, Any],
         item_links: Sequence[dict[str, Any]], plans_result: dict[str, Any],
         derived_state: dict[str, Any], orders: Sequence[dict[str, Any]], now: datetime,
         restore_unproven_watch: bool,
-    ) -> set[str]:
+    ) -> tuple[set[str], set[str]]:
+        """Keep authority recovery separate from nonterminal order history."""
         validation = row.validation_payload if isinstance(row.validation_payload, dict) else {}
         if (
             row.target_trade_date != now.astimezone(MARKET_TIME_ZONE).date()
@@ -12713,23 +12719,43 @@ class SignalDeciderExecIntegrationService:
             or _safe_decimal(derived_state.get('open_quantity')) != Decimal('0')
             or _safe_decimal(derived_state.get('scoped_position_exposure_quantity')) != Decimal('0')
         ):
-            return set()
+            return set(), set()
+        pre_dispatch = any(order.get('last_error_code') in EXEC_WATCH_PRE_DISPATCH_ERRORS for order in orders)
+        if pre_dispatch and (
+            restore_unproven_watch or row.eligibility_status != ELIGIBILITY_MONITOR_CANDIDATE
+            or row.execution_status != EXECUTION_STATUS_DELEGATED_FOR_EXEC_AGENT_SIZING
+        ):
+            return set(), set()
         for order in orders:
-            metadata = order.get('request_metadata') if isinstance(order.get('request_metadata'), dict) else {}
-            fence = metadata.get('runtime_safety_fence') if isinstance(metadata.get('runtime_safety_fence'), dict) else {}
+            metadata = order.get('request_metadata')
+            fence = metadata.get('runtime_safety_fence') if isinstance(metadata, dict) else None
             if (
-                order.get('status') != 'rejected'
+                not isinstance(fence, dict)
+                or order.get('status') != 'rejected'
                 or fence.get('broker_call_started') is not False
                 or 'submitted_at' not in order or order['submitted_at'] is not None
                 or 'broker_order_id' not in order or order['broker_order_id'] is not None
-                or order.get('last_error_code') != 'market_regime_final_evidence_unavailable'
+                or (order.get('last_error_code') != 'market_regime_final_evidence_unavailable'
+                    and order.get('last_error_code') not in EXEC_WATCH_PRE_DISPATCH_ERRORS)
                 or order.get('last_error_classification') != 'runtime_safety_control'
                 or order.get('last_error_retryable') is not True
                 or any(key in order and _safe_decimal(order[key]) != Decimal('0')
                        for key in ('filled_quantity', 'executed_quantity', 'cumulative_filled_quantity', 'remaining_quantity'))
             ):
-                return set()
+                return set(), set()
+            if pre_dispatch:
+                attempted_at = _parse_aware_iso_datetime(fence.get('observed_at'))
+                if (
+                    fence.get('block_reason') != order.get('last_error_code')
+                    or 'last_broker_sync_at' not in order or order['last_broker_sync_at'] is not None
+                    or order.get('broker_name') != 'kis' or order.get('venue') != 'kis' or order.get('asset_class') != 'stock'
+                    or order.get('symbol') != row.symbol or order.get('side') != 'buy'
+                    or attempted_at is None or attempted_at > now
+                    or attempted_at.astimezone(MARKET_TIME_ZONE).date() != row.target_trade_date
+                ):
+                    return set(), set()
         plan_items = cls._collect_exec_plan_readback_items(plans_result=plans_result)
+        history_keys: set[str] = set()
         keys: set[str] = set()
         for link in item_links:
             if link.get('side') != 'buy' or link.get('intent') != EXEC_INTENT_INTRADAY_WATCH_BUY:
@@ -12740,7 +12766,8 @@ class SignalDeciderExecIntegrationService:
             current_status = cls._exec_plan_item_status(current)
             current_decision = current.get('decision') if isinstance(current.get('decision'), dict) else {}
             current_watch = bool(
-                current_status in {'watch_monitoring_pending', 'watch_monitoring_active'}
+                (current_status in {'watch_monitoring_pending', 'watch_monitoring_active'}
+                 or pre_dispatch and current_status in {'watch_buy_triggered', 'watch_buy_triggered_blocked'})
                 and current.get('terminal') is False
                 and current_decision.get('action') not in {'reject', 'cancel', 'revoke'}
                 and current_decision.get('decision') not in {'rejected', 'cancelled', 'revoked'}
@@ -12757,18 +12784,31 @@ class SignalDeciderExecIntegrationService:
                 link if cls._retryable_core_authority_rejection(link)
                 else {**link, 'current_state': link.get('prior_retryable_rejection')}
             )
-            if not cls._retryable_core_authority_rejection(rejection_link):
-                continue
-            observed = _parse_aware_iso_datetime(rejection_link['current_state']['decision'].get('recorded_at'))
-            if (
-                observed is None or observed > now
-                or observed.astimezone(MARKET_TIME_ZONE).date() != row.target_trade_date
-            ):
-                continue
-            if current_status == 'watch_buy_rejected':
-                if cls._retryable_core_authority_rejection({**link, 'current_state': current}):
-                    keys.add(link['core_item_key'])
-                continue
+            if pre_dispatch:
+                # This branch classifies history only. It cannot reopen a terminal item.
+                if (
+                    not current_watch or cls._current_exec_link_status(link) != current_status
+                    or current.get('intent') != link.get('intent') or current.get('side') != 'buy'
+                    or link.get('prior_retryable_rejection')
+                    or any(order.get('execution_plan_item_id') != link.get('exec_plan_item_id')
+                           or _extract_field(order, 'source_identity', 'source_plan_item_id') != link.get('core_item_key')
+                           for order in orders)
+                ):
+                    continue
+                observed = None
+            else:
+                if not cls._retryable_core_authority_rejection(rejection_link):
+                    continue
+                observed = _parse_aware_iso_datetime(rejection_link['current_state']['decision'].get('recorded_at'))
+                if (
+                    observed is None or observed > now
+                    or observed.astimezone(MARKET_TIME_ZONE).date() != row.target_trade_date
+                ):
+                    continue
+                if current_status == 'watch_buy_rejected':
+                    if cls._retryable_core_authority_rejection({**link, 'current_state': current}):
+                        keys.add(link['core_item_key'])
+                    continue
             if not current_watch:
                 continue
             submission = row.submission_payload if isinstance(row.submission_payload, dict) else {}
@@ -12794,8 +12834,9 @@ class SignalDeciderExecIntegrationService:
                 and policy.get('type') == initial.get('type') == 'core_sized'
                 and price_digest is not None
                 and price_digest == _validated_sha256_hex(initial_inputs.get('price_contract_digest'))
-                and acknowledged_at is not None and observed <= acknowledged_at <= now
-                and calculated_at is not None and observed <= calculated_at <= acknowledged_at
+                and acknowledged_at is not None and acknowledged_at <= now
+                and calculated_at is not None and calculated_at <= acknowledged_at
+                and (observed is None or observed <= calculated_at)
                 and valid_until is not None and valid_until > now
                 and type(policy.get('revision')) is int
                 and policy['revision'] > 0
@@ -12810,8 +12851,8 @@ class SignalDeciderExecIntegrationService:
                 and _safe_decimal(remote_quantity.get('filled_quantity')) == Decimal('0')
                 and _safe_decimal(remote_quantity.get('open_quantity')) == Decimal('0')
             ):
-                keys.add(link['core_item_key'])
-        return keys
+                (history_keys if pre_dispatch else keys).add(link['core_item_key'])
+        return keys, history_keys
 
     @staticmethod
     def _current_exec_link_status(link: dict[str, Any]) -> str | None:
@@ -13809,7 +13850,7 @@ class SignalDeciderExecIntegrationService:
                         'positions': positions_result['status'],
                     },
                 )
-                retryable_authority_keys = self._retryable_core_authority_readback_keys(
+                retryable_authority_keys, history_keys = self._watch_readback_keys(
                     row=row, exec_dispatch=exec_dispatch, item_links=item_links,
                     plans_result=plans_result, derived_state=derived_state,
                     orders=matched_orders, now=now, restore_unproven_watch=restore_unproven_watch,
@@ -13819,11 +13860,12 @@ class SignalDeciderExecIntegrationService:
                         item_links=item_links, plans_result=plans_result,
                         retryable_reopen_keys=retryable_authority_keys,
                     )
+                if retryable_authority_keys or history_keys:
                     derived_state = self._derive_remote_state(
                         row=row, item_links=item_links, orders=matched_orders,
                         executions=matched_executions, positions=matched_positions,
                         endpoint_statuses=derived_state['endpoint_statuses'],
-                        recovered_watch_keys=retryable_authority_keys,
+                        recovered_watch_keys=retryable_authority_keys, history_keys=history_keys,
                     )
                 readback = {
                     'last_synced_at': now.isoformat(),
@@ -14391,6 +14433,7 @@ class SignalDeciderExecIntegrationService:
         positions: Sequence[dict[str, Any]],
         endpoint_statuses: dict[str, str],
         recovered_watch_keys: set[str] | None = None,
+        history_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         if any(status != REMOTE_FETCH_STATUS_OK for status in endpoint_statuses.values()):
             return {
@@ -14414,9 +14457,12 @@ class SignalDeciderExecIntegrationService:
         recovered_entry_links = {
             link.get('exec_plan_item_id'): link
             for link in item_links
-            if link.get('core_item_key') in (recovered_watch_keys or set())
-            and self._current_exec_link_status(link) in {'watch_monitoring_pending', 'watch_monitoring_active'}
-            and self._retryable_core_authority_rejection({**link, 'current_state': link.get('prior_retryable_rejection')})
+            if link.get('core_item_key') in (history_keys or set())
+            or (
+                link.get('core_item_key') in (recovered_watch_keys or set())
+                and self._current_exec_link_status(link) in {'watch_monitoring_pending', 'watch_monitoring_active'}
+                and self._retryable_core_authority_rejection({**link, 'current_state': link.get('prior_retryable_rejection')})
+            )
         }
         historical_prebroker_rejection_count = 0
         for order in orders:

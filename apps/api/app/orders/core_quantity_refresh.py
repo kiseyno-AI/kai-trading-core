@@ -108,9 +108,12 @@ def _execution_event_fingerprint(rows: list) -> str:
     for row in sorted(rows, key=lambda item: item.id):
         readback = _object(_object(_object(row.submission_payload).get('exec_dispatch')).get('readback'))
         derived = _object(readback.get('derived_state'))
-        events.append([row.id, {key: derived.get(key) for key in (
+        event = {key: derived.get(key) for key in (
             'entry_filled_quantity', 'exit_filled_quantity', 'open_quantity', 'order_status_counts',
-        )}])
+        )}
+        if derived.get('historical_prebroker_rejection_count') and isinstance(derived.get('current_order_status_counts'), dict):
+            event['order_status_counts'] = derived['current_order_status_counts']
+        events.append([row.id, event])
     # Own quantity revisions and readback timestamps must not trigger a refresh loop.
     return hashlib.sha256(json.dumps(events, sort_keys=True).encode()).hexdigest()
 
@@ -470,13 +473,35 @@ class CoreQuantityRefreshService:
             usable = next(item for item in candidates if _decimal(item['chase_limit_price']) is not None
                           and _decimal(item['chase_limit_price']) > 0)
             account = rows[0].account_reference
+            flat_since = None
+            if (not uncertain and local_reserved == 0 and executions and requested_ids <= executions.keys()
+                    and risk_evidence.get('status') == 'complete' and risk_evidence.get('account_reference') == account
+                    and risk_evidence.get('positions') == [] and isinstance(risk_evidence.get('commitments'), list)
+                    and all(isinstance(item, dict) and _whole(item.get('open_quantity')) == 0
+                            and _whole(item.get('filled_quantity')) == 0
+                            for item in [*executions.values(), *risk_evidence['commitments']])):
+                flat_since = KRX_EXCHANGE_CALENDAR.session_open(rows[0].target_trade_date.isoformat()).to_pydatetime()
             (summary, positions), buying_power = await asyncio.gather(
-                self.account_service.get_sizing_snapshot(account_reference=account),
+                self.account_service.get_sizing_snapshot(account_reference=account, flat_since=flat_since),
                 self.account_service.get_buying_power(account_reference=account, symbol=usable['symbol'],
                                                      price=usable['chase_limit_price'], order_type='limit'),
             )
             await self._attach_expectancy(candidates, now, cost_bps, replay)
             replay = None
+            if summary.get('balance_source') in ('recent_flat', 'recent_flat_after_read_error'):
+                # Buying power can queue behind other ledger reads. Check the local
+                # Exec ledger again before using the earlier flat observation.
+                latest = _object((await self.integration.client.get_runtime_status()).get('core_quantity_account'))
+                latest_risk = _object(latest.get('portfolio_risk'))
+                latest_at = _datetime(latest.get('as_of'))
+                if (latest_at is None or latest_at < runtime_at
+                        or latest.get('account_submission_uncertain') is not False
+                        or _decimal(latest.get('account_local_unacknowledged_buy_notional_krw')) != 0
+                        or latest.get('limits') != limits
+                        or any(latest_risk.get(key) != risk_evidence.get(key) for key in
+                               ('account_reference', 'schema_version', 'status', 'positions', 'commitments'))):
+                    raise ValueError('quantity_flat_evidence_changed')
+                runtime_at = latest_at
             checked_at = _elapsed_now(now, started)
             if not timedelta(0) <= checked_at - runtime_at <= timedelta(seconds=300):
                 raise ValueError('quantity_exec_account_state_stale')
@@ -519,6 +544,8 @@ class CoreQuantityRefreshService:
             )
             portfolio_risk = max(portfolio['available_risk_krw'] - outside_local_risk, Decimal(0))
             portfolio_audit = portfolio['audit']
+            portfolio_audit['balance_source'] = summary.get('balance_source', 'account_summary')
+            portfolio_audit['balance_as_of'] = summary['as_of']
             portfolio_audit['portfolio_local_commitment_risk_krw'] = str(outside_local_risk)
             portfolio_audit['portfolio_committed_risk_over_budget'] |= outside_local_risk > portfolio['available_risk_krw']
             for symbol, amount in portfolio['extra_virtual_by_symbol'].items():
@@ -587,6 +614,15 @@ class CoreQuantityRefreshService:
             item['audit']['outside_cohort_unsubmitted_notional_krw'] = str(sum(outside_virtual.values(), Decimal(0)))
             item['audit']['portfolio_accounting_version'] = PORTFOLIO_ACCOUNTING_VERSION
             item['audit'].update(portfolio_audit)
+            if portfolio_audit.get('balance_source') == 'recent_flat_after_read_error':
+                previous = executions[item['core_plan_item_id']]['target_quantity']
+                item['audit']['balance_fallback_increase_blocked'] = item['target_quantity'] > previous
+                if item['target_quantity'] > previous:
+                    # This path requires zero fills and open orders. Keep the
+                    # allocator's pre-cap estimate identifiable in the audit.
+                    item['audit']['balance_fallback_uncapped_target'] = item['target_quantity']
+                    item.update(target_quantity=previous, remaining_buy_quantity=previous,
+                                additional_buy_quantity=previous, status='ready' if previous else 'observation_only')
             item['audit']['execution_event_fingerprint'] = _execution_event_fingerprint(rows)
             ceiling = _decimal(source['chase_limit_price'])
             if ceiling is not None and ceiling > 0:
@@ -823,6 +859,7 @@ class CoreQuantityRefreshService:
                         last_ack is not None
                         and now - last_ack >= timedelta(seconds=settings.core_quantity_event_refresh_seconds)
                         and (inputs.get('account_error')
+                             or inputs.get('balance_source') == 'recent_flat_after_read_error'
                              or _object(inputs.get('entry_expectancy')).get('status') == 'load_error'
                              or row.id in ready_strength and inputs.get('krx_stock_strength') != ready_strength[row.id]
                              or inputs.get('execution_event_fingerprint')
