@@ -176,7 +176,7 @@ def test_daily_capture_reuses_prior_and_binds_archives_without_reconstructing(tm
     from tests.test_weekly_numeric import panel
 
     monkeypatch.setattr(cli, 'FIRST_DAY', WEEK)
-    trial, _, sessions = sample(tmp_path / 'signal-entry-v1')
+    trial, weekly, sessions = sample(tmp_path / 'signal-entry-v1')
     prior_week = date(2026, 11, 30)
     prior = build_numeric_review_v2(panel(), week_start=prior_week)
     prior['sealed_at_kst'] = _prior()['sealed_at_kst']
@@ -199,9 +199,17 @@ def test_daily_capture_reuses_prior_and_binds_archives_without_reconstructing(tm
         (watch / subdir).mkdir(parents=True)
     monkeypatch.setattr(cli, 'load_sessions', lambda *args: sessions)
     options.update(watch_root=watch, week_start=WEEK, previous_review=prior)
+    assert cli.load_decider_shadow(**options)['status'] == 'unavailable'
+    weekly.pop('content_sha256')
+    week_file = tmp_path / 'weeks' / f'{WEEK}.json'
+    save_artifact(weekly, week_file)
     report = cli.load_decider_shadow(**options)
     assert report['status'] == 'measured'
     assert report['missing_preopen_days'] == 4
+    weekly['cases'][0]['plan'] = {'decision_fingerprint': 'c' * 64}
+    week_file.unlink()
+    save_artifact(weekly, week_file)
+    assert cli.load_decider_shadow(**options)['status'] == 'integrity_error'
     path.write_text('{}')
     assert cli.load_decider_shadow(**options)['status'] == 'integrity_error'
     assert path.read_text() == '{}'
@@ -229,3 +237,15 @@ def test_week_ending_before_signal_horizon_never_reuses_next_week_outcomes(tmp_p
     signal = result['comparisons'][1]
     assert signal['status'] == 'right_censored' and signal['pair'] is None
     assert signal['counts']['right_censored'] == 1
+
+
+def test_drift_and_missing_preopen_membership_are_never_measured(tmp_path):
+    import pytest
+
+    frozen, sessions = _frozen(tmp_path)
+    sessions[0]['paper_trades'][0]['input_drift'] = ['trigger_price']
+    row = _compare(frozen, sessions)['comparisons'][1]
+    assert row['status'] == 'unresolved' and row['pair'] is None
+    frozen['plans'].pop()
+    with pytest.raises(ValueError):
+        _compare(frozen, sessions)

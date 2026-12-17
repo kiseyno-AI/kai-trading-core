@@ -119,6 +119,7 @@ def freeze_decider_shadow(*, day: date, previous_review: dict, snapshot: dict, g
         'day': str(day),
         'captured_at': captured.isoformat(),
         'preopen_sha256': _digest(snapshot),
+        'preopen_at': preopen.isoformat(),
         'prior_sha256': _digest(previous_review),
         'plans': plans,
     }
@@ -141,7 +142,7 @@ def _outcome(plan, watch, row, opening, closing):
             return 'late_tracking'
         if item.get('retrospective'):
             return 'gap'
-    if row['coverage'] != 'complete':
+    if row['coverage'] != 'complete' or row.get('input_drift'):
         return 'gap'
     if (
         row['status'] == 'pending'
@@ -310,6 +311,16 @@ def compare_decider_shadow(
             or _aware(snapshot['captured_at']) >= CALENDAR.session_open(str(day))
         ):
             raise ValueError('Unverified preopen day')
+        # Unknown gates cannot be excluded retroactively to improve the result.
+        frozen_keys = {_identity(item['plan'])[0] for item in snapshot['plans']}
+        cutoff = _aware(snapshot['preopen_at'])
+        for row in sessions[index]['observations'] + sessions[index]['paper_trades']:
+            if (
+                row['market_date'] == str(day)
+                and _aware(row['observed_at']) <= cutoff
+                and _identity(row)[0] not in frozen_keys
+            ):
+                raise ValueError('Unrepresented preopen gate')
         for role in HORIZONS:
             comparison = _compare_role(week_start, days, index, role, snapshot['plans'], sessions, panel)
             result['comparisons'].append(comparison)

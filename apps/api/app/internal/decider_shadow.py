@@ -18,6 +18,7 @@ from app.analytics.decider_shadow import (
 )
 from app.analytics.monitor_learning import _aware, _digest
 from app.analytics.weekly_forward_trial import session_dates
+from app.analytics.weekly_opportunity_review import _cohort
 from app.internal.exact_repair_manifest import checkpoint_file_lock
 from app.internal.weekly_forward_trial import ForwardTrial
 from app.internal.weekly_opportunity_review import load_sessions, save_artifact
@@ -76,6 +77,7 @@ def _verified_capture(path, day, trial, review):
         or frozen['promotion_allowed'] is not False
         or frozen['prior_sha256'] != _digest(review)
         or frozen['preopen_sha256'] != _digest(source)
+        or _aware(frozen['preopen_at']) != _aware(source['captured_at'])
         or [item['plan'] for item in frozen['plans']] != source['plans']
         or captured.date() != day
         or not trial._in_window(captured)
@@ -157,14 +159,33 @@ def load_decider_shadow(
             return unavailable(week_start, 'unavailable')
         sessions = load_sessions(week_start, watch_root)
         published = review_root / 'weeks' / f'{week_start}.json'
-        if published.exists():
-            report = _verified(published)
-            if (
-                report['week_start'] != str(week_start)
-                or report['schema_version'] != 'weekly_opportunity_review_v1'
-                or report['source_sha256']['sessions'] != _digest(sessions)
-            ):
-                raise ValueError('Published review has different session evidence')
+        if not published.exists():
+            return unavailable(week_start, 'unavailable')
+        report = _verified(published)
+        if (
+            report['week_start'] != str(week_start)
+            or report['schema_version'] != 'weekly_opportunity_review_v1'
+            or report['source_sha256']['sessions'] != _digest(sessions)
+        ):
+            raise ValueError('Published review has different session evidence')
+        cases = {str(case['decision_snapshot_id']): case for case in report['cases']}
+        watches, ledger = _cohort(sessions, week_start)
+        if len(cases) != len(report["cases"]) or cases.keys() != (watches.keys() | ledger.keys()):
+            raise ValueError('Missing or duplicate weekly decision')
+        for day, frozen in snapshots.items():
+            for item in frozen['plans']:
+                plan = item['plan']
+                case = cases.get(str(plan['decision_snapshot_id']))
+                if not case or plan.get('ambiguous_plan_count'):
+                    continue
+                final = case.get('plan')
+                if (
+                    case['market_date'] != day
+                    or case['symbol'] != plan['symbol']
+                    or case['decision_agent_name'] != plan['decision_agent_name']
+                    or (final and final['decision_fingerprint'] != plan['decision_fingerprint'])
+                ):
+                    raise ValueError('Changed decision after capture')
         result = compare_decider_shadow(
             week_start=week_start, previous_review=previous_review, snapshots=snapshots, sessions=sessions, panel=panel
         )

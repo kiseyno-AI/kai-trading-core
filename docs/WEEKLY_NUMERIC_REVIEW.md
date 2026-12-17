@@ -95,3 +95,16 @@ The private Exec manifest is the before-image. Check the counts and supply
 price fields in historical readbacks. A changed identity, linked outcome or
 write guard stops the transaction. Recheck for zero pending changes. No
 decision prompt, feedback, monitoring state or weekly evidence is regenerated.
+
+A supported high cost on either order type raises the scenario for that side,
+even when the other order type has sparse evidence. This is a stress floor.
+Read the position count with forward and holdout performance. A cash-only
+basket has no executed trades. The weekly report must bind the observed
+sessions before a decider comparison is measured. Conflicting decision
+fingerprints, missing known gates or drift in the paper inputs prevent a
+verified comparison. If the weekly report is unavailable the numeric screen
+can still publish and the decider experiment stays unavailable.
+
+The operator backup is a minimal change list written before the first UPDATE.
+A rollback can leave that file in place. Check the dry run again, preserve
+the file and use a fresh backup path on the next attempt.

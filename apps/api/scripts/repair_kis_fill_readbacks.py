@@ -111,6 +111,7 @@ def repair(db: Connection, plan: Path, digest: str, *, apply: str | None = None,
             out.write(patch)
             out.flush()
             os.fsync(out.fileno())
+        # SELECT_PLANS orders by plan id. Keep changes contiguous for one update per plan.
         for plan_id, group in groupby(changes, key=lambda c: c['plan_id']):
             expr = 'submission_payload::jsonb'
             params = {'id': plan_id}

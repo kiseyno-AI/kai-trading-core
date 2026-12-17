@@ -162,7 +162,7 @@ def test_exec_slippage_can_only_increase_prospective_costs_and_is_locked_on_repl
     observed = build_numeric_review_v2(prices, week_start=WEEK, slippage=_signed(observations))
     costs = observed['protocol']['forward_costs']
     assert costs['buy_slippage_bps'] == 25 and costs['buy_source'] == 'regular_upper_stress'
-    assert costs['sell_slippage_bps'] == 15 and costs['sell_source'] == 'assumed_stress'
+    assert costs['sell_slippage_bps'] == 25 and costs['sell_source'] == 'regular_upper_stress'
     assert plain['summary'] == observed['summary']
     assert plain['groups'][0]['trials'] == observed['groups'][0]['trials']
     plain_future = build_numeric_review_v2(prices, week_start=WEEK + timedelta(weeks=1), previous_review=plain)
@@ -200,3 +200,14 @@ def test_true_signal_stays_paper_only_and_holdout_cannot_change_the_chosen_model
     assert changed['trials'] == group['trials']
     assert changed['leader']['features'] == group['leader']['features']
     assert changed['status'] == 'hold'
+
+
+def test_empty_forward_basket_distinguishes_cash_from_completed_trades():
+    from datetime import timedelta
+
+    prices = panel()
+    report = build_numeric_review_v2(prices, week_start=WEEK)
+    report['groups'][0]['shadow']['buy'] = []
+    future = build_numeric_review_v2(prices, week_start=WEEK + timedelta(weeks=1), previous_review=report)
+    cash = future['summary']['forward'][0]
+    assert cash['positions'] == 0 and cash['net_pct'] == 0

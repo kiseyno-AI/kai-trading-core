@@ -63,6 +63,8 @@ METRICS = (
 
 
 V2_METRICS = METRICS + (
+    'positions',
+    'holdout_positions',
     'mean_ex_best_pp',
     'largest_gain_share_pct',
     'mean_ex_best_symbol_pp',
@@ -200,6 +202,7 @@ def _group(frame, market, horizon, weeks, current, following, forward_costs):
         if holdout:
             if reference:
                 leader['holdout_rank_ic'] = holdout['rank_ic']
+                leader['holdout_positions'] = holdout['positions']
             leader.update(
                 holdout_net_pct=holdout['net_pct'],
                 holdout_excess_pp=holdout['excess_pp'],
@@ -303,6 +306,8 @@ def _forward(previous, panel, week, current, schema):
         summary = {'market': market, 'horizon': horizon, 'status': 'unresolved'}
         if result is not None:
             summary.update(status='measured', **{k: result[k] for k in ('net_pct', 'stress_pct', 'excess_pp')})
+        if schema == SCHEMA_V2:
+            summary['positions'] = len(buy)
         realized.append(summary)
     return realized
 

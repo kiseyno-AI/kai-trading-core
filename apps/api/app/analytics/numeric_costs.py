@@ -149,12 +149,12 @@ def forecast_costs(week: date, slippage: dict | None) -> PaperCosts:
         if type(coverage.get(field)) is not int or sum(r[field] for r in rows) > coverage[field]:
             raise ValueError('Inconsistent Exec slippage coverage')
 
-    # There is no known future order type. A sparse type prevents importing
-    # a more favorable estimate from another cohort for this side.
+    # Use supported observations only as an adverse scenario. A missing type
+    # cannot erase high measured costs or lower the floor on either side.
     def scenario(side: str) -> tuple[float, str]:
-        limit, market = (upper[side, kind] for kind in kinds)
-        if limit is not None and market is not None and max(limit, market) > ASSUMED_BPS:
-            return max(limit, market), 'regular_upper_stress'
+        high = max(upper[side, kind] or 0 for kind in kinds)
+        if high > ASSUMED_BPS:
+            return high, 'regular_upper_stress'
         return ASSUMED_BPS, 'assumed_stress'
 
     buy, buy_source = scenario('buy')
