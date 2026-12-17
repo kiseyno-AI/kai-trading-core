@@ -196,6 +196,8 @@ def test_reference_change_on_resumption_does_not_create_a_gain(july_prices):
 
 
 def test_unchanged_reference_after_a_halt_keeps_a_comparable_return(july_prices):
+    # A sector break cannot override a verified KIS resumption after a zero-volume session.
+    _record_sector_break(july_prices)
     july_prices.execute(DailyPriceBar.__table__.update().where(DailyPriceBar.id == 24).values(
         open_price=0, high_price=0, low_price=0, close_price=120, volume=0, turnover=0,
     ))
@@ -412,3 +414,30 @@ def test_unconfirmed_basis_change_keeps_comparable_bars(july_prices, prior_time,
     july_prices.commit()
     [item] = rank(27)
     assert item['metric']['value'] == 0
+
+
+def _record_sector_break(connection, *, late_day=None):
+    from app.db_models import DailyPykrxEnrichmentRow as Sector
+
+    for day, price, delta, next_day in ((24, 125, 0, 27), (27, 110, 10, 28)):
+        stamp = datetime.fromisoformat(f'2026-07-{day}T18:00:00+09:00')
+        updated = datetime.fromisoformat(f'2026-07-{next_day}T09:00:00+09:00') if day == late_day else stamp
+        connection.execute(Sector.__table__.insert().values(
+            id=day, symbol_id=7, market='KOSPI', market_date=stamp.date(), category='sector_classification',
+            scope_key='005930', scope_type='symbol', captured_at=stamp, created_at=stamp, updated_at=updated,
+            payload=dict(market='KOSPI', close_price=price, change=delta, change_pct=delta),
+        ))
+    connection.commit()
+
+
+@pytest.mark.parametrize('late_day', [24, 27])
+def test_late_sector_edit_cannot_change_a_historical_comparison(july_prices, monkeypatch, late_day):
+    _record_sector_break(july_prices, late_day=late_day)
+    for at in ('2026-07-27T21:00:00+09:00', '2026-07-29T12:00:00+09:00'):
+        monkeypatch.setattr(store, '_utcnow', lambda at=at: datetime.fromisoformat(at))
+        bars = store.load_recent_price_bars_by_symbol(market_date='2026-07-27', symbols=['005930'])
+        assert [bar['trade_date'] for bar in bars['005930']] == ['2026-07-27', '2026-07-24']
+        [item] = rank(27)
+        assert item['metric']['value'] == 0
+        [peer] = store.load_daily_market_relative_contexts(market_date='2026-07-27', symbols=['005930'])
+        assert peer['relative_strength']['return_pct'] == 0

@@ -11,6 +11,8 @@ from app.market.session import KRX_EXCHANGE_CALENDAR
 
 RESET_SOURCE = 'kis_resume_reference_v1'
 SECTOR_RESET_SOURCE = 'pykrx_reference_break_v1'
+# PyKRX reports percent changes to two decimals. Allow half a unit plus float rounding.
+SECTOR_PERCENT_TOLERANCE = 0.00501
 
 
 def _verified_quote(risk, symbol: str, close_price: int, *, halted: bool) -> dict | None:
@@ -122,6 +124,12 @@ def trim_reference_resets(
         del bars[i:]
 
 
+def _sector_close_in_session(day: date, captured: datetime, observed: datetime) -> bool:
+    # Historical recomputation must not certify an edit made after the following open.
+    close = KRX_EXCHANGE_CALENDAR.session_close(day.isoformat())
+    return close <= captured and observed < KRX_EXCHANGE_CALENDAR.next_open(close)
+
+
 def sector_reference_breaks(symbols: list[str], start: date, end: date, cutoff: datetime) -> dict:
     """Detect incomparable sessions before KIS risk collection, without repricing a candle."""
     from app.db import session_scope
@@ -161,11 +169,11 @@ def sector_reference_breaks(symbols: list[str], start: date, end: date, cutoff: 
     for row in rows:
         if (not KRX_EXCHANGE_CALENDAR.is_session(row.market_date.isoformat())
                 or KRX_EXCHANGE_CALENDAR.previous_session(row.market_date.isoformat()).date() != row.previous
-                or row.captured_at < KRX_EXCHANGE_CALENDAR.session_close(row.market_date.isoformat())
-                or row.prior_capture < KRX_EXCHANGE_CALENDAR.session_close(row.previous.isoformat())
+                or not _sector_close_in_session(row.market_date, row.captured_at, row.observed)
+                or not _sector_close_in_session(row.previous, row.prior_capture, row.prior_observed)
                 or any(price != int(price) for price in (row.price, row.prior, row.reference))
                 or (pct := finite_float(row.pct)) is None
-                or abs(pct - float(100 * row.delta / row.reference)) > 0.00501):
+                or abs(pct - float(100 * row.delta / row.reference)) > SECTOR_PERCENT_TOLERANCE):
             continue
         breaks[row.symbol, row.market_date] = row
     return breaks

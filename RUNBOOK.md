@@ -1286,8 +1286,11 @@ On a traded ex-rights date, comparing regular-session closes can create
 a false gap even when neither day was halted. The scheduled run publishes
 PyKRX enrichment before building price contexts, as in explicit technical
 runs. Compare two adjacent post-close sector-classification observations
-for the same instrument and market. The current close less signed change
-must imply a positive reference consistent with the reported percentage.
+for the same instrument and market. Each observation must be captured at
+or after its own session close, and captured, created and last updated
+before the following KRX open and the calculation cutoff. Subtracting
+the signed change from the current close must yield a positive reference
+consistent with the reported percentage.
 If this differs from that feed's previous close, start a new series.
 Do not mix the sector close with the regular-session candle. Suppress
 returns, gaps, ranks and peer comparisons that would cross the boundary.
