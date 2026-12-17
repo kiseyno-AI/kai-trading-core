@@ -416,18 +416,12 @@ class MarketSnapshotService:
                 previous_attempt = cache_record.last_refresh_attempted_at if cache_record else None
                 if not force and previous_attempt is not None and previous_attempt >= bucket_started_at:
                     return self._completed_index_snapshot(cache_record)
-                claim = getattr(self.cache_store, 'try_claim_refresh_bucket', None)
-                if not force and callable(claim) and not claim(
-                    bucket_started_at=bucket_started_at,
-                    attempted_at=attempted_at,
-                    refresh_trigger=trigger,
-                ):
-                    return self._completed_index_snapshot(self.cache_store.load())
                 refresh_task = asyncio.create_task(
                     self._refresh_market_snapshot(
                         cache_record=cache_record, trigger=trigger,
                         include_optional_legs=False, include_investor_flow=False,
                         attempted_at=attempted_at,
+                        claim_bucket=None if force else bucket_started_at,
                     ),
                     name='market-index-refresh',
                 )
@@ -498,7 +492,18 @@ class MarketSnapshotService:
         include_investor_flow: bool,
         attempted_at: datetime,
         include_indices: bool = True,
+        claim_bucket: datetime | None = None,
     ) -> dict[str, Any] | None:
+        # Plan validation can hold a share lock on the cache row. Run each whole
+        # write transaction off-loop and keep the claim inside the shielded flight.
+        if claim_bucket is not None:
+            claim = getattr(self.cache_store, 'try_claim_refresh_bucket', None)
+            if callable(claim) and not await asyncio.to_thread(
+                claim, bucket_started_at=claim_bucket, attempted_at=attempted_at,
+                refresh_trigger=trigger,
+            ):
+                return self._completed_index_snapshot(self.cache_store.load())
+
         cached_payload = cache_record.payload if cache_record is not None else None
         last_successful_refresh_at = cache_record.last_refresh_succeeded_at if cache_record is not None else None
         runtime_status = self._runtime_status()
@@ -510,7 +515,8 @@ class MarketSnapshotService:
                 stale_reason='market_snapshot_configuration_blocked',
                 invalidate_indices=include_indices,
             )
-            stored_record = self.cache_store.save(
+            stored_record = await asyncio.to_thread(
+                self.cache_store.save,
                 payload=stale_payload,
                 last_refresh_attempted_at=attempted_at,
                 last_refresh_succeeded_at=last_successful_refresh_at,
@@ -538,7 +544,8 @@ class MarketSnapshotService:
                 stale_reason=self._classify_refresh_failure_reason(exc),
                 invalidate_indices=include_indices,
             )
-            stored_record = self.cache_store.save(
+            stored_record = await asyncio.to_thread(
+                self.cache_store.save,
                 payload=stale_payload,
                 last_refresh_attempted_at=attempted_at,
                 last_refresh_succeeded_at=last_successful_refresh_at,
@@ -567,7 +574,8 @@ class MarketSnapshotService:
                 refresh_error = str(usd_krw_snapshot.get('detail') or snapshot.get('stale_reason') or 'snapshot degraded')
             else:
                 refresh_error = str(snapshot.get('stale_reason') or 'snapshot degraded')
-        stored_record = self.cache_store.save(
+        stored_record = await asyncio.to_thread(
+            self.cache_store.save,
             payload=snapshot,
             last_refresh_attempted_at=attempted_at,
             last_refresh_succeeded_at=(
