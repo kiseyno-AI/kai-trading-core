@@ -249,6 +249,21 @@ def test_delta_dispatch_batch_key_is_stable_and_changes_with_feedback_snapshot()
     assert _delta_dispatch_batch_key([redispatch_generation, second]) != key
 
 
+def test_delta_dispatch_batch_key_distinguishes_repeated_verified_recoveries() -> None:
+    row = _row(1, 101, '005930')
+    revocation = {'replacement_decision_snapshot_id': 'observation:market:repeated'}
+    row.submission_payload = {'revocation': revocation}
+    original = _delta_dispatch_batch_key([row])
+    revocation['recovery'] = {'status': 'pending', 'recovery_generation': 'a' * 64}
+    assert _delta_dispatch_batch_key([row]) == original
+    revocation['recovery']['status'] = 'authority_revalidated'
+    first = _delta_dispatch_batch_key([row])
+    assert first != original
+    assert _delta_dispatch_batch_key([row]) == first
+    revocation['recovery']['recovery_generation'] = 'b' * 64
+    assert _delta_dispatch_batch_key([row]) not in {first, original}
+
+
 def test_delta_dispatch_plan_id_keeps_suffix_within_exec_contract_limit() -> None:
     batch_key = '123456789abc'
     plan_id = _delta_dispatch_plan_id('core-' + ('x' * 180), batch_key)
