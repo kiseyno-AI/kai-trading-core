@@ -3239,3 +3239,14 @@ class BusinessLineDailyMetric(Base, TimestampMixin):
     turnover: Mapped[float | None] = mapped_column(Numeric(24, 2))
     turnover_share: Mapped[float | None] = mapped_column(Numeric(10, 6))
     classification_basis: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class MonitoringWaitView(Base):
+    """Display observations only. Never supplies order or sizing authority."""
+    __tablename__ = 'monitoring_wait_views'
+
+    market_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    source_market_date: Mapped[date] = mapped_column(Date, nullable=False)
+    revision: Mapped[str] = mapped_column(String(64), nullable=False)
+    observations: Mapped[list] = mapped_column(JSON, nullable=False)
+    built_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

@@ -117,11 +117,13 @@ from app.orders.next_open_execution import (
     async_normalize_next_open_target_trade_date,
     signal_decider_next_open_execution_service,
 )
+from app.orders import monitoring_wait_view
 from app.orders.portfolio_summary_service import portfolio_summary_service
 from app.orders.signal_decider_execution_outcomes import signal_decider_execution_outcome_service
 from app.quotes.display_prices import (
     DISPLAY_FALLBACK_SOURCES,
     build_display_price_fields,
+    display_price_batch,
 )
 from app.quotes.kis_realtime_prices import (
     KISRealtimeMonitoredSymbolSource,
@@ -2885,6 +2887,13 @@ class SignalDeciderExecIntegrationService:
         self._dashboard_cache: dict[tuple[str, str, str | None], DashboardReadModelCacheRecord] = {}
         self._dashboard_build_locks: dict[tuple[str, str, str | None], asyncio.Lock] = {}
         self._dashboard_refresh_tasks: dict[tuple[str, str | None, str | None], asyncio.Task] = {}
+        self._wait_view_state: dict[date, tuple[str | None, bool]] = {}
+        self._wait_view_lock = asyncio.Lock()
+        self._wait_view_rows: dict[date, list[dict[str, Any]]] = {}
+        self._wait_view_requests: dict[date, None] = {}
+        self._wait_view_retry_after: dict[date, float] = {}
+        self._wait_view_wakeup = asyncio.Event()
+        self._wait_view_dirty: set[date] = set()
         self._passive_wait_reads: dict[date, asyncio.Task[list[dict[str, Any]]]] = {}
         self._wait_price_observation_task: asyncio.Task[None] | None = None
         self._dashboard_refresh_state: dict[tuple[str, str | None, str | None], dict[str, Any]] = {}
@@ -6688,6 +6697,14 @@ class SignalDeciderExecIntegrationService:
         publish_realtime_observation: bool = True,
     ) -> dict[str, Any]:
         resolved_market_date = _normalize_date(market_date)
+        # Recheck corrections even for prepared historical sessions. Coalesce requests
+        # during validation and enforce the same cooldown on both success and failure.
+        if (resolved_market_date < _utcnow().astimezone(MARKET_TIME_ZONE).date()
+                and asyncio.get_running_loop().time() >= self._wait_view_retry_after.get(resolved_market_date, 0)
+                and len(self._wait_view_requests) < 8
+                and resolved_market_date not in self._wait_view_requests):
+            self._wait_view_requests[resolved_market_date] = None
+            self._wait_view_wakeup.set()
         should_publish_realtime_observation = bool(
             publish_realtime_observation
             and resolved_market_date
@@ -7711,17 +7728,7 @@ class SignalDeciderExecIntegrationService:
             market_date=market_date,
             trigger=trigger,
         )
-        passive_signal_wait_observations: list[dict[str, Any]] = []
-        try:
-            passive_signal_wait_observations = await self._read_passive_wait_observations(
-                market_date,
-            )
-        except Exception as exc:
-            logger.warning(
-                'Could not load passive signal WAIT observations for %s: %s',
-                market_date.isoformat(),
-                exc,
-            )
+        passive_signal_wait_observations = await self._dashboard_wait_rows(market_date)
         payload = await asyncio.to_thread(
             self._build_runtime_monitored_symbols_payload,
             board=board,
@@ -7744,6 +7751,94 @@ class SignalDeciderExecIntegrationService:
             payload=payload,
         )
         return payload
+
+    async def _dashboard_wait_rows(self, day: date) -> list[dict[str, Any]] | None:
+        try:
+            record = await asyncio.to_thread(monitoring_wait_view.read_view, day)
+            if record is not None:
+                self._wait_view_rows[day] = record.observations
+                if self._wait_view_state.get(day) != (record.revision, True):
+                    self._wait_view_state[day] = (record.revision, False)
+                return record.observations
+        except Exception:
+            logger.warning('Could not read the WAIT display view for %s', day, exc_info=True)
+        # Invalidate a partial cached result on the next successful maintenance pass.
+        self._wait_view_state[day] = (None, False)
+        return self._wait_view_rows.get(day)
+
+    async def refresh_wait_view(self, day: date) -> None:
+        """Validate off the HTTP path, once per trading date and source revision."""
+        async with self._wait_view_lock:
+            state = (None, False)
+            try:
+                source = await _async_previous_trading_day(day)
+                revision, stored = await asyncio.to_thread(monitoring_wait_view.source_revisions, day, source)
+                # Existing realtime validation may detect a change in upstream inputs
+                # beyond the compact source checks. Treat it only as an invalidation.
+                if stored != revision or day in self._wait_view_dirty:
+                    self._wait_view_dirty.discard(day)
+                    started = _utcnow()
+                    # An in-flight realtime read may have started before this revision.
+                    rows = await asyncio.to_thread(
+                        self._load_passive_signal_wait_observations,
+                        source_market_date=source, target_trade_date=day, require_complete=True,
+                    )
+                    latest, _ = await asyncio.to_thread(monitoring_wait_view.source_revisions, day, source)
+                    if revision != latest:
+                        raise RuntimeError('WAIT inputs changed during validation')
+                    if not await asyncio.to_thread(
+                        monitoring_wait_view.publish_view, day, source, revision, rows, started,
+                    ):
+                        raise RuntimeError('A newer WAIT view already exists')
+                state = (revision, True)
+            except Exception:
+                self._wait_view_dirty.add(day)
+                logger.warning('WAIT display update deferred for %s', day, exc_info=True)
+
+            key = self._dashboard_cache_key(DASHBOARD_ENDPOINT_MONITORED_SYMBOLS, day, None)
+            async with self._dashboard_build_locks.setdefault(key, asyncio.Lock()):
+                if self._wait_view_state.get(day) != state:
+                    self._wait_view_state[day] = state
+                    self._dashboard_cache.pop(key, None)
+
+    async def maintain_wait_view(self) -> None:
+        loop = asyncio.get_running_loop()
+        next_check = 0.0
+        while True:
+            self._wait_view_wakeup.clear()
+            now = _utcnow().astimezone(MARKET_TIME_ZONE)
+            day = now.date()
+            try:
+                urgent = day in self._wait_view_dirty and loop.time() >= self._wait_view_retry_after.get(day, 0)
+                if (loop.time() >= next_check or urgent) and get_krx_exchange_calendar_day(day).is_open:
+                    before = self._wait_view_state.get(day)
+                    await self.refresh_wait_view(day)
+                    next_check = loop.time() + 60
+                    if not self._wait_view_state[day][1]:
+                        self._wait_view_retry_after[day] = next_check
+                    if before != self._wait_view_state.get(day) and self._wait_view_state[day][1]:
+                        await self.list_runtime_monitored_symbols(
+                            market_date=day, refresh=False, trigger='wait_view_warmup',
+                            publish_realtime_observation=False,
+                        )
+                if self._wait_view_requests:
+                    past = next(iter(self._wait_view_requests))
+                    try:
+                        if past < day and get_krx_exchange_calendar_day(past).is_open:
+                            await self.refresh_wait_view(past)
+                    finally:
+                        self._wait_view_retry_after[past] = loop.time() + 60
+                        del self._wait_view_requests[past]
+                        if self._wait_view_requests:
+                            # Drain other dates serially without delaying the next current-session check.
+                            self._wait_view_wakeup.set()
+            except Exception:
+                logger.warning('WAIT display maintenance deferred', exc_info=True)
+            try:
+                remaining = next_check - loop.time()
+                await asyncio.wait_for(self._wait_view_wakeup.wait(), timeout=remaining if remaining > 0 else 60)
+            except asyncio.TimeoutError:
+                pass
 
     async def _read_passive_wait_observations(self, day: date) -> list[dict[str, Any]]:
         # Share only in-progress validation. A later read must see replacements and exits.
@@ -7786,6 +7881,12 @@ class SignalDeciderExecIntegrationService:
                 watches,
                 now=_utcnow(),
             )
+            saved = self._wait_view_rows.get(target_trade_date)
+            if (saved is not None and self._wait_view_state.get(target_trade_date, (None, False))[1]
+                    and monitoring_wait_view.display_rows(observations) != saved):
+                self._wait_view_dirty.add(target_trade_date)
+                self._wait_view_state[target_trade_date] = (None, False)
+                self._wait_view_wakeup.set()
         except Exception:
             logger.exception('Could not refresh WAIT price observations for %s', target_trade_date)
 
@@ -7794,6 +7895,7 @@ class SignalDeciderExecIntegrationService:
         *,
         source_market_date: date,
         target_trade_date: date,
+        require_complete: bool = False,
     ) -> list[dict[str, Any]]:
         recovery = wait_price_observations.recovery_watches(target_trade_date)
         legacy = {watch.decision_snapshot_id for watch in recovery if watch.buy_direction is None}
@@ -7831,8 +7933,16 @@ class SignalDeciderExecIntegrationService:
                 )
             )
         except Exception:
+            if require_complete:
+                raise
             logger.warning('Could not load current WAIT decisions', exc_info=True)
             generation_state = {}
+        if require_complete:
+            validation = generation_state.get('generation_validation') or {}
+            for item in validation.get('validations') or ():
+                details = item.get('details') or {}
+                if details.get('error_type') or details.get('reason') == 'durable_generation_revalidation_failed':
+                    raise RuntimeError('Incomplete WAIT source validation')
 
         snapshots = [
             snapshot for snapshot in generation_state.get('snapshots') or []
@@ -7916,15 +8026,16 @@ class SignalDeciderExecIntegrationService:
             integration=overview['integration'],
             runtime=runtime_read_model,
         )
-        items = [
-            self._build_runtime_board_item(
-                item=item,
-                market_date=market_date,
-                symbol_metadata_map=symbol_metadata_map,
-                runtime_status=runtime['status'],
-            )
-            for item in overview_items
-        ]
+        with display_price_batch((row.get("symbol") for row in overview_items), market_date=market_date):
+            items = [
+                self._build_runtime_board_item(
+                    item=item,
+                    market_date=market_date,
+                    symbol_metadata_map=symbol_metadata_map,
+                    runtime_status=runtime['status'],
+                )
+                for item in overview_items
+            ]
         activity_coverage = self._build_runtime_daily_board_activity_coverage(
             items=items,
             runtime=runtime_read_model,
@@ -7969,9 +8080,13 @@ class SignalDeciderExecIntegrationService:
             PortfolioHoldingSymbolMembership | None
         ) = None,
         live_exec_monitoring_membership: ExecRuntimeMonitoredSymbolMembership | None = None,
-        passive_signal_wait_observations: Sequence[dict[str, Any]] = (),
+        passive_signal_wait_observations: Sequence[dict[str, Any]] | None = (),
     ) -> dict[str, Any]:
         resolved_market_date = date.fromisoformat(str(board['market_date']))
+        wait_complete = (
+            passive_signal_wait_observations is not None
+            and self._wait_view_state.get(resolved_market_date, (None, False))[1]
+        )
         if live_portfolio_holding_membership is not None:
             live_holding_symbols = set(
                 live_portfolio_holding_membership.symbols
@@ -8038,7 +8153,7 @@ class SignalDeciderExecIntegrationService:
             *live_exec_monitoring_symbols,
         }
         passive_signal_wait_by_symbol: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for observation in passive_signal_wait_observations:
+        for observation in passive_signal_wait_observations or ():
             if isinstance(observation, dict) and (
                 symbol := _normalize_optional_text(observation.get('symbol'))
             ):
@@ -8055,75 +8170,77 @@ class SignalDeciderExecIntegrationService:
             if self._should_include_monitored_symbol_group(grouped_items)
         }
         realtime_symbols = self._prioritized_runtime_symbols_for_realtime(included_groups)
-        items = [
-            self._build_runtime_monitored_symbol_item(
-                symbol=symbol,
-                items=included_groups[symbol],
-                runtime_status=board['runtime']['status'],
-                market_date=resolved_market_date,
-            )
-            for symbol in realtime_symbols
-        ]
-        included_symbols = {item['symbol'] for item in items}
-        symbol_metadata_map = self._load_symbol_metadata_map(
-            (direct_membership_symbols - included_symbols) | passive_signal_wait_by_symbol.keys()
-        )
-        passive_signal_wait_by_symbol = {
-            symbol: observations
-            for symbol, observations in passive_signal_wait_by_symbol.items()
-            if symbol in symbol_metadata_map
-            and _normalize_optional_text(
-                symbol_metadata_map[symbol].get('market'),
-                lowercase=True,
-            )
-            in {'krx', 'kospi', 'kosdaq', 'konex'}
-        }
-        missing_symbols = sorted(
-            (
-                direct_membership_symbols
-                | set(passive_signal_wait_by_symbol)
-            )
-            - included_symbols
-        )
-        if missing_symbols:
-            items.extend(
-                (
-                    self._build_passive_signal_wait_observation_item(
-                        observations=passive_signal_wait_by_symbol[symbol],
-                        market_date=resolved_market_date,
-                        metadata=symbol_metadata_map[symbol],
-                    )
-                    if (
-                        symbol in passive_signal_wait_by_symbol
-                        and not bool(
-                            live_holding_symbols is not None
-                            and symbol in live_holding_symbols
-                        )
-                        and symbol not in live_exec_monitoring_symbols
-                    )
-                    else self._build_direct_runtime_membership_item(
-                        symbol=symbol,
-                        market_date=resolved_market_date,
-                        metadata=symbol_metadata_map.get(symbol),
-                        held_position=bool(
-                            live_holding_symbols is not None
-                            and symbol in live_holding_symbols
-                        ),
-                        exec_monitoring_active=(
-                            symbol in live_exec_monitoring_symbols
-                        ),
-                    )
+        display_symbols = set(included_groups) | direct_membership_symbols | passive_signal_wait_by_symbol.keys()
+        with display_price_batch(display_symbols, market_date=resolved_market_date):
+            items = [
+                self._build_runtime_monitored_symbol_item(
+                    symbol=symbol,
+                    items=included_groups[symbol],
+                    runtime_status=board['runtime']['status'],
+                    market_date=resolved_market_date,
                 )
-                for symbol in missing_symbols
+                for symbol in realtime_symbols
+            ]
+            included_symbols = {item['symbol'] for item in items}
+            symbol_metadata_map = self._load_symbol_metadata_map(
+                (direct_membership_symbols - included_symbols) | passive_signal_wait_by_symbol.keys()
             )
-        item_by_symbol = {item['symbol']: item for item in items}
-        ranking_groups = dict(included_groups)
-        ranking_groups.update(
-            {
-                symbol: [item_by_symbol[symbol]]
-                for symbol in missing_symbols
+            passive_signal_wait_by_symbol = {
+                symbol: observations
+                for symbol, observations in passive_signal_wait_by_symbol.items()
+                if symbol in symbol_metadata_map
+                and _normalize_optional_text(
+                    symbol_metadata_map[symbol].get('market'),
+                    lowercase=True,
+                )
+                in {'krx', 'kospi', 'kosdaq', 'konex'}
             }
-        )
+            missing_symbols = sorted(
+                (
+                    direct_membership_symbols
+                    | set(passive_signal_wait_by_symbol)
+                )
+                - included_symbols
+            )
+            if missing_symbols:
+                items.extend(
+                    (
+                        self._build_passive_signal_wait_observation_item(
+                            observations=passive_signal_wait_by_symbol[symbol],
+                            market_date=resolved_market_date,
+                            metadata=symbol_metadata_map[symbol],
+                        )
+                        if (
+                            symbol in passive_signal_wait_by_symbol
+                            and not bool(
+                                live_holding_symbols is not None
+                                and symbol in live_holding_symbols
+                            )
+                            and symbol not in live_exec_monitoring_symbols
+                        )
+                        else self._build_direct_runtime_membership_item(
+                            symbol=symbol,
+                            market_date=resolved_market_date,
+                            metadata=symbol_metadata_map.get(symbol),
+                            held_position=bool(
+                                live_holding_symbols is not None
+                                and symbol in live_holding_symbols
+                            ),
+                            exec_monitoring_active=(
+                                symbol in live_exec_monitoring_symbols
+                            ),
+                        )
+                    )
+                    for symbol in missing_symbols
+                )
+            item_by_symbol = {item['symbol']: item for item in items}
+            ranking_groups = dict(included_groups)
+            ranking_groups.update(
+                {
+                    symbol: [item_by_symbol[symbol]]
+                    for symbol in missing_symbols
+                }
+            )
         for symbol in passive_signal_wait_by_symbol.keys() & ranking_groups.keys():
             ranking_groups[symbol] = [
                 *ranking_groups[symbol], {'passive_wait_observation': True},
@@ -8186,6 +8303,10 @@ class SignalDeciderExecIntegrationService:
             output_item_count=len(items),
             refresh_state=refresh_state,
         )
+        if not wait_complete:
+            freshness.update(is_partial=True, is_stale=True)
+            if freshness['status'] == DASHBOARD_FRESHNESS_STATUS_FRESH:
+                freshness['status'] = DASHBOARD_FRESHNESS_STATUS_STALE
         payload = {
             'request': {
                 'market_date': board['market_date'],
@@ -8202,7 +8323,8 @@ class SignalDeciderExecIntegrationService:
             },
             'source_coverage': {
                 'membership_complete': bool(
-                    holdings_membership_complete
+                    wait_complete
+                    and holdings_membership_complete
                     and live_exec_membership_complete
                 ),
                 'live_holdings': (
@@ -8863,7 +8985,6 @@ class SignalDeciderExecIntegrationService:
         live_holding_symbols = None
         live_portfolio_holding_membership = None
         live_exec_monitoring_membership = None
-        passive_signal_wait_observations: list[dict[str, Any]] = []
         if symbol is None:
             background_trigger = f'{trigger}:dashboard_background_refresh'
             live_portfolio_holding_membership = (
@@ -8881,16 +9002,6 @@ class SignalDeciderExecIntegrationService:
                 market_date=target_trade_date,
                 trigger=background_trigger,
             )
-            try:
-                passive_signal_wait_observations = await self._read_passive_wait_observations(
-                    target_trade_date,
-                )
-            except Exception as exc:
-                logger.warning(
-                    'Could not load passive signal WAIT observations for %s: %s',
-                    target_trade_date.isoformat(),
-                    exc,
-                )
         await self._store_dashboard_caches_from_overview(
             market_date=target_trade_date,
             symbol=symbol,
@@ -8901,9 +9012,6 @@ class SignalDeciderExecIntegrationService:
                 live_portfolio_holding_membership
             ),
             live_exec_monitoring_membership=live_exec_monitoring_membership,
-            passive_signal_wait_observations=(
-                passive_signal_wait_observations
-            ),
         )
 
     def _finalize_dashboard_refresh_task(
@@ -8943,7 +9051,6 @@ class SignalDeciderExecIntegrationService:
             PortfolioHoldingSymbolMembership | None
         ) = None,
         live_exec_monitoring_membership: ExecRuntimeMonitoredSymbolMembership | None = None,
-        passive_signal_wait_observations: Sequence[dict[str, Any]] = (),
     ) -> None:
         if symbol:
             detail_cache_key = self._dashboard_cache_key(
@@ -9012,6 +9119,7 @@ class SignalDeciderExecIntegrationService:
                 monitored_lock
             )
         async with monitored_lock:
+            passive_signal_wait_observations = await self._dashboard_wait_rows(market_date)
             monitored = await asyncio.to_thread(
                 self._build_runtime_monitored_symbols_payload,
                 board=board,
