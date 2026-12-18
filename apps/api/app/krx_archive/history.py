@@ -121,6 +121,15 @@ def import_bars(db, rows):
     return dict(counts)
 
 
+def read_archive(path: Path):
+    if path.is_symlink() or not path.is_file():
+        raise FileNotFoundError(path)
+    db = sqlite3.connect(path.absolute().as_uri() + '?mode=ro&immutable=1', uri=True)
+    db.execute('PRAGMA query_only=ON')
+    db.execute('PRAGMA trusted_schema=OFF')
+    return closing(db)
+
+
 def build(root, name, importer, rows, snapshot):
     """A completed stage is immutable. Keep a failed stage out of readers' paths."""
     if not re.fullmatch('[a-z_]+', name) or not root.is_absolute() or not root.is_dir() or root.is_symlink():
