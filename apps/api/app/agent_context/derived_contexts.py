@@ -393,6 +393,7 @@ class DailyPriceContextService:
         run_id: int | None = None,
         include_retry_metadata: bool = False,
         authoritative_market_scope: Mapping[str, Any] | None = None,
+        reuse_matching_contexts: bool = False,
     ) -> dict[str, Any]:
         normalized_market_date = market_date if isinstance(market_date, date) else date.fromisoformat(market_date)
         target_symbols = list(dict.fromkeys(
@@ -465,6 +466,7 @@ class DailyPriceContextService:
                 market_date=normalized_market_date,
                 rows=rows,
                 exact_symbols=authority_symbols,
+                **({'reuse_matching_contexts': True} if reuse_matching_contexts else {}),
                 run_id=run_id,
                 **(
                     {

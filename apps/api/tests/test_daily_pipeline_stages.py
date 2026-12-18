@@ -9976,6 +9976,16 @@ class DailyPipelineStageServiceTests(unittest.TestCase):
         self.assertNotIn('items', result['price_contexts'])
         finalize_scope.assert_not_called()
 
+        with (
+            patch('app.eod.daily_pipeline_stages.daily_price_context_service.rebuild_for_market_date',
+                  side_effect=RuntimeError('stop before publication')) as context,
+            self.assertRaisesRegex(RuntimeError, 'stop before publication'),
+        ):
+            service._execute_stage(
+                **call_kwargs, point_in_time_recovery=True, exact_scope_symbols=call_kwargs['symbols'], run_id=7,
+            )
+        self.assertTrue(context.call_args.kwargs['reuse_matching_contexts'])
+
     def test_unscoped_technical_stage_uses_the_context_selected_universe(
         self,
     ) -> None:

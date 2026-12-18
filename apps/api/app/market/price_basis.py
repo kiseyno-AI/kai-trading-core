@@ -4,6 +4,7 @@ import logging
 from datetime import date, datetime, timezone
 
 from sqlalchemy import Date, String, select, text
+from sqlalchemy.exc import DBAPIError
 
 from app.core.numbers import finite_float
 from app.market.clock import KST
@@ -150,13 +151,19 @@ def sector_reference_breaks(symbols: list[str], start: date, end: date, cutoff: 
                    CASE WHEN json_typeof(e.payload->'change') = 'number'
                         THEN (e.payload->>'change')::numeric END AS delta,
                    e.payload->>'change_pct' AS pct
-            FROM daily_pykrx_enrichment_rows e
-            JOIN symbols s ON s.id = e.symbol_id AND s.symbol = e.scope_key
-            WHERE e.category = 'sector_classification' AND e.scope_type = 'symbol'
-              AND e.source = 'pykrx' AND e.market IN ('KOSPI', 'KOSDAQ')
-              AND e.market_date BETWEEN :start AND :end AND s.symbol = ANY(:symbols)
-              AND e.payload->>'market' = e.market
-              AND e.captured_at < :cutoff AND e.updated_at < :cutoff AND e.created_at < :cutoff
+            FROM symbols s
+            JOIN LATERAL (
+                SELECT * FROM daily_pykrx_enrichment_rows e
+                WHERE e.symbol_id = s.id AND e.category = 'sector_classification'
+                  AND e.scope_type = 'symbol' AND e.source = 'pykrx' AND e.market IN ('KOSPI', 'KOSDAQ')
+                  AND e.market_date BETWEEN :start AND :end
+                  AND e.payload->>'market' = e.market
+                  AND e.captured_at < :cutoff AND e.updated_at < :cutoff AND e.created_at < :cutoff
+                -- Keep the symbol/date/category index scan separate from the redundant
+                -- scope check. Flattening can scan two entire per-symbol histories.
+                OFFSET 0
+            ) e ON s.symbol = e.scope_key
+            WHERE s.symbol = ANY(:symbols)
         ), pairs AS (
             SELECT *, price - delta AS reference, lag(price) OVER series AS prior,
                    lag(market_date) OVER series AS previous, lag(id) OVER series AS prior_id,
@@ -166,8 +173,27 @@ def sector_reference_breaks(symbols: list[str], start: date, end: date, cutoff: 
         )
         SELECT * FROM pairs WHERE prior > 0 AND price > 0 AND reference > 0 AND reference <> prior
     """)
-    with session_scope(statement_timeout_ms=15000, lock_timeout_ms=750) as db:
-        rows = db.execute(query, dict(symbols=symbols, start=start, end=end, cutoff=cutoff)).all()
+
+    def fetch(batch):
+        with session_scope(statement_timeout_ms=15000, lock_timeout_ms=750) as db:
+            return db.execute(query, dict(symbols=batch, start=start, end=end, cutoff=cutoff)).all()
+
+    try:
+        rows = fetch(symbols)
+    except DBAPIError as exc:
+        # PostgreSQL uses 57014 for both timeout and explicit cancellation.
+        # Only retry the known English server diagnostic. Other locales fail closed.
+        diag = getattr(exc.orig, 'diag', None)
+        if (len(symbols) < 2 or getattr(exc.orig, 'sqlstate', None) != '57014'
+                or getattr(diag, 'message_primary', '') != 'canceling statement due to statement timeout'):
+            raise
+        # Window partitions never span symbols. Retry once in fresh transactions,
+        # retaining the original observation cutoff and requiring every batch.
+        size = (len(symbols) + 3) // 4
+        logger.warning('Sector reference query timed out for %d symbols, retrying in batches of %d', len(symbols), size)
+        rows = []
+        for i in range(0, len(symbols), size):
+            rows.extend(fetch(symbols[i:i + size]))
     breaks = {}
     invalid_percentages = 0
     for row in rows:
