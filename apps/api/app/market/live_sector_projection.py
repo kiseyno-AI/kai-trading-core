@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import logging
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time
 from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
@@ -28,19 +29,31 @@ LIVE_SECTOR_PROJECTION_SOURCE = 'core_verified_pykrx_sector_plus_kis_current_ses
 LIVE_SECTOR_PROJECTION_MAX_AGE_SECONDS = 360
 LIVE_SECTOR_PROJECTION_MAX_FUTURE_SKEW_SECONDS = 30
 LIVE_SECTOR_PROJECTION_CACHE_TTL_SECONDS = 30
+LIVE_SECTOR_PROJECTION_RETRY_SECONDS = 5
+LIVE_SECTOR_MINUTE_CACHE_TTL_SECONDS = 60
 LIVE_SECTOR_PROJECTION_INITIAL_COHORT_SYMBOLS = 8
 LIVE_SECTOR_PROJECTION_MAX_COHORT_SYMBOLS = 32
 LIVE_SECTOR_PROJECTION_MIN_MARKET_CAP_COVERAGE_RATIO = Decimal('0.60')
 LIVE_SECTOR_PROJECTION_QUOTE_CONCURRENCY = 4
+LIVE_SECTOR_REST_START_INTERVAL_SECONDS = 0.5
 KRX_REGULAR_SESSION_OPEN = time(9, 0)
 KRX_REGULAR_SESSION_CLOSE = time(15, 30)
 SUPPORTED_MARKETS = frozenset({'KOSPI', 'KOSDAQ'})
 
 
 @dataclass(frozen=True)
-class _ProjectionCacheEntry:
+class _CacheEntry:
     stored_at: datetime
     payload: dict[str, Any]
+
+    def within_ttl(self, checked_at: datetime, seconds: int) -> bool:
+        return 0 <= (checked_at - self.stored_at).total_seconds() < seconds
+
+
+def _observe_build(task: asyncio.Task[dict[str, Any]]) -> None:
+    # There may be no HTTP waiter left to retrieve a failed build.
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logging.getLogger(__name__).warning('sector_projection_build_failed kind=%s', type(error).__name__)
 
 
 class LiveSectorProjectionService:
@@ -85,8 +98,12 @@ class LiveSectorProjectionService:
         )
         self.cache_ttl_seconds = max(0, int(cache_ttl_seconds))
         self.quote_concurrency = max(1, int(quote_concurrency))
-        self._cache_lock = asyncio.Lock()
-        self._cache: dict[tuple[str, ...], _ProjectionCacheEntry] = {}
+        self._rest_slots = asyncio.Semaphore(self.quote_concurrency)
+        self._rest_start_lock = asyncio.Lock()
+        self._next_rest_start = 0.0
+        self._pending_rest = 0
+        self._cache: dict[tuple[str, ...], _CacheEntry] = {}
+        self._minute_quotes: dict[str, _CacheEntry] = {}
         self._inflight: dict[tuple[str, ...], asyncio.Task[dict[str, Any]]] = {}
 
     async def get_projection(
@@ -99,7 +116,6 @@ class LiveSectorProjectionService:
         if not normalized_symbol:
             raise ValueError('symbol is required')
 
-        checked_at = _aware_utc(self._now())
         market_state = await self._load_market_state()
         session_date = _market_state_date(market_state)
         state_name = str(_value(market_state, 'state') or '').strip().upper()
@@ -181,13 +197,14 @@ class LiveSectorProjectionService:
             str(identity['sector_name']),
             session_date.isoformat(),
             str(cohort['membership_sha256']),
+            str(cohort['sector_market_cap']),
         )
         projection, served_from_cache = await self._load_or_build_dynamic_projection(
             cache_key=cache_key,
             market=market,
             session_date=session_date,
             cohort=cohort,
-            checked_at=checked_at,
+            checked_at=_aware_utc(self._now()),
         )
         return {
             'schema_version': LIVE_SECTOR_PROJECTION_SCHEMA_VERSION,
@@ -371,69 +388,62 @@ class LiveSectorProjectionService:
         cohort: dict[str, Any],
         checked_at: datetime,
     ) -> tuple[dict[str, Any], bool]:
-        task: asyncio.Task[dict[str, Any]] | None
-        async with self._cache_lock:
-            self._prune_cache(checked_at)
-            cached = self._cache.get(cache_key)
-            if cached is not None and self._cached_projection_is_current(
-                cached,
-                checked_at=checked_at,
-            ):
-                return copy.deepcopy(cached.payload), True
-            task = self._inflight.get(cache_key)
-            if task is not None and task.done():
-                # A cancelled waiter may leave a finished build here. Only the
-                # timestamp-checked cache above may reuse completed results.
-                self._inflight.pop(cache_key, None)
-                task = None
-            if task is None:
-                task = asyncio.create_task(
-                    self._build_dynamic_projection(
-                        market=market,
-                        session_date=session_date,
-                        cohort=copy.deepcopy(cohort),
-                        checked_at=checked_at,
-                    ),
-                    name='live-sector-projection',
+        self._prune_cache(checked_at)
+        cached = self._cache.get(cache_key)
+        if cached is not None and self._cached_projection_is_current(
+            cached,
+            checked_at=checked_at,
+        ):
+            return copy.deepcopy(cached.payload), True
+
+        async def build_and_cache() -> dict[str, Any]:
+            # The producer owns publication even if every HTTP waiter times out.
+            try:
+                payload = await self._build_dynamic_projection(
+                    market=market,
+                    session_date=session_date,
+                    cohort=cohort,
                 )
-                self._inflight[cache_key] = task
-        try:
-            payload = await asyncio.shield(task)
-        finally:
-            if task.done():
-                async with self._cache_lock:
-                    if self._inflight.get(cache_key) is task:
-                        self._inflight.pop(cache_key, None)
-        async with self._cache_lock:
-            self._cache[cache_key] = _ProjectionCacheEntry(
-                stored_at=_aware_utc(self._now()),
-                payload=copy.deepcopy(payload),
-            )
-        return payload, False
+                self._cache[cache_key] = _CacheEntry(
+                    stored_at=_aware_utc(self._now()),
+                    payload=payload,
+                )
+                return payload
+            finally:
+                self._inflight.pop(cache_key, None)
+
+        # No suspension point between lookup and registration on the API loop.
+        task = self._inflight.get(cache_key)
+        if task is None:
+            task = asyncio.create_task(build_and_cache(), name='live-sector-projection')
+            task.add_done_callback(_observe_build)
+            self._inflight[cache_key] = task
+        return copy.deepcopy(await asyncio.shield(task)), False
 
     def _prune_cache(self, checked_at: datetime) -> None:
-        ttl = timedelta(seconds=self.cache_ttl_seconds)
-        expired = [
-            key
-            for key, entry in self._cache.items()
-            if checked_at < entry.stored_at or checked_at - entry.stored_at >= ttl
-        ]
-        for key in expired:
-            self._cache.pop(key, None)
+        self._cache = {
+            key: entry for key, entry in self._cache.items()
+            if entry.within_ttl(checked_at, self.cache_ttl_seconds)
+        }
+        self._minute_quotes = {
+            symbol: entry for symbol, entry in self._minute_quotes.items()
+            if entry.within_ttl(checked_at, LIVE_SECTOR_MINUTE_CACHE_TTL_SECONDS)
+        }
 
     def _cached_projection_is_current(
         self,
-        entry: _ProjectionCacheEntry,
+        entry: _CacheEntry,
         *,
         checked_at: datetime,
     ) -> bool:
-        if self.cache_ttl_seconds <= 0:
-            return False
-        age = checked_at - entry.stored_at
-        if age < timedelta(0) or age >= timedelta(seconds=self.cache_ttl_seconds):
-            return False
         if entry.payload.get('status') != 'ready':
-            return True
+            return entry.within_ttl(checked_at, LIVE_SECTOR_PROJECTION_RETRY_SECONDS)
+        cohort = entry.payload['cohort']
+        if (
+            cohort['live_symbol_count'] < len(cohort['symbols'])
+            and not entry.within_ttl(checked_at, LIVE_SECTOR_PROJECTION_RETRY_SECONDS)
+        ):
+            return False
         observed_at = _aware_datetime(entry.payload.get('observed_at'))
         return observed_at is not None and _observation_is_current(
             observed_at,
@@ -448,12 +458,10 @@ class LiveSectorProjectionService:
         market: str,
         session_date: date,
         cohort: dict[str, Any],
-        checked_at: datetime,
     ) -> dict[str, Any]:
         benchmark = await self._load_current_benchmark(
             market=market,
             session_date=session_date,
-            checked_at=checked_at,
         )
         if benchmark is None:
             return _dynamic_unavailable(
@@ -463,15 +471,12 @@ class LiveSectorProjectionService:
                 missing_fields=['current_session_benchmark'],
             )
 
-        semaphore = asyncio.Semaphore(self.quote_concurrency)
-
         async def load_quote(member: dict[str, Any]) -> dict[str, Any]:
-            async with semaphore:
-                quote = await self._load_current_quote(
-                    symbol=str(member['symbol']),
-                    session_date=session_date,
-                    checked_at=checked_at,
-                )
+            quote = await self._load_current_quote(
+                symbol=str(member['symbol']),
+                session_date=session_date,
+                checked_at=_aware_utc(self._now()),
+            )
             return {
                 **member,
                 **quote,
@@ -480,6 +485,27 @@ class LiveSectorProjectionService:
         quoted_members = await asyncio.gather(
             *(load_quote(member) for member in cohort['symbols'])
         )
+        completed_at = _aware_utc(self._now())
+
+        def still_current(row: dict[str, Any]) -> bool:
+            observed_at = _aware_datetime(row.get('observed_at'))
+            return observed_at is not None and _observation_is_current(
+                observed_at,
+                session_date=session_date,
+                checked_at=completed_at,
+                max_age_seconds=self.max_age_seconds,
+            )
+
+        if not still_current(benchmark):
+            return _dynamic_unavailable(
+                market_date=session_date,
+                cohort=cohort,
+                reason='current_session_market_benchmark_unavailable',
+                missing_fields=['current_session_benchmark'],
+            )
+        for member in quoted_members:
+            if member.get('quote_status') == 'available' and not still_current(member):
+                member.update(_unavailable_quote('kis_quote_not_current_session'))
         live_members = [
             member
             for member in quoted_members
@@ -542,7 +568,6 @@ class LiveSectorProjectionService:
         *,
         market: str,
         session_date: date,
-        checked_at: datetime,
     ) -> dict[str, Any] | None:
         try:
             snapshot = await self.market_snapshot_loader()
@@ -584,7 +609,7 @@ class LiveSectorProjectionService:
             or not _observation_is_current(
                 observed_at,
                 session_date=session_date,
-                checked_at=checked_at,
+                checked_at=_aware_utc(self._now()),
                 max_age_seconds=self.max_age_seconds,
             )
         ):
@@ -619,16 +644,43 @@ class LiveSectorProjectionService:
             return realtime
         if getattr(self.quote_client, 'use_mock', None) is not False:
             return _unavailable_quote('real_kis_quote_client_unavailable')
+        cached = self._minute_quotes.get(symbol)
+        if cached is not None and cached.within_ttl(checked_at, LIVE_SECTOR_MINUTE_CACHE_TTL_SECONDS):
+            observed_at = _aware_datetime(cached.payload['observed_at'])
+            if observed_at is not None and _observation_is_current(
+                observed_at,
+                session_date=session_date,
+                checked_at=checked_at,
+                max_age_seconds=self.max_age_seconds,
+            ):
+                return cached.payload
+        # Bound queued work to one cold prefetch and one touch-sized cohort.
+        if self._pending_rest >= 2 * self.max_cohort_symbols:
+            return _unavailable_quote('kis_quote_queue_full')
+        self._pending_rest += 1
         try:
-            raw = await self.quote_client.fetch_domestic_intraday_prices(symbol=symbol)
+            async with self._rest_slots:
+                # Space starts across sectors without reserving future shared KIS slots.
+                loop = asyncio.get_running_loop()
+                async with self._rest_start_lock:
+                    delay = self._next_rest_start - loop.time()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    self._next_rest_start = loop.time() + LIVE_SECTOR_REST_START_INTERVAL_SECONDS
+                raw = await self.quote_client.fetch_domestic_intraday_prices(symbol=symbol)
         except Exception:
             return _unavailable_quote('kis_quote_request_failed')
-        return _normalize_current_session_rest_quote(
+        finally:
+            self._pending_rest -= 1
+        quote = _normalize_current_session_rest_quote(
             raw,
             session_date=session_date,
-            checked_at=checked_at,
+            checked_at=_aware_utc(self._now()),
             max_age_seconds=self.max_age_seconds,
         )
+        if self.cache_ttl_seconds > 0 and quote['quote_status'] == 'available':
+            self._minute_quotes[symbol] = _CacheEntry(_aware_utc(self._now()), quote)
+        return quote
 
     def _current_realtime_quote(
         self,

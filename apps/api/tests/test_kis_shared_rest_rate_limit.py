@@ -691,3 +691,19 @@ def test_core_rechecks_only_one_expired_write_batch_before_http(monkeypatch, cor
         asyncio.run(request)
         assert len(starts) == 1
         assert len(writes) >= 4
+
+
+def test_quote_audit_measures_shared_admission_including_failed_wait(monkeypatch, core_http_boundary):
+    from app.core import audit_logging
+
+    events = []
+    monkeypatch.setattr(audit_logging, 'log_upstream_event', events.append)
+    client = KISClient(use_mock=False)
+    asyncio.run(client.fetch_domestic_quote('005930'))
+    core_http_boundary[0].chmod(0o755)
+    with pytest.raises(kis_module.KISClientError):
+        asyncio.run(client.fetch_domestic_quote('005930'))
+    assert len(events) == 2
+    assert [event['status_code'] for event in events] == [200, None]
+    for event in events:
+        assert 0 <= event['kis_shared_admission_ms'] <= event['duration_ms']

@@ -4,6 +4,7 @@ import unittest
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -179,6 +180,229 @@ def _minute_quote(
 
 
 class LiveSectorProjectionServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_long_cold_build_retries_failures_and_expired_minutes_only(self) -> None:
+        checked_at = CHECKED_AT
+
+        class SlowClient(FakeQuoteClient):
+            async def fetch_domestic_intraday_prices(self, symbol: str) -> dict:
+                nonlocal checked_at
+                self.calls.append(symbol)
+                if len(self.calls) == 9:
+                    checked_at += timedelta(seconds=77)
+                if len(self.calls) in (29, 30):
+                    raise TimeoutError
+                return _minute_quote()
+
+        rest = SlowClient()
+        service = LiveSectorProjectionService(
+            sector_rows_loader=FakeRowsLoader(_sector_rows(market_caps=(1,) * 50)),
+            market_state_loader=lambda: _async_value(_market_state()),
+            market_snapshot_loader=lambda: _async_value(_snapshot()),
+            realtime_price_service=FakeRealtimePriceService({}),
+            quote_client=rest,
+            now=lambda: checked_at,
+        )
+        with patch('app.market.live_sector_projection.LIVE_SECTOR_REST_START_INTERVAL_SECONDS', 0):
+            first = await service.get_projection(symbol='1', source_market_date=SOURCE_DATE)
+            self.assertEqual(first['status'], 'unavailable')
+            self.assertEqual(first['cohort']['live_market_cap_coverage_ratio'], 0.56)
+            checked_at += timedelta(seconds=5)
+            retry = await service.get_projection(symbol='2', source_market_date=SOURCE_DATE)
+            self.assertEqual(retry['status'], 'ready')
+            self.assertEqual(retry['cohort']['live_market_cap_coverage_ratio'], 0.6)
+            self.assertEqual(rest.calls[30:], rest.calls[:8] + ['000029', '000030'])
+
+    async def test_distinct_sectors_share_the_slow_lane_and_do_not_build_a_backlog(self) -> None:
+        rows = _sector_rows()
+        for row in rows:
+            row['payload']['sector_name'] = row['symbol']
+        starts = []
+        release = asyncio.Event()
+
+        class SlowClient(FakeQuoteClient):
+            async def fetch_domestic_intraday_prices(self, symbol: str) -> dict:
+                starts.append(asyncio.get_running_loop().time())
+                await release.wait()
+                return _minute_quote()
+
+        service = LiveSectorProjectionService(
+            sector_rows_loader=FakeRowsLoader(rows),
+            market_state_loader=lambda: _async_value(_market_state()),
+            market_snapshot_loader=lambda: _async_value(_snapshot()),
+            realtime_price_service=FakeRealtimePriceService({}),
+            quote_client=SlowClient(),
+            max_cohort_symbols=1,
+            now=lambda: CHECKED_AT,
+        )
+        requests = [
+            asyncio.create_task(service.get_projection(symbol=row['symbol'], source_market_date=SOURCE_DATE))
+            for row in rows
+        ]
+        await asyncio.wait(requests, timeout=2, return_when=asyncio.FIRST_COMPLETED)
+        release.set()
+        results = await asyncio.gather(*requests)
+        self.assertEqual(len(starts), 2)
+        self.assertGreaterEqual(starts[1] - starts[0], 0.49)
+        self.assertEqual(sorted(row['status'] for row in results), ['ready', 'ready', 'unavailable'])
+
+    async def test_slow_snapshot_does_not_extend_minute_quote_reuse(self) -> None:
+        checked_at = CHECKED_AT
+
+        async def snapshot() -> dict:
+            nonlocal checked_at
+            if checked_at != CHECKED_AT:
+                checked_at += timedelta(seconds=45)
+                result = _snapshot()
+                market = result['markets']['kospi']
+                for row in (market, market['index_leg']):
+                    row['provider_observed_at'] = '2026-11-05T10:01:15+09:00'
+                return result
+            return _snapshot()
+
+        rest = FakeQuoteClient({'000001': _minute_quote()})
+        service = LiveSectorProjectionService(
+            sector_rows_loader=FakeRowsLoader(_sector_rows(market_caps=(100,))),
+            market_state_loader=lambda: _async_value(_market_state()),
+            market_snapshot_loader=snapshot,
+            realtime_price_service=FakeRealtimePriceService({}),
+            quote_client=rest,
+            now=lambda: checked_at,
+        )
+        first = await service.get_projection(symbol='1', source_market_date=SOURCE_DATE)
+        self.assertEqual(first['status'], 'ready')
+        checked_at += timedelta(seconds=31)
+        rest.quotes.clear()
+        refreshed = await service.get_projection(symbol='1', source_market_date=SOURCE_DATE)
+        self.assertEqual(refreshed['status'], 'unavailable')
+        self.assertEqual(refreshed['reason'], 'current_session_sector_quote_coverage_below_threshold')
+        self.assertEqual(len(rest.calls), 2)
+
+    async def test_slow_peer_cannot_extend_expiring_evidence(self) -> None:
+        checked_at = CHECKED_AT
+        realtime = _realtime_quotes()
+        realtime['000001']['price_as_of'] = '2026-11-05T09:54:02+09:00'
+        del realtime['000002']
+
+        class SlowPeer(FakeQuoteClient):
+            async def fetch_domestic_intraday_prices(self, symbol: str) -> dict:
+                nonlocal checked_at
+                checked_at += timedelta(seconds=6)
+                return _minute_quote()
+
+        service = LiveSectorProjectionService(
+            sector_rows_loader=FakeRowsLoader(_sector_rows()),
+            market_state_loader=lambda: _async_value(_market_state()),
+            market_snapshot_loader=lambda: _async_value(_snapshot()),
+            realtime_price_service=FakeRealtimePriceService(realtime),
+            quote_client=SlowPeer(),
+            now=lambda: checked_at,
+        )
+        result = await service.get_projection(symbol='1', source_market_date=SOURCE_DATE)
+        self.assertEqual(result['status'], 'unavailable')
+        self.assertEqual(result['cohort']['live_market_cap_coverage_ratio'], 0.5)
+
+    async def test_concurrent_sectors_share_one_rest_concurrency_limit(self) -> None:
+        rows = _sector_rows(market_caps=(50, 50))
+        rows[-1]['payload']['sector_name'] = 'another sector'
+        first_started = asyncio.Event()
+        release = asyncio.Event()
+        second_snapshot = asyncio.Event()
+        snapshots = 0
+
+        async def snapshot() -> dict:
+            nonlocal snapshots
+            snapshots += 1
+            if snapshots == 2:
+                second_snapshot.set()
+            return _snapshot()
+
+        class SlowClient(FakeQuoteClient):
+            async def fetch_domestic_intraday_prices(self, symbol: str) -> dict:
+                self.calls.append(symbol)
+                first_started.set()
+                await release.wait()
+                return _minute_quote()
+
+        rest = SlowClient()
+        service = LiveSectorProjectionService(
+            sector_rows_loader=FakeRowsLoader(rows),
+            market_state_loader=lambda: _async_value(_market_state()),
+            market_snapshot_loader=snapshot,
+            realtime_price_service=FakeRealtimePriceService({}),
+            quote_client=rest,
+            quote_concurrency=1,
+            now=lambda: CHECKED_AT,
+        )
+        first = asyncio.create_task(service.get_projection(symbol='1', source_market_date=SOURCE_DATE))
+        await asyncio.wait_for(first_started.wait(), timeout=2)
+        second = asyncio.create_task(service.get_projection(symbol='2', source_market_date=SOURCE_DATE))
+        await asyncio.wait_for(second_snapshot.wait(), timeout=2)
+        await asyncio.sleep(0)
+        calls_before_release = list(rest.calls)
+        release.set()
+        results = await asyncio.gather(first, second)
+        self.assertEqual(calls_before_release, ['000001'])
+        self.assertEqual([row['status'] for row in results], ['ready', 'ready'])
+
+    async def test_ready_partial_can_fill_its_missing_member_after_five_seconds(self) -> None:
+        checked_at = CHECKED_AT
+        rest = FakeQuoteClient({'000001': _minute_quote()})
+        service = LiveSectorProjectionService(
+            sector_rows_loader=FakeRowsLoader(_sector_rows(market_caps=(70, 30))),
+            market_state_loader=lambda: _async_value(_market_state()),
+            market_snapshot_loader=lambda: _async_value(_snapshot()),
+            realtime_price_service=FakeRealtimePriceService({}),
+            quote_client=rest,
+            now=lambda: checked_at,
+        )
+        first = await service.get_projection(symbol='1', source_market_date=SOURCE_DATE)
+        self.assertEqual(first['status'], 'ready')
+        self.assertEqual(first['cohort']['live_symbol_count'], 1)
+        rest.quotes['000002'] = _minute_quote()
+        checked_at += timedelta(seconds=4)
+        cached = await service.get_projection(symbol='1', source_market_date=SOURCE_DATE)
+        self.assertTrue(cached['served_from_cache'])
+        checked_at += timedelta(seconds=1)
+        refreshed = await service.get_projection(symbol='1', source_market_date=SOURCE_DATE)
+        self.assertEqual(refreshed['cohort']['live_symbol_count'], 2)
+        self.assertEqual(rest.calls, ['000001', '000002', '000002'])
+
+    async def test_retry_only_fetches_missing_minutes_and_prefers_new_ticks(self) -> None:
+        checked_at = CHECKED_AT
+        realtime = FakeRealtimePriceService({})
+        rest = FakeQuoteClient({'000002': _minute_quote(), '000003': _minute_quote()})
+        service = LiveSectorProjectionService(
+            sector_rows_loader=FakeRowsLoader(_sector_rows()),
+            market_state_loader=lambda: _async_value(_market_state()),
+            market_snapshot_loader=lambda: _async_value(_snapshot()),
+            realtime_price_service=realtime,
+            quote_client=rest,
+            now=lambda: checked_at,
+        )
+        first = await service.get_projection(symbol='000001', source_market_date=SOURCE_DATE)
+        self.assertEqual(first['status'], 'unavailable')
+        self.assertEqual(len(rest.calls), 3)
+
+        rest.quotes['000001'] = _minute_quote()
+        realtime.quotes['000002'] = _realtime_quotes()['000002']
+        checked_at += timedelta(seconds=1)
+        waiting = await service.get_projection(symbol='000002', source_market_date=SOURCE_DATE)
+        self.assertEqual(waiting['status'], 'unavailable')
+        self.assertEqual(len(rest.calls), 3)
+        checked_at += timedelta(seconds=4)
+        retry = await service.get_projection(symbol='000002', source_market_date=SOURCE_DATE)
+        self.assertEqual(retry['status'], 'ready')
+        self.assertEqual(rest.calls[3:], ['000001'])
+        self.assertEqual(retry['cohort']['symbols'][1]['quote_source'], 'kis_realtime_ws')
+
+        checked_at += timedelta(seconds=31)
+        refreshed = await service.get_projection(symbol='000001', source_market_date=SOURCE_DATE)
+        self.assertEqual(refreshed['status'], 'ready')
+        self.assertEqual(len(rest.calls), 4)
+        checked_at += timedelta(seconds=31)
+        await service.get_projection(symbol='000001', source_market_date=SOURCE_DATE)
+        self.assertEqual(rest.calls[4:], ['000001', '000003'])
+
     async def test_cancelled_waiter_does_not_leave_a_reusable_stale_projection(self) -> None:
         checked_at = CHECKED_AT
         started = asyncio.Event()
@@ -208,6 +432,12 @@ class LiveSectorProjectionServiceTests(unittest.IsolatedAsyncioTestCase):
             await request
         release.set()
         self.assertEqual((await builds[0])['status'], 'ready')
+
+        # A caller timing out during prefetch must not trigger a second cold build.
+        checked_at += timedelta(seconds=5)
+        retry = await service.get_projection(symbol='000002', source_market_date=SOURCE_DATE)
+        self.assertTrue(retry['served_from_cache'])
+        self.assertEqual(len(builds), 1)
 
         checked_at += timedelta(minutes=7)
         result = await service.get_projection(

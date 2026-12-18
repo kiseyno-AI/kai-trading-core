@@ -463,6 +463,8 @@ async def request_with_audit(
                 and code not in request.headers.get('authorization', '')
             ):
                 payload['kis_msg_cd'] = code
+        if service == 'kis' and 'kis_shared_admission_ms' in request.extensions:
+            payload['kis_shared_admission_ms'] = request.extensions['kis_shared_admission_ms']
         log_upstream_event(payload)
 
 

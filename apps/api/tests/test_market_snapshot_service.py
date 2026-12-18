@@ -487,6 +487,22 @@ class InMemoryFXSnapshotStore:
 
 
 class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_snapshot_read_keeps_event_loop_running_during_cache_wait(self) -> None:
+        loop = asyncio.get_running_loop()
+        ready = threading.Event()
+
+        class SlowStore(InMemoryCacheStore):
+            def load(self):
+                loop.call_soon_threadsafe(ready.set)
+                if not ready.wait(timeout=1):
+                    raise TimeoutError('event loop blocked by the database read')
+                return super().load()
+
+        service = MarketSnapshotService(cache_store=SlowStore())
+        settings.kis_use_mock = False
+        with self.assertRaisesRegex(MarketSnapshotUnavailableError, 'cache is empty'):
+            await service.get_market_snapshot()
+
     async def test_snapshot_retains_verified_same_session_intraday_context_after_restart(self) -> None:
         settings.kis_use_mock = False
         settings.market_snapshot_kis_use_real = True
