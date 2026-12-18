@@ -901,8 +901,16 @@ class MarketSnapshotService:
     async def _fetch_market_index_row(
         self, kis_api_client: KISClient, target: MarketSnapshotTarget,
     ) -> dict[str, Any]:
-        async with quote_connections(kis_api_client):
-            return await self._read_market_index_row(kis_api_client, target)
+        for attempt in range(2):
+            try:
+                async with quote_connections(kis_api_client):
+                    return await self._read_market_index_row(kis_api_client, target)
+            except KISClientError as exc:
+                if attempt or not exc.retryable:
+                    raise
+                # Restart the whole proof on a fresh connection before publishing a failure.
+                logger.warning('Retrying KIS index proof for %s: %s', target.label, type(exc.__cause__ or exc).__name__)
+                await asyncio.sleep(0.2)
 
     async def _read_market_index_row(
         self, kis_api_client: KISClient, target: MarketSnapshotTarget,
@@ -923,6 +931,8 @@ class MarketSnapshotService:
                     )
                 )
             except Exception as exc:  # noqa: BLE001 - preserve optional proof failure
+                if isinstance(exc, KISClientError) and exc.retryable:
+                    raise
                 index_time_result = exc
             index_payload = await kis_api_client.fetch_market_index_price(
                 index_code=target.index_code
