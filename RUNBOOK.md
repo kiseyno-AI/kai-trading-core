@@ -1497,3 +1497,37 @@ chase limit when confirmed with a timestamped quote. Core checks KIS
 multi-quote snapshots in batches during the regular session and also uses
 the best ask carried on trade messages. Multi-quote evidence uses receipt
 time, so the history can miss quotes between samples.
+
+### Optional KRX research tape
+
+Set `KRX_RESEARCH_TAPE_DIR` to an existing private absolute directory on the
+research volume. The default is off. Live Core copies validated, subscribed
+H0STCNT0 trades, accepted H0STASP0 depth and existing REST snapshots into a
+bounded queue. This adds no registrations, remote requests, production SQL,
+order or agent work. The independent writer stores KST session files named
+`krx-YYYY-MM-DD.sqlite3`. Missing storage, less than 2 GiB free or queue pressure
+can lose observations. Check `realtime_prices.research_tape` in KIS health
+for write errors, rejected rows, duplicates and drops. Archive closed files
+offline according to available space. Unset the path and restart when idle to disable.
+
+Read `observations` offline using read-only SQLite. Compare both exchange
+and receipt timestamps against the decision cutoff. A REST sample has no
+exchange time. Depth is ten ordered arrays of ask, bid, ask size, bid size.
+Auction and VI reference prices in existing packets are indicative only.
+No preopen subscription or inferred VI event is created. The `minute_bars`
+view computes observed OHLCV and volume-weighted prices from confirmed trades.
+Its volume_gap can detect internal gaps but cannot prove full-minute coverage.
+Exec remains the source of broker order events and linked fills. Use its
+weekly slippage export for validated decision-time execution evidence.
+
+Trade capture is independent of closing-price persistence. Only subscribed
+regular-session trades with matching business date and exchange time qualify.
+Inactive or unverified sessions exclude trades even if their prices are valid.
+The live recorder can run without closing-price history. Mock mode never starts it.
+Health reports pre-queue exclusions in `research_excluded_trades`. Stale
+frames over 30 seconds are invalid. The existing book check is stricter at
+two seconds. While disk space remains low, the writer drops failed batches
+and waits one second between attempts. The queue can fill and dropped counts
+can rise rapidly. Shutdown allows two seconds to drain. A timeout warning
+reports the queue length, excluding the batch already held by the writer.
+Files use SQLite schema version 1.

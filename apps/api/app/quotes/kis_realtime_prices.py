@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable
 from zoneinfo import ZoneInfo
 
 import websockets
@@ -36,6 +36,9 @@ from app.quotes.monitoring_session_history import (
     MonitoringSessionHistory,
     monitoring_session_history,
 )
+
+if TYPE_CHECKING:
+    from app.quotes.research_tape import ResearchTape
 
 logger = logging.getLogger(__name__)
 
@@ -324,11 +327,15 @@ class KISRealtimeOrderbook:
 class KISRealtimePriceService:
     def __init__(
         self, *, client: KISClient | None = None, session_history: MonitoringSessionHistory | None = None,
+        research_tape: ResearchTape | None = None,
     ) -> None:
         self.client = client or kis_client
         self._task: asyncio.Task[None] | None = None
         self._wait_orderbook_task: asyncio.Task[None] | None = None
         self._session_history = session_history
+        self._research_tape = research_tape
+        self._research_errors = 0
+        self._research_excluded = 0
         self._session_history_task: asyncio.Task[None] | None = None
         self._pending_session_history: dict[date, dict[str, MonitoringLastQuote | None]] = {}
         self._websocket: Any = None
@@ -621,6 +628,17 @@ class KISRealtimePriceService:
             return
         if self._task is not None and not self._task.done():
             return
+        directory = settings.krx_research_tape_dir.strip()
+        if directory and not settings.kis_use_mock and self._research_tape is None:
+            try:
+                from app.quotes.research_tape import ResearchTape
+
+                tape = ResearchTape(directory)
+                tape.start()
+                self._research_tape = tape
+            except Exception:
+                self._research_errors += 1
+                logger.warning('Optional KRX research recorder unavailable')
         self._stop_requested = False
         self._subscription_changed_event = asyncio.Event()
         self._source_refresh_lock = asyncio.Lock()
@@ -685,7 +703,20 @@ class KISRealtimePriceService:
             # The checkpoint's file write must finish before the final flush.
             await asyncio.gather(history_task, return_exceptions=True)
         await self._flush_session_history()
+        tape, self._research_tape = self._research_tape, None
+        if tape is not None:
+            try:
+                await asyncio.to_thread(tape.stop)
+            except Exception:
+                self._research_errors += 1
         self._set_status('stopped')
+
+    def _offer_research(self, **event: Any) -> None:
+        if self._research_tape is not None:
+            try:
+                self._research_tape.offer(event)
+            except Exception:
+                self._research_errors += 1
 
     async def _run_session_checkpoints(self) -> None:
         while not self._stop_requested:
@@ -1457,6 +1488,12 @@ class KISRealtimePriceService:
                         'ask_price': _to_json_number(ask) if valid_book else None,
                     }
 
+                if self._research_tape is not None:
+                    self._offer_research(
+                        source='rest', symbol=symbol, received_at=received_at, observed_at=None,
+                        price=price, bid=bid if valid_book else None, ask=ask if valid_book else None,
+                    )
+
             # Non-WAIT monitoring samples provide display prices, never passive execution evidence.
             if symbol not in wait_symbols:
                 continue
@@ -1983,10 +2020,18 @@ class KISRealtimePriceService:
                     bid=bid, ask=ask, bid_size=int(bid_size), ask_size=int(ask_size),
                     as_of=as_of, received_at=received_at,
                 )
-                observations.append((symbol, self._orderbooks[symbol]))
+                observations.append((symbol, self._orderbooks[symbol], offset))
         from app.agent_context.wait_price_observations import wait_price_observations
 
-        for symbol, book in observations:
+        for symbol, book, offset in observations:
+            if self._research_tape is not None:
+                self._offer_research(
+                    source=KIS_REALTIME_ORDERBOOK_TR_ID, symbol=symbol,
+                    observed_at=book.as_of, received_at=book.received_at,
+                    bid=book.bid, ask=book.ask, bid_size=book.bid_size, ask_size=book.ask_size,
+                    depth=[[values[offset + col + level] for col in (3, 13, 23, 33)] for level in range(10)],
+                    auction_price=values[offset + 47],
+                )
             wait_price_observations.observe_ask(
                 symbol, book.ask, book.ask_size, price_as_of=book.as_of, received_at=book.received_at,
                 source='kis_orderbook_websocket',
@@ -2057,13 +2102,29 @@ class KISRealtimePriceService:
                 if message.startswith(f'0|{self._price_tr_id()}|'):
                     self._health['metrics']['invalid_trade_frames'] += 1
             return []
+        verified = []
         with self._state_lock:
             self._health['metrics']['price_messages_received'] += 1
             self._health['metrics']['prices_ingested'] += len(ticks)
             self._health['last_price_received_at'] = _isoformat(received_at)
             for tick in ticks:
                 self._prices[tick.symbol] = tick
-                self._collect_session_trade_locked(tick)
+                accepted = self._collect_session_trade_locked(tick)
+                if self._research_tape is not None:
+                    if accepted:
+                        verified.append(tick)
+                    else:
+                        self._research_excluded += 1
+        for tick in verified:
+            raw = tick.raw_fields
+            self._offer_research(
+                source=KIS_REALTIME_PRICE_TR_ID, symbol=tick.symbol, observed_at=tick.price_as_of,
+                received_at=tick.received_at, price=tick.current_price, volume=raw.get('CNTG_VOL'),
+                cumulative_volume=raw.get('ACML_VOL'), turnover=tick.turnover, vwap=raw.get('WGHN_AVRG_STCK_PRC'),
+                strength=raw.get('CTTR'), buy_volume=raw.get('SHNU_CNTG_SMTN'), sell_volume=raw.get('SELN_CNTG_SMTN'),
+                bid=tick.bid_price, ask=tick.ask_price, bid_size=raw.get('BIDP_RSQN1'),
+                ask_size=raw.get('ASKP_RSQN1'), vi_reference=raw.get('VI_STND_PRC'), halted=tick.trade_halt,
+            )
         from app.agent_context.wait_price_observations import wait_price_observations
 
         for tick in ticks:
@@ -2087,9 +2148,9 @@ class KISRealtimePriceService:
             wait_price_observations.observe(tick)
         return [tick.to_public_dict() for tick in ticks]
 
-    def _collect_session_trade_locked(self, tick: KISRealtimePriceTick) -> None:
+    def _collect_session_trade_locked(self, tick: KISRealtimePriceTick) -> bool:
         if (
-            self._session_history is None
+            (self._session_history is None and self._research_tape is None)
             or not self._health.get('market_session_active')
             or tick.symbol not in self._subscribed_symbols
             or tick.trade_halt
@@ -2097,7 +2158,7 @@ class KISRealtimePriceService:
             or not tick.current_price.is_finite()
             or tick.current_price <= 0
         ):
-            return
+            return False
         opened_at = _parse_iso_datetime(self._health.get('market_session_open_at'))
         closed_at = _parse_iso_datetime(self._health.get('market_session_close_at'))
         local = tick.price_as_of.astimezone(KST)
@@ -2108,11 +2169,14 @@ class KISRealtimePriceService:
             or tick.raw_fields.get('BSOP_DATE') != local.strftime('%Y%m%d')
             or tick.raw_fields.get('STCK_CNTG_HOUR') != local.strftime('%H%M%S')
         ):
-            return
+            return False
+        if self._session_history is None:
+            return True
         session = self._pending_session_history.setdefault(local.date(), {})
         previous = session.get(tick.symbol)
         if previous is None or tick.price_as_of >= previous.as_of:
             session[tick.symbol] = MonitoringLastQuote(tick.current_price, tick.price_as_of)
+        return True
 
     def ingest_price_fields(
         self,
@@ -2307,6 +2371,14 @@ class KISRealtimePriceService:
         with self._state_lock:
             self._sync_health_symbols_locked()
             payload = copy.deepcopy(self._health)
+        if self._research_tape is not None:
+            try:
+                payload['research_tape'] = self._research_tape.stats()
+                payload['research_excluded_trades'] = self._research_excluded
+            except Exception:
+                self._research_errors += 1
+        if self._research_errors:
+            payload['research_tape_errors'] = self._research_errors
         last_message_received_at = payload.get('last_message_received_at')
         if last_message_received_at:
             try:
