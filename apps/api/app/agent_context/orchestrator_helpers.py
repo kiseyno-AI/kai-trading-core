@@ -222,23 +222,28 @@ def _canonical_decider_source_context(value: Any) -> Any:
     return value
 
 
-def build_decider_source_context_generation(
-    item: dict[str, Any],
-) -> dict[str, Any]:
-    canonical_context = _canonical_decider_source_context(
+def _encode_source_context(item: dict[str, Any]) -> dict[str, Any]:
+    return jsonable_encoder(_canonical_decider_source_context(
         strip_runtime_session_fields(item)
-    )
+    ))
+
+
+def _source_context_fingerprint(context: dict[str, Any]) -> str:
     encoded = json.dumps(
-        jsonable_encoder(canonical_context),
+        context,
         ensure_ascii=False,
         sort_keys=True,
         separators=(',', ':'),
     )
+    return 'sha256:' + hashlib.sha256(encoded.encode('utf-8')).hexdigest()
+
+
+def build_decider_source_context_generation(
+    item: dict[str, Any],
+) -> dict[str, Any]:
     return {
         'schema_version': DECIDER_SOURCE_CONTEXT_GENERATION_SCHEMA_VERSION,
-        'fingerprint': (
-            'sha256:' + hashlib.sha256(encoded.encode('utf-8')).hexdigest()
-        ),
+        'fingerprint': _source_context_fingerprint(_encode_source_context(item)),
     }
 
 
@@ -755,7 +760,16 @@ def durable_decider_source_context_fingerprint_matches(
     if expected_fingerprint == observed_fingerprint:
         return True
 
-    projected = _durable_decider_source_context(refreshed_source_context)
+    # Only these subtrees change during legacy replay. Encode the rest once,
+    # including history and factor rows, then hash the full sorted object for
+    # every candidate. Nothing is cached across symbols or refreshes.
+    fixed = _durable_decider_source_context(refreshed_source_context)
+    projected: dict[str, Any] = {
+        key: fixed.pop(key)
+        for key in ('company', 'context_provenance', 'agent_feedback_eligibility', 'macro_context')
+        if key in fixed
+    }
+    encoded_fixed = _encode_source_context(fixed)
     legacy_metadata_variants = [
         projected,
         _restore_legacy_replay_metadata(
@@ -822,13 +836,11 @@ def durable_decider_source_context_fingerprint_matches(
                     'knowledge_cutoff_applied'
                 ] = marker
                 legacy_projections.append(legacy_projection)
-    legacy_fingerprints = {
-        build_decider_source_context_generation(legacy_projection)[
-            'fingerprint'
-        ]
-        for legacy_projection in legacy_projections
-    }
-    return expected_fingerprint in legacy_fingerprints
+    return any(
+        _source_context_fingerprint(encoded_fixed | _encode_source_context(variant))
+        == expected_fingerprint
+        for variant in legacy_projections
+    )
 
 
 def build_durable_decider_input_generation(

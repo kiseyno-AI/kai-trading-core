@@ -338,7 +338,6 @@ def test_dispatch_authority_source_locks_use_one_deadlock_safe_order() -> None:
         'agent_context_feedback_failures',
         'agent_context_feedback_runs',
         'broker_orders',
-        'current_market_snapshot_cache',
         'daily_action_summaries',
         'daily_advanced_value_factor_results',
         'daily_beta_factor_results',
@@ -373,8 +372,8 @@ def test_dispatch_authority_source_locks_use_one_deadlock_safe_order() -> None:
     ]
     assert statements == [
         (
-            'LOCK TABLE signal_decider_execution_plan_items '
-            'IN SHARE ROW EXCLUSIVE MODE NOWAIT'
+            'LOCK TABLE signal_decider_execution_plan_items, '
+            'current_market_snapshot_cache IN EXCLUSIVE MODE NOWAIT'
         ),
         (
             f"LOCK TABLE {', '.join(expected_source_tables)} "
@@ -629,6 +628,37 @@ def test_plan_refresh_fails_closed_after_bounded_revision_conflicts() -> None:
         0.2,
         0.4,
     ]
+
+
+@pytest.mark.parametrize('model', [SignalDeciderExecutionPlanItem, CurrentMarketSnapshotCache])
+@pytest.mark.parametrize('writer_first', [True, False])
+def test_dispatch_proof_serializes_row_locking_writers_before_lock_upgrade(
+    model, writer_first: bool,
+) -> None:
+    if engine.dialect.name != 'postgresql':
+        pytest.skip('requires PostgreSQL relation locks')
+
+    # Even an empty result takes ROW SHARE before locking individual tuples.
+    read = select(model.id).where(False)
+    with Session(bind=engine) as writer, Session(bind=engine) as proof:
+        proof.execute(text("SET LOCAL lock_timeout = '500ms'"))
+        writer.execute(text("SET LOCAL lock_timeout = '500ms'"))
+        if writer_first:
+            writer.execute(read.with_for_update())
+            with pytest.raises(_PlanRefreshRevisionConflict):
+                _lock_dispatch_authority_source_tables(proof)
+            proof.rollback()
+            writer.rollback()
+            _lock_dispatch_authority_source_tables(proof)
+        else:
+            _lock_dispatch_authority_source_tables(proof)
+            writer.execute(read)
+            with pytest.raises(OperationalError) as error:
+                writer.execute(read.with_for_update())
+            assert error.value.orig.sqlstate == '55P03'
+            writer.rollback()
+            proof.rollback()
+            writer.execute(read.with_for_update())
 
 
 def test_dispatch_authority_source_locks_fence_real_postgres_writers_and_proofs(
