@@ -74,6 +74,27 @@ def evaluate_trade_halt_reasons(snapshot: dict[str, Any]) -> tuple[list[str], li
     return blocking, watchlist
 
 
+def evaluate_single_price_reasons(snapshot: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Screen new entries using explicit KIS single-price trading designations."""
+    payload = snapshot.get('snapshot_payload')
+    raw = payload.get('raw') if isinstance(payload, dict) else None
+    if not isinstance(raw, dict):
+        return [], []
+
+    def designated(field: str) -> bool:
+        return str(raw.get(field)).strip().upper() == 'Y'
+
+    blocking: list[str] = []
+    _append_reason(blocking, 'single_price_low_liquidity', when=designated('low_current_yn'))
+    _append_reason(blocking, 'single_price_liquidation', when=designated('sltr_yn'))
+    _append_reason(
+        blocking,
+        'single_price_short_overheat',
+        when=designated('short_over_yn') and snapshot.get('short_overheat_class_code') in ('과열지정', '과열연장'),
+    )
+    return blocking, []
+
+
 def evaluate_dormancy_reasons(snapshot: dict[str, Any]) -> tuple[list[str], list[str]]:
     """Block symbols with no trading over the recent sessions.
 
@@ -110,6 +131,7 @@ def evaluate_market_risk_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
         evaluate_volatility_interruption_reasons,
         evaluate_disclosure_reasons,
         evaluate_trade_halt_reasons,
+        evaluate_single_price_reasons,
         evaluate_dormancy_reasons,
     ):
         blocking, watchlist = evaluator(snapshot)

@@ -5,6 +5,11 @@ from unittest.mock import AsyncMock, patch
 
 from sqlalchemy import delete, select
 
+from app.agent_context.eligibility import (
+    build_agent_feedback_role_funnel,
+    load_agent_feedback_eligibility_records,
+)
+from app.agent_context.run_modes import FEEDBACK_SCOPE_MODE_DECIDER_SCOPE_FAST_PATH
 from app.db import engine, session_scope
 from app.db_models import (
     DailyMarketRiskFilterResult,
@@ -51,6 +56,27 @@ def _snapshot_receipts(collection):
 
 
 class MarketRiskEvaluatorTests(unittest.TestCase):
+    def test_single_price_requires_a_confirmed_kis_designation(self) -> None:
+        for fields, reason in (
+            ({'low_current_yn': ' Y '}, 'single_price_low_liquidity'),
+            ({'sltr_yn': 'Y'}, 'single_price_liquidation'),
+            ({'short_over_yn': 'Y', 'short_over_cls_code': '과열지정 '}, 'single_price_short_overheat'),
+            ({'short_over_yn': 'Y', 'short_over_cls_code': '과열연장'}, 'single_price_short_overheat'),
+            ({'short_over_yn': 'N', 'short_over_cls_code': '과열예고'}, None),
+            ({'short_over_yn': 'Y', 'short_over_cls_code': '과열예고'}, None),
+            ({'short_over_yn': 'N', 'short_over_cls_code': '과열지정'}, None),
+            ({'ssts_hot_yn': 'Y', 'vi_cls_code': 'Y', 'low_current_yn': 'N'}, None),
+            ({'low_current_yn': 'unknown', 'sltr_yn': None}, None),
+            ({}, None),
+        ):
+            with self.subTest(fields=fields):
+                snapshot = build_market_risk_snapshot(
+                    symbol='005745', market_date='2026-12-17', quote_response={'output': fields},
+                )
+                result = build_market_risk_filter_result_from_snapshot(snapshot)
+                self.assertEqual(result['passed_filter'], reason is None)
+                self.assertEqual(result['filter_payload']['blocking_reasons'], [reason] if reason else [])
+
     def test_unknown_vi_evidence_is_conservatively_watchlisted_and_auditable(self) -> None:
         snapshot = {
             'symbol': '005930',
@@ -699,6 +725,33 @@ class MarketRiskFilterPersistenceIntegrationTests(unittest.IsolatedAsyncioTestCa
             ['market_warning_01', 'investment_caution'],
         )
         self.assertNotIn('market_warning_code', stored_filters[0])
+
+    async def test_low_liquidity_is_a_completed_exclusion_and_clears_on_exact_rebuild(self) -> None:
+        symbol = self.symbols[0]
+        inputs = [MarketRiskSymbolInput(symbol=symbol, name_ko='테스트', market='KOSPI')]
+        output = self.snapshot_service.client.responses[symbol]['output']
+        for flag in ('Y', 'N'):
+            output['low_current_yn'] = flag
+            with patch.object(self.snapshot_service, '_load_symbol_rows', return_value=(inputs, [symbol], [])):
+                result = await self.filter_service.rebuild_for_market_date(
+                    market_date=self.market_date, symbols=[symbol], exact_scope_symbols=[symbol], run_id=self.run_id,
+                )
+            self.assertEqual(result['successful_stock_codes'], [symbol])
+            self.assertEqual(result['retry_debt_stock_codes'], [])
+            self.assertEqual(result['summary']['screening_rejected_count'], int(flag == 'Y'))
+            records = load_agent_feedback_eligibility_records(
+                market_date=self.market_date, requested_symbols=[symbol], apply_entry_economics=False,
+            )
+            self.assertEqual(
+                [reason['code'] for reason in records[0]['hard_block_reasons']],
+                ['market_risk_single_price_low_liquidity'] if flag == 'Y' else [],
+            )
+            roles = ['short-term-decider', 'signal-decider']
+            funnel = build_agent_feedback_role_funnel(
+                records=records, roles=roles, requested_symbols=[symbol], candidate_symbols=[symbol],
+                feedback_scope_mode=FEEDBACK_SCOPE_MODE_DECIDER_SCOPE_FAST_PATH,
+            )
+            self.assertEqual(funnel['role_symbols'], {role: [symbol] if flag == 'N' else [] for role in roles})
 
     async def test_targeted_exact_retry_preserves_unaffected_filter_rows(
         self,
