@@ -529,7 +529,7 @@ class LiveSectorProjectionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['status'], 'ready')
         self.assertEqual(result['cohort']['selected_symbol_count'], 12)
         self.assertEqual(result['cohort']['market_cap_coverage_ratio'], 0.6)
-        self.assertEqual(result['cohort']['max_symbols'], 32)
+        self.assertEqual(result['cohort']['max_symbols'], 33)
         self.assertEqual(realtime.calls, [f'{index:06d}' for index in range(1, 13)])
         self.assertEqual(rest.calls, [])
         self.assertEqual(result['projection']['sector_return_pct'], 2.0)
@@ -552,6 +552,36 @@ class LiveSectorProjectionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['cohort']['selected_symbol_count'], 8)
         self.assertEqual(realtime.calls, [f'{index:06d}' for index in range(1, 9)])
 
+    async def test_one_extra_member_can_complete_coverage_but_never_waives_live_proof(self) -> None:
+        # 32 of 55 equally weighted members fall short. The 33rd reaches exactly 60%.
+        rest = FakeQuoteClient()
+        options = dict(
+            sector_rows_loader=FakeRowsLoader(_sector_rows(market_caps=(1,) * 55)),
+            market_state_loader=lambda: _async_value(_market_state()),
+            market_snapshot_loader=lambda: _async_value(_snapshot()),
+            realtime_price_service=FakeRealtimePriceService(_uniform_realtime_quotes(32)),
+            quote_client=rest,
+            now=lambda: CHECKED_AT,
+        )
+        capped = await LiveSectorProjectionService(**options, max_cohort_symbols=32).get_projection(
+            symbol='1', source_market_date=SOURCE_DATE,
+        )
+        self.assertEqual(capped['reason'], 'sector_cohort_market_cap_coverage_below_threshold')
+        self.assertEqual(rest.calls, [])
+        saturated = LiveSectorProjectionService(**options)
+        saturated._pending_rest = 64
+        queued = await saturated.get_projection(symbol='1', source_market_date=SOURCE_DATE)
+        self.assertEqual(queued['cohort']['symbols'][-1]['missing_reason'], 'kis_quote_queue_full')
+        self.assertEqual(rest.calls, [])
+        missing = await LiveSectorProjectionService(**options).get_projection(symbol='1', source_market_date=SOURCE_DATE)
+        self.assertEqual(missing['reason'], 'current_session_sector_quote_coverage_below_threshold')
+        self.assertEqual(rest.calls, ['000033'])
+        rest.quotes['000033'] = _minute_quote()
+        ready = await LiveSectorProjectionService(**options).get_projection(symbol='1', source_market_date=SOURCE_DATE)
+        self.assertEqual(ready['status'], 'ready')
+        self.assertEqual(ready['cohort']['live_market_cap_coverage_ratio'], 0.6)
+        self.assertEqual(ready['cohort']['live_symbol_count'], 33)
+
     async def test_adaptive_cohort_still_blocks_when_default_hard_cap_cannot_cover(self) -> None:
         realtime = FakeRealtimePriceService(_uniform_realtime_quotes(60))
         rest = FakeQuoteClient()
@@ -568,7 +598,7 @@ class LiveSectorProjectionServiceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result['status'], 'unavailable')
         self.assertEqual(result['reason'], 'sector_cohort_market_cap_coverage_below_threshold')
-        self.assertEqual(result['cohort']['selected_symbol_count'], 32)
+        self.assertEqual(result['cohort']['selected_symbol_count'], 33)
         self.assertEqual(realtime.calls, [])
         self.assertEqual(rest.calls, [])
 
