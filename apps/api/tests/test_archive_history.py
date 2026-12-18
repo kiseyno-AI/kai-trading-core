@@ -32,3 +32,21 @@ def test_failed_stage_is_not_published(tmp_path):
     with pytest.raises(ValueError):
         build(tmp_path, 'bars', invalid, None, 'sample')
     assert not list(tmp_path.glob('*.sqlite3'))
+
+def test_cli_rejects_live_data_sources_and_changed_snapshot(tmp_path):
+    from app.krx_archive.history import main
+    output = tmp_path / 'output'
+    output.mkdir()
+    for stage in ['bars', 'risk', 'flow', 'filings']:
+        with pytest.raises(SystemExit):
+            main([stage, '--archive', str(output), '--input-dir', str(tmp_path)])
+    path = tmp_path / 'industry.csv'
+    path.write_text('industry,series,observation_date,value,unit,known_at,source\n'
+                    'energy,oil,2025-02-28,50,USD,2026-10-02T03:01:00Z,prices\n')
+    args = ['supplements', '--archive', str(output), '--input-dir', str(tmp_path)]
+    main(args)
+    path.write_text(path.read_text().replace(',50,', ',51,'))
+    with pytest.raises(ValueError, match='changed'):
+        main(args)
+    with sqlite3.connect(output / 'supplements.sqlite3') as db:
+        assert db.execute('select value from industry').fetchone() == ('50',)

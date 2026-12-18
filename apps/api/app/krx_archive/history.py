@@ -7,6 +7,7 @@ from collections import Counter
 from contextlib import closing
 from datetime import date
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -122,7 +123,7 @@ def import_bars(db, rows):
 
 def build(root, name, importer, rows, snapshot):
     """A completed stage is immutable. Keep a failed stage out of readers' paths."""
-    if not re.fullmatch('[a-z_]+', name) or not root.is_absolute() or not root.is_dir():
+    if not re.fullmatch('[a-z_]+', name) or not root.is_absolute() or not root.is_dir() or root.is_symlink():
         raise ValueError('expected an existing absolute archive directory and stage name')
     path = root / f'{name}.sqlite3'
     with (root / '.writer.lock').open('a') as lock:
@@ -155,31 +156,80 @@ def build(root, name, importer, rows, snapshot):
     return path
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--archive', required=True, type=Path)
-    parser.add_argument('--dump', type=Path, required=True)
-    parser.add_argument('stage', choices=['bars'])
-    args = parser.parse_args()
-    os.umask(0o077)
-    os.nice(15)
+def _input_hash(root, stage):
+    if not root.is_absolute() or root.is_symlink() or not root.is_dir():
+        raise ValueError('expected an absolute input directory')
+    pattern = 'krx-openapi/*/*.json' if stage == 'openapi' else '*.csv'
+    digest = hashlib.sha256()
+    for path in sorted(root.glob(pattern)):
+        if any(p.is_symlink() for p in (path, path.parent, path.parent.parent)) or not path.is_file():
+            raise ValueError('unexpected input path')
+        if path.stat().st_size > 64 * 1024**2:
+            raise ValueError('oversized source')
+        with path.open('rb') as stream:
+            digest.update(str(path.relative_to(root)).encode() + b'\0')
+            digest.update(hashlib.file_digest(stream, 'sha256').digest())
+    return digest.hexdigest()
+
+
+def _import_dump(args, parser):
+    from .filings import import_filings
+    from .flow import import_flow
+    from .risk import import_risk
+
     dump = args.dump.resolve(strict=True)
     before = dump.stat()
+    if not dump.is_file():
+        parser.error('expected a regular backup file')
     with dump.open('rb') as stream:
-        if not dump.is_file() or stream.read(5) != b'PGDMP':
+        if stream.read(5) != b'PGDMP':
             parser.error('expected a PostgreSQL custom-format backup')
     snapshot = f'{dump.name}/{before.st_size}/{before.st_mtime_ns}'
 
-    def source(table):
-        yield from dump_rows(dump, table)
-        if dump.stat().st_mtime_ns != before.st_mtime_ns:
+    def importer(db, source):
+        if args.stage in ('risk', 'flow'):
+            import_instruments(db, source)
+        result = {'bars': import_bars, 'risk': import_risk, 'flow': import_flow,
+                  'filings': import_filings}[args.stage](db, source)
+        after = dump.stat()
+        if (after.st_ino, after.st_mtime_ns, after.st_size) != (before.st_ino, before.st_mtime_ns, before.st_size):
             raise ValueError('backup changed during export')
+        if not any(n for k, n in result.items() if k not in ('skipped', 'undated_balances')):
+            raise ValueError('no supported rows')
+        return result
 
-    importer = import_bars
-    path = build(args.archive, args.stage, importer, source, snapshot)
+    return build(args.archive, args.stage, importer, lambda table: dump_rows(dump, table), snapshot)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--archive', required=True, type=Path)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument('--dump', type=Path)
+    inputs.add_argument('--input-dir', type=Path)
+    parser.add_argument('stage', choices=['bars', 'risk', 'flow', 'filings', 'supplements', 'openapi'])
+    args = parser.parse_args(argv)
+    if (args.stage in ('supplements', 'openapi')) != bool(args.input_dir):
+        parser.error('only supplements and openapi require --input-dir, all other stages require --dump')
+    if args.input_dir:
+        from .openapi_import import import_openapi
+        from .supplements import import_supplements
+        snapshot = _input_hash(args.input_dir, args.stage)
+
+        def importer(db, root):
+            result = (import_openapi if args.stage == 'openapi' else import_supplements)(db, root)
+            if snapshot != _input_hash(root, args.stage):
+                raise ValueError('source changed during import')
+            return result
+
+        path = build(args.archive, args.stage, importer, args.input_dir, snapshot)
+    else:
+        path = _import_dump(args, parser)
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
         print(args.stage, db.execute('SELECT counts FROM archive_metadata').fetchone()[0])
 
 
 if __name__ == '__main__':
+    os.umask(0o077)
+    os.nice(15)
     main()
