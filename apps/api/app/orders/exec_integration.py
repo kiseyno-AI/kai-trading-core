@@ -6461,6 +6461,7 @@ class SignalDeciderExecIntegrationService:
         symbol: str | None = None,
         refresh: bool = False,
         trigger: str = 'manual',
+        _include_plan_summary: bool = True,
     ) -> dict[str, Any]:
         integration = self.integration_status()
         resolved_target_date = _normalize_date(target_trade_date)
@@ -6477,12 +6478,16 @@ class SignalDeciderExecIntegrationService:
                 runtime_payload=runtime_result['runtime'],
             )
 
-        plan_view = await asyncio.to_thread(
-            signal_decider_next_open_execution_service.list_plan_items,
-            target_trade_date=resolved_target_date,
-            account_reference=resolved_account_reference,
-            refresh=False,
-        )
+        # Dashboard and watch callers compute their own summaries. Avoid
+        # loading all plans and rebuilding agent completeness just for those views.
+        plan_view = {}
+        if _include_plan_summary:
+            plan_view = await asyncio.to_thread(
+                signal_decider_next_open_execution_service.list_plan_items,
+                target_trade_date=resolved_target_date,
+                account_reference=resolved_account_reference,
+                refresh=False,
+            )
         overview_rows = await asyncio.to_thread(
             self._load_next_open_rows,
             target_trade_date=resolved_target_date,
@@ -6494,7 +6499,9 @@ class SignalDeciderExecIntegrationService:
         if resolved_symbol:
             base_items = [item for item in base_items if _normalize_optional_text(item.get('symbol')) == resolved_symbol]
         items = [self._augment_exec_overview_item(item) for item in base_items]
-        summary = self._build_exec_overview_summary(items=items, plan_summary=plan_view.get('summary') or {})
+        summary = self._build_exec_overview_summary(
+            items=items, plan_summary=plan_view.get('summary') or {},
+        ) if _include_plan_summary else {}
         return {
             'request': {
                 'target_trade_date': resolved_target_date.isoformat(),
@@ -6521,6 +6528,7 @@ class SignalDeciderExecIntegrationService:
             symbol=symbol,
             refresh=refresh,
             trigger=trigger,
+            _include_plan_summary=False,
         )
         items = [
             self._build_intraday_watch_item(item)
@@ -8657,6 +8665,7 @@ class SignalDeciderExecIntegrationService:
             symbol=symbol,
             refresh=False,
             trigger=trigger,
+            _include_plan_summary=False,
         )
 
     def _ensure_dashboard_background_refresh(
@@ -8776,6 +8785,7 @@ class SignalDeciderExecIntegrationService:
                 symbol=symbol,
                 refresh=True,
                 trigger=f'{trigger}:dashboard_background_refresh',
+                _include_plan_summary=False,
             )
             if timeout_seconds > 0:
                 overview = await asyncio.wait_for(
@@ -8928,7 +8938,8 @@ class SignalDeciderExecIntegrationService:
                 detail_lock = asyncio.Lock()
                 self._dashboard_build_locks[detail_cache_key] = detail_lock
             async with detail_lock:
-                detail = self._build_runtime_symbol_detail_payload(
+                detail = await asyncio.to_thread(
+                    self._build_runtime_symbol_detail_payload,
                     market_date=market_date,
                     symbol=symbol,
                     refresh=True,

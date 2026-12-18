@@ -14724,6 +14724,55 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(short_item['exec_agent_approved'])
         self.assertFalse(short_item['exec_monitoring_active'])
 
+    async def test_dashboard_and_intraday_watch_skip_unused_account_wide_summary(self) -> None:
+        with patch.object(
+            signal_decider_next_open_execution_service, 'list_plan_items',
+            wraps=signal_decider_next_open_execution_service.list_plan_items,
+        ) as plan_read, patch.object(
+            self.service, '_load_next_open_rows', wraps=self.service._load_next_open_rows,
+        ) as runtime_read:
+            board = await self.service.get_runtime_daily_board(
+                market_date=self.target_trade_date, refresh=False,
+            )
+            self.assertEqual([item['symbol'] for item in board['items']], [self.symbol])
+            self.assertEqual(runtime_read.call_count, 1)
+            detail = await self.service.get_runtime_symbol_detail(
+                market_date=self.target_trade_date, symbol=self.symbol, refresh=False,
+            )
+            self.assertEqual([item['symbol'] for item in detail['items']], [self.symbol])
+            self.assertEqual(runtime_read.call_args.kwargs['symbol'], self.symbol)
+            watch = await self.service.list_intraday_exec_watch(symbol=self.symbol, refresh=False)
+            self.assertEqual(watch['summary']['items_total'], len(watch['items']))
+            plan_read.assert_not_called()
+            overview = await self.service.list_signal_decider_exec_overview(
+                target_trade_date=self.target_trade_date, refresh=False,
+            )
+            plan_read.assert_called_once()
+            self.assertEqual(overview['summary']['decision_agent_counts']['signal-decider'], 1)
+
+    async def test_detail_background_refresh_keeps_metadata_query_off_event_loop(self) -> None:
+        import threading
+
+        loop_thread = threading.get_ident()
+        reads = []
+        original = self.service._load_symbol_metadata_map
+
+        def metadata(*args, **kwargs):
+            reads.append(threading.get_ident())
+            return original(*args, **kwargs)
+
+        overview = await self.service._load_dashboard_read_model_overview(
+            target_trade_date=self.target_trade_date, account_reference=None,
+            symbol=self.symbol, trigger='test',
+        )
+        with patch.object(self.service, '_load_symbol_metadata_map', side_effect=metadata):
+            await self.service._store_dashboard_caches_from_overview(
+                market_date=self.target_trade_date, symbol=self.symbol, overview=overview,
+                refresh_state={'requested': True, 'status': 'succeeded'},
+            )
+        self.assertTrue(reads)
+        self.assertNotIn(loop_thread, reads)
+
     async def test_exec_overview_offloads_plan_read_to_threadpool(self) -> None:
         to_thread_calls = []
 
