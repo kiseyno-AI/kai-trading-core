@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from decimal import Decimal
 import hashlib
 from typing import Any
 
@@ -65,7 +66,12 @@ def read_view(day: date) -> MonitoringWaitView | None:
 
 
 def display_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [{field: row.get(field) for field in DISPLAY_FIELDS} for row in rows]
+    result = [{field: row.get(field) for field in DISPLAY_FIELDS} for row in rows]
+    for row in result:
+        price = row['trigger_price']
+        if price is not None:
+            row['trigger_price'] = format(Decimal(str(price)).normalize(), 'f')
+    return sorted(result, key=lambda row: (row['decision_snapshot_id'], row['symbol']))
 
 
 def publish_view(

@@ -2891,6 +2891,7 @@ class SignalDeciderExecIntegrationService:
         self._wait_view_lock = asyncio.Lock()
         self._wait_view_rows: dict[date, list[dict[str, Any]]] = {}
         self._wait_view_requests: dict[date, None] = {}
+        self._wait_view_retry_after: dict[date, float] = {}
         self._wait_view_wakeup = asyncio.Event()
         self._wait_view_dirty: set[date] = set()
         self._passive_wait_reads: dict[date, asyncio.Task[list[dict[str, Any]]]] = {}
@@ -6696,9 +6697,10 @@ class SignalDeciderExecIntegrationService:
         publish_realtime_observation: bool = True,
     ) -> dict[str, Any]:
         resolved_market_date = _normalize_date(market_date)
-        # Old sessions that predate the migration are materialized off the request path.
+        # Recheck corrections even for prepared historical sessions. Coalesce requests
+        # during validation and enforce the same cooldown on both success and failure.
         if (resolved_market_date < _utcnow().astimezone(MARKET_TIME_ZONE).date()
-                and not self._wait_view_state.get(resolved_market_date, (None, False))[1]
+                and asyncio.get_running_loop().time() >= self._wait_view_retry_after.get(resolved_market_date, 0)
                 and len(self._wait_view_requests) < 8
                 and resolved_market_date not in self._wait_view_requests):
             self._wait_view_requests[resolved_market_date] = None
@@ -7800,14 +7802,20 @@ class SignalDeciderExecIntegrationService:
                     self._dashboard_cache.pop(key, None)
 
     async def maintain_wait_view(self) -> None:
+        loop = asyncio.get_running_loop()
+        next_check = 0.0
         while True:
             self._wait_view_wakeup.clear()
             now = _utcnow().astimezone(MARKET_TIME_ZONE)
             day = now.date()
             try:
-                if get_krx_exchange_calendar_day(day).is_open:
+                urgent = day in self._wait_view_dirty and loop.time() >= self._wait_view_retry_after.get(day, 0)
+                if (loop.time() >= next_check or urgent) and get_krx_exchange_calendar_day(day).is_open:
                     before = self._wait_view_state.get(day)
                     await self.refresh_wait_view(day)
+                    next_check = loop.time() + 60
+                    if not self._wait_view_state[day][1]:
+                        self._wait_view_retry_after[day] = next_check
                     if before != self._wait_view_state.get(day) and self._wait_view_state[day][1]:
                         await self.list_runtime_monitored_symbols(
                             market_date=day, refresh=False, trigger='wait_view_warmup',
@@ -7815,13 +7823,17 @@ class SignalDeciderExecIntegrationService:
                         )
                 if self._wait_view_requests:
                     past = next(iter(self._wait_view_requests))
-                    del self._wait_view_requests[past]
-                    if past < day and get_krx_exchange_calendar_day(past).is_open:
-                        await self.refresh_wait_view(past)
+                    try:
+                        if past < day and get_krx_exchange_calendar_day(past).is_open:
+                            await self.refresh_wait_view(past)
+                    finally:
+                        self._wait_view_retry_after[past] = loop.time() + 60
+                        del self._wait_view_requests[past]
             except Exception:
                 logger.warning('WAIT display maintenance deferred', exc_info=True)
             try:
-                await asyncio.wait_for(self._wait_view_wakeup.wait(), timeout=60)
+                remaining = next_check - loop.time()
+                await asyncio.wait_for(self._wait_view_wakeup.wait(), timeout=remaining if remaining > 0 else 60)
             except asyncio.TimeoutError:
                 pass
 
@@ -8070,7 +8082,7 @@ class SignalDeciderExecIntegrationService:
         resolved_market_date = date.fromisoformat(str(board['market_date']))
         wait_complete = (
             passive_signal_wait_observations is not None
-            and self._wait_view_state.get(resolved_market_date, (None, True))[1]
+            and self._wait_view_state.get(resolved_market_date, (None, False))[1]
         )
         if live_portfolio_holding_membership is not None:
             live_holding_symbols = set(

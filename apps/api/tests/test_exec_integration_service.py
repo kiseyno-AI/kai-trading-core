@@ -15707,6 +15707,75 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(asyncio.CancelledError):
                     await worker
 
+    async def test_historical_wait_revision_rechecks_and_failure_backoff(self):
+        past = self.market_date
+        completed = asyncio.Event()
+        async def prepare(day):
+            self.service._wait_view_state[day] = (None, False)
+            completed.set()
+
+        self.service._wait_view_state[past] = ('old', True)
+        with (
+            patch.object(self.service, '_build_and_cache_runtime_monitored_symbols', return_value={}),
+            patch.object(self.service, 'refresh_wait_view', side_effect=prepare) as refresh,
+            patch('app.orders.exec_integration.get_krx_exchange_calendar_day',
+                  side_effect=lambda value: SimpleNamespace(is_open=value == past)),
+        ):
+            await self.service.list_runtime_monitored_symbols(market_date=past, refresh=False)
+            self.assertIn(past, self.service._wait_view_requests)
+            worker = asyncio.create_task(self.service.maintain_wait_view())
+            try:
+                await asyncio.wait_for(completed.wait(), timeout=2)
+                for _ in range(4):
+                    await self.service.list_runtime_monitored_symbols(market_date=past, refresh=False)
+                self.assertFalse(self.service._wait_view_requests)
+                refresh.assert_awaited_once_with(past)
+            finally:
+                worker.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await worker
+
+    def test_wait_view_comparison_ignores_row_order_and_price_representation(self):
+        first = {'decision_snapshot_id': 7, 'symbol': '005930', 'trigger_price': Decimal('52000.00')}
+        second = {'decision_snapshot_id': 8, 'symbol': '005930', 'trigger_price': None}
+        stored = monitoring_wait_view.display_rows([first, second])
+        self.assertEqual(json.loads(json.dumps(stored)), monitoring_wait_view.display_rows(
+            [second, {**first, 'trigger_price': '52000'}],
+        ))
+        self.assertNotEqual(stored, monitoring_wait_view.display_rows(
+            [second, {**first, 'trigger_price': 52001.0}],
+        ))
+
+    async def test_lifespan_starts_and_stops_the_wait_view_maintainer(self):
+        from app import main
+
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def maintain():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        with (
+            patch.multiple(main, init_database=lambda: None, assert_no_pending_price_bar_rebuilds=lambda: None,
+                           load_tracked_symbols=lambda: [], scanner_state=SimpleNamespace(hydrate=lambda _: None),
+                           background_runner=AsyncMock(), us_equity_pipeline_scheduler=AsyncMock(),
+                           kis_realtime_order_notice_service=AsyncMock(), kis_realtime_price_service=AsyncMock(),
+                           db_pool_watchdog=AsyncMock()),
+            patch.object(main.daily_pipeline_run_state_service, 'mark_active_runs_interrupted'),
+            patch.object(main.agent_context_feedback_run_state_service, 'mark_active_runs_abandoned'),
+            patch.multiple(main.settings, background_runner_enabled=True, startup_maintenance_enabled=False,
+                           us_equity_auto_pipeline_enabled=False),
+            patch.object(main.signal_decider_exec_integration_service, 'maintain_wait_view', side_effect=maintain),
+        ):
+            async with main.lifespan(main.app):
+                await asyncio.wait_for(started.wait(), timeout=2)
+                self.assertFalse(stopped.is_set())
+            self.assertTrue(stopped.is_set())
+
     async def test_cold_monitored_read_never_rechecks_decider_sources(self) -> None:
         with patch.object(self.service, '_read_passive_wait_observations',
                           side_effect=AssertionError('expensive verification')) as verify:
@@ -17879,6 +17948,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
         load_daily_bars.assert_not_called()
 
     async def test_runtime_monitored_payload_is_pure_and_prioritizes_symbols(self) -> None:
+        self.service._wait_view_state[self.target_trade_date] = ('checked', True)
         board = {
             'market_date': self.target_trade_date.isoformat(),
             'runtime': {'status': 'ready', 'mode': 'mock'},
@@ -17967,6 +18037,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_runtime_monitored_payload_preserves_fresh_board_coverage(self) -> None:
+        self.service._wait_view_state[self.target_trade_date] = ('checked', True)
         generated_at = datetime(2026, 4, 30, 0, 10, tzinfo=timezone.utc)
         board = {
             'market_date': self.target_trade_date.isoformat(),
@@ -18292,6 +18363,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_runtime_monitored_payload_preserves_unmapped_live_membership(
         self,
     ) -> None:
+        self.service._wait_view_state[self.target_trade_date] = ('checked', True)
         empty_board = {
             'market_date': self.target_trade_date.isoformat(),
             'runtime': {'status': 'ready', 'mode': 'mock'},
