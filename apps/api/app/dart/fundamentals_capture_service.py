@@ -645,12 +645,13 @@ async def resolve_supported_dart_corp_record(
     client: DartClient,
     *,
     stock_code: str,
+    market_date: date | None = None,
 ) -> tuple[dict[str, str] | None, dict[str, Any] | None]:
     normalized_stock_code = normalize_krx_short_code(stock_code)
     if normalized_stock_code is None:
         raise ValueError('DART corporation mapping contains an invalid stock code')
     try:
-        corp = await client.lookup_corp_code(stock_code=normalized_stock_code)
+        corp = await client.lookup_corp_code(stock_code=normalized_stock_code, market_date=market_date)
     except Exception as exc:
         error_type = type(exc).__name__
         error_message = str(exc)
@@ -2456,6 +2457,7 @@ class DartFundamentalsCaptureService:
         try:
             mapping_result = await self.client.lookup_corp_codes_for_stocks(
                 stock_codes=global_stock_codes,
+                market_date=resolved_market_date,
             )
         except Exception as exc:
             mapping_error = str(exc)
@@ -3613,6 +3615,7 @@ class DartFundamentalsCaptureService:
                 corp_record, lookup_error = await resolve_supported_dart_corp_record(
                     self.client,
                     stock_code=stock_code,
+                    market_date=resolved_market_date,
                 )
                 if lookup_error is not None:
                     error_message = lookup_error.get('error') or ''
