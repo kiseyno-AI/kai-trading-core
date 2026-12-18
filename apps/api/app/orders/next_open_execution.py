@@ -10147,6 +10147,7 @@ class SignalDeciderNextOpenExecutionService:
             if isinstance(row.submission_payload, dict)
             else {}
         )
+        # Only the detached copy is changed. Publish it once all evidence has matched.
         revocation = submission.get('revocation')
         exec_dispatch = submission.get('exec_dispatch')
         if not isinstance(revocation, dict) or not isinstance(exec_dispatch, dict):
@@ -10406,9 +10407,8 @@ class SignalDeciderNextOpenExecutionService:
             if compacted_archive is not None:
                 archived_revision = compacted_archive
                 compacted_preopen_archive = True
-        terminal_state_sync = row_validation.get('exec_terminal_state_sync', {})
-        if not isinstance(terminal_state_sync, dict):
-            return False
+        sync_payload = row_validation.get('exec_terminal_state_sync')
+        terminal_state_sync = sync_payload if isinstance(sync_payload, dict) else {}
         acknowledged_revocation = (
             terminal_state_sync.get('acknowledged_revocation')
             if isinstance(

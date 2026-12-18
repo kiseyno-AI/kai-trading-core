@@ -58,6 +58,12 @@ class _StepDeferred(RuntimeError):
     """Abort the tick without counting a worker that did not start."""
 
 
+class _StepStalled(RuntimeError):
+    def __init__(self, key: str) -> None:
+        super().__init__(f'blocking step stalled past cooldown: {key}')
+        self.key = key
+
+
 class _BlockingStepTimeout(RuntimeError):
     def __init__(self, name: str, worker: asyncio.Task) -> None:
         super().__init__(f'blocking step timed out: {name}')
@@ -542,6 +548,9 @@ class EODBackgroundRunner:
         if running_task is not None and not running_task.done():
             logger.info('Background runner blocking step already in flight: %s', name)
             if fail_closed:
+                deadline = self._step_timeout_cooldowns.get(name)
+                if deadline is not None and datetime.now(timezone.utc) >= deadline:
+                    raise _StepStalled(name)
                 raise _StepDeferred(f'blocking step still in flight: {name}')
             return
         if running_task is not None:
@@ -755,23 +764,28 @@ class EODBackgroundRunner:
                         raise
                 else:
                     exc.worker.add_done_callback(reset_on_success)
-            failure_count = self._buy_authority_critical_failures.get(name, 0) + 1
-            self._buy_authority_critical_failures[name] = failure_count
-            if failure_count < BUY_AUTHORITY_REVOCATION_CONSECUTIVE_FAILURE_THRESHOLD:
-                logger.warning(
-                    'Deferring delegated BUY authority revocation after transient '
-                    'critical-step failure: %s (%s/%s)',
-                    name,
-                    failure_count,
-                    BUY_AUTHORITY_REVOCATION_CONSECUTIVE_FAILURE_THRESHOLD,
-                )
-                raise
+            if not isinstance(exc, _StepStalled):
+                failure_count = self._buy_authority_critical_failures.get(name, 0) + 1
+                self._buy_authority_critical_failures[name] = failure_count
+                if failure_count < BUY_AUTHORITY_REVOCATION_CONSECUTIVE_FAILURE_THRESHOLD:
+                    logger.warning(
+                        'Deferring delegated BUY authority revocation after transient '
+                        'critical-step failure: %s (%s/%s)',
+                        name,
+                        failure_count,
+                        BUY_AUTHORITY_REVOCATION_CONSECUTIVE_FAILURE_THRESHOLD,
+                    )
+                    raise
             trigger = f'background_runner:{name}_failed'
             try:
                 await signal_decider_exec_integration_service.revoke_delegated_buys_for_unavailable_market_evidence(
                     target_trade_date=str(getattr(market, 'server_time', ''))[:10],
                     trigger=trigger,
                 )
+                # A stalled worker is an independent safety limit. Do not count polls,
+                # spam the fence or postpone another attempt after a failed write.
+                if isinstance(exc, _StepStalled) and exc.key in self._blocking_step_tasks:
+                    self._mark_step_timed_out(exc.key)
             except Exception as revocation_exc:
                 logger.exception(
                     'Critical BUY authority revocation failed after %s: %s',

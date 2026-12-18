@@ -918,6 +918,52 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
                 target_trade_date='2026-04-30', trigger=f'background_runner:{name}_failed',
             )
 
+    async def test_stalled_worker_after_cooldown_fences_without_counting_polls(self) -> None:
+        runner = EODBackgroundRunner(interval_seconds=0)
+        key = NEXT_OPEN_PLAN_REFRESH_SINGLE_FLIGHT_KEY
+        name = 'signal_decider_open_execution_refresh_plan_if_due'
+        market = unittest.mock.Mock(server_time='2026-04-30T10:05:00+09:00')
+        release = asyncio.Event()
+
+        async def tick():
+            await runner._run_buy_authority_critical_step(
+                name=name, market=market, awaitable=runner._run_blocking_step(
+                    key, lambda: None, fail_closed=True, timeout_seconds=0.01,
+                ),
+            )
+
+        async def hang(_func):
+            await release.wait()
+
+        with (
+            patch('app.eod.runner.asyncio.to_thread', side_effect=hang) as worker,
+            patch.object(
+                runner_module.signal_decider_exec_integration_service,
+                'revoke_delegated_buys_for_unavailable_market_evidence', new=AsyncMock(),
+            ) as revoke,
+        ):
+            try:
+                with self.assertRaisesRegex(RuntimeError, 'timed out'):
+                    await tick()
+                with self.assertRaisesRegex(RuntimeError, 'in flight'):
+                    await tick()
+                revoke.assert_not_awaited()
+                runner._step_timeout_cooldowns[key] = datetime.now(timezone.utc) - timedelta(seconds=1)
+                revoke.side_effect = [RuntimeError('temporary failure'), {}]
+                for _ in range(2):
+                    with self.assertRaisesRegex(RuntimeError, 'stalled'):
+                        await tick()
+                with self.assertRaisesRegex(RuntimeError, 'in flight'):
+                    await tick()
+                self.assertEqual(revoke.await_count, 2)
+                self.assertEqual(worker.await_count, 1)
+                self.assertEqual(runner._buy_authority_critical_failures[name], 1)
+            finally:
+                release.set()
+                await runner._blocking_step_tasks[key]
+            self.assertNotIn(name, runner._buy_authority_critical_failures)
+            self.assertNotIn(key, runner._step_timeout_cooldowns)
+
     async def test_success_at_plan_deadline_stops_tick_but_clears_failure_streak(self) -> None:
         runner = EODBackgroundRunner(interval_seconds=0)
         key = NEXT_OPEN_PLAN_REFRESH_SINGLE_FLIGHT_KEY

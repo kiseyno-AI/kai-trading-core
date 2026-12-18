@@ -3790,13 +3790,15 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
             original = copy.deepcopy((row.submission_payload, row.validation_payload, row.traceability_payload))
         for fault in (
             'approval', 'block', 'price', 'ack', 'preimage', 'prior', 'revision', 'archive',
-            'reconciliation', 'disconnected', 'exposure', 'newer', 'unconfirmed_order',
+            'reconciliation', 'disconnected', 'exposure', 'newer', 'unconfirmed_order', 'malformed',
         ):
             with self.subTest(fault=fault):
                 sub, validation, trace = copy.deepcopy(original)
                 revocation = sub['revocation']
                 latest = sub['exec_dispatch']['readback']
-                if fault == 'reconciliation':
+                if fault == 'malformed':
+                    validation['exec_terminal_state_sync'] = trace['exec_terminal_state_sync'] = 'unexpected'
+                elif fault == 'reconciliation':
                     sub['dispatch_reconciliation'] = {'status': 'manual_review_required'}
                 elif fault == 'disconnected':
                     latest['derived_state']['endpoint_statuses']['orders'] = 'unavailable'
@@ -3831,6 +3833,8 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
                     row = session.get(SignalDeciderExecutionPlanItem, row_id)
                     row.submission_payload, row.validation_payload, row.traceability_payload = sub, validation, trace
                 self.assertEqual(self._refresh_market_revocation()['execution_status'], 'revoked')
+                with session_scope() as session:
+                    self.assertEqual(session.get(SignalDeciderExecutionPlanItem, row_id).submission_payload, sub)
 
     def test_scoped_validation_copies_only_matched_evidence(self):
         class Unrelated(dict):
