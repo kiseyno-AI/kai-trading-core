@@ -13,6 +13,7 @@ from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import JSON, and_, case, column, func, or_, select, text, true
+from sqlalchemy.engine import Engine
 
 from app.agent_context.lease_loss_evidence import (
     terminal_feedback_completed_run_evidence_error,
@@ -1006,7 +1007,7 @@ def _load_eod_recovery_metadata(
         'failed_symbols', 'unattempted_symbols', 'failed_symbols_count', 'unattempted_symbols_count',
         'downstream_retry_symbols', 'downstream_retry_symbols_count', 'followup_recovery_required',
         'inherited_downstream_retry_symbols', 'inherited_downstream_retry_symbols_count', 'followup_stage_debt',
-        'daily_pipeline_run_id', 'markets', 'requested_symbols', 'stage_progress',
+        'daily_pipeline_run_id', 'markets', 'stage_progress',
         'same_day_intraday_watch_rearm', 'nonblocking_partial_progression', 'nonblocking_feedback_retry_debt',
     )
     query = _recovery_fields(session, keys, summary_only=True)
@@ -1299,21 +1300,17 @@ def _load_pipeline_checkpoint_metadata(
 
 
 def _count_auto_followup_recovery_attempts(
-    session: Any,
     *,
+    candidates: Sequence[_PipelineRecoveryCandidate],
     eod_run: _EODRecoveryCandidate,
 ) -> int:
-    reused_eod_run_id = DailyPipelineRun.run_metadata[
-        'reused_eod_collection_run_id'
-    ].as_integer()
-    return int(
-        session.execute(
-            select(func.count(DailyPipelineRun.id)).where(
-                DailyPipelineRun.market_date == eod_run.trade_date,
-                DailyPipelineRun.trigger == _AUTO_DAILY_RECOVERY_TRIGGER,
-                reused_eod_run_id == int(eod_run.id),
-            )
-        ).scalar_one()
+    # A conflicting primary link disqualifies proof, but the reused ID
+    # still consumes an attempt. The candidate query projects the same integer.
+    return sum(
+        1 for row in candidates
+        if row.market_date == eod_run.trade_date
+        and row.trigger == _AUTO_DAILY_RECOVERY_TRIGGER
+        and row.run_metadata.get('reused_eod_collection_run_id') == eod_run.id
     )
 
 
@@ -2811,6 +2808,12 @@ def load_oldest_outstanding_auto_eod_recovery_target(
     lower_bound = _normalize_trade_date(on_or_after)
     cutoff = _normalize_trade_date(on_or_before)
     with session_scope() as session:
+        # Discovery only reads. Release the PostgreSQL transaction after each
+        # SELECT while Python checks evidence. Preserve SET LOCAL timeouts and
+        # transactions owned by callers or externally bound connections.
+        bind = session.get_bind()
+        if isinstance(bind, Engine) and bind.dialect.name == 'postgresql' and not session.in_transaction():
+            session.connection(execution_options={'isolation_level': 'AUTOCOMMIT'})
         candidate_rows = [
             _build_eod_recovery_candidate(row)
             for row in session.execute(
@@ -2919,7 +2922,7 @@ def load_oldest_outstanding_auto_eod_recovery_target(
                 eod_run=eod_row,
             )
             followup_attempts = _count_auto_followup_recovery_attempts(
-                session,
+                candidates=pipeline_candidates,
                 eod_run=eod_row,
             )
             if (
@@ -3983,6 +3986,16 @@ def load_eod_run_persisted_symbols(
             )
         rows = session.execute(statement).all()
         return [row[0] for row in rows]
+
+
+def has_early_derived_rows(market_date: str | date) -> bool:
+    # Historical membership can include delisted symbols and rows from other runs.
+    day = _normalize_trade_date(market_date)
+    with session_scope() as session:
+        return bool(session.scalar(select(
+            select(DailyTechnicalSnapshot.id).where(DailyTechnicalSnapshot.market_date == day).exists()
+            | select(DailyActionSummary.id).where(DailyActionSummary.market_date == day).exists()
+        )))
 
 
 def load_eod_run_stage_counts(run_id: int) -> dict[str, dict]:

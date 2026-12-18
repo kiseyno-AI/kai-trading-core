@@ -8639,6 +8639,9 @@ class DailyPipelineStageService:
                     symbols=symbols,
                     exact_scope_symbols=exact_scope_symbols,
                     source='stage_orchestrator',
+                    **({'reuse_matching_contexts': True} if (
+                        point_in_time_recovery and run_id is not None and not force and exact_scope_symbols
+                    ) else {}),
                     run_id=run_id,
                 ),
                 atomic_finalization=True,

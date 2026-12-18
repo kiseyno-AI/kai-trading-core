@@ -4056,6 +4056,48 @@ class DerivedAttemptFinalizationIntegrationTests(unittest.TestCase):
             'context_payload': {'attempt': attempt},
         }
 
+    def test_reuse_only_matching_contexts_from_the_same_eod_run(self):
+        codes = [self.SUCCESS_SYMBOL, self.CONTEXT_FAILED_SYMBOL]
+        with session_scope() as session:
+            eod = EODCollectionRun(
+                market='KRX', trade_date=self.MARKET_DATE, source='pykrx',
+                trigger='auto_close_scheduler', status='completed',
+                symbols_total=2, symbols_succeeded=2, symbols_failed=0,
+            )
+            session.add(eod)
+            session.flush()
+            run_id = eod.id
+
+        def cleanup():
+            with session_scope() as session:
+                session.execute(delete(EODCollectionRun).where(EODCollectionRun.id == run_id))
+
+        self.addCleanup(cleanup)
+        rows = [self._context_row(code, attempt='pykrx') for code in codes]
+        replace_daily_price_contexts_exact_scope(
+            market_date=self.MARKET_DATE, exact_symbols=codes, run_id=run_id, rows=rows,
+        )
+        for row in rows:
+            row['source'] = 'stage_orchestrator'
+        rows[1]['context_payload'] = {'attempt': 'corrected'}
+        with patch.object(
+            market_data_store, '_upsert_daily_price_context_in_session',
+            wraps=market_data_store._upsert_daily_price_context_in_session,
+        ) as write:
+            result = replace_daily_price_contexts_exact_scope(
+                market_date=self.MARKET_DATE, exact_symbols=codes, run_id=run_id, rows=rows,
+                reuse_matching_contexts=True,
+            )
+            self.assertEqual(write.call_count, 1)
+            self.assertEqual(write.call_args.args[1]['symbol'], codes[1])
+            self.assertEqual(result['successful_symbols'], codes)
+            write.reset_mock()
+            replace_daily_price_contexts_exact_scope(
+                market_date=self.MARKET_DATE, exact_symbols=codes, run_id=None, rows=rows,
+                reuse_matching_contexts=True,
+            )
+            self.assertEqual(write.call_count, 2)
+
     def test_exact_context_publish_rolls_back_upserts_when_finalization_fails(
         self,
     ) -> None:

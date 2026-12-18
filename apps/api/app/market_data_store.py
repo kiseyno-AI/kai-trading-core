@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
@@ -2870,6 +2871,7 @@ def _replace_daily_derived_rows_exact_scope(
     upsert_in_session: Callable[..., None],
     run_id: int | None = None,
     authoritative_market_scope: Mapping[str, Any] | None = None,
+    reuse_matching_contexts: bool = False,
 ) -> dict[str, Any]:
     """Publish one derived stage as a serialized, all-or-nothing attempt.
 
@@ -2935,9 +2937,28 @@ def _replace_daily_derived_rows_exact_scope(
                 'IN SHARE ROW EXCLUSIVE MODE'
             )
         )
+        # A technical recovery can follow an already committed price context
+        # publication. Compare under the same lock as finalization, preserving
+        # source and observation time only for identical rows of this EOD run.
+        existing = {}
+        if reuse_matching_contexts and stage_id == 'price_contexts' and run_id is not None:
+            existing = dict(session.execute(
+                select(Symbol.symbol, DailyPriceContext.context_payload)
+                .join(Symbol, Symbol.id == DailyPriceContext.symbol_id)
+                .where(DailyPriceContext.market_date == normalized_date,
+                       DailyPriceContext.eod_run_id == run_id,
+                       DailyPriceContext.source.in_(('pykrx', 'stage_orchestrator')))
+            ).all())
         for row in normalized_rows:
             symbol = str(row['symbol'])
             try:
+                if (
+                    symbol in existing and row.get('source') == 'stage_orchestrator'
+                    and json.dumps(existing[symbol], sort_keys=True)
+                    == json.dumps(row['context_payload'], sort_keys=True)
+                ):
+                    successful_symbols.append(symbol)
+                    continue
                 with session.begin_nested():
                     upsert_in_session(
                         session,
@@ -2980,6 +3001,7 @@ def replace_daily_price_contexts_exact_scope(
     exact_symbols: Sequence[str],
     run_id: int | None = None,
     authoritative_market_scope: Mapping[str, Any] | None = None,
+    reuse_matching_contexts: bool = False,
 ) -> dict[str, Any]:
     return _replace_daily_derived_rows_exact_scope(
         market_date=market_date,
@@ -2988,6 +3010,7 @@ def replace_daily_price_contexts_exact_scope(
         exact_symbols=exact_symbols,
         upsert_in_session=_upsert_daily_price_context_in_session,
         run_id=run_id,
+        reuse_matching_contexts=reuse_matching_contexts,
         authoritative_market_scope=authoritative_market_scope,
     )
 
