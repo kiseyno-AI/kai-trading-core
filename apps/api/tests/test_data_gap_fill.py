@@ -393,6 +393,35 @@ class RolloutSafetyTests(unittest.TestCase):
 
 
 class GapFillWorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_active_daily_prevents_new_worker(self):
+        from unittest.mock import patch
+
+        from app.eod.runner import EODBackgroundRunner, auto_pykrx_eod_scheduler
+
+        runner = EODBackgroundRunner()
+        with (
+            patch.object(auto_pykrx_eod_scheduler.state, 'active_task', True),
+            patch('app.eod.runner.run_gap_fill_worker') as worker,
+        ):
+            runner._start_gap_fill_worker(IN_WINDOW.date())
+            await asyncio.sleep(0)
+            worker.assert_not_called()
+
+    def test_legacy_market_hours_warn_without_running(self):
+        from unittest.mock import patch
+
+        from app.eod.data_gap_fill import run_maintenance_window
+
+        service = _Harness().service(_config(window_start=time(9, 30), window_end=time(15)))
+        with (
+            patch('app.eod.data_gap_fill.get_data_gap_fill_service', return_value=service),
+            patch('app.market.clock.get_market_state') as market,
+            self.assertLogs('app.eod.data_gap_fill', level='WARNING') as warnings,
+        ):
+            run_maintenance_window(IN_WINDOW.date())
+        self.assertIn('DATA_GAP_FILL_WINDOW', warnings.output[0])
+        market.assert_not_called()
+
     async def test_runner_owns_one_child_and_cancels_it_on_shutdown(self):
         from unittest.mock import patch
 

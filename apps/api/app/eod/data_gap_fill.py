@@ -552,6 +552,13 @@ def run_maintenance_window(day: date) -> None:
     config = service.config
     cutoff = datetime.combine(day, min(_MAINTENANCE_END, config.window_end), tzinfo=KST)
     due = datetime.combine(day, max(_MAINTENANCE_START, config.window_start), tzinfo=KST)
+    if config.enabled and due >= cutoff:
+        logger.warning(
+            'DATA_GAP_FILL_WINDOW_START=%s and DATA_GAP_FILL_WINDOW_END=%s leave no '
+            'post-close repair window between 16:00 and 18:00 KST',
+            config.window_start, config.window_end,
+        )
+        return
     while config.enabled and due < cutoff:
         now = service.clock()
         if now >= cutoff or now.astimezone(KST).date() != day:

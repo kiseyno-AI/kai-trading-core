@@ -56,7 +56,8 @@ All of the following must hold, otherwise the tick is a no-op:
 2. The market clock confirms a trading day in the `CLOSED` state with
    `is_open=false`. The window starts at 16:00 KST and ends just before 18:00.
    `DATA_GAP_FILL_WINDOW_START` and `DATA_GAP_FILL_WINDOW_END` can narrow this
-   window. Remove old 09:30 and 15:00 overrides, which leave no overlap.
+   window. Remove old 09:30 and 15:00 overrides. An empty
+   intersection logs a warning and skips work.
 3. At least `DATA_GAP_FILL_MIN_INTERVAL_SECONDS` since the previous run
    (default 1800).
 4. No daily pipeline, EOD, DART sync or fundamentals writer is `running`. Every
@@ -77,7 +78,10 @@ All of the following must hold, otherwise the tick is a no-op:
   checks the market before each pass and keeps the interval and per-gap
   cooldowns in memory. It has its own database pool. Both parent and child
   enforce the 18:00 KST cutoff even if a provider call stalls. Shutdown reaps
-  the child. A stopped transaction rolls back, and a later pass inspects
+  the child. The scheduler skips launch during a daily run. The automatic
+  history worker can only run after daily finality (20:10 KST or later) or
+  on a non-trading day. Each repair still checks its database writer fence.
+  A stopped transaction rolls back, and a later pass inspects
   persisted rows before doing any further work.
 * One tick processes gaps oldest session first, kind order
   `signal_features_missing` -> `participation_context_missing` ->

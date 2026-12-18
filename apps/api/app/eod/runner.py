@@ -851,6 +851,8 @@ class EODBackgroundRunner:
         task.add_done_callback(lambda completed: self._finalize_async_step(name, completed))
 
     def _start_gap_fill_worker(self, day: date) -> None:
+        if auto_pykrx_eod_scheduler.state.active_task:
+            return
         running = self._async_step_tasks.get(GAP_FILL_STEP)
         if running and not running.done():
             return

@@ -178,6 +178,8 @@ class KisKrxTradingCalendarProvider:
         self._inflight: dict[date, Future[None]] = {}
 
     def lookup_day(self, value: date, *, allow_fallback: bool = True) -> KrxCalendarDay:
+        # Synchronous worker threads share the async DB and KIS read-through path.
+        # On an event loop only the async entry point can perform external I/O.
         cached = self._load_cached_day(value, allow_fallback=allow_fallback)
         if cached is not None:
             return cached

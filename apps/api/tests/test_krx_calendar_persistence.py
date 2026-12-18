@@ -140,3 +140,11 @@ def test_reference_probe_reuses_matching_confirmed_day_and_provider_bar(fetch):
         service.resolve_latest_trade_date(end_date='20170603', probe_symbol=code)
         service.resolve_latest_trade_date(end_date='20170602', probe_symbol='OTHER')
         assert probe.call_count == 2
+
+
+def test_calendar_range_reads_both_boundaries_only(fetch):
+    days = {DAY + timedelta(days=i): True for i in (-32, -31, 31, 32)}
+    calendar.store_days(days, datetime.now(timezone.utc))
+    stored = {day for day, _, _ in calendar.load_days(DAY)}
+    assert stored.intersection(days) == {DAY - timedelta(days=31), DAY + timedelta(days=31)}
+    fetch.assert_not_called()

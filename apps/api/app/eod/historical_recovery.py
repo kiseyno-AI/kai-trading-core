@@ -129,16 +129,22 @@ async def run_gap_fill_worker(day: date) -> None:
 
 
 if __name__ == '__main__':
+    import argparse
+
+    parser = argparse.ArgumentParser(description='Bounded off-hours KRX maintenance')
+    parser.add_argument('--gap-fill', action='store_true')
+    parser.add_argument('session', type=date.fromisoformat)
+    args = parser.parse_args()
     # Also expire if the parent disappears during a blocking provider request.
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
-    if sys.argv[1] == '--gap-fill':
+    if args.gap_fill:
         from app.eod.data_gap_fill import run_maintenance_window
 
-        trading_day = date.fromisoformat(sys.argv[2])
+        trading_day = args.session
         remaining = _gap_budget(trading_day)
         if remaining > 0:
             signal.alarm(remaining)
             run_maintenance_window(trading_day)
     else:
         signal.alarm(_BUDGET_SECONDS)
-        repair_one(date.fromisoformat(sys.argv[1]).isoformat())
+        repair_one(args.session.isoformat())
