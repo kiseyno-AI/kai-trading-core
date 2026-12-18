@@ -8611,6 +8611,7 @@ class PykrxBackfillService:
                     )
                     and not should_skip_point_in_time_current_only_stage(
                         stage_id=stage_id, market_date=market_date,
+                        closed_session_recovery=numeric_only and provider_admission_fence_owned,
                     )
                 ):
                     preopen_rebuild_stages.append(stage_id)
@@ -8958,6 +8959,7 @@ class PykrxBackfillService:
                 < current_krx_calendar_date
                 and should_skip_point_in_time_current_only_stage(
                     stage_id=debt_stage_id, market_date=market_date,
+                    closed_session_recovery=numeric_only and provider_admission_fence_owned,
                 )
             ):
                 result = build_daily_skip_result(
@@ -10638,6 +10640,7 @@ class PykrxBackfillService:
             raise ValueError('Automatic recovery requires an explicit numeric stage scope')
         if numeric_only and preopen_rebuild_stages and should_skip_point_in_time_current_only_stage(
             stage_id=preopen_rebuild_stages[0], market_date=market_date,
+            closed_session_recovery=numeric_only and provider_admission_fence_owned,
         ):
             # Retry/admission checks can span the opening bell.
             return build_daily_skip_result(
