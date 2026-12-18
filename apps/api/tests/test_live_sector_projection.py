@@ -344,6 +344,29 @@ class LiveSectorProjectionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls_before_release, ['000001'])
         self.assertEqual([row['status'] for row in results], ['ready', 'ready'])
 
+    async def test_ready_partial_can_fill_its_missing_member_after_five_seconds(self) -> None:
+        checked_at = CHECKED_AT
+        rest = FakeQuoteClient({'000001': _minute_quote()})
+        service = LiveSectorProjectionService(
+            sector_rows_loader=FakeRowsLoader(_sector_rows(market_caps=(70, 30))),
+            market_state_loader=lambda: _async_value(_market_state()),
+            market_snapshot_loader=lambda: _async_value(_snapshot()),
+            realtime_price_service=FakeRealtimePriceService({}),
+            quote_client=rest,
+            now=lambda: checked_at,
+        )
+        first = await service.get_projection(symbol='1', source_market_date=SOURCE_DATE)
+        self.assertEqual(first['status'], 'ready')
+        self.assertEqual(first['cohort']['live_symbol_count'], 1)
+        rest.quotes['000002'] = _minute_quote()
+        checked_at += timedelta(seconds=4)
+        cached = await service.get_projection(symbol='1', source_market_date=SOURCE_DATE)
+        self.assertTrue(cached['served_from_cache'])
+        checked_at += timedelta(seconds=1)
+        refreshed = await service.get_projection(symbol='1', source_market_date=SOURCE_DATE)
+        self.assertEqual(refreshed['cohort']['live_symbol_count'], 2)
+        self.assertEqual(rest.calls, ['000001', '000002', '000002'])
+
     async def test_retry_only_fetches_missing_minutes_and_prefers_new_ticks(self) -> None:
         checked_at = CHECKED_AT
         realtime = FakeRealtimePriceService({})

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import logging
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from decimal import Decimal, InvalidOperation
@@ -47,6 +48,12 @@ class _CacheEntry:
 
     def within_ttl(self, checked_at: datetime, seconds: int) -> bool:
         return 0 <= (checked_at - self.stored_at).total_seconds() < seconds
+
+
+def _observe_build(task: asyncio.Task[dict[str, Any]]) -> None:
+    # There may be no HTTP waiter left to retrieve a failed build.
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logging.getLogger(__name__).warning('sector_projection_build_failed kind=%s', type(error).__name__)
 
 
 class LiveSectorProjectionService:
@@ -409,6 +416,7 @@ class LiveSectorProjectionService:
         task = self._inflight.get(cache_key)
         if task is None:
             task = asyncio.create_task(build_and_cache(), name='live-sector-projection')
+            task.add_done_callback(_observe_build)
             self._inflight[cache_key] = task
         return copy.deepcopy(await asyncio.shield(task)), False
 
@@ -430,6 +438,12 @@ class LiveSectorProjectionService:
     ) -> bool:
         if entry.payload.get('status') != 'ready':
             return entry.within_ttl(checked_at, LIVE_SECTOR_PROJECTION_RETRY_SECONDS)
+        cohort = entry.payload['cohort']
+        if (
+            cohort['live_symbol_count'] < len(cohort['symbols'])
+            and not entry.within_ttl(checked_at, LIVE_SECTOR_PROJECTION_RETRY_SECONDS)
+        ):
+            return False
         observed_at = _aware_datetime(entry.payload.get('observed_at'))
         return observed_at is not None and _observation_is_current(
             observed_at,
