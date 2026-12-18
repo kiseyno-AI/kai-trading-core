@@ -983,12 +983,14 @@ def _lock_dispatch_authority_source_tables(session: Any) -> None:
                 ) from exc
             raise
 
-    # The ACK writes execution-plan rows. Taking the self-exclusive table mode
-    # first prevents cross-date proofs from both holding SHARE and deadlocking
-    # while upgrading for their disjoint row updates.
+    # Both tables have writers that take FOR UPDATE before UPDATE. SHARE and
+    # SHARE ROW EXCLUSIVE admit their ROW SHARE lock, allowing the writer to
+    # hold a tuple we need while it waits for our table lock. EXCLUSIVE admits
+    # plain SELECT (including the independent validators) but stops that cycle
+    # before either side acquires a conflicting tuple.
     lock_tables(
-        (SignalDeciderExecutionPlanItem.__table__,),
-        mode='SHARE ROW EXCLUSIVE',
+        (SignalDeciderExecutionPlanItem.__table__, CurrentMarketSnapshotCache.__table__),
+        mode='EXCLUSIVE',
     )
 
     # Durable revalidation deliberately uses the existing read services, whose
@@ -1002,7 +1004,6 @@ def _lock_dispatch_authority_source_tables(session: Any) -> None:
             AgentContextFeedbackFailure.__table__,
             AgentContextFeedbackRun.__table__,
             BrokerOrder.__table__,
-            CurrentMarketSnapshotCache.__table__,
             DailyActionSummary.__table__,
             DailyAdvancedValueFactorResult.__table__,
             DailyBetaFactorResult.__table__,

@@ -1209,6 +1209,39 @@ class DurableDeciderInputGenerationTests(unittest.TestCase):
             )
         )
 
+    def test_legacy_replay_encodes_price_history_once_and_binds_every_value(self):
+        current = {
+            'symbol': '005930',
+            'price_context_history': [{'date': date(2026, 4, 23), 'close': 7640}],
+            'company': {'name': '예시'},
+            'macro_context': {'freshness': {}},
+        }
+        original = deepcopy(current)
+        legacy = deepcopy(current)
+        legacy['company']['standard_code'] = 'KR-OLD'
+        legacy['macro_context']['freshness']['knowledge_cutoff_applied'] = None
+        fingerprint = build_decider_source_context_generation(legacy)['fingerprint']
+
+        def matches():
+            return durable_decider_source_context_fingerprint_matches(
+                expected_fingerprint=fingerprint,
+                observed_fingerprint='different',
+                refreshed_source_context=current,
+                expected_source_context=legacy,
+            )
+
+        with patch.object(
+            orchestrator_helpers_module, 'jsonable_encoder',
+            wraps=orchestrator_helpers_module.jsonable_encoder,
+        ) as encode:
+            self.assertTrue(matches())
+            self.assertEqual(sum(
+                'price_context_history' in call.args[0] for call in encode.call_args_list
+            ), 1)
+        self.assertEqual(current, original)
+        current['price_context_history'][0]['close'] = 6600
+        self.assertFalse(matches())
+
     def test_legacy_false_cutoff_marker_matches_only_unchanged_durable_source(self):
         refreshed = {
             'symbol': '005930',
