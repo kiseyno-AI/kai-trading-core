@@ -26,7 +26,7 @@ from typing import Mapping
 BEGIN = '<!-- BEGIN AUTO-CALIBRATION -->'
 END = '<!-- END AUTO-CALIBRATION -->'
 CHANGELOG = 'agent_rules/CHANGELOG.md'
-CONTRACT_PATH = re.compile(r'^runtime_contracts/openclaw/v1/(signal-decider|short-term-decider)/AGENTS\.md$')
+CONTRACT_PATH = re.compile(r'^runtime_contracts/codex/v1/(signal-decider|short-term-decider)/AGENTS\.md$')
 
 MAX_BLOCK_CHARS = 1500
 MAX_BLOCK_LINES = 12

@@ -33,7 +33,7 @@ class PromptTests(unittest.TestCase):
 
         self.assertIn('Only edit the calibration block.', prompt)
         self.assertIn('persistent_inverse_claim:signal_decider_expret|1', prompt)
-        self.assertIn('runtime_contracts/openclaw/v1/signal-decider/AGENTS.md', prompt)
+        self.assertIn('runtime_contracts/codex/v1/signal-decider/AGENTS.md', prompt)
         self.assertIn('BEGIN AUTO-CALIBRATION', prompt)
         self.assertIn('- existing note', prompt)
         self.assertIn('report:20261108-0900', prompt)
@@ -247,7 +247,7 @@ class RealRepositoryTests(unittest.TestCase):
     and adds forbidden wording must still be blocked, and the checkout must not move."""
 
     GUARD = (Path(__file__).resolve().parents[3] / 'scripts' / 'agent_rules_guard.py').read_text()
-    CONTRACT = 'runtime_contracts/openclaw/v1/signal-decider/AGENTS.md'
+    CONTRACT = 'runtime_contracts/codex/v1/signal-decider/AGENTS.md'
 
     def _git(self, cwd, *args):
         return subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True).stdout

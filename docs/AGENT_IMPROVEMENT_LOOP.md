@@ -31,7 +31,7 @@ capital. Today most signals have none, so the loop also reports honestly when th
 ## What the automation may touch (`scripts/agent_rules_guard.py`, run by `agent-rules-guard.yml`)
 
 * Only the text between `<!-- BEGIN AUTO-CALIBRATION -->` and `<!-- END AUTO-CALIBRATION -->` in
-  `runtime_contracts/openclaw/v1/{signal-decider,short-term-decider}/AGENTS.md`, and the append-only
+  `runtime_contracts/codex/v1/{signal-decider,short-term-decider}/AGENTS.md`, and the append-only
   `agent_rules/CHANGELOG.md`.
 * Everything else in a contract (fail-closed rules, gate semantics, output schema) must stay byte-identical.
 * At most 12 lines / 1,500 characters, plain bullets only, wording that could widen authority or leak is refused.

@@ -1,4 +1,4 @@
-"""Guard the canonical OpenClaw role contracts (summarizers and deciders)."""
+"""Guard the canonical Codex role contracts (summarizers and deciders)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-CONTRACT_ROOT = REPO_ROOT / "runtime_contracts" / "openclaw" / "v1"
+CONTRACT_ROOT = REPO_ROOT / "runtime_contracts" / "codex" / "v1"
 SYNC_SCRIPT = REPO_ROOT / "scripts" / "sync_openclaw_runtime_contract.py"
 
 SUMMARIZERS = ("eod-summarizer", "technical-summarizer", "fundamental-summarizer")

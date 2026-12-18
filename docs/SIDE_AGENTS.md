@@ -9,7 +9,7 @@ Their results cannot authorize orders or change a decider's contract.
 | `news-event-analyst` | same gate as the market agent | up to 30 symbols (news-driven and filing-driven interleaved): Naver headlines and snippets, official DART filing titles with an importance rule, 1d/5d price move and 20d volume ratio | per-symbol materiality, event type, direction, evidence grade, reaction check |
 | `postmortem-analyst` | trading day, from 16:30 | KRX WAIT observations, confirmed outcomes, stored market, business and news context | role-specific [Daily Review](DAILY_REVIEW.md) and candidate contracts |
 
-The weekly learning runner separately uses `weekly-learning-analyst` for its Korean evidence report. Core validates and publishes the learning artifact before the narrative phase. The [weekly report contract](../runtime_contracts/openclaw/v1/weekly-learning-analyst/AGENTS.md) belongs to that separate job.
+The weekly learning runner separately uses `weekly-learning-analyst` for its Korean evidence report. Core validates and publishes the learning artifact before the narrative phase. The [weekly report contract](../runtime_contracts/codex/v1/weekly-learning-analyst/AGENTS.md) belongs to that separate job.
 
 The evening gate checks that at least 500 daily bars and 500 risk snapshots exist for the date; until then the run reports `waiting` without using the attempt budget. KIS requests are sent one at a time, 0.25 s apart (the KIS client has no rate limiter and Core may be calling it too). Each live leg is isolated and carries a status. A failing KIS or BOK call is reported to the agent as an error, never hidden
 and never filled in. For a past market date the live legs (index, flows, US proxies) are skipped by design.
@@ -36,7 +36,7 @@ Settings (env): `SIDE_AGENTS_OUTPUT_DIR`, `SIDE_AGENTS_TIMEOUT_SECONDS`, `SIDE_A
 
 `KRX_DAILY_CODEX_ENABLED=true` selects the [isolated Codex CLI](CODEX_AGENT_CLI.md) for these three analysts, including manual runs, Daily Review and the legacy postmortem. The launchd wrapper reads `apps/api/.env` on each invocation. The account running the job needs a file-backed Codex login and access to the executable selected by `KRX_CODEX_DECIDER_BINARY`.
 
-Each call requests `openai/gpt-6.3-astra` with `high` reasoning effort and the configured `SIDE_AGENTS_TIMEOUT_SECONDS` budget. It receives only its own repository contract at `runtime_contracts/openclaw/v1/<agent>/AGENTS.md`, the task instructions and its assigned evidence. Core checks the completed session for the requested model and effort before accepting the reply. Missing or mismatched evidence, a changed contract or a failed CLI turn consumes a failed attempt without switching providers.
+Each call requests `openai/gpt-6.3-astra` with `high` reasoning effort and the configured `SIDE_AGENTS_TIMEOUT_SECONDS` budget. It receives only its own repository contract at `runtime_contracts/codex/v1/<agent>/AGENTS.md`, the task instructions and its assigned evidence. Core checks the completed session for the requested model and effort before accepting the reply. Missing or mismatched evidence, a changed contract or a failed CLI turn consumes a failed attempt without switching providers.
 
 With the flag off, the agents use OpenClaw `POST /v1/responses` with model `openclaw/<agent>`. Register them in `~/.openclaw/openclaw.json` and install the canonical contracts with `scripts/sync_openclaw_runtime_contract.py --agent <name> --install`. Both providers use the same completion records and retry budgets.
 

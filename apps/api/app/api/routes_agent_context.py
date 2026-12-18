@@ -26,6 +26,7 @@ from app.agent_context.feedback_failure_service import agent_context_feedback_fa
 from app.agent_context.prerequisite_service import agent_feedback_prerequisite_service
 from app.agent_context.missing_data_report_service import agent_context_missing_data_report_service
 from app.agent_context.orchestrator import agent_feedback_orchestrator
+from app.agent_context.orchestrator_runtime_helpers import subagent_experiment_block_reason
 from app.agent_context.progress_service import agent_context_progress_service
 from app.agent_context.reuse_service import agent_context_reuse_service
 from app.agent_context.read_service import (
@@ -1220,6 +1221,8 @@ async def list_agent_feedback_session_cleanup(
 
 @router.post('/feedback/dispatch/subagent-experiment')
 async def dispatch_symbol_agent_feedback_via_subagents(payload: AgentSubagentExperimentRequest, background_tasks: BackgroundTasks) -> dict:
+    if reason := subagent_experiment_block_reason():
+        raise HTTPException(status_code=409, detail=reason)
     try:
         if not payload.wait_for_completion:
             requested_symbols = list(dict.fromkeys(payload.symbols))

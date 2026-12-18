@@ -27,7 +27,7 @@ scripts/kai-agent review data-integrity-auditor --date 2026-12-14 --report /path
 
 ## Responsibilities and memory
 
-Each directory under [runtime_contracts/codex](../runtime_contracts/codex) has its own role instructions, curated `MEMORY.md`, analysis skill and timeout/effort configuration. Each of the five KRX analysts also loads its own [canonical analytical contract](../runtime_contracts/openclaw/v1) from the same release. This preserves the detailed confidence, evidence and output rules. Updating any of these inputs changes the profile hash and separates cached comparisons. Edit these versioned files through review. Observations never rewrite memory. A new session loads only its assigned files and projected evidence. Operator chat history, other role memories and stored baseline answers are excluded. A decider can receive explicitly supplied upstream summaries.
+Each CLI role under [runtime_contracts/codex](../runtime_contracts/codex) has its own role instructions, curated `MEMORY.md`, analysis skill and timeout/effort configuration. Each of the five KRX analysts also loads its own [canonical analytical contract](../runtime_contracts/codex/v1) from the same release. This preserves the detailed confidence, evidence and output rules. Updating any of these inputs changes the profile hash and separates cached comparisons. Edit these versioned files through review. Observations never rewrite memory. A new session loads only its assigned files and projected evidence. Operator chat history, other role memories and stored baseline answers are excluded. A decider can receive explicitly supplied upstream summaries.
 
 | Role | Focus |
 | --- | --- |
@@ -65,9 +65,11 @@ KRX symbol dispatch (including background requests) and market EOD summaries.
 The market request produces a single feedback object per summarizer under
 `__MARKET__`. It never enters the symbol batch or decider path. These calls
 use the same versioned contracts and require no gateway or workspace sync.
-The legacy subagent experiment, explicit gateway session maintenance and
-the separate US equity agent pipeline still require OpenClaw. Leave them
-disabled on Codex-only hosts. Score thresholds, trading authority and order
+In full Codex mode the legacy subagent experiment returns HTTP 409 before
+queueing. Use `POST /agent-context/feedback/dispatch/symbols` for supported
+symbol requests. Gateway session cleanup returns `skipped` and retains history.
+Keep the separate OpenClaw US equity pipeline disabled on Codex-only hosts.
+Score thresholds, trading authority and order
 logic are unchanged.
 
 Core dispatches one symbol in a fresh process, with at most three concurrent

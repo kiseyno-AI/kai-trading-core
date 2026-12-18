@@ -71,10 +71,9 @@ price coherence, confidence floor, reward/risk and Core/Exec validation remain
 in force. No order handler or execution setting is changed. A BUY-shaped
 advisory response cannot supply its own execution permission.
 
-After a reviewed remote revision is deployed, synchronize and check both live
-runtime contracts using `scripts/sync_openclaw_runtime_contract.py`. Deploy the
-matching payload/suffix code and both contracts together before new dispatches;
-contract attestation intentionally rejects stale workspace copies. Historical
+Deploy the matching payload code and both contracts together before new
+dispatches. Codex reads the versioned contracts directly from the release
+and checks their identity around each call. Historical
 completed decisions are retained rather than rerun to repair tracking metadata.
 
 ## Evidence and validation

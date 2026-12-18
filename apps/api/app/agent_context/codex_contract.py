@@ -17,7 +17,7 @@ def snapshot(role: str, instructions: str, options: dict) -> dict:
     if not isinstance(role, str) or role not in VERIFIED_ROLES:
         raise ValueError('invalid Codex agent role')
     root = shadow.ROLE_ROOT / role
-    canonical = shadow.ROLE_ROOT.parent / 'openclaw' / RUNTIME_CONTRACT_VERSION / role / 'AGENTS.md'
+    canonical = shadow.ROLE_ROOT / RUNTIME_CONTRACT_VERSION / role / 'AGENTS.md'
     documents = (root / 'AGENTS.md', root / 'MEMORY.md', root / 'skills/analysis/SKILL.md', canonical)
     evidence = {}
 

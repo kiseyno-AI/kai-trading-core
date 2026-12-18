@@ -400,7 +400,7 @@ def test_runtime_contract_provenance_verifies_live_workspace(tmp_path) -> None:
     target = tmp_path / 'workspace-signal-decider' / 'AGENTS.md'
     target.parent.mkdir(parents=True)
     repo_root = __import__('pathlib').Path(__file__).resolve().parents[3]
-    source = repo_root / 'runtime_contracts/openclaw/v1/signal-decider/AGENTS.md'
+    source = repo_root / 'runtime_contracts/codex/v1/signal-decider/AGENTS.md'
     target.write_bytes(source.read_bytes())
 
     provenance = build_runtime_contract_provenance(
@@ -479,7 +479,7 @@ def test_dispatch_runtime_contract_ignores_unrelated_ancestor_mtime_change(
     target = tmp_path / 'workspace-signal-decider' / 'AGENTS.md'
     target.parent.mkdir(parents=True)
     repo_root = __import__('pathlib').Path(__file__).resolve().parents[3]
-    source = repo_root / 'runtime_contracts/openclaw/v1/signal-decider/AGENTS.md'
+    source = repo_root / 'runtime_contracts/codex/v1/signal-decider/AGENTS.md'
     target.write_bytes(source.read_bytes())
     pre = build_runtime_contract_provenance(
         'signal-decider',
@@ -556,7 +556,7 @@ def test_runtime_contract_provenance_rejects_symlinked_scope(
     symlink_component,
 ) -> None:
     repo_root = __import__('pathlib').Path(__file__).resolve().parents[3]
-    canonical = repo_root / 'runtime_contracts/openclaw/v1/signal-decider/AGENTS.md'
+    canonical = repo_root / 'runtime_contracts/codex/v1/signal-decider/AGENTS.md'
     real_state = tmp_path / 'real-state'
     real_workspace = real_state / 'workspace-signal-decider'
     real_workspace.mkdir(parents=True)

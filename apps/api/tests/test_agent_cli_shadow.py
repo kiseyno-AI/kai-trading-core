@@ -95,7 +95,7 @@ def test_profile_includes_only_the_matching_canonical_analyst_contract(role):
 
     prompt, _ = shadow.profile(role)
     for name in DEFAULT_AGENT_NAMES:
-        canonical = shadow.ROLE_ROOT.parent / 'openclaw' / 'v1' / name / 'AGENTS.md'
+        canonical = shadow.ROLE_ROOT / 'v1' / name / 'AGENTS.md'
         assert (canonical.read_text(encoding='utf-8').strip() in prompt) == (name == role)
 
 
@@ -104,7 +104,7 @@ def test_canonical_contract_changes_prevent_stale_reuse(tmp_path, monkeypatch):
 
     root = tmp_path / 'contracts'
     shutil.copytree(shadow.ROLE_ROOT / ROLE, root / 'codex' / ROLE)
-    canonical = root / 'openclaw' / 'v1' / ROLE / 'AGENTS.md'
+    canonical = root / 'codex' / 'v1' / ROLE / 'AGENTS.md'
     canonical.parent.mkdir(parents=True)
     monkeypatch.setattr(shadow, 'ROLE_ROOT', root / 'codex')
     monkeypatch.setattr(shadow, 'execute_observed', lambda *args, **kw: (answer('005930'), {}, {}))

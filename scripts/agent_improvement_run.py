@@ -35,7 +35,7 @@ from typing import Any, Callable, Mapping, Sequence
 ROOT = Path(__file__).resolve().parents[1]
 BEGIN = '<!-- BEGIN AUTO-CALIBRATION -->'
 END = '<!-- END AUTO-CALIBRATION -->'
-CONTRACT = 'runtime_contracts/openclaw/v1/{agent}/AGENTS.md'
+CONTRACT = 'runtime_contracts/codex/v1/{agent}/AGENTS.md'
 DECIDERS = ('signal-decider', 'short-term-decider')
 RULE_PRIORITY = {'persistent_inverse_claim': 0, 'persistent_no_skill': 1}
 COMMIT_PREFIX = '[Agent Rules Bot]'
