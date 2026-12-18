@@ -2183,3 +2183,75 @@ def test_missing_book_unsubscribe_ack_triggers_bounded_trade_fallback(monkeypatc
         assert service.health_snapshot()['subscribed_symbols'] == ['000660', '005930']
 
     asyncio.run(check())
+
+
+def test_research_observations_do_not_change_delivery_or_subscriptions(tmp_path, monkeypatch):
+    from app.quotes.monitoring_session_history import MonitoringSessionHistory
+
+    now = datetime(2026, 11, 10, 5, 25, tzinfo=timezone.utc)
+    monkeypatch.setattr(kis_realtime_prices, '_utc_now', lambda: now)
+    monkeypatch.setattr(settings, 'kis_realtime_price_subscribe_pause_seconds', 0)
+    sink = Mock()
+    service = KISRealtimePriceService(
+        client=FakeKISRealtimePriceClient(), session_history=MonitoringSessionHistory(tmp_path),
+        research_tape=sink,
+    )
+
+    async def receive():
+        socket = FakeWebSocket()
+        _record_open_market_session(service, now=now)
+        service._apply_runtime_monitored_source(KISRealtimeMonitoredSymbolSource(
+            symbols=('005930',), market_date='2026-11-10', source_version=now,
+            membership_complete=True, protected_symbols=('005930',),
+        ), trigger='test', expected_observation_revision=None)
+        await service._sync_subscriptions(socket, approval_key='test')
+        row = _price_fields(hhmmss='142500', business_date='20261110')
+        row.update(CNTG_VOL='11', CTTR='127.2', WGHN_AVRG_STCK_PRC='71001')
+        delivered = service.ingest_price_message(_message_for_rows([
+            row, dict(row, BSOP_DATE='20261109'), dict(row, MKSC_SHRN_ISCD='000660'),
+        ]), received_at=now)
+        assert len(delivered) == 3
+        trade, = [c.args[0] for c in sink.offer.call_args_list]
+        assert (trade['source'], trade['volume'], trade['cumulative_volume']) == ('H0STCNT0', '11', '123456')
+        assert trade['strength'] == '127.2' and trade['vwap'] == '71001'
+        book = ['005930', '142500', '0'] + ['71600']*10 + ['71400']*10 + ['2']*10 + ['3']*10 + ['']*20
+        await service._handle_message(socket, '0|H0STASP0|001|' + '^'.join(book))
+        saved_book = sink.offer.call_args.args[0]
+        assert saved_book['source'] == 'H0STASP0'
+        assert len(saved_book['depth']) == 10 and saved_book['depth'][0] == ['71600', '71400', '2', '3']
+        service._record_wait_ask_samples(['005930'], [
+            dict(inter_shrn_iscd='005930', inter2_prpr='71100', inter2_askp='71600', inter2_bidp='71400'),
+        ], now)
+        sample = sink.offer.call_args.args[0]
+        assert sample['source'] == 'rest' and sample['observed_at'] is None
+        sink.offer.side_effect = OSError('disk unavailable')
+        assert service.ingest_price_message(_message_for_rows([row]), received_at=now)[0]['current_price'] == 71500
+        assert len(socket.sent) == 2
+        await service.stop()
+        sink.stop.assert_called_once()
+    asyncio.run(receive())
+
+
+@pytest.mark.parametrize('mock', [True, False])
+def test_tape_uses_only_an_existing_live_price_service(monkeypatch, tmp_path, mock):
+    service = KISRealtimePriceService(client=FakeKISRealtimePriceClient())
+    monkeypatch.setattr(settings, 'kis_realtime_price_enabled', True)
+    monkeypatch.setattr(settings, 'kis_use_mock', mock)
+    monkeypatch.setattr(settings, 'krx_research_tape_dir', str(tmp_path))
+    monkeypatch.setattr(service, '_is_configured', lambda: (True, None))
+    monkeypatch.setattr(service, '_run', AsyncMock())
+    monkeypatch.setattr(service, '_run_wait_orderbooks', AsyncMock())
+
+    async def lifecycle():
+        await service.start()
+        try:
+            health = service.health_snapshot()
+            if mock:
+                assert 'research_tape' not in health
+            else:
+                assert health['research_tape']['running']
+        finally:
+            await service.stop()
+
+    asyncio.run(lifecycle())
+    assert not list(tmp_path.iterdir())

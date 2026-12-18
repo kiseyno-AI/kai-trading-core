@@ -121,3 +121,8 @@ GET /broker/kis/health
 - `intraday_snapshot_runtime` is the readiness summary for the separate KIS intraday execution-context capture path. `ready=false` means Core will safely return `status=disabled` from the collect route instead of attempting live KIS calls.
 - `portfolio_summary_runtime.ready=false` means `/portfolio/summary` is still blocked by config such as missing `PORTFOLIO_ACCOUNT_REFERENCES`, missing KIS secrets, or `KIS_USE_MOCK=true` in `APP_ENV=production`.
 - `portfolio_summary_runtime.cache` exposes whether Core currently has a cached portfolio snapshot, whether it is stale, and the last refresh status/error without forcing a live broker read.
+
+When enabled for live KRX observations, `realtime_prices.research_tape`
+reports running, queued, written, invalid, dropped, duplicates and write_errors.
+Optional `realtime_prices.research_tape_errors` counts recorder integration
+failures. These diagnostic counters do not grant order authority.
