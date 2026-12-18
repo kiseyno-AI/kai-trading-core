@@ -268,6 +268,18 @@ class ExternalNewsItemClassification(Base):
     classification_payload: Mapped[dict] = mapped_column(JSON, nullable=False)
 
 
+class KrxCalendarDayRecord(Base):
+    __tablename__ = 'krx_calendar_days'
+    __table_args__ = (
+        CheckConstraint("source = 'kis_chk_holiday'", name='ck_krx_calendar_days_source'),
+    )
+
+    calendar_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    is_open: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class MarketStatusSnapshot(Base):
     __tablename__ = 'market_status_snapshots'
 

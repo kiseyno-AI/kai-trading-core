@@ -1,14 +1,13 @@
 # Weekday data-gap fill job
 
-Status: specification and first implementation (`app/eod/data_gap_fill.py`).
-Default: **disabled**; when enabled it is **report-only** until apply is enabled
-separately.
+Core runs `app.eod.data_gap_fill` after the KRX close. Detection and additive
+repairs are enabled by default. Set `DATA_GAP_FILL_APPLY=false` for reports only.
 
 ## Why
 
-The daily pipeline runs after the close (about 20:10 KST). Between the open and
-mid-afternoon on a weekday Core has nothing scheduled. Gaps in yesterday's and
-earlier data currently survive until someone notices them:
+Historical repairs write some of the same tables used for trade authorization.
+Core schedules them after the trading session and leaves over two hours before
+the regular daily pipeline starts around 20:10 KST.
 
 | Observed 2026-11 | Cause |
 |---|---|
@@ -54,8 +53,11 @@ audited repair tools. They are never applied here.
 All of the following must hold, otherwise the tick is a no-op:
 
 1. `DATA_GAP_FILL_ENABLED=true`.
-2. Weekday in KST and a KRX trading day, local time in
-   `[DATA_GAP_FILL_WINDOW_START, DATA_GAP_FILL_WINDOW_END)` (default 09:30-15:00).
+2. The market clock confirms a trading day in the `CLOSED` state with
+   `is_open=false`. The window starts at 16:00 KST and ends just before 18:00.
+   `DATA_GAP_FILL_WINDOW_START` and `DATA_GAP_FILL_WINDOW_END` can narrow this
+   window. Remove old 09:30 and 15:00 overrides. An empty
+   intersection logs a warning and skips work.
 3. At least `DATA_GAP_FILL_MIN_INTERVAL_SECONDS` since the previous run
    (default 1800).
 4. No daily pipeline, EOD, DART sync or fundamentals writer is `running`. Every
@@ -72,6 +74,20 @@ All of the following must hold, otherwise the tick is a no-op:
 
 ## Execution model
 
+* The runner starts one child process for the post-close window. The child
+  checks the market before each pass and keeps the interval and per-gap
+  cooldowns in memory. It has its own database pool. Both parent and child
+  enforce the 18:00 KST cutoff even if a provider call stalls. Shutdown reaps
+  the child. The scheduler skips launch during a daily run. The automatic
+  history worker can only run after daily finality (20:10 KST or later) or
+  on a non-trading day, when gap-fill cannot run. These windows keep the
+  two scheduled writers apart. Each repair still checks its database writer
+  fence. A failed launch uses the same minimum interval as a normal launch.
+* A timeout rolls back only the open transaction. Earlier commits survive.
+  Gap-fill rechecks each gap before adding missing data. Historical PyKRX
+  recovery reconciles an interrupted attempt under its date lock and selects
+  the remaining numeric work using the original EOD run. A partial write
+  alone cannot certify completion or trigger agent or order replay.
 * One tick processes gaps oldest session first, kind order
   `signal_features_missing` -> `participation_context_missing` ->
   `turnover_incomplete`.
@@ -109,8 +125,7 @@ All of the following must hold, otherwise the tick is a no-op:
 
 1. Merged with `DATA_GAP_FILL_ENABLED=false`.
 2. On 2026-11-08 the operator enabled detection and apply together by default (the report-only trial was skipped); set `DATA_GAP_FILL_APPLY=false` to go back to report-only. Tier B kinds stay report-only.
-4. A later change may persist run records in a table; this version keeps the last
-   result in memory (runner snapshot) and in the log.
+3. The service keeps its latest result in memory and logs a summary of completed runs.
 
 ## Dependencies
 

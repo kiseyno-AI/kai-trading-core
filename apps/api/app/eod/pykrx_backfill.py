@@ -7394,6 +7394,17 @@ class PykrxBackfillService:
             default=_current_krx_calendar_date().strftime('%Y%m%d'),
         )
         end_dt = datetime.strptime(normalized_end, '%Y%m%d')
+        if end_date is not None and end_dt.date() < _current_krx_calendar_date():
+            from app.repositories.krx_calendar_repository import has_confirmed_reference_bar
+
+            try:
+                if has_confirmed_reference_bar(
+                    end_dt.date(), probe_symbol, observed_since=end_dt.replace(tzinfo=ZoneInfo('Asia/Seoul')),
+                    now=datetime.now(timezone.utc),
+                ):
+                    return normalized_end
+            except Exception as exc:
+                logger.warning('Stored PyKRX reference unavailable (%s)', type(exc).__name__)
         start_dt = end_dt - timedelta(days=lookback_days)
         try:
             frame = _get_market_ohlcv_by_date(start_dt.strftime('%Y%m%d'), normalized_end, probe_symbol)

@@ -294,14 +294,14 @@ class Settings(BaseSettings):
     # limit below that count left a rotating handful as retry debt each day,
     # so the DART stage was partial every day.
     dart_fundamentals_daily_missing_symbol_probe_limit: int = Field(default=500, ge=0, le=500)
-    # Weekday market-hours gap fill (docs/DATA_GAP_FILL.md). On by default since
+    # Post-close gap fill (docs/DATA_GAP_FILL.md). On by default since
     # 2026-11-08 (operator decision): detects gaps and repairs the Tier A kinds
     # under the existing writer fences; Tier B price rewrites stay report-only.
     data_gap_fill_enabled: bool = True
     data_gap_fill_apply: bool = True
     data_gap_fill_lookback_trading_days: int = Field(default=10, ge=1, le=60)
-    data_gap_fill_window_start: str = Field(default='09:30', pattern=r'^\d{2}:\d{2}$')
-    data_gap_fill_window_end: str = Field(default='15:00', pattern=r'^\d{2}:\d{2}$')
+    data_gap_fill_window_start: str = Field(default='16:00', pattern=r'^\d{2}:\d{2}$')
+    data_gap_fill_window_end: str = Field(default='18:00', pattern=r'^\d{2}:\d{2}$')
     data_gap_fill_min_interval_seconds: int = Field(default=1800, ge=60)
     data_gap_fill_budget_seconds: int = Field(default=900, ge=30, le=3600)
     data_gap_fill_failure_cooldown_seconds: int = Field(default=6 * 3600, ge=60)

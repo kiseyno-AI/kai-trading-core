@@ -25312,7 +25312,7 @@ class AutoPykrxEODSchedulerTests(IsolatedAsyncioTestCase):
                     patch('app.eod.auto_pykrx.async_get_market_state', return_value=market),
                     patch(
                         'app.eod.auto_pykrx.load_oldest_outstanding_auto_eod_recovery_target',
-                        side_effect=[oldest, target],
+                        side_effect=lambda **kw: target if kw['on_or_after'] == '2026-11-11' else oldest,
                     ) as load_recovery,
                     patch('app.eod.auto_pykrx.load_latest_eod_collection_run', return_value=previous_run),
                     patch.object(
@@ -25326,9 +25326,9 @@ class AutoPykrxEODSchedulerTests(IsolatedAsyncioTestCase):
                     await scheduler._task
 
                 self.assertEqual(disposition, RecoveryOnlyScheduleDisposition.DUE_STARTED)
-                self.assertEqual(load_recovery.call_args_list[-1], call(
+                load_recovery.assert_called_once_with(
                     on_or_after='2026-11-11', on_or_before='2026-11-11', numeric_only=True,
-                ))
+                )
                 expected = {
                     'markets': ('KOSPI', 'KOSDAQ'),
                     'point_in_time_recovery': True,
@@ -25376,7 +25376,7 @@ class AutoPykrxEODSchedulerTests(IsolatedAsyncioTestCase):
                     if calendar_available else 'previous_session_calendar_unavailable'
                 ))
 
-    async def test_preopen_recovery_keeps_older_than_previous_session_blocked(
+    async def test_preopen_ignores_older_debt_when_previous_session_is_complete(
         self,
     ) -> None:
         scheduler = AutoPykrxEODScheduler()
@@ -25439,13 +25439,13 @@ class AutoPykrxEODSchedulerTests(IsolatedAsyncioTestCase):
 
         self.assertEqual(
             disposition,
-            RecoveryOnlyScheduleDisposition.DUE_BLOCKED,
+            RecoveryOnlyScheduleDisposition.NO_DEBT,
         )
         self.assertIsNone(scheduler._task)
         run_pipeline.assert_not_awaited()
         self.assertEqual(
             scheduler.snapshot()['last_reason'],
-            'older_recovery_debt_pending',
+            'no_older_recovery_debt',
         )
 
     async def test_daily_scheduler_never_starts_recovery_during_preopen(self) -> None:
@@ -25532,7 +25532,7 @@ class AutoPykrxEODSchedulerTests(IsolatedAsyncioTestCase):
             await scheduler.schedule_daily_pipeline_if_due()
             self.assertIsNone(scheduler._task)
 
-        load_recovery_target.assert_called_once()
+        load_recovery_target.assert_not_called()
         run_pipeline.assert_not_awaited()
         self.assertEqual(scheduler.snapshot()['last_status'], 'idle')
         self.assertEqual(
@@ -25540,7 +25540,7 @@ class AutoPykrxEODSchedulerTests(IsolatedAsyncioTestCase):
             f'waiting_until:{(close_at + timedelta(minutes=280)).isoformat()}',
         )
 
-    async def test_closed_session_starts_older_recovery_after_same_day_finality_window(
+    async def test_closed_session_never_dispatches_an_older_target_in_the_daily_task(
         self,
     ) -> None:
         scheduler = AutoPykrxEODScheduler()
@@ -25589,112 +25589,10 @@ class AutoPykrxEODSchedulerTests(IsolatedAsyncioTestCase):
             await scheduler._task
 
         run_pipeline.assert_awaited_once_with(
-            '2026-09-11',
-            markets=('KOSPI', 'KOSDAQ'),
-            point_in_time_recovery=True,
-            recovery_eod_run_id=81,
-            fallback_market_date=current_market_date,
+            current_market_date, markets=('KOSPI', 'KOSDAQ'),
         )
 
-    async def test_closed_session_advances_after_unsuccessful_historical_recovery(
-        self,
-    ) -> None:
-        now = datetime.now(KST)
-        current_date = now.date().isoformat()
-        close_at = now - timedelta(minutes=281)
-        older = AutoEODRecoveryTarget(
-            trade_date=(now.date() - timedelta(days=1)).isoformat(), eod_run_id=81,
-        )
-        market = MarketState(
-            market='KRX',
-            state='CLOSED',
-            is_trading_day=True,
-            is_open=False,
-            server_time=now.isoformat(),
-            session_open_at=(close_at - timedelta(hours=6, minutes=30)).isoformat(),
-            session_close_at=close_at.isoformat(),
-            latest_valid_trading_date=current_date,
-        )
-
-        current = AutoEODRecoveryTarget(trade_date=current_date, eod_run_id=82)
-        cases = (
-            ({'status': 'blocked', 'reason': 'feedback_prerequisites_not_ready'}, True, None),
-            ({'reason': 'followup_stage_debt_state_unavailable', 'triggered': False}, True, current),
-            ({'status': 'skipped', 'reason': 'already_completed', 'triggered': False}, True, current),
-            ({'status': 'failed', 'reason': 'price_collection_failed'}, True, current),
-            (
-                {
-                    'status': 'completed',
-                    'fundamentals_followup': {
-                        'status': 'blocked', 'reason': 'required_provider_not_ready',
-                    },
-                },
-                True,
-                None,
-            ),
-            (
-                {
-                    'status': 'completed',
-                    'followup_recovery': {
-                        'state_convergence': {
-                            'updated': False, 'reason': 'recovery_parent_not_finalized',
-                        },
-                    },
-                },
-                True,
-                None,
-            ),
-            ({'reason': 'followup_recovery_backoff', 'triggered': False}, True, None),
-            (RuntimeError('unexpected historical recovery failure'), True, None),
-            ({'reason': 'followup_recovery_already_running', 'triggered': False}, False, None),
-            ({'status': 'running', 'triggered': True}, False, None),
-            ({'status': 'completed', 'triggered': True}, False, None),
-        )
-        for result, should_advance, current_target in cases:
-            with self.subTest(result=result):
-                scheduler = AutoPykrxEODScheduler()
-
-                def load_recovery_target(*, on_or_after, on_or_before, numeric_only):
-                    self.assertTrue(numeric_only)
-                    self.assertEqual(on_or_before, current_date)
-                    return current_target if on_or_after == current_date else older
-
-                with (
-                    patch('app.eod.auto_pykrx.async_get_market_state', return_value=market),
-                    patch(
-                        'app.eod.auto_pykrx.load_oldest_outstanding_auto_eod_recovery_target',
-                        side_effect=load_recovery_target,
-                    ),
-                    patch(
-                        'app.eod.auto_pykrx.PYKRX_BACKFILL_SERVICE.run_daily_pipeline_if_due',
-                        side_effect=[result, {'status': 'completed', 'triggered': True}],
-                    ) as run_daily,
-                ):
-                    await scheduler.schedule_daily_pipeline_if_due(expected_market_state='CLOSED')
-                    first_task = scheduler._task
-                    self.assertIsNotNone(first_task)
-                    await scheduler.schedule_daily_pipeline_if_due(expected_market_state='CLOSED')
-                    self.assertIs(scheduler._task, first_task)
-                    await first_task
-                    await scheduler.schedule_daily_pipeline_if_due(expected_market_state='CLOSED')
-                    await scheduler._task
-
-                self.assertEqual(run_daily.call_count, 2)
-                first_call, second_call = run_daily.call_args_list
-                self.assertEqual(first_call.kwargs['market_date'], older.trade_date)
-                self.assertEqual(first_call.kwargs['recovery_eod_run_id'], 81)
-                self.assertTrue(first_call.kwargs['point_in_time_recovery'])
-                if should_advance:
-                    self.assertEqual(second_call.kwargs['market_date'], current_date)
-                    self.assertEqual(
-                        second_call.kwargs.get('recovery_eod_run_id'),
-                        current_target.eod_run_id if current_target is not None else None,
-                    )
-                    self.assertNotIn('point_in_time_recovery', second_call.kwargs)
-                else:
-                    self.assertEqual(second_call, first_call)
-
-    async def test_nontrading_day_defers_stalled_history_for_exact_latest_numeric_recovery(self) -> None:
+    async def test_nontrading_day_only_retries_the_latest_numeric_recovery(self) -> None:
         old = AutoEODRecoveryTarget(trade_date='2026-09-07', eod_run_id=81)
         latest = AutoEODRecoveryTarget(trade_date='2026-09-11', eod_run_id=82)
         for state in ('WEEKEND', 'HOLIDAY'):
@@ -25732,11 +25630,11 @@ class AutoPykrxEODSchedulerTests(IsolatedAsyncioTestCase):
                 self.assertEqual(
                     [(c.kwargs['market_date'], c.kwargs['recovery_eod_run_id'])
                      for c in run_daily.call_args_list],
-                    [(old.trade_date, 81), (latest.trade_date, 82), (old.trade_date, 81)],
+                    [(latest.trade_date, 82)] * 3,
                 )
                 self.assertTrue(all(c.kwargs['point_in_time_recovery'] for c in run_daily.call_args_list))
 
-    async def test_weekend_deferral_never_starts_an_unproven_full_run(self) -> None:
+    async def test_weekend_with_unrelated_recovery_evidence_never_starts_an_unproven_full_run(self) -> None:
         scheduler = AutoPykrxEODScheduler()
         market = MarketState(
             market='KRX', state='WEEKEND', is_trading_day=False, is_open=False,
@@ -25754,11 +25652,8 @@ class AutoPykrxEODSchedulerTests(IsolatedAsyncioTestCase):
             ) as run_daily,
         ):
             await scheduler.schedule_daily_pipeline_if_due()
-            await scheduler._task
-            await scheduler.schedule_daily_pipeline_if_due()
-            if scheduler._task is not None:
-                await scheduler._task
-        run_daily.assert_called_once()
+            self.assertIsNone(scheduler._task)
+        run_daily.assert_not_called()
         self.assertEqual(scheduler.snapshot()['last_reason'], 'no_latest_recovery_target')
 
     async def test_closed_scheduler_rechecks_session_before_starting_recovery(

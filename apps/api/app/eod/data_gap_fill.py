@@ -1,10 +1,9 @@
 """Weekday data-gap fill job.
 
-See ``docs/DATA_GAP_FILL.md`` for the specification. Short version: during
-weekday market hours Core is idle, so detect gaps in the last few finalized
-sessions, repair the ones that can be repaired idempotently and additively
-(Tier A) under the existing writer fences, and only report the ones that would
-need an audited price rewrite (Tier B).
+See ``docs/DATA_GAP_FILL.md`` for the specification. After the close, detect
+gaps in the last few finalized sessions, repair the ones that can be repaired
+idempotently and additively (Tier A) under the existing writer fences, and
+only report the ones that would need an audited price rewrite (Tier B).
 """
 
 from __future__ import annotations
@@ -21,6 +20,8 @@ from zoneinfo import ZoneInfo
 logger = logging.getLogger(__name__)
 
 KST = ZoneInfo('Asia/Seoul')
+_MAINTENANCE_START = time(16)
+_MAINTENANCE_END = time(18)
 
 # Order matters: participation contexts are built from the signal-feature rows.
 TIER_A_KINDS: tuple[str, ...] = (
@@ -35,6 +36,20 @@ TIER_B_KINDS: tuple[str, ...] = (
 )
 
 _COMPLETED_STATUSES = frozenset({'completed', 'completed_partial'})
+
+
+def market_allows_gap_fill(market: object) -> bool:
+    if (
+        getattr(market, 'state', None) != 'CLOSED'
+        or getattr(market, 'is_open', None) is not False
+        or getattr(market, 'is_trading_day', None) is not True
+    ):
+        return False
+    try:
+        stamp = datetime.fromisoformat(str(getattr(market, 'server_time', '')))
+    except ValueError:
+        return False
+    return stamp.tzinfo is not None and _MAINTENANCE_START <= stamp.astimezone(KST).time() < _MAINTENANCE_END
 
 
 @dataclass(frozen=True)
@@ -58,8 +73,8 @@ class GapFillConfig:
     enabled: bool = False
     apply: bool = False
     lookback_trading_days: int = 10
-    window_start: time = time(9, 30)
-    window_end: time = time(15, 0)
+    window_start: time = _MAINTENANCE_START
+    window_end: time = _MAINTENANCE_END
     min_interval_seconds: int = 1800
     budget_seconds: int = 900
     failure_cooldown_seconds: int = 6 * 3600
@@ -89,7 +104,9 @@ class DataGapFillService:
         local = now.astimezone(KST)
         if local.weekday() >= 5 or not self.is_trading_day(local.date()):
             return 'not_a_trading_day'
-        if not (self.config.window_start <= local.time().replace(tzinfo=None) < self.config.window_end):
+        start = max(_MAINTENANCE_START, self.config.window_start)
+        end = min(_MAINTENANCE_END, self.config.window_end)
+        if not start <= local.time() < end:
             return 'outside_window'
         if self._last_run_at is not None and (now - self._last_run_at) < timedelta(
             seconds=self.config.min_interval_seconds
@@ -105,17 +122,21 @@ class DataGapFillService:
             reason = self._not_due_reason(current)
             if reason is not None:
                 return self._record({'status': 'not_due', 'reason': reason})
-        return self._record(self._run(current))
+        return self._record(self._run(current, scheduled=not force_schedule))
 
     def _record(self, result: dict[str, Any]) -> dict[str, Any]:
         self.last_result = result
         return result
 
     # ------------------------------------------------------------------ one run
-    def _run(self, now: datetime) -> dict[str, Any]:
+    def _run(self, now: datetime, *, scheduled: bool) -> dict[str, Any]:
         started = self.monotonic()
         today = now.astimezone(KST).date()
         self._last_run_at = now
+        cutoff = datetime.combine(today, min(self.config.window_end, _MAINTENANCE_END), tzinfo=KST)
+
+        def window_closed() -> bool:
+            return scheduled and self.clock() >= cutoff
 
         candidates = list(self.sessions_loader(self.config.lookback_trading_days + 1))
         sessions = [d for d in candidates if date.fromisoformat(d) < today][
@@ -124,6 +145,8 @@ class DataGapFillService:
         finalized: list[str] = []
         skipped_unfinalized: list[str] = []
         for market_date in sessions:
+            if window_closed():
+                break
             try:
                 self.finality_validator(
                     date.fromisoformat(market_date),
@@ -138,6 +161,8 @@ class DataGapFillService:
         detector_errors: list[dict[str, str]] = []
         for market_date in finalized:
             for kind in (*TIER_A_KINDS, *TIER_B_KINDS):
+                if window_closed():
+                    break
                 detector = self.detectors.get(kind)
                 if detector is None:
                     continue
@@ -162,6 +187,9 @@ class DataGapFillService:
         no_progress: list[dict[str, Any]] = []
         if self.config.apply:
             for gap in tier_a:
+                if window_closed():
+                    deferred.append({**gap.as_dict(), 'reason': 'window_closed'})
+                    continue
                 key = (gap.kind, gap.market_date)
                 expires = self._cooldowns.get(key)
                 if expires is not None and expires > now:
@@ -511,9 +539,39 @@ def get_data_gap_fill_service() -> DataGapFillService:
 
 
 def run_if_due() -> dict[str, Any]:
-    """Entry point for the background runner (blocking step)."""
+    """Run a single tick with the process-local service."""
 
     return get_data_gap_fill_service().run_if_due()
+
+
+def run_maintenance_window(day: date) -> None:
+    """One isolated worker owns the interval and per-gap cooldowns through the close window."""
+    from app.market.clock import get_market_state
+
+    service = get_data_gap_fill_service()
+    config = service.config
+    cutoff = datetime.combine(day, min(_MAINTENANCE_END, config.window_end), tzinfo=KST)
+    due = datetime.combine(day, max(_MAINTENANCE_START, config.window_start), tzinfo=KST)
+    if config.enabled and due >= cutoff:
+        logger.warning(
+            'DATA_GAP_FILL_WINDOW_START=%s and DATA_GAP_FILL_WINDOW_END=%s leave no '
+            'post-close repair window between 16:00 and 18:00 KST',
+            config.window_start, config.window_end,
+        )
+        return
+    while config.enabled and due < cutoff:
+        now = service.clock()
+        if now >= cutoff or now.astimezone(KST).date() != day:
+            return
+        if now < due:
+            time_module.sleep((due - now).total_seconds())
+        if not market_allows_gap_fill(get_market_state()):
+            return
+        started = service.clock()
+        if started >= cutoff:
+            return
+        service.run_if_due(now=started)
+        due = started + timedelta(seconds=config.min_interval_seconds)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
