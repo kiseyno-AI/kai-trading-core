@@ -8057,7 +8057,6 @@ class SignalDeciderExecIntegrationService:
                 market_date=market_date,
                 generated_at=generated_at,
                 served_from_cache=served_from_cache,
-                runtime_status=runtime['status'],
                 overview_items=overview_items,
                 output_item_count=len(items),
                 refresh_state=refresh_state,
@@ -8298,7 +8297,6 @@ class SignalDeciderExecIntegrationService:
             market_date=resolved_market_date,
             generated_at=generated_at,
             served_from_cache=served_from_cache,
-            runtime_status=board['runtime']['status'],
             overview_items=board_items,
             output_item_count=len(items),
             refresh_state=refresh_state,
@@ -8766,7 +8764,6 @@ class SignalDeciderExecIntegrationService:
                 market_date=market_date,
                 generated_at=generated_at,
                 served_from_cache=served_from_cache,
-                runtime_status=runtime['status'],
                 overview_items=overview_items,
                 output_item_count=len(items),
                 refresh_state=refresh_state,
@@ -9253,22 +9250,34 @@ class SignalDeciderExecIntegrationService:
         market_date: date,
         generated_at: datetime,
         served_from_cache: bool,
-        runtime_status: str,
         overview_items: Sequence[dict[str, Any]],
         output_item_count: int,
         refresh_state: dict[str, Any],
         read_model_availability_status: str | None = None,
     ) -> dict[str, Any]:
-        last_readback_synced_at = _latest_iso_timestamp(
-            (item.get('remote_state') or {}).get('last_synced_at')
-            for item in overview_items
-        )
-        readback_synced_count = sum(
-            1
-            for item in overview_items
-            if _normalize_optional_text((item.get('remote_state') or {}).get('last_synced_at'))
-        )
-        readback_missing_count = max(len(overview_items) - readback_synced_count, 0)
+        # Match _group_rows_by_plan_id. Eligibility can change after dispatch.
+        # The monitored fallback receives serialized board rows with a flat plan ID.
+        readback_missing_count = 0
+        synced_times: list[datetime] = []
+        for item in overview_items:
+            dispatch = item.get('dispatch') or {}
+            if not _normalize_optional_text(dispatch.get('plan_id') or item.get('execution_plan_id')):
+                continue
+            remote = item.get('remote_state') or {}
+            synced_at = _parse_iso_datetime(remote.get('last_synced_at'))
+            # An unsuccessful readback can still record the time of the attempt.
+            statuses = remote.get('endpoint_statuses') or {}
+            if (
+                synced_at is None
+                or remote.get('derived_status') == REMOTE_FETCH_STATUS_UNAVAILABLE
+                or not isinstance(statuses, dict)
+                or any(status != REMOTE_FETCH_STATUS_OK for status in statuses.values())
+            ):
+                readback_missing_count += 1
+            else:
+                synced_times.append(synced_at)
+        readback_synced_count = len(synced_times)
+        last_readback_synced_at = max(synced_times).isoformat() if synced_times else None
         readback_age_seconds = self._seconds_since(last_readback_synced_at)
         stale_by_readback = (
             readback_age_seconds is not None
@@ -9276,12 +9285,8 @@ class SignalDeciderExecIntegrationService:
             and readback_age_seconds > self.dashboard_cache_ttl_seconds
         )
         status = self._resolve_dashboard_freshness_status(
-            output_item_count=output_item_count,
-            overview_item_count=len(overview_items),
-            readback_synced_count=readback_synced_count,
             readback_missing_count=readback_missing_count,
             stale_by_readback=stale_by_readback,
-            runtime_status=runtime_status,
             refresh_state=refresh_state,
             read_model_availability_status=read_model_availability_status,
         )
@@ -9318,7 +9323,6 @@ class SignalDeciderExecIntegrationService:
         market_date: date,
         generated_at: datetime,
         served_from_cache: bool,
-        runtime_status: str,
         overview_items: Sequence[dict[str, Any]],
         output_item_count: int,
         refresh_state: dict[str, Any],
@@ -9345,7 +9349,6 @@ class SignalDeciderExecIntegrationService:
                 market_date=market_date,
                 generated_at=generated_at,
                 served_from_cache=served_from_cache,
-                runtime_status=runtime_status,
                 overview_items=overview_items,
                 output_item_count=output_item_count,
                 refresh_state=refresh_state,
@@ -9450,12 +9453,8 @@ class SignalDeciderExecIntegrationService:
     def _resolve_dashboard_freshness_status(
         self,
         *,
-        output_item_count: int,
-        overview_item_count: int,
-        readback_synced_count: int,
         readback_missing_count: int,
         stale_by_readback: bool,
-        runtime_status: str,
         refresh_state: dict[str, Any],
         read_model_availability_status: str | None = None,
     ) -> str:
@@ -9463,11 +9462,10 @@ class SignalDeciderExecIntegrationService:
             return DASHBOARD_FRESHNESS_STATUS_REFRESHING
         if read_model_availability_status == 'unavailable':
             return DASHBOARD_FRESHNESS_STATUS_UNAVAILABLE
-        if output_item_count == 0 and overview_item_count == 0:
-            return DASHBOARD_FRESHNESS_STATUS_FRESH
-        if runtime_status in {UI_RUNTIME_STATUS_OFFLINE, UI_RUNTIME_STATUS_DEGRADED} and readback_synced_count == 0:
-            return DASHBOARD_FRESHNESS_STATUS_PARTIAL
-        if readback_missing_count > 0:
+        if readback_missing_count > 0 or refresh_state.get('status') in {
+            DASHBOARD_REFRESH_STATUS_FAILED,
+            DASHBOARD_REFRESH_STATUS_TIMEOUT,
+        }:
             return DASHBOARD_FRESHNESS_STATUS_PARTIAL
         if stale_by_readback:
             return DASHBOARD_FRESHNESS_STATUS_STALE
