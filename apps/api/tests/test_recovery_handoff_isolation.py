@@ -164,15 +164,18 @@ class RecoveryHandoffIsolationTests(unittest.IsolatedAsyncioTestCase):
                     daily_schedule.assert_not_awaited()
                 else:
                     daily_schedule.assert_awaited_once_with(expected_market_state=end_state)
-                self.assertEqual(inspection.await_count, 0 if active else 1)
-                if not active:
+                inspect_preopen = state == 'PREOPEN' and not active
+                if inspect_preopen:
                     inspection.assert_awaited_once_with(expected_market_state=state)
-                if stalled:
+                else:
+                    inspection.assert_not_called()
+                    self.assertEqual(inspected_tasks, [None] * ticks)
+                if stalled and inspect_preopen:
                     self.assertIsNotNone(inspected_tasks[0])
                     self.assertIs(inspected_tasks[0], inspected_tasks[-1])
                     self.assertFalse(inspected_tasks[0].done())
                 await runner.stop()
-                if stalled:
+                if stalled and inspect_preopen:
                     self.assertTrue(inspected_tasks[0].cancelled())
                     self.assertEqual(events, ['inspection_cancelled', 'scheduler_stopped'])
             finally:

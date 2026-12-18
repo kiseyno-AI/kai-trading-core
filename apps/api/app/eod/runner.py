@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import suppress
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from app.agent_context.session_cleanup_service import (
@@ -11,7 +11,8 @@ from app.agent_context.session_cleanup_service import (
 )
 from app.core.settings import settings
 from app.eod.auto_pykrx import auto_pykrx_eod_scheduler
-from app.eod.data_gap_fill import run_if_due as data_gap_fill_run_if_due
+from app.eod.data_gap_fill import market_allows_gap_fill
+from app.eod.historical_recovery import run_gap_fill_worker
 from app.eod.master import refresh_master_if_due
 from app.market.clock import async_get_market_state
 from app.market.snapshot import market_snapshot_service
@@ -36,6 +37,7 @@ OPEN_EXEC_DISPATCH_SINGLE_FLIGHT_KEY = 'signal_decider_exec_dispatch_open_plan'
 RECOVERY_INSPECTION_SINGLE_FLIGHT_KEY = 'auto_pykrx_schedule_recovery_if_due'
 DAILY_PIPELINE_SCHEDULE_SINGLE_FLIGHT_KEY = 'auto_pykrx_schedule_daily_pipeline_if_due'
 BUY_AUTHORITY_REVOCATION_CONSECUTIVE_FAILURE_THRESHOLD = 3
+GAP_FILL_STEP = 'data_gap_fill_if_due'
 DAILY_COVERAGE_AUDIT_STEP = 'daily_coverage_audit'
 DAILY_COVERAGE_AUDIT_MIN_INTERVAL = timedelta(hours=1)
 # CLOSED is excluded: the daily pipeline normally runs then, and a table that is
@@ -93,6 +95,7 @@ class EODBackgroundRunner:
         self._step_timeout_cooldowns: dict[str, datetime] = {}
         self._blocking_step_tasks: dict[str, asyncio.Task] = {}
         self._async_step_tasks: dict[str, asyncio.Task] = {}
+        self._gap_fill_retry_after = 0.0
         self._last_open_drive_market_snapshot_refresh_at: datetime | None = None
         self._buy_authority_critical_failures: dict[str, int] = {}
         self._started_at: datetime | None = None
@@ -473,6 +476,7 @@ class EODBackgroundRunner:
                 await self._task
             self._task = None
         for name in (
+            GAP_FILL_STEP,
             RECOVERY_INSPECTION_SINGLE_FLIGHT_KEY,
             DAILY_PIPELINE_SCHEDULE_SINGLE_FLIGHT_KEY,
         ):
@@ -846,6 +850,24 @@ class EODBackgroundRunner:
         self._async_step_tasks[name] = task
         task.add_done_callback(lambda completed: self._finalize_async_step(name, completed))
 
+    def _start_gap_fill_worker(self, day: date) -> None:
+        if auto_pykrx_eod_scheduler.state.active_task:
+            return
+        running = self._async_step_tasks.get(GAP_FILL_STEP)
+        if running and not running.done():
+            return
+        loop = asyncio.get_running_loop()
+        if loop.time() < self._gap_fill_retry_after:
+            return
+
+        def finished(task: asyncio.Task) -> None:
+            self._gap_fill_retry_after = loop.time() + settings.data_gap_fill_min_interval_seconds
+            self._finalize_async_step(GAP_FILL_STEP, task)
+
+        task = asyncio.create_task(run_gap_fill_worker(day), name=GAP_FILL_STEP)
+        self._async_step_tasks[GAP_FILL_STEP] = task
+        task.add_done_callback(finished)
+
     def _start_recovery_inspection(self, market: object) -> None:
         # Recovery is maintenance; its result or latency cannot gate trading.
         name = RECOVERY_INSPECTION_SINGLE_FLIGHT_KEY
@@ -901,7 +923,7 @@ class EODBackgroundRunner:
                 runtime_background_enabled = settings.background_runner_enabled
                 market_snapshot_refreshed = False
                 if market.state in {'PREOPEN', 'OPEN'}:
-                    if not pipeline_active:
+                    if market.state == 'PREOPEN' and not pipeline_active:
                         self._start_recovery_inspection(market)
                     refreshed_market = await async_get_market_state()
                     if refreshed_market.state != market.state:
@@ -1105,16 +1127,9 @@ class EODBackgroundRunner:
                                     trigger=f'background_runner:{market.state.lower()}'
                                 ),
                             )
-                        if settings.data_gap_fill_enabled and market.state == 'OPEN':
-                            # Weekday market hours are idle for Core. The job owns its
-                            # schedule, budget and writer fences (docs/DATA_GAP_FILL.md)
-                            # and is report-only unless DATA_GAP_FILL_APPLY is set.
-                            # Started in the background: a budgeted fill can take
-                            # many minutes and must never hold the OPEN tick.
-                            self._start_background_thread_step(
-                                'data_gap_fill_if_due',
-                                data_gap_fill_run_if_due,
-                            )
+                        if settings.data_gap_fill_enabled and market_allows_gap_fill(market):
+                            stamp = datetime.fromisoformat(getattr(market, 'server_time', ''))
+                            self._start_gap_fill_worker(stamp.astimezone(SEOUL_TZ).date())
                     if self._daily_coverage_audit_due(market):
                         await self._run_daily_coverage_audit()
                     if self._daily_bar_reconciliation_due(market):
