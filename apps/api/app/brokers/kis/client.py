@@ -812,10 +812,14 @@ class KISClient:
                 await self._wait_for_request_slot(ledger_read=True)
             if deadline_guard is not None:
                 deadline_guard()
-            if ledger_read:
-                await self._wait_for_shared_request_slot(ledger_read=True)
-            else:
-                await self._wait_for_shared_request_slot()
+            started = time.perf_counter()
+            try:
+                if ledger_read:
+                    await self._wait_for_shared_request_slot(ledger_read=True)
+                else:
+                    await self._wait_for_shared_request_slot()
+            finally:
+                _request.extensions['kis_shared_admission_ms'] = round((time.perf_counter() - started) * 1000, 3)
             if deadline_guard is not None:
                 deadline_guard()
 

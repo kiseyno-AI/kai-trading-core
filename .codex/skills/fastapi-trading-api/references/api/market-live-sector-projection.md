@@ -29,6 +29,8 @@ calculates each return from the dated minute price and `stck_prdy_clpr` in that
 same response. Ordinary `inquire-price` responses without provider date/time do
 not establish freshness; server receipt time never replaces the observation.
 
+Core starts sector-only minute reads at least 0.5 seconds apart across sectors, with four concurrent reads and at most two bounded cohorts queued or running. Every send also requires the existing shared KIS budget. A disconnected caller does not discard the build. After five seconds, a caller can retry incomplete dynamic coverage. Fresh same-session websocket evidence takes priority over individual minute results cached for up to 60 seconds. Core rechecks the benchmark and all contributing provider timestamps at completion.
+
 ## Example request
 ```http
 GET /market/live-sector-projection?symbol=005930&source_market_date=2026-11-04

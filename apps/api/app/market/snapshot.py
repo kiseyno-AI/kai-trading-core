@@ -373,7 +373,7 @@ class MarketSnapshotService:
 
     async def get_market_snapshot(self) -> dict[str, Any]:
         try:
-            cache_record = self.cache_store.load()
+            cache_record = await asyncio.to_thread(self.cache_store.load)
         except Exception as exc:
             raise MarketSnapshotUnavailableError(f'Market snapshot cache unavailable: {exc}') from exc
         payload = self._decorate_cached_payload(cache_record)
