@@ -7829,6 +7829,9 @@ class SignalDeciderExecIntegrationService:
                     finally:
                         self._wait_view_retry_after[past] = loop.time() + 60
                         del self._wait_view_requests[past]
+                        if self._wait_view_requests:
+                            # Drain other dates serially without delaying the next current-session check.
+                            self._wait_view_wakeup.set()
             except Exception:
                 logger.warning('WAIT display maintenance deferred', exc_info=True)
             try:

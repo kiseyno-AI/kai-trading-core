@@ -15682,25 +15682,29 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unprepared_historical_wait_view_is_queued_once_and_separate_from_today(self):
         day = self.market_date
+        previous = day - timedelta(days=1)
+        requested_days = []
         ready = asyncio.Event()
 
         async def prepare(requested):
-            self.assertEqual(requested, day)
-            ready.set()
+            requested_days.append(requested)
+            if requested == previous:
+                ready.set()
 
         with (
             patch.object(self.service, '_build_and_cache_runtime_monitored_symbols', return_value={}),
             patch.object(self.service, 'refresh_wait_view', side_effect=prepare) as refresh,
             patch('app.orders.exec_integration.get_krx_exchange_calendar_day',
-                  side_effect=lambda value: SimpleNamespace(is_open=value == day)),
+                  side_effect=lambda value: SimpleNamespace(is_open=value in (day, previous))),
         ):
             for _ in range(2):
                 await self.service.list_runtime_monitored_symbols(market_date=day, refresh=False)
+            await self.service.list_runtime_monitored_symbols(market_date=previous, refresh=False)
             refresh.assert_not_called()
             worker = asyncio.create_task(self.service.maintain_wait_view())
             try:
                 await asyncio.wait_for(ready.wait(), timeout=2)
-                refresh.assert_awaited_once_with(day)
+                self.assertEqual(requested_days, [day, previous])
                 self.assertFalse(self.service._wait_view_requests)
             finally:
                 worker.cancel()
