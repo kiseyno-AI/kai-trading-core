@@ -34,6 +34,17 @@ an order. Inspect the original failure in order history. A broker ID,
 submission timestamp, uncertain submission or incomplete evidence prevents
 this classification.
 
+A confirmed KIS buy rejection stays in order history. Core may reflect an
+already active Exec watch for that same item when a newer, unexpired quantity
+revision was calculated after every rejection and acknowledged by Exec.
+The price digest, both original source fingerprints, plan and item identities,
+remaining allowance, and all four readbacks must agree with zero exposure.
+Only the matching rejection projection and an appended live-watch warning can
+be reversed, subject to reproducing the full accepted fingerprint. Inspect
+`historical_broker_rejection_count` and `current_order_status_counts` alongside
+the complete order counts. This reconciliation never replays orders, changes
+sizing or relaxes the current market checks.
+
 Market setup evidence now follows the input block order across restarts.
 When rebuilding the same snapshot, Core retains the existing ordering only
 for equivalent setup lists and their matching final-judgment prefixes. Changes

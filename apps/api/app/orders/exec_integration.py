@@ -104,6 +104,7 @@ from app.orders.next_open_execution import (
     UNSPECIFIED_ROUTE_ACCOUNT_REFERENCE,
     _PlanRefreshRevisionConflict,
     _execution_plan_row_authority_fingerprint,
+    _execution_plan_row_authority_fingerprint_for_validation,
     _current_route_live_market_buy_authority,
     _is_canonical_closed_market_cost_absence,
     _load_live_market_snapshot_context,
@@ -12694,6 +12695,181 @@ class SignalDeciderExecIntegrationService:
             and _parse_aware_iso_datetime(decision.get('recorded_at')) is not None
         )
 
+    @staticmethod
+    def _flat_watch_readback(derived_state: dict[str, Any]) -> bool:
+        return not (
+            any((derived_state.get('endpoint_statuses') or {}).get(endpoint) != REMOTE_FETCH_STATUS_OK
+                   for endpoint in ('plans', 'orders', 'executions', 'positions'))
+            or derived_state.get('has_plan_attributed_fill_evidence') is not False
+            or type(derived_state.get('matched_execution_count')) is not int
+            or derived_state['matched_execution_count'] != 0
+            or _safe_decimal(derived_state.get('open_quantity')) != Decimal('0')
+            or _safe_decimal(derived_state.get('scoped_position_exposure_quantity')) != Decimal('0')
+        )
+
+    @staticmethod
+    def _acknowledged_watch_quantity(
+        *, quantity: Any, current: dict[str, Any], now: datetime,
+        expected_source: str, observed: datetime | None,
+    ) -> bool:
+        if not isinstance(quantity, dict):
+            return False
+        policy = quantity.get('policy') or {}
+        initial = quantity.get('initial_policy') or {}
+        remote_quantity = current.get('core_quantity_state') or {}
+        if not all(isinstance(value, dict) for value in (policy, initial, remote_quantity)):
+            return False
+        policy_inputs = policy.get('sizing_inputs') or {}
+        initial_inputs = initial.get('sizing_inputs') or {}
+        if not isinstance(policy_inputs, dict) or not isinstance(initial_inputs, dict):
+            return False
+        acknowledged_at = _parse_aware_iso_datetime(quantity.get('last_ack_at'))
+        calculated_at = _parse_aware_iso_datetime(policy.get('calculated_at'))
+        valid_until = _parse_aware_iso_datetime(policy.get('valid_until'))
+        price_digest = _validated_sha256_hex(policy_inputs.get('price_contract_digest'))
+        return (
+            quantity.get('status') == 'acknowledged' and not quantity.get('pending_request')
+            and quantity.get('source_binding') == expected_source
+            and policy.get('type') == initial.get('type') == 'core_sized'
+            and price_digest is not None
+            and price_digest == _validated_sha256_hex(initial_inputs.get('price_contract_digest'))
+            and acknowledged_at is not None and acknowledged_at <= now
+            and calculated_at is not None and calculated_at <= acknowledged_at
+            and (observed is None or observed <= calculated_at)
+            and valid_until is not None and valid_until > now
+            and type(policy.get('revision')) is int
+            and policy['revision'] > 0
+            and type(policy.get('target_quantity')) is int
+            and policy['target_quantity'] >= 0
+            and type(remote_quantity.get('revision')) is int
+            and type(remote_quantity.get('target_quantity')) is int
+            and remote_quantity['revision'] == policy['revision']
+            and remote_quantity['target_quantity'] == policy['target_quantity']
+            and remote_quantity.get('entry_closed') is False
+            and remote_quantity.get('submission_uncertain') is False
+            and _safe_decimal(remote_quantity.get('filled_quantity')) == Decimal('0')
+            and _safe_decimal(remote_quantity.get('open_quantity')) == Decimal('0')
+        )
+
+    @staticmethod
+    def _watch_source_before_rejection(
+        row: SignalDeciderExecutionPlanItem, fingerprint: str,
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """Only undo owned readback fields if the entire accepted source is reproduced."""
+        validation = dict(row.validation_payload or {})
+        trace = dict(row.traceability_payload or {})
+        audit = validation.get('exec_terminal_state_sync')
+        blocks = validation.get('blocking_reasons')
+        if audit is not None:
+            if (
+                not isinstance(audit, dict) or audit.get('terminal_status') != 'broker_order_rejected'
+                or trace.get('exec_terminal_state_sync') != audit
+                or trace.get('exec_agent_reason_code') != 'broker_order_rejected'
+                or trace.get('approval_state') != 'rejected' or trace.get('exec_agent_approved') is not False
+                or trace.get('handoff_active') is not False or trace.get('exec_monitoring_active') is not False
+            ):
+                return None
+            if blocks != [] and not (
+                isinstance(blocks, list) and len(blocks) == 1 and isinstance(blocks[0], dict)
+                and blocks[0].get('source') == 'exec_item_state'
+                and blocks[0].get('code') == blocks[0].get('terminal_status') == 'broker_order_rejected'
+            ):
+                return None
+            validation.pop('exec_terminal_state_sync')
+            validation['blocking_reasons'] = []
+            for name in ('exec_terminal_state_sync', 'exec_agent_reason_code', 'exec_agent_approved'):
+                trace.pop(name, None)
+            trace.update(handoff_active=True, exec_monitoring_active=True, approval_state='pending_exec_agent')
+        elif blocks != [] or row.eligibility_status != ELIGIBILITY_MONITOR_CANDIDATE:
+            return None
+
+        def matches() -> bool:
+            return _execution_plan_row_authority_fingerprint_for_validation(
+                row, validation, traceability_payload=trace, stabilize_monitor_live_authority=True,
+            ) == fingerprint
+
+        if matches():
+            return validation, trace
+        # A live reassessment can append this warning after dispatch. Preserve it
+        # when it was already part of the sealed plan. Keep live market authority.
+        warnings = validation.get('warnings')
+        if isinstance(warnings, list) and warnings and isinstance(warnings[-1], dict) and (
+            warnings[-1].get('code') == 'current_live_market_buy_authority_delegated_to_exec_watch'
+        ):
+            validation['warnings'] = warnings[:-1]
+            if matches():
+                return validation, trace
+        return None
+
+    @classmethod
+    def _reconcile_broker_watch(
+        cls, *, row: SignalDeciderExecutionPlanItem, exec_dispatch: dict[str, Any],
+        item_links: Sequence[dict[str, Any]], plans_result: dict[str, Any],
+        derived_state: dict[str, Any], orders: Sequence[dict[str, Any]], now: datetime,
+    ) -> set[str]:
+        """Reflect an already rearmed Exec watch. Never issue a revision or retry a rejected order."""
+        if not orders or orders[0].get('last_error_classification') != 'broker_rejected':
+            return set()
+        from app.orders.rejected_watch_history import verified_newer_watch_quantity
+
+        submission = row.submission_payload or {}
+        source = _validated_sha256_hex(exec_dispatch.get('dispatch_revision_fingerprint'))
+        buys = [link for link in item_links if link.get('side') == 'buy']
+        if (
+            not source or len(buys) != 1 or buys[0].get('intent') != EXEC_INTENT_INTRADAY_WATCH_BUY
+            or row.target_trade_date != now.astimezone(MARKET_TIME_ZONE).date()
+            or not cls._is_intraday_watch_buy_row(row)
+            or (row.eligibility_status, row.execution_status) not in {
+                (ELIGIBILITY_BLOCKED, EXECUTION_STATUS_SUBMIT_FAILED),
+                (ELIGIBILITY_MONITOR_CANDIDATE, EXECUTION_STATUS_AWAITING_TRIGGER),
+                (ELIGIBILITY_MONITOR_CANDIDATE, EXECUTION_STATUS_DELEGATED_FOR_EXEC_AGENT_SIZING),
+            }
+            or submission.get('revocation')
+            or (submission.get('dispatch_reconciliation') or {}).get('status') == 'manual_review_required'
+            or not _row_has_accepted_exec_dispatch(row, exec_dispatch=exec_dispatch)
+            or any(cls._current_exec_link_status(link) in EXEC_MONITORING_TERMINAL_STATUSES
+                   for link in item_links if link is not buys[0])
+            or cls._current_exec_link_status(buys[0]) not in {
+                'broker_order_rejected', 'watch_monitoring_pending', 'watch_monitoring_active',
+            }
+            or not cls._flat_watch_readback(derived_state)
+        ):
+            return set()
+        link = buys[0]
+        current, mismatch = cls._match_exec_plan_readback_item(
+            link=link, plan_items=cls._collect_exec_plan_readback_items(plans_result=plans_result),
+        )
+        if (
+            not current or mismatch or current.get('_exec_readback_evidence_source') == 'parent_projection'
+            or not link.get('exec_plan_id') or current.get('execution_plan_id') != link['exec_plan_id']
+            or not link.get('exec_plan_item_id') or current.get('execution_plan_item_id') != link['exec_plan_item_id']
+            or not link.get('core_item_key') or current.get('core_item_key') != link['core_item_key']
+            or any(
+                order.get('core_item_key') not in (None, link['core_item_key'])
+                or order.get('execution_plan_id') not in (None, link['exec_plan_id'])
+                for order in orders
+            )
+        ):
+            return set()
+        sizing = submission.get('core_quantity_sizing')
+        if (
+            current.get('decision')
+            or not cls._acknowledged_watch_quantity(
+                quantity=sizing, current=current, now=now, expected_source=source, observed=None,
+            )
+            or not verified_newer_watch_quantity(
+                sizing=sizing, link=link, current=current, orders=orders, symbol=row.symbol, now=now,
+            )
+        ):
+            return set()
+        restored = cls._watch_source_before_rejection(row, source)
+        if restored is None:
+            return set()
+        row.validation_payload, row.traceability_payload = restored
+        row.eligibility_status = ELIGIBILITY_MONITOR_CANDIDATE
+        row.execution_status = EXECUTION_STATUS_DELEGATED_FOR_EXEC_AGENT_SIZING
+        return {link['core_item_key']}
+
     @classmethod
     def _watch_readback_keys(
         cls, *, row: SignalDeciderExecutionPlanItem, exec_dispatch: dict[str, Any],
@@ -12711,13 +12887,7 @@ class SignalDeciderExecIntegrationService:
             or _validated_sha256_hex(exec_dispatch.get('dispatch_revision_fingerprint'))
             != _row_dispatch_revision_fingerprint(row)
             or not _row_has_accepted_exec_dispatch(row, exec_dispatch=exec_dispatch)
-            or any((derived_state.get('endpoint_statuses') or {}).get(endpoint) != REMOTE_FETCH_STATUS_OK
-                   for endpoint in ('plans', 'orders', 'executions', 'positions'))
-            or derived_state.get('has_plan_attributed_fill_evidence') is not False
-            or type(derived_state.get('matched_execution_count')) is not int
-            or derived_state['matched_execution_count'] != 0
-            or _safe_decimal(derived_state.get('open_quantity')) != Decimal('0')
-            or _safe_decimal(derived_state.get('scoped_position_exposure_quantity')) != Decimal('0')
+            or not cls._flat_watch_readback(derived_state)
         ):
             return set(), set()
         pre_dispatch = any(order.get('last_error_code') in EXEC_WATCH_PRE_DISPATCH_ERRORS for order in orders)
@@ -12812,44 +12982,9 @@ class SignalDeciderExecIntegrationService:
             if not current_watch:
                 continue
             submission = row.submission_payload if isinstance(row.submission_payload, dict) else {}
-            quantity = submission.get('core_quantity_sizing') or {}
-            if not isinstance(quantity, dict):
-                continue
-            policy = quantity.get('policy') or {}
-            initial = quantity.get('initial_policy') or {}
-            remote_quantity = current.get('core_quantity_state') or {}
-            if not all(isinstance(value, dict) for value in (policy, initial, remote_quantity)):
-                continue
-            policy_inputs = policy.get('sizing_inputs') or {}
-            initial_inputs = initial.get('sizing_inputs') or {}
-            if not isinstance(policy_inputs, dict) or not isinstance(initial_inputs, dict):
-                continue
-            acknowledged_at = _parse_aware_iso_datetime(quantity.get('last_ack_at'))
-            calculated_at = _parse_aware_iso_datetime(policy.get('calculated_at'))
-            valid_until = _parse_aware_iso_datetime(policy.get('valid_until'))
-            price_digest = _validated_sha256_hex(policy_inputs.get('price_contract_digest'))
-            if (
-                quantity.get('status') == 'acknowledged' and not quantity.get('pending_request')
-                and quantity.get('source_binding') == _row_dispatch_revision_fingerprint(row)
-                and policy.get('type') == initial.get('type') == 'core_sized'
-                and price_digest is not None
-                and price_digest == _validated_sha256_hex(initial_inputs.get('price_contract_digest'))
-                and acknowledged_at is not None and acknowledged_at <= now
-                and calculated_at is not None and calculated_at <= acknowledged_at
-                and (observed is None or observed <= calculated_at)
-                and valid_until is not None and valid_until > now
-                and type(policy.get('revision')) is int
-                and policy['revision'] > 0
-                and type(policy.get('target_quantity')) is int
-                and policy['target_quantity'] >= 0
-                and type(remote_quantity.get('revision')) is int
-                and type(remote_quantity.get('target_quantity')) is int
-                and remote_quantity['revision'] == policy['revision']
-                and remote_quantity['target_quantity'] == policy['target_quantity']
-                and remote_quantity.get('entry_closed') is False
-                and remote_quantity.get('submission_uncertain') is False
-                and _safe_decimal(remote_quantity.get('filled_quantity')) == Decimal('0')
-                and _safe_decimal(remote_quantity.get('open_quantity')) == Decimal('0')
+            if cls._acknowledged_watch_quantity(
+                quantity=submission.get('core_quantity_sizing'), current=current, now=now,
+                expected_source=_row_dispatch_revision_fingerprint(row), observed=observed,
             ):
                 (history_keys if pre_dispatch else keys).add(link['core_item_key'])
         return keys, history_keys
@@ -13855,17 +13990,21 @@ class SignalDeciderExecIntegrationService:
                     plans_result=plans_result, derived_state=derived_state,
                     orders=matched_orders, now=now, restore_unproven_watch=restore_unproven_watch,
                 )
-                if retryable_authority_keys:
+                broker_history = self._reconcile_broker_watch(
+                    row=row, exec_dispatch=exec_dispatch, item_links=item_links,
+                    plans_result=plans_result, derived_state=derived_state, orders=matched_orders, now=now,
+                )
+                if retryable_authority_keys or broker_history:
                     item_links, _ = self._merge_exec_plan_readback_links(
                         item_links=item_links, plans_result=plans_result,
-                        retryable_reopen_keys=retryable_authority_keys,
+                        retryable_reopen_keys=retryable_authority_keys | broker_history,
                     )
-                if retryable_authority_keys or history_keys:
+                if retryable_authority_keys or history_keys or broker_history:
                     derived_state = self._derive_remote_state(
                         row=row, item_links=item_links, orders=matched_orders,
                         executions=matched_executions, positions=matched_positions,
                         endpoint_statuses=derived_state['endpoint_statuses'],
-                        recovered_watch_keys=retryable_authority_keys, history_keys=history_keys,
+                        recovered_watch_keys=retryable_authority_keys, history_keys=history_keys | broker_history,
                     )
                 readback = {
                     'last_synced_at': now.isoformat(),
@@ -13917,7 +14056,7 @@ class SignalDeciderExecIntegrationService:
                 )
                 terminal_state_sync = (
                     observed_terminal_state_sync
-                    or exec_dispatch.get('terminal_state_sync')
+                    or (None if broker_history else exec_dispatch.get('terminal_state_sync'))
                 )
                 core_state_sync = exec_dispatch.get('core_state_sync')
                 if restore_unproven_watch and retryable_authority_keys and observed_terminal_state_sync is None:
@@ -14464,7 +14603,7 @@ class SignalDeciderExecIntegrationService:
                 and self._retryable_core_authority_rejection({**link, 'current_state': link.get('prior_retryable_rejection')})
             )
         }
-        historical_prebroker_rejection_count = 0
+        historical_rejections: Counter[str] = Counter()
         for order in orders:
             status = _normalize_status(order.get('status') or order.get('current_status') or order.get('broker_status'))
             if status:
@@ -14481,7 +14620,12 @@ class SignalDeciderExecIntegrationService:
                     and isinstance(source_identity, dict)
                     and source_identity.get('source_plan_item_id') in (None, recovered_entry.get('core_item_key'))
                 ):
-                    historical_prebroker_rejection_count += 1
+                    history_field = (
+                        'historical_broker_rejection_count'
+                        if order.get('last_error_classification') == 'broker_rejected'
+                        else 'historical_prebroker_rejection_count'
+                    )
+                    historical_rejections[history_field] += 1
                 else:
                     current_order_status_counts[status] += 1
         for execution in executions:
@@ -14621,9 +14765,9 @@ class SignalDeciderExecIntegrationService:
             'matched_execution_count': len(executions),
             'plan_item_status_counts': dict(sorted(plan_item_status_counts.items())),
             'order_status_counts': dict(sorted(order_status_counts.items())),
-            **({'historical_prebroker_rejection_count': historical_prebroker_rejection_count,
-                'current_order_status_counts': dict(sorted(current_order_status_counts.items()))}
-               if historical_prebroker_rejection_count else {}),
+            **historical_rejections,
+            **({'current_order_status_counts': dict(sorted(current_order_status_counts.items()))}
+               if historical_rejections else {}),
             'endpoint_statuses': endpoint_statuses,
             'terminal_decision': terminal_decision,
         }
@@ -16850,8 +16994,9 @@ class SignalDeciderExecIntegrationService:
         derived = _extract_field(submission, 'exec_dispatch', 'readback', 'derived_state')
         if (
             isinstance(derived, dict)
-            and type(derived.get('historical_prebroker_rejection_count')) is int
-            and derived['historical_prebroker_rejection_count'] > 0
+            and any(type(derived.get(key)) is int and derived[key] > 0 for key in (
+                'historical_prebroker_rejection_count', 'historical_broker_rejection_count',
+            ))
             and isinstance(derived.get('current_order_status_counts'), dict)
         ):
             failed_order_statuses = set(derived['current_order_status_counts']) & REMOTE_TERMINAL_FAILURE_STATUSES
