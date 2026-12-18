@@ -182,6 +182,7 @@ def sector_reference_breaks(symbols: list[str], start: date, end: date, cutoff: 
         rows = fetch(symbols)
     except DBAPIError as exc:
         # PostgreSQL uses 57014 for both timeout and explicit cancellation.
+        # Only retry the known English server diagnostic. Other locales fail closed.
         diag = getattr(exc.orig, 'diag', None)
         if (len(symbols) < 2 or getattr(exc.orig, 'sqlstate', None) != '57014'
                 or getattr(diag, 'message_primary', '') != 'canceling statement due to statement timeout'):

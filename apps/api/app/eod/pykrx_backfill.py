@@ -2377,7 +2377,7 @@ def _validated_followup_admitted_symbols(
     return successful_symbols or None
 
 
-def _unpublished_technical_start(
+def _interrupted_technical_primary(
     *, pipeline: Mapping[str, Any], stages: Mapping[str, Any], eod: Mapping[str, Any],
     market_date: str, membership: Sequence[str],
 ) -> bool:
@@ -2385,6 +2385,15 @@ def _unpublished_technical_start(
     metadata = eod['run_metadata']
     if (
         not membership or metadata.get('followup_admission_scope_outcome') is not None
+        or not isinstance(pipeline.get('run_metadata'), Mapping)
+        or not isinstance(stages, Mapping)
+        or not all(
+            isinstance(row, Mapping) and row.get('market_date', market_date) == market_date
+            and row.get('pipeline_run_id', pipeline.get('id')) == pipeline.get('id')
+            and row.get('stage_id', stage_id) == stage_id
+            for stage_id, row in stages.items()
+        )
+        or not PykrxBackfillService._pipeline_run_matches_eod_run(pipeline_run=pipeline, eod_run=eod)
         or metadata.get('daily_pipeline_run_id') != pipeline.get('id')
         or pipeline.get('market_date') != market_date or eod.get('trade_date') != market_date
         or pipeline.get('trigger') != 'auto_close_scheduler' or pipeline.get('status') != 'failed'
@@ -2416,7 +2425,7 @@ def _unpublished_technical_start(
     )
     return bool(
         partition and set(partition['successful_stock_codes']) == set(membership)
-        and not has_early_derived_rows(market_date)
+        and proof.get('market_date', market_date) == market_date
     )
 
 
@@ -2913,19 +2922,28 @@ def _followup_exact_result_authority(
     return reconstructed
 
 
+def _needs_technical_admission(metadata: Mapping[str, Any], pipeline: object) -> bool:
+    if not isinstance(pipeline, Mapping) or pipeline.get('trigger') != AUTO_FOLLOWUP_RECOVERY_TRIGGER:
+        return False
+    run = pipeline.get('run_metadata')
+    return bool(
+        isinstance(run, Mapping)
+        and run.get('resume_from_stage') == 'technical_snapshots'
+        and _validated_followup_admission_partition(metadata) is None
+    )
+
+
 def _recovered_followup_admission_scope_outcome(
     *,
     latest_eod_run: Mapping[str, Any],
     market_date: str,
     pipeline_run: Mapping[str, Any],
 ) -> dict[str, Any] | None:
-    """Rebuild stale admission authority from one exact linked PITR run."""
+    """Rebuild admission authority from exact, linked PITR stage proofs."""
 
-    eod_metadata = (
-        latest_eod_run.get('run_metadata')
-        if isinstance(latest_eod_run.get('run_metadata'), Mapping)
-        else {}
-    )
+    eod_metadata = latest_eod_run.get('run_metadata')
+    if not isinstance(eod_metadata, Mapping):
+        return None
     requested_symbols = sorted(
         _dedupe_symbol_codes(eod_metadata.get('requested_symbols') or [])
     )
@@ -2943,10 +2961,11 @@ def _recovered_followup_admission_scope_outcome(
         or type(pipeline_run_id) is not int
         or pipeline_run_id <= 0
         or not requested_symbols
-        or prior_admission is None
-        or prior_admission.get('selected_stock_codes')
-        != requested_symbols
-        or not prior_admission.get('retry_debt_stock_codes')
+        or (prior_admission is None and not _needs_technical_admission(eod_metadata, pipeline_run))
+        or (prior_admission is not None and (
+            prior_admission.get('selected_stock_codes') != requested_symbols
+            or not prior_admission.get('retry_debt_stock_codes')
+        ))
         or str(pipeline_run.get('market_date') or '').strip()
         != market_date
         or str(pipeline_run.get('trigger') or '').strip()
@@ -2969,10 +2988,41 @@ def _recovered_followup_admission_scope_outcome(
         run_metadata.get('symbols') or []
     )
     market_risk_recovery = normalized_resolved_stages[:1] == ['market_risk_filter']
-    required_stages = (
+    required_stages: tuple[str, ...] = (
         ('market_risk_filter',) if market_risk_recovery
         else RECOVERED_FOLLOWUP_ADMISSION_STAGE_IDS
     )
+    if prior_admission is None:
+        # The initial batch published nothing. Once its replacement runs,
+        # derived rows are expected. Rebind the enrichment proof to the
+        # original interrupted parent instead of accepting the price list.
+        primary_id = eod_metadata.get('daily_pipeline_run_id')
+        required_stages = RECOVERED_FOLLOWUP_ADMISSION_STAGE_IDS[1:]
+        if (
+            type(primary_id) is not int or not 0 < primary_id < pipeline_run_id
+            or eod_metadata.get('followup_admission_scope_outcome') is not None
+            or normalized_resolved_stages[:2] != list(required_stages)
+            or 'trending_ranks' not in normalized_resolved_stages
+            or not set(normalized_resolved_stages) <= AUTO_NUMERIC_RECOVERY_STAGES
+            or 'pykrx_enrichment' in normalized_resolved_stages
+            or not set(stage_rows) <= set(normalized_resolved_stages)
+            or set(normalized_execution_symbols) != set(requested_symbols)
+            or not PykrxBackfillService._pipeline_run_matches_eod_run(
+                pipeline_run=pipeline_run, eod_run=latest_eod_run,
+            )
+        ):
+            return None
+        frozen = _validated_frozen_daily_membership_evidence(
+            eod_metadata, markets=DEFAULT_MARKETS, expected_market_date=market_date,
+        )
+        if frozen is None or frozen[0] != set(requested_symbols):
+            return None
+        primary = daily_pipeline_run_state_service.get_run(pipeline_run_id=primary_id)
+        if not isinstance(primary, Mapping) or not _interrupted_technical_primary(
+            pipeline=primary, stages=primary.get('stages') or {}, eod=latest_eod_run,
+            market_date=market_date, membership=requested_symbols,
+        ):
+            return None
     if (
         str(run_metadata.get('entrypoint') or '').strip()
         != 'daily_pipeline_stage_service.run'
@@ -3012,7 +3062,7 @@ def _recovered_followup_admission_scope_outcome(
         return None
 
     if market_risk_recovery:
-        if set(normalized_execution_symbols) != set(
+        if prior_admission is None or set(normalized_execution_symbols) != set(
             prior_admission['retry_debt_stock_codes']
         ):
             return None
@@ -3046,8 +3096,15 @@ def _recovered_followup_admission_scope_outcome(
             ],
         )
 
-    for stage_id in RECOVERED_FOLLOWUP_ADMISSION_STAGE_IDS:
+    for stage_id in required_stages:
         stage = stage_rows.get(stage_id)
+        if prior_admission is None and isinstance(stage, Mapping) and (
+            stage.get('status') != 'completed'
+            or stage.get('market_date', market_date) != market_date
+            or stage.get('pipeline_run_id', pipeline_run_id) != pipeline_run_id
+            or stage.get('stage_id', stage_id) != stage_id
+        ):
+            return None
         if not isinstance(stage, Mapping) or not daily_pipeline_outcome_is_satisfied(
             {**dict(stage), 'stage': stage_id}
         ):
@@ -8070,11 +8127,9 @@ class PykrxBackfillService:
     ) -> dict | None:
         """Resume proven post-collection gaps within the permitted stage list."""
 
-        latest_eod_metadata = (
-            latest_eod_run.get('run_metadata')
-            if isinstance(latest_eod_run.get('run_metadata'), dict)
-            else {}
-        )
+        latest_eod_metadata = latest_eod_run.get('run_metadata')
+        if not isinstance(latest_eod_metadata, dict):
+            latest_eod_metadata = {}
         current_krx_calendar_date = _current_krx_calendar_date()
         stale_pending_rearm = (
             pending_same_day_intraday_watch_rearm_marker(
@@ -8185,6 +8240,15 @@ class PykrxBackfillService:
             market_date=market_date,
             pipeline_run=pipeline_run,
         )
+        if recovered_admission is None and _needs_technical_admission(latest_eod_metadata, pipeline_run):
+            result = build_daily_skip_result(
+                reason='followup_recovery_scope_unavailable', market_date=market_date,
+                latest_available_trade_date=latest_available_trade_date, existing_run=latest_eod_run,
+            )
+            result['followup_recovery'] = {
+                'status': 'blocked', 'retry_scheduled': False, 'blocker': 'technical_admission_unproven',
+            }
+            return result
         if recovered_admission is not None:
             prior_admission = _validated_followup_admission_partition(
                 latest_eod_metadata
@@ -8211,9 +8275,17 @@ class PykrxBackfillService:
                     ),
                     'prior_retry_debt_count': len(
                         prior_admission['retry_debt_stock_codes']
-                    ),
+                    ) if prior_admission is not None else 0,
                     'reconciled_at': _utcnow_iso(),
                 }
+                if prior_admission is None and pipeline_run.get('status') != 'completed':
+                    # A retry of a later stage can replace this run as the
+                    # latest evidence. Save the proven prefix before dispatch.
+                    update_eod_collection_run_progress(
+                        latest_eod_run['id'], symbols_succeeded=latest_eod_run['symbols_succeeded'],
+                        symbols_failed=latest_eod_run.get('symbols_failed') or 0,
+                        run_metadata=latest_eod_metadata,
+                    )
                 latest_eod_run['run_metadata'] = latest_eod_metadata
         latest_eod_stage_progress = (
             latest_eod_metadata.get('stage_progress')
@@ -9934,10 +10006,11 @@ class PykrxBackfillService:
             numeric_only and point_in_time_recovery and resume_from_stage == 'technical_snapshots'
             and 'trending_ranks' in recovery_stages and not price_retry_symbols and not downstream_retry_symbols
             and not recovering_safe_downstream_scope and point_in_time_membership_symbols
-            and _unpublished_technical_start(
+            and _interrupted_technical_primary(
                 pipeline=pipeline_run, stages=stage_rows, eod=latest_eod_run,
                 market_date=market_date, membership=sorted(point_in_time_membership_symbols),
             )
+            and not has_early_derived_rows(market_date)
         )
         if resume_from_stage in {'technical_snapshots', 'action_summaries'} and not first_technical_batch:
             exact_result = _followup_exact_result_authority(
@@ -11522,6 +11595,8 @@ class PykrxBackfillService:
         )
         if recovered_admission is not None:
             metadata['followup_admission_scope_outcome'] = recovered_admission
+        elif _needs_technical_admission(metadata, recovery_result.get('pipeline_run')):
+            return {'updated': False, 'reason': 'technical_admission_unproven'}
         downstream_retry_symbols = _dedupe_symbol_codes(
             metadata.get('downstream_retry_symbols') or []
         )
