@@ -8566,35 +8566,48 @@ class PykrxBackfillService:
             and recovery_scope.index(downstream_resume_from_stage)
             < first_exact_followup_index
         )
-        preopen_prerequisite_rebuild_stage = next(
-            (
-                stage_id
-                for stage_id in ('fundamentals_daily_refresh', 'signal_features')
-                if point_in_time_recovery
-                and not price_retry_symbols
-                and stage_id in recovery_scope
-                and latest_eod_metadata.get(FOLLOWUP_STAGE_DEBT_METADATA_KEY) is None
-                and set(_validated_followup_admitted_symbols(latest_eod_metadata) or [])
-                == set(full_point_in_time_scope)
-                and full_point_in_time_scope
-                and _is_canonical_point_in_time_current_only_skip(
-                    _stage_result_summary(stage_rows.get(stage_id)),
-                    stage_id=stage_id,
-                    market_date=market_date,
-                )
-                and not should_skip_point_in_time_current_only_stage(
-                    stage_id=stage_id, market_date=market_date,
-                )
-            ),
-            None,
-        )
-        if preopen_prerequisite_rebuild_stage is not None:
+        preopen_rebuild_stages: list[str] = []
+        if (
+            point_in_time_recovery and full_point_in_time_scope and not price_retry_symbols
+            and latest_eod_metadata.get(FOLLOWUP_STAGE_DEBT_METADATA_KEY) is None
+            and sorted(_validated_followup_admitted_symbols(latest_eod_metadata) or [])
+            == full_point_in_time_scope
+            and (not numeric_only or (
+                not downstream_retry_symbols
+                and not latest_eod_metadata.get('inherited_downstream_retry_symbols')
+                and sorted(_dedupe_symbol_codes(latest_eod_metadata.get('requested_symbols') or []))
+                == full_point_in_time_scope
+                and latest_eod_run.get('symbols_total') == len(full_point_in_time_scope)
+            ))
+        ):
+            # A new suffix becomes the latest evidence. Include every eligible
+            # numeric omission now, without losing skipped siblings on restart.
+            candidates: tuple[str, ...] = ('fundamentals_daily_refresh', 'signal_features')
+            if numeric_only:
+                candidates = ('market_risk_filter', *candidates)
+            for stage_id in candidates:
+                row = stage_rows.get(stage_id)
+                if (
+                    stage_id in recovery_scope and isinstance(row, Mapping)
+                    and row.get('status') == 'completed' and row.get('failed', 0) == 0
+                    and row.get('market_date', market_date) == market_date
+                    and row.get('pipeline_run_id', pipeline_run.get('id')) == pipeline_run.get('id')
+                    and _is_canonical_point_in_time_current_only_skip(
+                        _stage_result_summary(row), stage_id=stage_id, market_date=market_date,
+                    )
+                    and not should_skip_point_in_time_current_only_stage(
+                        stage_id=stage_id, market_date=market_date,
+                    )
+                ):
+                    preopen_rebuild_stages.append(stage_id)
+                    if not numeric_only:
+                        break
+        if preopen_rebuild_stages:
             incomplete_stages = [
                 stage_id for stage_id in recovery_scope
-                if stage_id in incomplete_stages
-                or stage_id == preopen_prerequisite_rebuild_stage
+                if stage_id in incomplete_stages or stage_id in preopen_rebuild_stages
             ]
-        if upstream_admission_rebuild_pending or preopen_prerequisite_rebuild_stage:
+        if upstream_admission_rebuild_pending or preopen_rebuild_stages:
             # Exact follow-up debt is scoped by the upstream admission
             # partition. When enrichment (or another admission prerequisite)
             # must be rebuilt first, the persisted downstream partition is
@@ -9284,7 +9297,7 @@ class PykrxBackfillService:
                 'provider_admission': required_provider_admission,
             }
             return result
-        if preopen_prerequisite_rebuild_stage == 'fundamentals_daily_refresh':
+        if 'fundamentals_daily_refresh' in preopen_rebuild_stages:
             # A canonical safety skip published no DART partition to retry.
             # Rebuild the verified parent scope rather than borrowing factor proof.
             dart_recovery_scope = {
@@ -10609,6 +10622,14 @@ class PykrxBackfillService:
             not recovery_stages or not AUTO_NUMERIC_RECOVERY_STAGES.issuperset(recovery_stages)
         ):
             raise ValueError('Automatic recovery requires an explicit numeric stage scope')
+        if numeric_only and preopen_rebuild_stages and should_skip_point_in_time_current_only_stage(
+            stage_id=preopen_rebuild_stages[0], market_date=market_date,
+        ):
+            # Retry/admission checks can span the opening bell.
+            return build_daily_skip_result(
+                reason='preopen_recovery_window_closed', market_date=market_date,
+                latest_available_trade_date=latest_available_trade_date, existing_run=latest_eod_run,
+            )
         terminal_rearm_expiry_block: dict[str, Any] | None = None
         try:
             recovery_result = dict(
