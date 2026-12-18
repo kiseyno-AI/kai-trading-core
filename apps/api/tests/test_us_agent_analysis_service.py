@@ -572,13 +572,16 @@ class USAgentAnalysisServiceTests(unittest.TestCase):
             dispatcher_getter=lambda: dispatcher,
         )
 
-        result = service.dispatch(
-            market_date=date(2026, 8, 19),
-            collection_run_id=77,
-            roles=['signal-decider', 'short-term-decider'],
-            persist=False,
-            batch_size=2,
-        )
+        # A random hex session ID can contain a forbidden price such as 9900.
+        with patch('app.us_equities.agent_analysis_service.uuid') as ids:
+            ids.uuid4.return_value.hex = 'abcdef0123' * 3 + '45'
+            result = service.dispatch(
+                market_date=date(2026, 8, 19),
+                collection_run_id=77,
+                roles=['signal-decider', 'short-term-decider'],
+                persist=False,
+                batch_size=2,
+            )
 
         self.assertEqual(result['status'], 'completed')
         self.assertEqual(
