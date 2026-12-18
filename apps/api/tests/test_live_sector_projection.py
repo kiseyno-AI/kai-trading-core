@@ -4,7 +4,7 @@ import unittest
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -849,7 +849,8 @@ class LiveSectorProjectionServiceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FakeLiveSectorProjectionService:
-    async def get_projection(self, *, symbol: str, source_market_date: date) -> dict:
+    async def get_projection(self, *, symbol: str, source_market_date: date, identity_only: bool = False) -> dict:
+        assert not identity_only
         return {
             'schema_version': 'live_sector_projection_v1',
             'status': 'pending_current_session',
@@ -880,6 +881,45 @@ class LiveSectorProjectionRouteTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         routes_market.live_sector_projection_service = self.original_service
+
+    def test_identity_only_checks_membership_without_warming_market_or_peer_quotes(self) -> None:
+        rows = FakeRowsLoader(_sector_rows())
+        snapshot = AsyncMock(return_value=_snapshot())
+        quotes = FakeRealtimePriceService(_realtime_quotes())
+        rest = FakeQuoteClient()
+        routes_market.live_sector_projection_service = LiveSectorProjectionService(
+            sector_rows_loader=rows,
+            market_state_loader=lambda: _async_value(_market_state()),
+            market_snapshot_loader=snapshot,
+            realtime_price_service=quotes,
+            quote_client=rest,
+            now=lambda: CHECKED_AT,
+        )
+        path = '/market/live-sector-projection'
+        params = {'symbol': '1', 'source_market_date': SOURCE_DATE.isoformat()}
+        with TestClient(self.app) as client:
+            identity = client.get(path, params={**params, 'identity_only': 'true'}).json()
+            self.assertEqual(identity['status'], 'identity_only')
+            self.assertEqual(identity['source'], 'core_verified_pykrx_sector_identity')
+            self.assertEqual(identity['sector_identity']['sector_name'], '검증업종')
+            self.assertIsNone(identity['observed_at'])
+            self.assertIsNone(identity['projection']['relative_return_pct'])
+            self.assertIsNone(identity['benchmark'])
+            snapshot.assert_not_awaited()
+            self.assertEqual(quotes.calls, [])
+            self.assertEqual(rest.calls, [])
+
+            full = client.get(path, params=params).json()
+            self.assertEqual(full['status'], 'ready')
+            self.assertEqual(full['sector_identity'], identity['sector_identity'])
+            snapshot.assert_awaited_once()
+            self.assertEqual(len(quotes.calls), 3)
+
+            rows.rows.pop()
+            missing = client.get(path, params={**params, 'identity_only': 'true'}).json()
+            self.assertEqual(missing['status'], 'unavailable')
+            self.assertIsNone(missing['sector_identity'])
+            self.assertEqual(missing['reason'], 'pykrx_sector_market_membership_unverified')
 
     def test_route_parses_exact_source_date_and_returns_projection(self) -> None:
         routes_market.live_sector_projection_service = (

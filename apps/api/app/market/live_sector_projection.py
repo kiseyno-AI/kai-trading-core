@@ -112,6 +112,7 @@ class LiveSectorProjectionService:
         *,
         symbol: str,
         source_market_date: date,
+        identity_only: bool = False,
     ) -> dict[str, Any]:
         normalized_symbol = _normalize_symbol(symbol)
         if not normalized_symbol:
@@ -157,6 +158,19 @@ class LiveSectorProjectionService:
 
         market = str(identity_result['market'])
         identity = dict(identity_result['sector_identity'])
+        if identity_only:
+            # Account exposure needs verified membership but no live return authority.
+            result = _base_unavailable_payload(
+                symbol=normalized_symbol,
+                source_market_date=source_market_date,
+                market_date=session_date,
+                market=market,
+                sector_identity=identity,
+                reason='current_session_sector_performance_not_requested',
+            )
+            result['status'] = 'identity_only'
+            result['source'] = 'core_verified_pykrx_sector_identity'
+            return result
         cohort = copy.deepcopy(identity_result['cohort'])
         if state_name == 'PREOPEN':
             return _pending_payload(

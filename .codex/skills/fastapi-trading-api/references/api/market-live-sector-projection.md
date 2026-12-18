@@ -36,6 +36,39 @@ Each Core process starts sector-only minute reads at least 0.5 seconds apart acr
 GET /market/live-sector-projection?symbol=005930&source_market_date=2026-11-04
 ```
 
+## Account classification
+
+```http
+GET /market/live-sector-projection?symbol=005930&source_market_date=2026-11-04&identity_only=true
+```
+
+The optional flag defaults to false. With the flag enabled, Core verifies the
+same date, market and PyKRX membership proof, then skips live quote and
+benchmark reads. This response can classify existing exposure. Entry checks
+still require a separate full projection. Missing proof returns `unavailable`.
+
+Example response excerpt
+
+```json
+{
+  "schema_version": "live_sector_projection_v1",
+  "status": "identity_only",
+  "reason": "current_session_sector_performance_not_requested",
+  "source": "core_verified_pykrx_sector_identity",
+  "symbol": "005930",
+  "market": "KOSPI",
+  "market_date": "2026-11-05",
+  "source_market_date": "2026-11-04",
+  "sector_identity": {"status": "available", "sector_name": "전기전자"},
+  "cohort": {},
+  "benchmark": null,
+  "observed_at": null,
+  "projection": {"status": "unavailable", "relative_return_pct": null},
+  "missing_fields": [],
+  "served_from_cache": false
+}
+```
+
 ## Example ready response
 ```json
 {

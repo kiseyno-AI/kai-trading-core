@@ -165,7 +165,7 @@ class MarketSnapshotResponse(BaseModel):
 
 class LiveSectorProjectionResponse(BaseModel):
     schema_version: Literal['live_sector_projection_v1']
-    status: Literal['ready', 'pending_current_session', 'unavailable']
+    status: Literal['ready', 'pending_current_session', 'unavailable', 'identity_only']
     reason: str | None = None
     symbol: str
     market: str | None = None
