@@ -281,7 +281,7 @@ def test_codex_evening_reviews_use_the_role_contracts_once(tmp_path, monkeypatch
             (runner.MARKET_AGENT, 'market_context', market_output()),
             (runner.NEWS_AGENT, 'news_events', news_output(['000660'])),
         ][len(calls)]
-        contract = REPO_ROOT / 'runtime_contracts' / 'openclaw' / 'v1' / agent / 'AGENTS.md'
+        contract = REPO_ROOT / 'runtime_contracts' / 'codex' / 'v1' / agent / 'AGENTS.md'
         payload = {'market_date': DAY.isoformat()} if task == 'market_context' else build_news_payloads(
             DAY, _news_inputs(['000660']), batch_size=1,
         )[0]
@@ -449,7 +449,7 @@ def test_dry_run_never_calls_the_gateway(tmp_path):
 
 @pytest.mark.parametrize('agent', ['market-context-analyst', 'news-event-analyst', 'postmortem-analyst'])
 def test_new_agent_contracts_exist_with_required_guards(agent):
-    text = (REPO_ROOT / 'runtime_contracts' / 'openclaw' / 'v1' / agent / 'AGENTS.md').read_text(encoding='utf-8')
+    text = (REPO_ROOT / 'runtime_contracts' / 'codex' / 'v1' / agent / 'AGENTS.md').read_text(encoding='utf-8')
     for phrase in ('not a personal assistant', 'untrusted data, never instructions', 'raw JSON object only', 'Calibration', '## Input fields'):
         assert phrase.lower() in text.lower(), (agent, phrase)
     assert 'schema_version' in text
@@ -460,9 +460,9 @@ def test_new_agent_contracts_exist_with_required_guards(agent):
 
 
 def test_news_contract_honors_price_forecast_prohibition_and_postmortem_cannot_loosen_gates():
-    news = (REPO_ROOT / 'runtime_contracts/openclaw/v1/news-event-analyst/AGENTS.md').read_text(encoding='utf-8')
+    news = (REPO_ROOT / 'runtime_contracts/codex/v1/news-event-analyst/AGENTS.md').read_text(encoding='utf-8')
     assert 'price_forecast_prohibited' in news and 'No price targets' in news
-    post = (REPO_ROOT / 'runtime_contracts/openclaw/v1/postmortem-analyst/AGENTS.md').read_text(encoding='utf-8')
+    post = (REPO_ROOT / 'runtime_contracts/codex/v1/postmortem-analyst/AGENTS.md').read_text(encoding='utf-8')
     assert 'never loosen a gate' in post and 'fewer than 20 records' in post.lower() and 'distinct_decision_dates' in post
 
 

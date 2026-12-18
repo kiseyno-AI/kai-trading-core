@@ -28,9 +28,9 @@ def test_verified_contract_binds_exact_cli_profile_without_persisting_text_or_pa
 @pytest.fixture
 def isolated_profile(tmp_path, monkeypatch):
     root = tmp_path.resolve() / 'contracts'
-    canonical = root / 'openclaw' / 'v1' / SIGNAL / 'AGENTS.md'
+    canonical = root / 'codex' / 'v1' / SIGNAL / 'AGENTS.md'
     canonical.parent.mkdir(parents=True)
-    shutil.copyfile(shadow.ROLE_ROOT.parent / 'openclaw' / 'v1' / SIGNAL / 'AGENTS.md', canonical)
+    shutil.copyfile(shadow.ROLE_ROOT / 'v1' / SIGNAL / 'AGENTS.md', canonical)
     local = root / 'codex' / SIGNAL
     shutil.copytree(shadow.ROLE_ROOT / SIGNAL, local)
     monkeypatch.setattr(shadow, 'ROLE_ROOT', local.parent)
@@ -99,3 +99,25 @@ def test_rejects_malformed_or_missing_pre_and_post_observations():
             verify(before, after)
     with pytest.raises(ValueError):
         verify({}, {})
+
+
+def test_release_needs_only_codex_tree_for_daily_and_side_contracts(tmp_path, monkeypatch):
+    from app.agent_context.roles import DEFAULT_AGENT_NAMES
+    from app.side_agents import client
+
+    root = tmp_path.resolve() / 'runtime_contracts' / 'codex'
+    shutil.copytree(shadow.ROLE_ROOT, root)
+    monkeypatch.setenv('HOME', str(tmp_path))
+    assert client.CONTRACTS == shadow.ROLE_ROOT / 'v1'
+    monkeypatch.setattr(shadow, 'ROLE_ROOT', root)
+    monkeypatch.setattr(client, 'CONTRACTS', root / 'v1')
+
+    roles = {*DEFAULT_AGENT_NAMES, *client.SIDE_AGENT_NAMES, 'weekly-learning-analyst'}
+    assert {path.parent.name for path in (root / 'v1').glob('*/AGENTS.md')} == roles
+    for name in DEFAULT_AGENT_NAMES:
+        prompt, options = shadow.profile(name)
+        assert prompt.endswith((root / 'v1' / name / 'AGENTS.md').read_text(encoding='utf-8').strip())
+        if name in {SIGNAL, TACTICAL, 'technical-summarizer', 'fundamental-summarizer'}:
+            assert verify(snapshot(name, prompt, options), snapshot(name, prompt, options))['verified']
+    for name in client.SIDE_AGENT_NAMES:
+        assert client.analyst_contract(name) == (root / 'v1' / name / 'AGENTS.md').read_bytes()

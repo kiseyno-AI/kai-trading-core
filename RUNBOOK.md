@@ -284,10 +284,11 @@ while idle. The latter still enables the feedback stage.
 
 With the full flag enabled, explicit KRX symbol and market feedback, DART
 follow-ups, retries and the scheduled pipeline use the same Codex runtime.
-Codex reads the tracked `runtime_contracts/openclaw/v1` files in the release.
-Keep that directory alongside `runtime_contracts/codex`. No gateway token,
-user workspace or OpenClaw service is needed. Scheduled gateway cleanup is
-idle in this mode. The scheduled market, news and daily review processes read
+Codex reads the tracked role profiles and nine versioned contracts from
+`runtime_contracts/codex` in the release. Keep the complete tree, including
+`v1`. No gateway token, workspace sync or OpenClaw service is needed.
+Deploy the matching weekly analysis runner with Core while both are idle.
+The scheduled market, news and daily review processes read
 the same environment on their next run.
 
 Use `KRX_CODEX_DECIDER_BINARY` to select a compatible absolute executable if

@@ -1148,7 +1148,7 @@ class AgentContextResponseContractTests(unittest.TestCase):
         signal_runtime_contract = (
             repo_root
             / 'runtime_contracts'
-            / 'openclaw'
+            / 'codex'
             / 'v1'
             / 'signal-decider'
             / 'AGENTS.md'
@@ -1156,7 +1156,7 @@ class AgentContextResponseContractTests(unittest.TestCase):
         short_term_runtime_contract = (
             repo_root
             / 'runtime_contracts'
-            / 'openclaw'
+            / 'codex'
             / 'v1'
             / 'short-term-decider'
             / 'AGENTS.md'

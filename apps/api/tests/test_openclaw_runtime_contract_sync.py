@@ -15,7 +15,7 @@ SCRIPT = REPO_ROOT / "scripts" / "sync_openclaw_runtime_contract.py"
 TEMPLATE = (
     REPO_ROOT
     / "runtime_contracts"
-    / "openclaw"
+    / "codex"
     / "v1"
     / "signal-decider"
     / "AGENTS.md"
@@ -61,7 +61,7 @@ def test_explicit_check_supports_contract_role(tmp_path: Path, role: str) -> Non
     template = (
         REPO_ROOT
         / "runtime_contracts"
-        / "openclaw"
+        / "codex"
         / "v1"
         / role
         / "AGENTS.md"

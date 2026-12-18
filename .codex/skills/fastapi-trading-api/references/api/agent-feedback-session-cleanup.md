@@ -8,7 +8,9 @@ Immediate-delete plus failed-only retry cleanup for OpenClaw feedback sessions a
 - `GET /agent-context/feedback/session-cleanup`
 
 ## POST /agent-context/feedback/session-cleanup/run
-Retries only previously failed session deletions with `openclaw gateway call sessions.delete`. Normal successful deletions happen immediately after feedback storage and are not persisted.
+With `KRX_DAILY_CODEX_ENABLED=true`, this returns HTTP 200 without reading the retry queue or contacting OpenClaw. Failure history remains available via GET.
+
+In OpenClaw mode this retries only previously failed session deletions with `openclaw gateway call sessions.delete`. Normal successful deletions happen immediately after feedback storage and are not persisted.
 
 ### Example request
 ```http
@@ -20,35 +22,22 @@ Content-Type: application/json
 }
 ```
 
-### Example response
+### Example response in Codex mode
 ```json
 {
   "ok": true,
+  "status": "skipped",
+  "reason": "codex_cli",
   "summary": {
-    "selected": 12,
-    "succeeded": 10,
-    "failed": 2
+    "selected": 0,
+    "attempted": 0,
+    "deleted": 0,
+    "failed": 0,
+    "deferred_for_budget": 0,
+    "budget_exhausted": false,
+    "selection_deferred_for_budget": false
   },
-  "items": [
-    {
-      "id": 41,
-      "market_date": "2026-04-19",
-      "symbol": "005930",
-      "agent_name": "eod-summarizer",
-      "run_id": "symbol-run-2026-04-19-abcd1234",
-      "session_key": "feedback/eod-summarizer/slot-01",
-      "status": "deleted",
-      "cleanup_result": {
-        "ok": true,
-        "deleted": true,
-        "parsed": {
-          "ok": true,
-          "deleted": true,
-          "key": "feedback/eod-summarizer/slot-01"
-        }
-      }
-    }
-  ]
+  "items": []
 }
 ```
 

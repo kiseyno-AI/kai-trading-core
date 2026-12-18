@@ -82,10 +82,8 @@ compressed prompts retain this policy context. Existing `performance_criteria`
 remain separate.
 
 Both canonical decider contracts define same-role advisory use, neutral handling
-of missing optional evidence and censored-outcome limits. After a reviewed remote
-revision is deployed, install and check both live contracts using the existing
-`scripts/sync_openclaw_runtime_contract.py` workflow before dispatch. Merely
-merging a contract file does not synchronize its OpenClaw workspace copy.
+of missing optional evidence and censored-outcome limits. Deploy both contracts with
+the reviewed Core release. Codex loads them from `runtime_contracts/codex/v1`.
 
 The exact aware source-knowledge cutoff is honored. Without a valid cutoff,
 the reader conservatively uses the earlier of now and that market date's KST

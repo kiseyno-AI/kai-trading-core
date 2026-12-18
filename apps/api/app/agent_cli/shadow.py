@@ -13,10 +13,12 @@ import time
 import tomllib
 
 from app.agent_cli.runner import ANALYST_MODEL, AgentError, execute, execute_observed, output_schema, strict_json
-from app.agent_context.model_identity import DECIDER_ROLES, expected_decider_model
+from app.agent_context.model_identity import (
+    CODEX_ROLE_ROOT, DECIDER_ROLES, RUNTIME_CONTRACT_VERSION, expected_decider_model,
+)
 from app.agent_context.roles import DEFAULT_AGENT_NAMES
 
-ROLE_ROOT = Path(__file__).resolve().parents[4] / 'runtime_contracts' / 'codex'
+ROLE_ROOT = CODEX_ROLE_ROOT
 ROLES = (*DEFAULT_AGENT_NAMES, 'weekly-analyst', 'data-integrity-auditor')
 ASTRA_SUMMARIZERS = frozenset({'technical-summarizer', 'fundamental-summarizer'})
 OBSERVED_ROLES = DECIDER_ROLES | ASTRA_SUMMARIZERS | {'weekly-analyst', 'data-integrity-auditor'}
@@ -51,8 +53,8 @@ def profile(role: str) -> tuple[str, dict]:
     files = ('AGENTS.md', 'MEMORY.md', 'skills/analysis/SKILL.md')
     sources = [root / name for name in files]
     if role in DEFAULT_AGENT_NAMES:
-        # Reuse this analyst's complete calibration and output rules across runtimes.
-        sources.append(ROLE_ROOT.parent / 'openclaw' / 'v1' / role / 'AGENTS.md')
+        # Preserve document order and therefore the existing prompt digest.
+        sources.append(ROLE_ROOT / RUNTIME_CONTRACT_VERSION / role / 'AGENTS.md')
     instructions = [path.read_text(encoding='utf-8').strip() for path in sources]
     if not all(instructions):
         raise ValueError('empty role instructions')

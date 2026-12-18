@@ -1236,12 +1236,34 @@ class AgentFeedbackSessionCleanupService:
             'identity_missing': requested - identity_captured,
         }
 
+    @staticmethod
+    def _empty_cleanup_result(*, budget_exhausted: bool) -> dict[str, Any]:
+        return {
+            'ok': True,
+            'summary': {
+                'selected': 0,
+                'attempted': 0,
+                'deleted': 0,
+                'failed': 0,
+                'deferred_for_budget': 0,
+                'budget_exhausted': budget_exhausted,
+                'selection_deferred_for_budget': budget_exhausted,
+            },
+            'items': [],
+        }
+
     def run_pending_cleanup(
         self,
         *,
         limit: int = 100,
         max_runtime_seconds: float | None = None,
     ) -> dict[str, Any]:
+        if settings.krx_daily_codex_enabled:
+            return {
+                **self._empty_cleanup_result(budget_exhausted=False),
+                'status': 'skipped',
+                'reason': 'codex_cli',
+            }
         deadline_monotonic = (
             time.monotonic() + max(0.0, float(max_runtime_seconds))
             if max_runtime_seconds is not None
@@ -1252,19 +1274,7 @@ class AgentFeedbackSessionCleanupService:
             try:
                 self._require_database_budget(deadline_monotonic)
             except CleanupSafetyError:
-                return {
-                    'ok': True,
-                    'summary': {
-                        'selected': 0,
-                        'attempted': 0,
-                        'deleted': 0,
-                        'failed': 0,
-                        'deferred_for_budget': 0,
-                        'budget_exhausted': True,
-                        'selection_deferred_for_budget': True,
-                    },
-                    'items': [],
-                }
+                return self._empty_cleanup_result(budget_exhausted=True)
         try:
             with session_scope(
                 statement_timeout_ms=settings.agent_feedback_db_statement_timeout_ms,
@@ -1292,19 +1302,7 @@ class AgentFeedbackSessionCleanupService:
                 rows = session.execute(stmt).scalars().all()
                 targets = [self._target_from_failure(row) for row in rows]
         except TimeoutError:
-            return {
-                'ok': True,
-                'summary': {
-                    'selected': 0,
-                    'attempted': 0,
-                    'deleted': 0,
-                    'failed': 0,
-                    'deferred_for_budget': 0,
-                    'budget_exhausted': True,
-                    'selection_deferred_for_budget': True,
-                },
-                'items': [],
-            }
+            return self._empty_cleanup_result(budget_exhausted=True)
 
         processed: list[dict[str, Any]] = []
         budget_exhausted = False

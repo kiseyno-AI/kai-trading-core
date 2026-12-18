@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check or install versioned OpenClaw runtime contracts safely."""
+"""Optional legacy export of the canonical Codex contracts to OpenClaw workspaces."""
 
 from __future__ import annotations
 
@@ -233,7 +233,7 @@ def main() -> int:
     template = (
         REPO_ROOT
         / "runtime_contracts"
-        / "openclaw"
+        / "codex"
         / CONTRACT_VERSION
         / args.agent
         / "AGENTS.md"

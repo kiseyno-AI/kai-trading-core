@@ -17,6 +17,8 @@ DECIDER_ROLES = frozenset(
     {SIGNAL_DECIDER_AGENT_NAME, SHORT_TERM_DECIDER_AGENT_NAME}
 )
 RUNTIME_CONTRACT_VERSION = 'v1'
+CODEX_ROLE_ROOT = Path(__file__).resolve().parents[4] / 'runtime_contracts' / 'codex'
+RUNTIME_CONTRACT_ROOT = CODEX_ROLE_ROOT / RUNTIME_CONTRACT_VERSION
 
 
 def _normalize_model_ref(value: Any) -> str | None:
@@ -302,15 +304,7 @@ def build_runtime_contract_provenance(
 ) -> dict[str, Any] | None:
     if role not in DECIDER_ROLES:
         return None
-    repository_root = Path(__file__).resolve().parents[4]
-    contract_path = (
-        repository_root
-        / 'runtime_contracts'
-        / 'openclaw'
-        / RUNTIME_CONTRACT_VERSION
-        / role
-        / 'AGENTS.md'
-    )
+    contract_path = RUNTIME_CONTRACT_ROOT / role / 'AGENTS.md'
     try:
         canonical_snapshot = read_bounded_regular_file(contract_path, max_bytes=1024 * 1024)
     except SafeFileReadError:
