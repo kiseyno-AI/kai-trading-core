@@ -19,6 +19,7 @@ from app.market.clock import KST, async_get_market_state
 from app.market.session import async_previous_krx_trading_date
 from app.repositories.eod_run_repository import (
     load_active_auto_eod_recovery_admission,
+    load_completed_preopen_numeric_recovery_target,
     load_latest_eod_collection_run,
     load_oldest_outstanding_auto_eod_recovery_target,
 )
@@ -413,6 +414,17 @@ class AutoPykrxEODScheduler:
                         if not previous_complete:
                             recovery_target = None
                             uncollected_previous_session = previous_date
+                        elif (
+                            market.is_trading_day and previous_date < current_market_date
+                            and getattr(market, 'is_open', None) is not True
+                        ):
+                            preopen_target = await asyncio.to_thread(
+                                load_completed_preopen_numeric_recovery_target,
+                                trade_date=previous_session_date,
+                                eod_run=previous_run,
+                            )
+                            if preopen_target is not None:
+                                recovery_target = preopen_target
         except Exception as exc:
             logger.exception('Could not inspect automatic EOD recovery state: %s', exc)
             self._state.last_status = 'blocked'

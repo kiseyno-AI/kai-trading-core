@@ -768,7 +768,7 @@ def _eod_has_followup_recovery_scope(row: EODCollectionRun) -> bool:
     )
 
 
-def _is_automatic_daily_pipeline_run(row: DailyPipelineRun) -> bool:
+def _is_automatic_daily_pipeline_run(row: DailyPipelineRun | _PipelineRecoveryCandidate) -> bool:
     trigger = str(row.trigger or '').strip()
     if not trigger.startswith('auto_'):
         return False
@@ -2789,6 +2789,93 @@ def _only_non_numeric_followups_remain(
             return False
         missing.discard(row.stage_id)
     return not missing
+
+
+def load_completed_preopen_numeric_recovery_target(
+    *, trade_date: date, eod_run: Mapping[str, Any],
+) -> AutoEODRecoveryTarget | None:
+    """Check the scheduler's immediately previous session for newly eligible PIT skips."""
+    from app.eod.pykrx_backfill import _validated_followup_admitted_symbols
+    from app.eod.pykrx_pipeline_runner import (
+        AUTO_NUMERIC_RECOVERY_STAGES,
+        PREOPEN_PREVIOUS_SESSION_CURRENT_ONLY_STAGE_IDS,
+        _is_canonical_point_in_time_current_only_skip,
+    )
+
+    eod_id = eod_run.get('id')
+    metadata = eod_run.get('run_metadata') or {}
+    if (
+        type(eod_id) is not int or eod_id <= 0 or eod_run.get('trade_date') != trade_date.isoformat()
+        or not eod_run.get('completed_at') or metadata.get('followup_stage_debt') is not None
+    ):
+        return None
+    admitted = _validated_followup_admitted_symbols(metadata)
+    if not admitted or len(admitted) != eod_run.get('symbols_total'):
+        return None
+
+    with session_scope() as session:
+        candidates = _load_pipeline_recovery_candidates(session, market_dates=[trade_date])
+        attempts = [
+            run for run in candidates
+            if run.trigger == _AUTO_DAILY_RECOVERY_TRIGGER
+            and run.run_metadata.get('reused_eod_collection_run_id') == eod_id
+        ]
+        if not attempts or len(attempts) >= _MAX_AUTO_FOLLOWUP_RECOVERY_RUNS_PER_EOD:
+            return None
+        # Do not resurrect a skip superseded by a newer run, including a
+        # successful single-stage repair linked to this EOD.
+        latest = attempts[0]
+        newer = candidates[:candidates.index(latest)]
+        if any(
+            _is_automatic_daily_pipeline_run(run)
+            or run.run_metadata.get('eod_collection_run_id') == eod_id
+            or run.run_metadata.get('reused_eod_collection_run_id') == eod_id
+            for run in newer
+        ):
+            return None
+        proof = latest.run_metadata
+        stages, symbols = proof.get('resolved_stages'), proof.get('symbols')
+        if (
+            latest.status != 'completed' or latest.completed_at is None
+            or proof.get('entrypoint') != 'daily_pipeline_stage_service.run'
+            or proof.get('eod_collection_run_id') not in (None, eod_id)
+            or proof.get('point_in_time_recovery') is not True
+            or not isinstance(stages, list)
+            or not all(isinstance(s, str) and s in AUTO_NUMERIC_RECOVERY_STAGES for s in stages)
+            or not isinstance(symbols, list) or not all(isinstance(s, str) for s in symbols)
+            or sorted(symbols) != sorted(admitted)
+        ):
+            return None
+        eligible = PREOPEN_PREVIOUS_SESSION_CURRENT_ONLY_STAGE_IDS.intersection(stages)
+        if not eligible:
+            return None
+        newer_ids = [run.id for run in newer]
+        rows = session.execute(
+            select(
+                DailyPipelineStageRun.pipeline_run_id,
+                DailyPipelineStageRun.stage_id,
+                DailyPipelineStageRun.details['result_summary'],
+            ).where(
+                DailyPipelineStageRun.pipeline_run_id.in_([latest.id, *newer_ids]),
+                DailyPipelineStageRun.market_date == trade_date,
+                DailyPipelineStageRun.stage_id.in_(eligible),
+                DailyPipelineStageRun.status == 'completed',
+                DailyPipelineStageRun.failed == 0,
+            )
+        )
+        skipped, superseded = set(), set()
+        for run_id, stage_id, summary in rows:
+            if run_id != latest.id:
+                superseded.add(stage_id)
+            elif isinstance(summary, Mapping) and _is_canonical_point_in_time_current_only_skip(
+                summary, stage_id=stage_id, market_date=trade_date.isoformat(),
+            ):
+                skipped.add(stage_id)
+        # Dispatch resumes this exact parent. A newer completed manual
+        # stage, including a deliberate skip, supersedes its evidence.
+        if skipped and skipped.isdisjoint(superseded):
+            return AutoEODRecoveryTarget(trade_date.isoformat(), eod_id)
+        return None
 
 
 def load_oldest_outstanding_auto_eod_recovery_target(
