@@ -239,8 +239,9 @@ def test_break_requires_linked_locked_stage_and_uses_stored_signals(closed_sessi
         patch.object(stages.daily_signal_feature_service, 'rebuild_stored_owned_fallback_for_market_date',
                      return_value={'status': 'completed'}) as stored,
     ):
-        for change in ({'run_id': None}, {'provider_admission_fence_owned': False},
-                       {'force': True}, {'exact_scope_symbols': None}):
+        for change in ({'run_id': None}, {'run_id': -1}, {'run_id': True},
+                       {'provider_admission_fence_owned': False}, {'force': True},
+                       {'exact_scope_symbols': None}, {'exact_scope_symbols': []}):
             assert ds._execute_stage('signal_features', **{**kwargs, **change})['safe_skip']
         for stage_id in ('market_risk_snapshots', 'intraday_snapshots', 'macro_context_refresh'):
             assert ds._execute_stage(stage_id, **kwargs)['safe_skip']

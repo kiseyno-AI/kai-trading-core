@@ -8467,8 +8467,12 @@ class DailyPipelineStageService:
                 stage_id=stage_id,
                 market_date=market_date,
                 market=get_market_state(),
+                # Backfill selects a numeric retry after proving its source and scope.
+                # Direct stage callers share this executor, so recheck the actual
+                # EOD link, frozen membership and lock before any provider call.
                 closed_session_recovery=bool(
-                    provider_admission_fence_owned and run_id and exact_scope_symbols and not force
+                    provider_admission_fence_owned and type(run_id) is int and run_id > 0
+                    and exact_scope_symbols and not force
                 ),
             )
         ):

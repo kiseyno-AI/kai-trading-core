@@ -319,7 +319,8 @@ def _is_latest_closed_session(market: Any, market_date: str | date) -> bool:
             and target < today and market.latest_valid_trading_date == target.isoformat()
             and previous_krx_trading_date(today, allow_fallback=False) == target
         )
-    except Exception:
+    except Exception as exc:
+        logger.debug('Closed-session calendar check unavailable (%s)', type(exc).__name__)
         return False
 
 
