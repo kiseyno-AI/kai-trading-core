@@ -17,7 +17,8 @@ def session(monkeypatch, tmp_path):
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setenv('KRX_OPEN_API_KEY', 'fake-key-for-transport-test')
     now = datetime(2020, 12, 19, 12, tzinfo=timezone(timedelta(hours=9)))
-    monkeypatch.setattr(openapi, '_now', Mock(return_value=now))
+    monkeypatch.setattr(openapi.access, 'now', Mock(return_value=now))
+    _access(tmp_path, list(openapi.PATHS))
     response = Mock(return_value=httpx.Response(200, json={'OutBlock_1': [_stock()]}))
     client = httpx.Client
     monkeypatch.setattr(openapi.httpx, 'Client', lambda **kw: client(
@@ -77,11 +78,11 @@ def test_only_authorized_idle_prior_session_can_send(session, monkeypatch):
     for day in ('2009-12-31', '2020-12-13', '2020-12-19', '2020-12-21'):
         assert _fetch(path, day=day) == 1
     assert openapi.main([*_args(path), '--fetch']) == 1
-    weekend = openapi._now()
+    weekend = openapi.access.now()
     for now in [weekend - timedelta(days=1), weekend.replace(hour=10), weekend.replace(hour=17)]:
-        openapi._now.return_value = now
+        openapi.access.now.return_value = now
         assert _fetch(path, day='2020-12-17') == 1
-    openapi._now.return_value = weekend
+    openapi.access.now.return_value = weekend
     monkeypatch.delenv('KRX_OPEN_API_KEY')
     assert _fetch(path) == 1
     send.assert_not_called()
@@ -93,15 +94,15 @@ def test_budget_survives_process_and_destination_changes(session, tmp_path):
     second.mkdir()
     assert _fetch(path) == 0
     assert _fetch(second) == 1
-    openapi._now.return_value += timedelta(seconds=59)
+    openapi.access.now.return_value += timedelta(seconds=59)
     assert _fetch(second) == 1
-    openapi._now.return_value += timedelta(seconds=1)
+    openapi.access.now.return_value += timedelta(seconds=1)
     assert _fetch(second) == 0
     ledger = tmp_path / '.local/state/kai-krx-openapi/budget.json'
     state = json.loads(ledger.read_bytes())
     assert state['count'] == 2
     ledger.write_text(json.dumps(dict(state, count=60)))
-    openapi._now.return_value += timedelta(minutes=1)
+    openapi.access.now.return_value += timedelta(minutes=1)
     assert _fetch(path, day='2020-12-17') == 1
     assert send.call_count == 2
 
@@ -111,7 +112,7 @@ def test_denial_stops_for_day_without_retry_or_logging_response(session, status,
     path, send = session
     send.return_value = httpx.Response(status, text='fake-key-for-transport-test')
     assert _fetch(path) == 1
-    openapi._now.return_value += timedelta(hours=1)
+    openapi.access.now.return_value += timedelta(hours=1)
     assert _fetch(path) == 1
     send.assert_called_once()
     assert not list(path.rglob('*.json'))
@@ -140,10 +141,10 @@ def test_redirect_timeout_and_busy_writer_are_bounded(session, tmp_path):
     send.return_value = httpx.Response(302, headers={'Location': 'https://somewhere.invalid'})
     assert _fetch(path) == 1
     send.assert_called_once()
-    openapi._now.return_value += timedelta(minutes=2)
+    openapi.access.now.return_value += timedelta(minutes=2)
     send.side_effect = httpx.ReadTimeout('simulated')
     assert _fetch(path) == 1
-    openapi._now.return_value += timedelta(minutes=2)
+    openapi.access.now.return_value += timedelta(minutes=2)
     assert _fetch(path) == 1
     assert json.loads(ledger.read_bytes())['count'] == send.call_count == 2
     assert not list(path.rglob('*.json'))
@@ -160,7 +161,7 @@ def test_import_keeps_index_identity_and_raw_market_rows_separate(session):
         _stock(ISU_CD='000660', TDD_OPNPRC='-', ACC_TRDVOL='0', ACC_TRDVAL='0'),
     ]})
     assert _fetch(root) == 0
-    openapi._now.return_value += timedelta(minutes=2)
+    openapi.access.now.return_value += timedelta(minutes=2)
     send.return_value = httpx.Response(200, json={'OutBlock_1': [{
         'BAS_DD': '20201218', 'IDX_NM': '코스피', 'IDX_CLSS': 'KOSPI',
         'OPNPRC_IDX': '2,900', 'HGPRC_IDX': '2903.50', 'LWPRC_IDX': '2890.12',
@@ -227,13 +228,13 @@ def test_auth_requires_manual_resolution_and_rate_limit_expires_next_day(session
     root, send = session
     send.return_value = httpx.Response(status)
     assert _fetch(root) == 1
-    openapi._now.return_value += timedelta(minutes=2)
+    openapi.access.now.return_value += timedelta(minutes=2)
     assert _fetch(root, day='2020-12-17') == 1
     assert not (root / 'krx-openapi/2020-12-17').exists()
     assert openapi.main([*_args(root), '--fetch', '--idle-confirmed', '--auth-fixed']) == 1
     send.assert_called_once()
     send.return_value = httpx.Response(200, json={'OutBlock_1': [_stock()]})
-    openapi._now.return_value += timedelta(days=1)
+    openapi.access.now.return_value += timedelta(days=1)
     if status in (401, 403):
         assert _fetch(root) == 1
         send.assert_called_once()
@@ -270,7 +271,7 @@ def test_queue_resumes_one_at_a_time_and_keeps_the_same_meter(session, tmp_path,
     assert openapi.main(fetch) == 0
     assert openapi.main(fetch) == 1
     send.assert_called_once()
-    openapi._now.return_value += timedelta(seconds=61)
+    openapi.access.now.return_value += timedelta(seconds=61)
     send.return_value = httpx.Response(200, json={'OutBlock_1': [_stock(BAS_DD='20201217')]})
     assert openapi.main(fetch) == 0
     assert openapi.main(fetch) == 0
@@ -316,7 +317,7 @@ def test_anchor_stops_a_mismatched_provider_series_without_overwriting_or_retryi
     send.return_value = httpx.Response(200, json={'OutBlock_1': [
         _stock(BAS_DD='20201217', ISU_CD='069500', NAV='70000')]})
     assert openapi.main(fetch) == 1
-    openapi._now.return_value += timedelta(minutes=2)
+    openapi.access.now.return_value += timedelta(minutes=2)
     assert openapi.main(fetch) == 1
     assert (root / 'krx-openapi/2020-12-17/etf.json').exists()
     send.assert_called_once()
@@ -337,7 +338,7 @@ def test_confirmed_anchor_is_not_reparsed_until_it_changes(session, tmp_path, mo
     send.return_value = httpx.Response(200, json={'OutBlock_1': [
         _stock(BAS_DD='20201217', ISU_CD='069500', NAV='70000')]})
     assert openapi.main(fetch) == 0
-    openapi._now.return_value += timedelta(minutes=2)
+    openapi.access.now.return_value += timedelta(minutes=2)
     send.return_value = httpx.Response(200, json={'OutBlock_1': [_stock(ISU_CD='069500', NAV='70000')]})
     assert openapi.main(fetch) == 0
     assert openapi.main(fetch) == 0
@@ -348,3 +349,128 @@ def test_confirmed_anchor_is_not_reparsed_until_it_changes(session, tmp_path, mo
     (root / 'krx-openapi/2020-12-17/etf.json').write_text('{}')
     assert openapi.main(fetch) == 1
     assert send.call_count == 2
+
+
+def _access(home, markets=('kospi',), until='2027-01-29', limit=60):
+    file = home / '.config/kai-krx-openapi/access.json'
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(json.dumps(dict(approved_markets=markets, valid_until=until, daily_limit=limit)))
+    file.chmod(0o600)
+    return file
+
+
+@pytest.mark.parametrize('case', ['missing', 'expired', 'different', 'unknown', 'world-readable',
+                                  'limit', 'bad-date', 'symlink', 'unconfirmed'])
+def test_no_access_does_not_spend_a_request(session, tmp_path, case):
+    path, send = session
+    file = _access(tmp_path)
+    if case == 'missing':
+        file.unlink()
+    elif case == 'expired':
+        _access(tmp_path, until='2020-12-18')
+    elif case == 'different':
+        _access(tmp_path, ['etf'])
+    elif case == 'unknown':
+        _access(tmp_path, ['kospi', 'invalid'])
+    elif case == 'world-readable':
+        file.chmod(0o644)
+    elif case == 'limit':
+        _access(tmp_path, limit=True)
+    elif case == 'bad-date':
+        _access(tmp_path, until='wrong')
+    elif case == 'symlink':
+        file.symlink_to(file.rename(tmp_path / 'elsewhere'))
+    else:
+        _access(tmp_path, [], None)
+    assert openapi.main(_args(path)) == 0
+    assert _fetch(path) == 1
+    assert not (tmp_path / '.local/state/kai-krx-openapi/budget.json').exists()
+    send.assert_not_called()
+
+
+def test_status_is_local_and_all_services_share_the_lower_cap(session, tmp_path, capsys, monkeypatch):
+    archive, send = session
+    _access(tmp_path, ['kospi', 'etf'], limit=1)
+    assert _fetch(archive) == 0
+    openapi.access.now.return_value += timedelta(minutes=1)
+    assert _fetch(archive, 'etf') == 1
+    send.assert_called_once()
+    capsys.readouterr()
+    monkeypatch.delenv('KRX_OPEN_API_KEY')
+    assert openapi.main(['--status']) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert (info['official_daily_limit'], info['local_daily_limit'], info['used_today'],
+            info['remaining_today']) == (10000, 1, 1, 0)
+    assert 'daily limit' in info['blocks']
+    assert info['approved_markets'] == ['etf', 'kospi']
+    openapi.access.now.return_value += timedelta(days=1)
+    assert openapi.main(['--status']) == 0
+    assert json.loads(capsys.readouterr().out)['used_today'] == 0
+    send.assert_called_once()
+
+
+def test_sunset_blocks_new_and_cached_reads_and_imports_even_with_later_expiry(session, tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from app.krx_archive.openapi_import import import_openapi
+
+    archive, send = session
+    _access(tmp_path, until='2028-01-29')
+    assert _fetch(archive) == 0
+    openapi.access.now.return_value = openapi.access.now().replace(year=2027, month=1, day=29, hour=23, minute=59)
+    assert openapi.main(_args(archive)) == 0
+    openapi.access.now.return_value += timedelta(minutes=1)
+    assert openapi.main(_args(archive)) == 1
+    openapi.access.now.return_value += timedelta(hours=12)
+    assert _fetch(archive, day='2020-12-17') == 1
+    with closing(sqlite3.connect(':memory:')) as db, pytest.raises(ValueError, match='service ended'):
+        import_openapi(db, archive)
+    send.assert_called_once()
+
+
+def test_completed_queue_records_preexisting_snapshots_only_on_explicit_run(session, tmp_path, monkeypatch):
+    archive, send = session
+    assert _fetch(archive) == 0
+    plan = tmp_path / 'single.csv'
+    plan.write_text('day,market,reason,expected_closes\n2020-12-18,kospi,extension,\n')
+    args = ['--archive', str(archive), '--plan', str(plan)]
+    assert openapi.main(args) == 0
+    receipt = archive / '.verified-market-days.json'
+    assert not receipt.exists()
+    assert openapi.main([*args, '--fetch', '--idle-confirmed']) == 0
+    assert receipt.exists()
+    read = Mock(wraps=openapi.read_snapshot)
+    monkeypatch.setattr(openapi, 'read_snapshot', read)
+    assert openapi.main(args) == 0
+    read.assert_not_called()
+    _access(tmp_path, ['etf'])
+    assert openapi.main(args) == 1
+    send.assert_called_once()
+
+
+@pytest.mark.parametrize('status', ['401', 403, '429'])
+def test_provider_error_in_success_envelope_pauses_requests(session, tmp_path, status, capsys):
+    archive, send = session
+    send.return_value = httpx.Response(200, json={'respCode': status, 'respMsg': 'never print me'})
+    assert _fetch(archive) == 1
+    openapi.access.now.return_value += timedelta(minutes=1)
+    assert _fetch(archive) == 1
+    send.assert_called_once()
+    assert 'never print me' not in str(capsys.readouterr())
+    assert openapi.main(['--status']) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert 'failure circuit open' in info['blocks']
+    assert ('authentication requires manual correction' in info['blocks']) == (str(status) != '429')
+
+
+def test_history_checks_approved_market_before_reading_snapshot_bytes(session, tmp_path, monkeypatch):
+    from app.krx_archive import history
+
+    root, _ = session
+    assert _fetch(root) == 0
+    _access(tmp_path, ['etf'])
+    digest = Mock(wraps=history.hashlib.file_digest)
+    monkeypatch.setattr(history.hashlib, 'file_digest', digest)
+    with pytest.raises(ValueError, match='approval unconfirmed'):
+        history._input_hash(root, 'openapi')
+    digest.assert_not_called()

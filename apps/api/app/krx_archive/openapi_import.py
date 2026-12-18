@@ -6,15 +6,13 @@ import hashlib
 import json
 import re
 import sqlite3
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
-PATHS = {
-    'kospi': 'sto/stk_bydd_trd', 'kosdaq': 'sto/ksq_bydd_trd', 'etf': 'etp/etf_bydd_trd',
-    'kospi-index': 'idx/kospi_dd_trd', 'kosdaq-index': 'idx/kosdaq_dd_trd',
-}
+from . import access
+from .access import PATHS
+
 MAX_BYTES = 16 * 1024 * 1024
 _NUMERIC = re.compile(r'(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?')
 _INDEX_NAMES = {'kospi-index': {'KOSPI', '코스피'}, 'kosdaq-index': {'KOSDAQ', '코스닥'}}
@@ -31,8 +29,17 @@ def _number(value: str | None, *, fractional: bool = False) -> int | float | Non
     return float(n) if fractional else int(n)
 
 
+class ProviderDenial(access.Refused):
+    def __init__(self, code: int):
+        self.code = code
+        super().__init__(f'provider denial {code}')
+
+
 def validated_rows(raw: bytes, day: date, market: str) -> list[tuple]:
     payload = json.loads(raw)
+    # Some gateways wrap a refusal inside a successful HTTP exchange.
+    if isinstance(payload, dict) and str(payload.get('respCode')) in {'401', '403', '429'}:
+        raise ProviderDenial(int(payload['respCode']))
     rows = payload.get('OutBlock_1') if isinstance(payload, dict) else None
     if not isinstance(rows, list) or not rows:
         raise ValueError('empty or invalid KRX result')
@@ -76,6 +83,7 @@ def validated_rows(raw: bytes, day: date, market: str) -> list[tuple]:
 
 
 def read_snapshot(path: Path, day: date, market: str) -> list[tuple]:
+    access.approval().require(access.now().date(), market)
     if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_BYTES:
         raise ValueError('unsafe snapshot')
     return validated_rows(path.read_bytes(), day, market)
@@ -83,6 +91,8 @@ def read_snapshot(path: Path, day: date, market: str) -> list[tuple]:
 
 def import_openapi(db: sqlite3.Connection, root: Path) -> dict[str, int]:
     """Import data only. The caller controls the transaction and snapshot lifecycle."""
+    today = access.now().date()
+    access.approval().require(today)
     base = root / 'krx-openapi'
     if not root.is_dir() or root.is_symlink() or not base.is_dir() or base.is_symlink():
         raise ValueError('invalid archive directory')
@@ -96,7 +106,6 @@ def import_openapi(db: sqlite3.Connection, root: Path) -> dict[str, int]:
         )
     """)
     counts = dict(files=0, rows=0, usable=0)
-    today = datetime.now(ZoneInfo('Asia/Seoul')).date()
     for folder in sorted(base.iterdir()):
         if folder.is_symlink() or not folder.is_dir():
             raise ValueError('expected session directory')

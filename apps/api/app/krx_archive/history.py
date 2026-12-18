@@ -176,7 +176,13 @@ def _input_hash(root, stage):
     pattern = {'openapi': 'krx-openapi/*/*.json', 'index_closes': '*/*-index.json',
                'supplements': '*.csv'}[stage]
     digest = hashlib.sha256()
+    if stage == 'openapi':
+        from . import access
+        approval = access.approval()
+        approval.require(access.now().date())
     for path in sorted(root.glob(pattern)):
+        if stage == 'openapi':
+            approval.require(access.now().date(), path.stem)
         if stage == 'index_closes' and path.name not in ('KOSPI-index.json', 'KOSDAQ-index.json'):
             continue
         if any(p.is_symlink() for p in (path, path.parent, path.parent.parent)) or not path.is_file():

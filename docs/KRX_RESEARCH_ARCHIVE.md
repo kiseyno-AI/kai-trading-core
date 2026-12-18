@@ -150,3 +150,44 @@ It never bypasses the daily failure or attempt limits. There is no retry loop. D
 consumers or reset its budget. Check the [KRX service list](https://openapi.krx.co.kr/contents/OPP/INFO/service/OPPINFO004.cmd)
 and [usage terms](https://openapi.krx.co.kr/contents/OPP/INFO/OPPINFO002.jsp)
 before use.
+
+### Dedicated key and permitted services
+
+The [application guide](https://openapi.krx.co.kr/contents/OPP/INFO/OPPINFO003.jsp)
+requires approval for each requested service as well as the key. Keep that
+key on one machine under one OS user. Use an owner-only regular file at
+`~/.config/kai-krx-openapi/access.json` (0600). It contains no credentials.
+Start with no permissions.
+
+```json
+{"approved_markets": [], "valid_until": null, "daily_limit": 60}
+```
+
+Record only confirmed market values listed above and the earliest confirmed
+expiry as an inclusive ISO date. Keep this attestation in sync with the key.
+Clear it on key replacement or revocation. Reduce the shared daily limit to
+the lowest applicable service restriction. The collector applies the lowest
+of that setting, 60, and the Article 8 aggregate ceiling of 10,000 requests
+per key per day. The local date boundary uses Asia/Seoul. The interval and
+weekend window are additional local safeguards. Other applications using
+the same key are invisible to this meter.
+
+`python -m app.krx_archive.openapi --status` reports the local budget,
+recorded approvals and blocking conditions without a key or a remote
+request. Remaining attempts do not confer permission. Previewing a missing
+session is possible with no approval. Fetching or reading a KRX snapshot
+requires current approval for its service. The CLI has no automatic runner.
+
+The [KRX shutdown notice](https://openapi.krx.co.kr/contents/OPP/MAIN/main/index.cmd)
+ends issuance and extensions on 2026-12-25 and allows use through 2027-01-29.
+Apply that date as a conservative upper bound on both requests and reuse.
+The terms restrict use to noncommercial purposes, require attribution
+(`한국거래소 통계정보`) on displays, forbid third-party provision and prohibit
+use after the agreement ends. Keep even derived research outputs isolated
+pending review of any further rights. These checks cover this tool only.
+Separate portal credentials and terms apply to data.go.kr.
+
+If a reference fails, preserve the isolated file and compare its session,
+symbol, price basis and source with the replay. Use a newly verified plan or
+a separate input root once the discrepancy is resolved. Never clear the
+meter or overwrite mismatched evidence to advance the queue.
