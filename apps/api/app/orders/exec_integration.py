@@ -4446,35 +4446,33 @@ class SignalDeciderExecIntegrationService:
         buy_authority_sync: dict[str, Any],
         trigger: str,
     ) -> list[dict[str, Any]]:
-        rows = self._load_next_open_rows(
-            target_trade_date=target_trade_date,
-            account_reference=account_reference,
-            include_payloads=True,
-        )
-        self._requeue_legacy_retryable_ambiguous_write_aheads(
-            rows=rows,
-            trigger=trigger,
-        )
-        rows = self._load_next_open_rows(
-            target_trade_date=target_trade_date,
-            account_reference=account_reference,
-            include_payloads=True,
-        )
-        pending_rows = [
-            row
-            for row in rows
-            if row.execution_status
-            == EXECUTION_STATUS_DISPATCH_PENDING_REMOTE_ACK
-            or _normalize_status(
-                (
-                    row.submission_payload.get('exec_dispatch')
-                    if isinstance(row.submission_payload, dict)
-                    and isinstance(row.submission_payload.get('exec_dispatch'), dict)
-                    else {}
-                ).get('dispatch_status')
+        def is_pending(row: SignalDeciderExecutionPlanItem) -> bool:
+            if row.execution_status == EXECUTION_STATUS_DISPATCH_PENDING_REMOTE_ACK:
+                return True
+            submission = row.submission_payload
+            dispatch = submission.get('exec_dispatch') if isinstance(submission, dict) else None
+            return (
+                isinstance(dispatch, dict)
+                and _normalize_status(dispatch.get('dispatch_status')) == EXEC_DISPATCH_STATUS_PENDING_REMOTE_ACK
             )
-            == 'pending_remote_ack'
-        ]
+
+        rows = self._load_next_open_rows(
+            target_trade_date=target_trade_date,
+            account_reference=account_reference,
+            include_payloads=True,
+        )
+        if any(row.execution_status == 'revocation_manual_review' for row in rows):
+            self._requeue_legacy_retryable_ambiguous_write_aheads(rows=rows, trigger=trigger)
+        elif not any(is_pending(row) for row in rows):
+            return []
+
+        # Re-read before acting on a requeue or a concurrently reconciled plan.
+        rows = self._load_next_open_rows(
+            target_trade_date=target_trade_date,
+            account_reference=account_reference,
+            include_payloads=True,
+        )
+        pending_rows = [row for row in rows if is_pending(row)]
         results: list[dict[str, Any]] = []
         for plan_id, group_rows in self._group_rows_by_plan_id(pending_rows).items():
             if not plan_id or not group_rows:

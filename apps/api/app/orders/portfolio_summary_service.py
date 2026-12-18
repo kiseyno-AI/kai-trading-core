@@ -176,7 +176,8 @@ class PortfolioSummaryService:
 
         cache_record = self._cache
         if cache_record is None:
-            return await self.refresh_portfolio_summary_if_due(trigger=trigger, force=True)
+            # Another reader may have populated the cache while we waited for the refresh lock.
+            return await self.refresh_portfolio_summary_if_due(trigger=trigger, force=False)
         if self._refresh_is_due(cache_record):
             try:
                 market_state = await self.market_state_loader()
