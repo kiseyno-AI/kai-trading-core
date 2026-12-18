@@ -267,7 +267,7 @@ def core_http_boundary(monkeypatch, tmp_path: Path):
 
     def transport(request):
         starts.append((time.monotonic(), request.method, request.url.path))
-        return httpx.Response(200, json={'rt_cd': '0', 'output': {}, 'HASH': 'fake-hash', 'approval_key': 'fake-approval'})
+        return httpx.Response(200, json={'rt_cd': '0', 'output': {'ODNO': '0000000001'}, 'output1': [], 'output2': {}, 'HASH': 'fake-hash', 'approval_key': 'fake-approval'})
 
     def client(*args, **kwargs):
         return real_client(*args, transport=httpx.MockTransport(transport), **kwargs)

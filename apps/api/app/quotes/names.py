@@ -9,6 +9,8 @@ from app.eod.master import find_master_symbol
 
 def _extract_company_name(raw: dict, symbol: str) -> Optional[str]:
     output = raw.get('output', {}) if isinstance(raw, dict) else {}
+    if not isinstance(output, dict):
+        return None
     for key in (
         'prdt_abrv_name',
         'prdt_name',

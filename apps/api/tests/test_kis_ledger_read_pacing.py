@@ -27,7 +27,7 @@ def paced_client(*, ledger_interval=1.0, global_interval=0.0, sleeper=None, setu
 
     def transport(request):
         requests.append((clock.now, request.method, request.url.path))
-        return httpx.Response(200, json={'rt_cd': '0', 'output1': [], 'output2': {}, 'output': {}})
+        return httpx.Response(200, json={'rt_cd': '0', 'output1': [], 'output2': {}, 'output': {'ODNO': '0000000001'} if request.method == 'POST' else {}})
 
     def http_client(*args, **kwargs):
         clock.now += next(setup_delays, 0)
@@ -40,7 +40,7 @@ def paced_client(*, ledger_interval=1.0, global_interval=0.0, sleeper=None, setu
             'kis_ledger_read_min_interval_seconds': ledger_interval,
         }),
         patch.object(client, 'issue_access_token', AsyncMock(return_value={'access_token': 'test-token'})),
-        patch.object(client, '_issue_hashkey', AsyncMock(return_value=None)),
+        patch.object(client, '_issue_hashkey', AsyncMock(return_value='test-hash')),
         patch.object(kis_client_module.httpx, 'AsyncClient', side_effect=http_client),
         patch.object(kis_client_module.time, 'monotonic', lambda: clock.now),
         patch.object(kis_client_module.asyncio, 'sleep', sleeper or sleep),

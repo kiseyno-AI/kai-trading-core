@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import re
 import threading
@@ -127,6 +129,28 @@ def _parse_kis_token_expiry(value: object) -> datetime | None:
     return parsed.replace(tzinfo=_KIS_TIMEZONE).astimezone(timezone.utc)
 
 
+_quote_scope: ContextVar[tuple[KISClient, asyncio.Task | None, httpx.AsyncClient] | None] = ContextVar(
+    'kis_quote_scope', default=None,
+)
+
+
+@asynccontextmanager
+async def quote_connections(client: KISClient):
+    """Keep the socket only within this read loop. Never share with child tasks or orders."""
+    if not isinstance(client, KISClient):
+        yield
+        return
+    async with httpx.AsyncClient(
+        base_url=client.base_url, timeout=15.0,
+        event_hooks={'request': [client._shared_request_hook]},
+    ) as connection:
+        token = _quote_scope.set((client, asyncio.current_task(), connection))
+        try:
+            yield
+        finally:
+            _quote_scope.reset(token)
+
+
 class KISClient:
     def __init__(self, *, use_mock: bool | None = None) -> None:
         self.use_mock = settings.kis_use_mock if use_mock is None else bool(use_mock)
@@ -220,7 +244,11 @@ class KISClient:
             raise KISClientError('Shared KIS REST request budget is unavailable', retryable=True) from exc
 
     async def _shared_request_hook(self, _request: httpx.Request) -> None:
-        await self._wait_for_shared_request_slot()
+        started = time.perf_counter()
+        try:
+            await self._wait_for_shared_request_slot()
+        finally:
+            _request.extensions['kis_shared_admission_ms'] = round((time.perf_counter() - started) * 1000, 3)
 
     def _environment(self) -> str:
         return 'demo' if self.use_mock else 'real'
@@ -732,7 +760,7 @@ class KISClient:
             'cached': False,
         }
 
-    async def _issue_hashkey(self, *, headers: Mapping[str, str], payload: Mapping[str, Any]) -> str | None:
+    async def _issue_hashkey(self, *, headers: Mapping[str, str], payload: Mapping[str, Any]) -> str:
         async with httpx.AsyncClient(
             base_url=self.base_url, timeout=15.0,
             event_hooks={'request': [self._shared_request_hook]},
@@ -760,7 +788,10 @@ class KISClient:
                     retryable=response.status_code >= 500,
                 )
             hash_payload = _safe_json(response)
-            return str(hash_payload.get('HASH') or '').strip() or None
+            value = hash_payload.get('HASH')
+            if not isinstance(value, str) or not value.strip():
+                raise KISTransportError('KIS hashkey response is missing HASH', retryable=True)
+            return value.strip()
 
     async def _request(
         self,
@@ -801,8 +832,7 @@ class KISClient:
                         generation=used_generation,
                     )
                 raise
-            if hashkey:
-                headers['hashkey'] = hashkey
+            headers['hashkey'] = hashkey
 
         ledger_read = method.upper() == 'GET' and path.startswith('/uapi/domestic-stock/v1/trading/')
         if not ledger_read:
@@ -824,7 +854,17 @@ class KISClient:
                 deadline_guard()
 
         client_options: dict[str, Any] = {'event_hooks': {'request': [check_request_deadline]}}
-        async with httpx.AsyncClient(base_url=self.base_url, timeout=15.0, **client_options) as client:
+        scope = _quote_scope.get()
+        reuse = (
+            scope is not None and scope[0] is self and scope[1] is asyncio.current_task()
+            and method == 'GET' and path.startswith('/uapi/domestic-stock/v1/quotations/')
+            and deadline_guard is None
+        )
+        context = (
+            nullcontext(scope[2]) if scope is not None and reuse
+            else httpx.AsyncClient(base_url=self.base_url, timeout=15.0, **client_options)
+        )
+        async with context as client:
             try:
                 response = await request_with_audit(
                     client,
@@ -861,13 +901,20 @@ class KISClient:
                 f'KIS request failed [{response.status_code}] {path}: {message}',
                 payload=error_payload,
                 status_code=response.status_code,
-                retryable=response.status_code >= 500,
+                retryable=response.status_code >= 500 or (method == 'GET' and response.status_code == 429),
                 ambiguous_submission=method.upper() == 'POST' and response.status_code >= 500,
             )
 
         payload = _safe_json(response)
         result_code = str(payload.get('rt_cd') if payload.get('rt_cd') is not None else '').strip()
-        if result_code and result_code != '0':
+        if result_code not in {'0', '1', '2'}:
+            raise KISTransportError(
+                f'KIS response has no valid result code for {path}',
+                status_code=response.status_code,
+                retryable=method == 'GET',
+                ambiguous_submission=method == 'POST',
+            )
+        if result_code != '0':
             message = payload.get('msg1') or 'KIS request rejected'
             msg_code = str(payload.get('msg_cd') or '').strip() or None
             if msg_code == 'EGW00123':
@@ -882,6 +929,7 @@ class KISClient:
                 status_code=response.status_code,
                 msg_code=msg_code,
                 result_code=result_code,
+                retryable=method == 'GET' and msg_code == 'EGW00201',
             )
 
         return payload, response.headers.get('tr_cont', '')
@@ -914,6 +962,13 @@ class KISClient:
             json_body=body,
             use_hashkey=True,
         )
+        output = response_body.get('output')
+        number = (output.get('ODNO') or output.get('odno')) if isinstance(output, dict) else None
+        if not isinstance(number, str) or not re.fullmatch(r'[0-9]{1,10}', number.strip()) or not int(number):
+            raise KISTransportError(
+                f'KIS order acknowledgement lacks a valid order number for {path}',
+                ambiguous_submission=True,
+            )
         return response_body
 
     async def _get_paginated_ranking(
@@ -1189,7 +1244,7 @@ class KISClient:
     async def fetch_domestic_stock_info(self, symbol: str, product_type_code: str = '300') -> dict:
         return await self._get(
             '/uapi/domestic-stock/v1/quotations/search-stock-info',
-            tr_id='CTPF1604R',
+            tr_id='CTPF1002R',
             params={
                 'PDNO': symbol,
                 'PRDT_TYPE_CD': product_type_code,
@@ -1578,18 +1633,35 @@ class KISClient:
         tr_cont = ''
         continuation_pending = False
 
-        for _ in range(max_pages):
-            body, next_tr_cont = await self._request(
-                'GET',
-                '/uapi/domestic-stock/v1/trading/inquire-balance',
-                tr_id=tr_id,
-                params=params,
-                tr_cont=tr_cont,
+        async def read_page():
+            return await self._request(
+                'GET', '/uapi/domestic-stock/v1/trading/inquire-balance',
+                tr_id=tr_id, params=params, tr_cont=tr_cont,
             )
+
+        retried = False
+        for _ in range(max_pages):
+            started = time.monotonic()
+            try:
+                body, next_tr_cont = await read_page()
+            except KISHTTPError as exc:
+                # Only this explicit read throttle. Reacquire both budgets and
+                # keep a single retry across pages within the original 15s.
+                remaining = 15.0 - (time.monotonic() - started)
+                if (retried or exc.status_code != 500 or exc.payload.get('msg_cd') != 'EGW00215'
+                        or remaining <= 1.1):
+                    raise
+                retried = True
+                try:
+                    await asyncio.sleep(1.1)
+                    body, next_tr_cont = await asyncio.wait_for(read_page(), remaining - 1.1)
+                except asyncio.TimeoutError:
+                    raise exc from None
             pages.append(body)
             output_rows = body.get('output1')
-            if isinstance(output_rows, list):
-                rows.extend(item for item in output_rows if isinstance(item, dict))
+            if not isinstance(output_rows, list) or not all(isinstance(row, dict) for row in output_rows):
+                raise KISTransportError('KIS balance response has invalid holdings', retryable=True)
+            rows.extend(output_rows)
             output_summary = body.get('output2')
             if isinstance(output_summary, dict):
                 summary = output_summary
