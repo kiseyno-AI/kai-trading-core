@@ -3853,6 +3853,28 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
         await self._market_revocation_readback(legacy=False, readback=False)
         self.assertEqual(self._refresh_market_revocation()['execution_status'], 'revoked')
 
+    async def test_legacy_watch_checks_the_exact_final_live_warning_against_both_fingerprints(self):
+        row_id, _, _ = await self._market_revocation_readback()
+        warning = {
+            'code': 'current_live_market_buy_authority_delegated_to_exec_watch',
+            'message': 'Live market BUY authority is unavailable or risk-off; keep monitoring the '
+                       'trigger-gated candidate while Exec continues to block order submission.',
+        }
+        with session_scope() as session:
+            original = copy.deepcopy(session.get(SignalDeciderExecutionPlanItem, row_id).validation_payload)
+        for warnings in ([{**warning, 'message': 'other'}], [warning, warning], [warning, {'code': 'other'}]):
+            with session_scope() as session:
+                row = session.get(SignalDeciderExecutionPlanItem, row_id)
+                row.validation_payload = {**original, 'warnings': [*original['warnings'], *warnings]}
+            self.assertEqual(self._refresh_market_revocation()['execution_status'], 'revoked')
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, row_id)
+            row.validation_payload = {**original, 'warnings': [*original['warnings'], warning]}
+        self.assertEqual(self._refresh_market_revocation(risk_off=True)['execution_status'], 'revoked')
+        recovered = self._refresh_market_revocation()
+        self.assertEqual(recovered['execution_status'], EXECUTION_STATUS_AWAITING_TRIGGER)
+        self.assertNotIn('exec_dispatch', recovered['submission'])
+
     async def test_current_market_witness_does_not_override_conflicting_dispatch(self):
         row_id, _, _ = await self._market_revocation_readback(legacy=False)
         with session_scope() as session:
