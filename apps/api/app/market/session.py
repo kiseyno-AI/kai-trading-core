@@ -8,6 +8,7 @@ import inspect
 import logging
 from threading import Lock
 from typing import Any, Protocol
+from zoneinfo import ZoneInfo
 
 from exchange_calendars.exchange_calendar_xkrx import XKRXExchangeCalendar
 import pandas as pd
@@ -46,6 +47,7 @@ KRX_EXCHANGE_CALENDAR_SOURCE = 'exchange_calendars:XKRX+core_2026_closures_v1'
 DEFAULT_KRX_CALENDAR_CACHE_TTL = timedelta(hours=6)
 DEFAULT_KRX_CALENDAR_FALLBACK_CACHE_TTL = timedelta(seconds=60)
 DEFAULT_KRX_CALENDAR_SCAN_DAYS = 370
+_KST = ZoneInfo('Asia/Seoul')
 
 
 class KrxCalendarUnavailableError(RuntimeError):
@@ -96,7 +98,7 @@ class _KrxCalendarCacheEntry:
 
 
 class InMemoryKrxCalendarCache:
-    """Small repository-shaped cache; swap this boundary for DB persistence later."""
+    """Short-lived front cache shared by the synchronous and async readers."""
 
     def __init__(self, *, ttl: timedelta = DEFAULT_KRX_CALENDAR_CACHE_TTL) -> None:
         self.ttl = ttl
@@ -117,9 +119,24 @@ class InMemoryKrxCalendarCache:
     def store_days(self, records: list[KrxCalendarDay]) -> None:
         if not records:
             return
-        expires_at = datetime.now(timezone.utc) + self.ttl
+        now = datetime.now(timezone.utc)
+        today = now.astimezone(_KST).date()
         with self._lock:
             for record in records:
+                expires_at = now + self.ttl
+                if record.fetched_at is not None:
+                    observed = datetime.fromisoformat(record.fetched_at)
+                    if observed > now:
+                        continue
+                    # Restart must not renew a forecast. Only a day observed
+                    # on or after its KST date can become permanent history.
+                    if record.date >= today or observed.astimezone(_KST).date() < record.date:
+                        expires_at = observed + self.ttl
+                        if expires_at <= now:
+                            continue
+                    prior = self._entries.get(record.date)
+                    if prior and prior.record.fetched_at and datetime.fromisoformat(prior.record.fetched_at) > observed:
+                        continue
                 self._entries[record.date] = _KrxCalendarCacheEntry(
                     record=record,
                     expires_at=expires_at,
@@ -140,6 +157,8 @@ class KisKrxTradingCalendarProvider:
         max_pages: int = 1,
         max_scan_days: int = DEFAULT_KRX_CALENDAR_SCAN_DAYS,
     ) -> None:
+        # Injected clients/caches must never read or publish live KIS authority.
+        self._persistent = client is None and cache is None and fallback_cache is None
         self._client = client
         self.cache = cache or InMemoryKrxCalendarCache()
         # Keep non-authoritative rows isolated so strict callers can only fail closed.
@@ -179,7 +198,8 @@ class KisKrxTradingCalendarProvider:
                 )
         except Exception as exc:
             return self._failed_lookup(value, exc, allow_fallback=allow_fallback)
-        return self._resolved_day(value, payload, allow_fallback=allow_fallback)
+        return self._resolved_day(value, _calendar_records(payload, datetime.now(timezone.utc)),
+                                  allow_fallback=allow_fallback)
 
     async def lookup_day_async(self, value: date, *, allow_fallback: bool = True) -> KrxCalendarDay:
         while True:
@@ -199,18 +219,32 @@ class KisKrxTradingCalendarProvider:
                 continue
 
             try:
-                error = None
-                payload = None
+                if self._persistent:
+                    stored = await _load_confirmed_days(value)
+                    with self._flight_lock:
+                        if self._inflight.get(value) is not pending:
+                            continue
+                        self.cache.store_days(stored)
+                        cached = self._load_cached_day(value, allow_fallback=allow_fallback)
+                        if cached is not None:
+                            return cached
+
+                observed = datetime.now(timezone.utc)
                 try:
                     payload = await _await_maybe_async(self._request(value))
+                    records = _calendar_records(payload, observed)
                 except Exception as exc:
-                    error = exc
+                    with self._flight_lock:
+                        if self._inflight.get(value) is not pending:
+                            continue
+                        return self._failed_lookup(value, exc, allow_fallback=allow_fallback)
                 with self._flight_lock:
                     if self._inflight.get(value) is not pending:
                         continue  # Explicit invalidation discarded this response.
-                    if error is not None:
-                        return self._failed_lookup(value, error, allow_fallback=allow_fallback)
-                    return self._resolved_day(value, payload, allow_fallback=allow_fallback)
+                    resolved = self._resolved_day(value, records, allow_fallback=allow_fallback)
+                if self._persistent and records:
+                    await _save_confirmed_days(records, observed)
+                return resolved
             finally:
                 with self._flight_lock:
                     if self._inflight.get(value) is pending:
@@ -228,9 +262,11 @@ class KisKrxTradingCalendarProvider:
             return record
         raise KrxCalendarUnavailableError(f'KIS KRX calendar unavailable for {value.isoformat()}: {exc}') from exc
 
-    def _resolved_day(self, value: date, payload: Any, *, allow_fallback: bool) -> KrxCalendarDay:
+    def _resolved_day(
+        self, value: date, records: list[KrxCalendarDay], *, allow_fallback: bool,
+    ) -> KrxCalendarDay:
         try:
-            self._cache_payload(payload)
+            self.cache.store_days(records)
         except Exception as exc:
             return self._failed_lookup(value, exc, allow_fallback=allow_fallback)
         cached = self._load_cached_day(value, allow_fallback=allow_fallback)
@@ -304,18 +340,51 @@ class KisKrxTradingCalendarProvider:
             max_pages=self.max_pages,
         )
 
-    def _cache_payload(self, payload: Any) -> None:
-        rows = _extract_kis_calendar_rows(payload)
-        fetched_at = datetime.now(timezone.utc).isoformat()
-        records = [
-            record
-            for record in (_parse_kis_calendar_row(row, fetched_at=fetched_at) for row in rows)
-            if record is not None
-        ]
-        self.cache.store_days(records)
-
     def _exchange_calendar_fallback(self, value: date, *, status: str, error: str | None) -> KrxCalendarDay:
         return get_krx_exchange_calendar_day(value, status=status, error=error)
+
+
+async def _load_confirmed_days(value: date) -> list[KrxCalendarDay]:
+    from app.repositories.krx_calendar_repository import load_days
+
+    try:
+        rows = await asyncio.wait_for(asyncio.to_thread(load_days, value), timeout=1)
+        return [
+            KrxCalendarDay(
+                date=day, is_open=is_open, opnd_yn='Y' if is_open else 'N',
+                calendar_source=CALENDAR_SOURCE_KIS_CHK_HOLIDAY,
+                calendar_source_status=CALENDAR_SOURCE_STATUS_OK,
+                fetched_at=observed.astimezone(timezone.utc).isoformat(),
+            )
+            for day, is_open, observed in rows
+        ]
+    except Exception as exc:
+        logger.warning('KRX calendar cache read failed (%s)', type(exc).__name__)
+        return []
+
+
+async def _save_confirmed_days(records: list[KrxCalendarDay], observed: datetime) -> None:
+    from app.repositories.krx_calendar_repository import store_days
+
+    try:
+        days = {r.date: r.is_open for r in records}
+        await asyncio.wait_for(asyncio.to_thread(store_days, days, observed), timeout=1)
+    except Exception as exc:
+        logger.warning('KRX calendar cache write failed (%s)', type(exc).__name__)
+
+
+def _calendar_records(payload: Any, observed: datetime) -> list[KrxCalendarDay]:
+    records: dict[date, KrxCalendarDay] = {}
+    conflicts: set[date] = set()
+    for row in _extract_kis_calendar_rows(payload):
+        record = _parse_kis_calendar_row(row, fetched_at=observed.isoformat())
+        if record is None:
+            continue
+        prior = records.get(record.date)
+        if prior is not None and prior.is_open != record.is_open:
+            conflicts.add(record.date)
+        records[record.date] = record
+    return [record for day, record in records.items() if day not in conflicts]
 
 
 async def _await_maybe_async(value: Any) -> Any:
