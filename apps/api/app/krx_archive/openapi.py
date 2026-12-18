@@ -44,9 +44,10 @@ def _request(market: str, day: date, key: str) -> bytes:
                 if monotonic() - start > 20 or len(data) + len(chunk) > MAX_BYTES:
                     raise _Refused('response budget exceeded')
                 data.extend(chunk)
+    # A denial can echo the key. Apply its lockout before rejecting any echoed success.
+    validated_rows(data, day, market)
     if key.encode() in data:
         raise _Refused('unsafe response')
-    validated_rows(data, day, market)
     return bytes(data)
 
 

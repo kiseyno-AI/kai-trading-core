@@ -449,14 +449,16 @@ def test_completed_queue_records_preexisting_snapshots_only_on_explicit_run(sess
 
 
 @pytest.mark.parametrize('status', ['401', 403, '429'])
-def test_provider_error_in_success_envelope_pauses_requests(session, tmp_path, status, capsys):
+@pytest.mark.parametrize('message', ['never print me', 'fake-key-for-transport-test'])
+def test_provider_error_in_success_envelope_pauses_requests(session, message, status, capsys):
     archive, send = session
-    send.return_value = httpx.Response(200, json={'respCode': status, 'respMsg': 'never print me'})
+    send.return_value = httpx.Response(200, json={'respCode': status, 'respMsg': message})
     assert _fetch(archive) == 1
     openapi.access.now.return_value += timedelta(minutes=1)
     assert _fetch(archive) == 1
     send.assert_called_once()
-    assert 'never print me' not in str(capsys.readouterr())
+    assert message not in str(capsys.readouterr())
+    assert not list(archive.rglob('*.json'))
     assert openapi.main(['--status']) == 0
     info = json.loads(capsys.readouterr().out)
     assert 'failure circuit open' in info['blocks']

@@ -122,7 +122,10 @@ Do not mix original prices with adjusted returns or use the capture as trading a
 
 Each opt-in invocation advances by at most one network request and shares the
 single-day quota. The queue rechecks changed files and changed references.
-Only the metadata of unchanged validated files is read on subsequent runs.
+After a successful opt-in run, unchanged snapshots require only metadata checks.
+Run one queue per archive at a time. Concurrent receipt writers can lose
+validation hints and force another parse. Every network attempt still uses
+the dedicated key's shared lock.
 Keep the input directory private. A separate sealed import verifies all responses
 before analysis. A complete capture plan does not prove every listed symbol traded.
 
@@ -181,6 +184,9 @@ requires current approval for its service. The CLI has no automatic runner.
 The [KRX shutdown notice](https://openapi.krx.co.kr/contents/OPP/MAIN/main/index.cmd)
 ends issuance and extensions on 2026-12-25 and allows use through 2027-01-29.
 Apply that date as a conservative upper bound on both requests and reuse.
+This deliberately blocks verification and import of previously saved KRX
+responses after the cutoff or approval expiry. Other archive sources and
+planning from local replay data remain independent.
 The terms restrict use to noncommercial purposes, require attribution
 (`한국거래소 통계정보`) on displays, forbid third-party provision and prohibit
 use after the agreement ends. Keep even derived research outputs isolated
