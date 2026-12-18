@@ -25,14 +25,30 @@ after normal rearming; generic and permanent rejections remain fenced.
 Verified historical pre-broker rejections stay in order history/counts, while
 the overview and daily board classify the proven recovered current watch.
 
-For an already active, accepted KRX watch, a stop-price, account or
-liquidity check can leave a rejected attempt in Exec order history. Core
+For an already active, accepted KRX watch, a superseded Core observation,
+stop-price, account or liquidity check can leave a rejected attempt in Exec order history. Core
 requires matching plan, item, current quantity and no-exposure evidence plus
 an explicit pre-dispatch safety fence before separating such history from
 current board status. This readback never reopens a terminal plan or retries
 an order. Inspect the original failure in order history. A broker ID,
 submission timestamp, uncertain submission or incomplete evidence prevents
 this classification.
+
+A confirmed KIS buy rejection stays in order history. Only within that same KST trading date may Core reflect an
+already active Exec watch for that same item when a newer, unexpired quantity
+revision was calculated after every rejection and acknowledged by Exec.
+The price digest, both original source fingerprints, plan and item identities,
+remaining allowance, and all four readbacks must agree with zero exposure.
+Only the matching rejection projection and an appended live-watch warning can
+be reversed, subject to reproducing the full accepted fingerprint. Inspect
+`historical_broker_rejection_count` and `current_order_status_counts` alongside
+the complete order counts. The order summary has no dedicated rejection time.
+Even the last broker sync must predate the new revision. A later sync can
+therefore keep recovery blocked. A rolled-back `quantity_scope_busy` update
+does not replace an existing ACK. Readback may confirm that retained revision
+only when calculation and ACK times match, no request is pending and Exec
+independently proves the exact live allowance. The failed update stays recorded.
+This reconciliation never replays orders, changes sizing or relaxes market checks.
 
 Market setup evidence now follows the input block order across restarts.
 When rebuilding the same snapshot, Core retains the existing ordering only

@@ -111,7 +111,10 @@ def _execution_event_fingerprint(rows: list) -> str:
         event = {key: derived.get(key) for key in (
             'entry_filled_quantity', 'exit_filled_quantity', 'open_quantity', 'order_status_counts',
         )}
-        if derived.get('historical_prebroker_rejection_count') and isinstance(derived.get('current_order_status_counts'), dict):
+        if (
+            (derived.get('historical_prebroker_rejection_count') or derived.get('historical_broker_rejection_count'))
+            and isinstance(derived.get('current_order_status_counts'), dict)
+        ):
             event['order_status_counts'] = derived['current_order_status_counts']
         events.append([row.id, event])
     # Own quantity revisions and readback timestamps must not trigger a refresh loop.
