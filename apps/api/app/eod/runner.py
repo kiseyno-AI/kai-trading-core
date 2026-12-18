@@ -54,6 +54,22 @@ MONITOR_LEARNING_CHECK_INTERVAL = timedelta(hours=1)
 SEOUL_TZ = ZoneInfo('Asia/Seoul')
 
 
+class _StepDeferred(RuntimeError):
+    """Abort the tick without counting a worker that did not start."""
+
+
+class _StepStalled(RuntimeError):
+    def __init__(self, key: str) -> None:
+        super().__init__(f'blocking step stalled past cooldown: {key}')
+        self.key = key
+
+
+class _BlockingStepTimeout(RuntimeError):
+    def __init__(self, name: str, worker: asyncio.Task) -> None:
+        super().__init__(f'blocking step timed out: {name}')
+        self.worker = worker
+
+
 def is_preopen_exec_dispatch_due(market: object) -> bool:
     if getattr(market, 'state', None) != 'PREOPEN' or not bool(getattr(market, 'is_trading_day', False)):
         return False
@@ -532,13 +548,16 @@ class EODBackgroundRunner:
         if running_task is not None and not running_task.done():
             logger.info('Background runner blocking step already in flight: %s', name)
             if fail_closed:
-                raise RuntimeError(f'blocking step still in flight: {name}')
+                deadline = self._step_timeout_cooldowns.get(name)
+                if deadline is not None and datetime.now(timezone.utc) >= deadline:
+                    raise _StepStalled(name)
+                raise _StepDeferred(f'blocking step still in flight: {name}')
             return
         if running_task is not None:
             self._blocking_step_tasks.pop(name, None)
         if self._step_in_timeout_cooldown(name):
             if fail_closed:
-                raise RuntimeError(f'blocking step is in timeout cooldown: {name}')
+                raise _StepDeferred(f'blocking step is in timeout cooldown: {name}')
             return
         task = asyncio.create_task(asyncio.to_thread(func), name=f'eod-background-blocking:{name}')
         self._blocking_step_tasks[name] = task
@@ -549,15 +568,16 @@ class EODBackgroundRunner:
                 timeout=step_timeout_seconds,
             )
         except asyncio.TimeoutError:
-            self._mark_step_timed_out(name)
-            logger.warning(
-                'Background runner blocking step still running after %ss: %s; keeping single-flight lock and cooling down for %ss',
-                step_timeout_seconds,
-                name,
-                BACKGROUND_RUNNER_TIMEOUT_COOLDOWN_SECONDS,
-            )
+            if not task.done() or task.cancelled() or task.exception() is not None:
+                self._mark_step_timed_out(name)
+                logger.warning(
+                    'Background runner blocking step still running after %ss: %s; keeping single-flight lock and cooling down for %ss',
+                    step_timeout_seconds,
+                    name,
+                    BACKGROUND_RUNNER_TIMEOUT_COOLDOWN_SECONDS,
+                )
             if fail_closed:
-                raise RuntimeError(f'blocking step timed out: {name}')
+                raise _BlockingStepTimeout(name, task)
         except Exception as exc:
             # See _run_async_step: only fail-closed steps may abort the tick.
             if fail_closed:
@@ -728,24 +748,44 @@ class EODBackgroundRunner:
     ) -> None:
         try:
             await awaitable
-        except Exception:
-            failure_count = self._buy_authority_critical_failures.get(name, 0) + 1
-            self._buy_authority_critical_failures[name] = failure_count
-            if failure_count < BUY_AUTHORITY_REVOCATION_CONSECUTIVE_FAILURE_THRESHOLD:
-                logger.warning(
-                    'Deferring delegated BUY authority revocation after transient '
-                    'critical-step failure: %s (%s/%s)',
-                    name,
-                    failure_count,
-                    BUY_AUTHORITY_REVOCATION_CONSECUTIVE_FAILURE_THRESHOLD,
-                )
-                raise
+        except _StepDeferred:
+            raise
+        except Exception as exc:
+            if isinstance(exc, _BlockingStepTimeout):
+                # OPEN and PREOPEN share a worker key but have distinct failure streaks.
+                def reset_on_success(worker: asyncio.Task) -> bool:
+                    if worker.cancelled() or worker.exception() is not None:
+                        return False
+                    self._buy_authority_critical_failures.pop(name, None)
+                    return True
+
+                if exc.worker.done():
+                    if reset_on_success(exc.worker):
+                        raise
+                else:
+                    exc.worker.add_done_callback(reset_on_success)
+            if not isinstance(exc, _StepStalled):
+                failure_count = self._buy_authority_critical_failures.get(name, 0) + 1
+                self._buy_authority_critical_failures[name] = failure_count
+                if failure_count < BUY_AUTHORITY_REVOCATION_CONSECUTIVE_FAILURE_THRESHOLD:
+                    logger.warning(
+                        'Deferring delegated BUY authority revocation after transient '
+                        'critical-step failure: %s (%s/%s)',
+                        name,
+                        failure_count,
+                        BUY_AUTHORITY_REVOCATION_CONSECUTIVE_FAILURE_THRESHOLD,
+                    )
+                    raise
             trigger = f'background_runner:{name}_failed'
             try:
                 await signal_decider_exec_integration_service.revoke_delegated_buys_for_unavailable_market_evidence(
                     target_trade_date=str(getattr(market, 'server_time', ''))[:10],
                     trigger=trigger,
                 )
+                # A stalled worker is an independent safety limit. Do not count polls,
+                # spam the fence or postpone another attempt after a failed write.
+                if isinstance(exc, _StepStalled) and exc.key in self._blocking_step_tasks:
+                    self._mark_step_timed_out(exc.key)
             except Exception as revocation_exc:
                 logger.exception(
                     'Critical BUY authority revocation failed after %s: %s',
@@ -1081,6 +1121,9 @@ class EODBackgroundRunner:
                         self._start_daily_bar_reconciliation()
                     if self._agent_improvement_loop_due():
                         self._start_agent_improvement_loop()
+            except _StepDeferred:
+                # Do not report another failure or a successful dispatch for a skipped tick.
+                tick_failed = True
             except Exception as exc:
                 tick_failed = True
                 self._last_tick_error = {

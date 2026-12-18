@@ -850,6 +850,7 @@ def _compact_revision_record(value: Any) -> dict[str, Any] | None:
             'execution_status',
             'eligibility_status',
             'archived_at',
+            'row_authority_fingerprint',
             'reconstructed_at',
             'evidence_basis',
             'frozen_prior_row_authority_fingerprint',
@@ -879,9 +880,42 @@ def _compact_revision_record(value: Any) -> dict[str, Any] | None:
                 _json_safe(dispatch.get('item_links'))
             )
         compact['dispatch_evidence'] = compact_dispatch
-        if compact_dispatch.get('retirement_reason') == 'exec_contract_quarantine_recovered':
-            compact.update(_selected_json_fields(value, ('retired_core_quantity_policy', 'row_authority_fingerprint')))
+        if compact_dispatch.get('retirement_reason') in (
+            'exec_contract_quarantine_recovered',
+            'transient_buy_authority_recovered',
+            'preopen_monitor_authority_revalidated',
+        ):
+            compact.update(_selected_json_fields(value, ('retired_core_quantity_policy',)))
     return compact or None
+
+
+def _bound_recovery_revisions(
+    revocation: dict[str, Any] | None, revisions: list[Any], active: dict[str, Any],
+) -> list[dict[str, Any]]:
+    if not revocation or revocation.get('reason_code') not in (
+        'current_live_market_evidence_unavailable', 'agent_context_authority_changed',
+    ):
+        return []
+    if not revocation.get('plan_id'):
+        return []
+    # Preserve contradictions as well as matches. A mismatched archive must never look missing.
+    bound = []
+    for record in revisions:
+        if not isinstance(record, dict) or not isinstance(record.get('dispatch_evidence'), dict):
+            continue
+        if record['dispatch_evidence'].get('plan_id') != revocation['plan_id']:
+            continue
+        compact = _compact_revision_record(record)
+        if compact:
+            dispatch = compact['dispatch_evidence']
+            # The active plan already retains this exact acceptance proof.
+            if (
+                dispatch['plan_id'] == active['plan_id']
+                and dispatch.get('contract_proof') == active.get('contract_proof')
+            ):
+                dispatch.pop('contract_proof', None)
+            bound.append(compact)
+    return bound
 
 
 def _compact_revocation_record(value: Any) -> dict[str, Any] | None:
@@ -1260,14 +1294,32 @@ def slim_signal_decider_exec_submission_payload(
         slimmed_payload['revocation_history'] = critical_revocation_history
     if reconciliation is not None:
         slimmed_payload['dispatch_reconciliation'] = reconciliation
+    revisions = raw_lifecycle_payload.get('revision_history') or []
+    bound_revisions = _bound_recovery_revisions(critical_revocation, revisions, critical_exec)
+    if bound_revisions:
+        # Only the retired quantity policy belongs to the separate replay budget.
+        slimmed_payload['revision_history'] = [
+            {k: v for k, v in revision.items() if k != 'retired_core_quantity_policy'}
+            for revision in bound_revisions
+        ]
     base_size = json_size_bytes(slimmed_payload)
     if isinstance(payload.get('core_quantity_sizing'), dict):
         slimmed_payload['core_quantity_sizing'] = copy.deepcopy(_json_safe(payload['core_quantity_sizing']))
-        revisions = raw_lifecycle_payload.get('revision_history')
-        if revisions:
+        if revisions and not bound_revisions:
             retired = _compact_revision_record(revisions[-1])
             if retired and 'retired_core_quantity_policy' in retired:
                 slimmed_payload['revision_history'] = [retired]
+    if any('retired_core_quantity_policy' in revision for revision in bound_revisions):
+        # A retired policy is optional audit data. Never crowd out active replay or current fills.
+        if max_bytes is not None and optional_exec['readback']:
+            _with_field_if_fits(
+                slimmed_payload, 'exec_dispatch', {**critical_exec, 'readback': optional_exec['readback']},
+                max_bytes=max_bytes,
+            )
+        _with_field_if_fits(
+            slimmed_payload, 'revision_history', bound_revisions,
+            max_bytes=base_size + _QUANTITY_REPLAY_MAX_BYTES if max_bytes is None else max_bytes,
+        )
     proof_size = json_size_bytes(slimmed_payload)
     if max_bytes is None:
         max_bytes = SIGNAL_DECIDER_EXEC_SUBMISSION_MAX_BYTES
@@ -1330,6 +1382,8 @@ def slim_signal_decider_exec_submission_payload(
             ('revision_history', _compact_revision_record),
             ('revocation_history', _compact_revocation_record),
         ):
+            if history_key == 'revision_history' and bound_revisions:
+                continue
             raw_history = raw_lifecycle_payload.get(history_key)
             if not isinstance(raw_history, list):
                 continue

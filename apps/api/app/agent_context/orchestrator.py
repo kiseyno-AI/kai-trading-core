@@ -136,6 +136,7 @@ from app.agent_context.response_contract import (
 from app.agent_context.reuse_service import (
     FUNDAMENTAL_SUMMARIZER_AGENT_NAME,
     FUNDAMENTAL_SUMMARY_REUSE_POLICY_VERSION,
+    FeedbackReuseStaticInputs,
     agent_context_reuse_service,
     build_fundamental_input_fingerprint_payload_from_context,
 )
@@ -4018,6 +4019,8 @@ class AgentFeedbackOrchestrator:
                         roles=decision_roles,
                         force_recompute=False,
                         knowledge_cutoff_at=source_knowledge_cutoff_at,
+                        # Batch decider receipts and clocks, with fresh reads on each pass.
+                        static_inputs=FeedbackReuseStaticInputs(),
                     )
                 )
             except Exception as exc:  # noqa: BLE001

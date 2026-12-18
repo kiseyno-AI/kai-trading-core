@@ -97,8 +97,10 @@ from app.orders.next_open_execution import (
     NextOpenAccountTarget,
     _PlanRefreshRevisionConflict,
     _load_signal_decider_policy_authority,
+    _market_evidence_revocation_reason,
     _next_open_policy_fingerprint,
     _short_term_entry_quality_blocks,
+    _validated_terminal_authority_preimage_fingerprint,
     signal_decider_next_open_execution_service,
 )
 from app.quotes.kis_realtime_prices import (
@@ -3036,6 +3038,201 @@ class ExecRuntimeReadbackNormalizationTests(unittest.TestCase):
             },
         )
         return row, item_links, derived_state
+
+    def _revoked_watch_with_rejected_buy(self):
+        row, links, _ = self._acknowledged_revocation_readback(execution_status='revoked')
+        row.decision_snapshot_id = 1234
+        row.target_trade_date = date(2026, 10, 8)
+        row.id = 42
+        revocation = row.submission_payload['revocation']
+        record = row.submission_payload['revocation_history'][0]
+        for obj in (revocation, record['request'], record['response']):
+            obj['reason_code'] = 'current_live_market_evidence_unavailable'
+        for entry in (revocation['item_links'][0], links[0]):
+            entry['intent'] = 'intraday_watch_buy'
+        row.submission_payload['exec_dispatch'] = {
+            'plan_id': revocation['plan_id'], 'dispatch_status': 'accepted',
+            'item_links': copy.deepcopy(links),
+        }
+        row.validation_payload['blocking_reasons'] = [_market_evidence_revocation_reason()]
+        order = {
+            'broker_order_pk': 'attempt-1', 'execution_plan_item_id': 'entry-item',
+            'symbol': row.symbol, 'side': 'buy', 'status': 'rejected', 'quantity': 1,
+            'broker_name': 'kis', 'venue': 'kis', 'asset_class': 'stock',
+            'submitted_at': None, 'broker_order_id': None,
+            'created_at': '2026-10-07T23:59:40+00:00',
+            'updated_at': '2026-10-07T23:59:42+00:00',
+            'last_broker_sync_at': '2026-10-07T23:59:41+00:00',
+            'last_error_code': 'APBK1943', 'last_error_classification': 'broker_rejected',
+            'last_error_retryable': False,
+            'source_identity': {'source_plan_item_id': links[0]['core_item_key'], 'decision_snapshot_id': '1234'},
+        }
+        return row, links, order
+
+    def _sync_revoked_watch(self, row, links, orders, *, positions=(), executions=(), fresh_links=None):
+        state = self.service._derive_remote_state(
+            row=row, item_links=links, orders=orders, executions=executions, positions=positions,
+            endpoint_statuses=dict.fromkeys(('plans', 'orders', 'executions', 'positions'), 'ok'),
+        )
+        audit = self.service._sync_exec_terminal_state(
+            row=row, item_links=links, derived_state=state, orders=orders,
+            plans_result={'status': 'ok', 'payload': {
+                'execution_plan_id': 'exec-plan-uuid',
+                'item_states': [link['current_state'] for link in (links if fresh_links is None else fresh_links)],
+            }},
+            now=datetime(2026, 10, 8, 0, 2, tzinfo=timezone.utc), trigger='verified_revocation',
+        )
+        return state, audit
+
+    def test_revoked_watch_with_prior_rejected_buy_stays_revoked(self):
+        row, links, order = self._revoked_watch_with_rejected_buy()
+        state, audit = self._sync_revoked_watch(row, links, [order])
+        self.assertEqual(row.execution_status, 'revoked')
+        self.assertTrue(audit['acknowledged_revocation_stable'])
+        self.assertEqual(audit['derived_status'], 'cancelled')
+        self.assertEqual(state['matched_order_count'], 1)
+        self.assertEqual(state['order_status_counts'], {'rejected': 1})
+        self.assertEqual(state['current_order_status_counts'], {})
+        self.assertEqual(state['historical_broker_rejection_count'], 1)
+
+    def test_verified_revocation_repairs_only_owned_stale_rejection_reasons(self):
+        for eligibility, status, reasons, code in (
+            ('blocked', 'submit_failed', [
+                {'source': 'exec_item_state', 'code': 'revoked', 'terminal_status': 'revoked'},
+            ], 'core_buy_authority_superseded'),
+            ('monitor_candidate', 'awaiting_trigger', [], 'live_buy_net_reward_risk_below_minimum'),
+        ):
+            with self.subTest(code=code):
+                row, links, order = self._revoked_watch_with_rejected_buy()
+                row.execution_status = status
+                row.eligibility_status = eligibility
+                row.validation_payload['blocking_reasons'] = reasons
+                order.update(
+                    last_error_classification='runtime_safety_control', last_error_retryable=True,
+                    last_error_code=code, last_broker_sync_at=None,
+                    request_metadata={'runtime_safety_fence': {
+                        'broker_call_started': False, 'block_reason': code,
+                        'observed_at': '2026-10-07T23:59:41+00:00',
+                    }},
+                )
+                state, audit = self._sync_revoked_watch(row, links, [order])
+                self.assertEqual((row.eligibility_status, row.execution_status), ('blocked', 'revoked'))
+                self.assertEqual(state['historical_prebroker_rejection_count'], 1)
+                self.assertEqual(row.validation_payload['blocking_reasons'], [_market_evidence_revocation_reason()])
+                self.assertTrue(audit['acknowledged_revocation_stable'])
+                order['request_metadata']['runtime_safety_fence']['broker_call_started'] = True
+                _, invalid = self._sync_revoked_watch(row, links, [order])
+                self.assertNotIn('acknowledged_revocation_stable', invalid or {})
+
+    def test_market_revocation_preserves_authority_preimage_during_repeated_readback(self):
+        row, links, order = self._revoked_watch_with_rejected_buy()
+        row = SignalDeciderExecutionPlanItem(**vars(row), planned_side='buy')
+        row.traceability_payload.update(
+            handoff_intent='intraday_watch_buy', handoff_active=True, exec_monitoring_active=True,
+            approval_state='pending_exec_agent',
+        )
+        row.validation_payload['blocking_reasons'].append({'code': 'independent_safety_block'})
+        frozen = _row_dispatch_revision_fingerprint(row)
+        row.submission_payload['revocation']['revoked_row_authority_fingerprint'] = frozen
+        for orders in ([], [order]):
+            _, audit = self._sync_revoked_watch(row, links, orders)
+            self.assertTrue(audit['acknowledged_revocation_stable'])
+            self.assertEqual(
+                _validated_terminal_authority_preimage_fingerprint(
+                    row, audit['authority_preimage'], now=datetime(2026, 10, 8, 0, 3, tzinfo=timezone.utc),
+                ),
+                frozen,
+            )
+            self.assertIn({'code': 'independent_safety_block'}, row.validation_payload['blocking_reasons'])
+
+    def test_incomplete_then_fresh_market_revocation_recovers_exact_block_and_frozen_proof(self):
+        row, links, order = self._revoked_watch_with_rejected_buy()
+        row = SignalDeciderExecutionPlanItem(**vars(row), planned_side='buy')
+        frozen = _row_dispatch_revision_fingerprint(row)
+        row.submission_payload['revocation']['revoked_row_authority_fingerprint'] = frozen
+        _, partial = self._sync_revoked_watch(row, links, [order], fresh_links=links[:-1])
+        self.assertNotIn('acknowledged_revocation_stable', partial)
+        _, verified = self._sync_revoked_watch(row, links, [order])
+        self.assertTrue(verified['acknowledged_revocation_stable'])
+        self.assertEqual(row.validation_payload['blocking_reasons'], [_market_evidence_revocation_reason()])
+        self.assertEqual(
+            _validated_terminal_authority_preimage_fingerprint(
+                row, verified['authority_preimage'], now=datetime(2026, 10, 8, 0, 3, tzinfo=timezone.utc),
+            ),
+            frozen,
+        )
+
+    def test_prior_rejection_never_masks_conflicting_evidence_or_stale_revocation(self):
+        for name, mutation in {
+            'missing_source': {'source_identity': None},
+            'broker_id': {'broker_order_id': 'placed'},
+            'submitted': {'submitted_at': '2026-10-07T23:59:40+00:00'},
+            'working': {'status': 'working'},
+            'unknown_fill': {'filled_quantity': 'bad'},
+            'fill': {'filled_quantity': 1},
+            'wrong_plan_item': {'execution_plan_item_id': 'another-item'},
+            'late_order': {'updated_at': '2026-10-08T00:02:00+00:00'},
+            'unknown_sync': {'last_broker_sync_at': None},
+            'previous_day_sync': {'last_broker_sync_at': '2026-10-06T09:00:00+00:00'},
+            'wrong_source_plan': {'source_identity': {
+                'source_plan_item_id': 'candidate:next_open_buy', 'decision_snapshot_id': '1234',
+                'source_plan_id': 'old',
+            }},
+            'sell': {'side': 'sell'},
+        }.items():
+            with self.subTest(name=name):
+                row, links, order = self._revoked_watch_with_rejected_buy()
+                _, audit = self._sync_revoked_watch(row, links, [order, {**order, 'broker_order_pk': 'two', **mutation}])
+                self.assertNotIn('acknowledged_revocation_stable', audit or {})
+
+    def test_revoked_watch_rejects_ambiguous_live_item_identity(self):
+        for name, mutation in (
+            ('duplicate', {}), ('conflicting_item_id', {'plan_item_id': 'unrelated'}),
+            ('conflicting_key', {'client_key': 'unrelated'}),
+            ('wrong_external_plan', {'external_plan_id': 'old'}),
+            ('conflicting_state', {'status': 'watch_monitoring_active', 'terminal': False}),
+        ):
+            with self.subTest(name=name):
+                row, links, order = self._revoked_watch_with_rejected_buy()
+                fresh = copy.deepcopy(links)
+                if name in ('duplicate', 'conflicting_state'):
+                    fresh.append(copy.deepcopy(fresh[0]))
+                fresh[-1]['current_state'].update(mutation)
+                _, audit = self._sync_revoked_watch(row, links, [order], fresh_links=fresh)
+                self.assertNotIn('acknowledged_revocation_stable', audit or {})
+
+    def test_recovered_watch_history_only_applies_to_retired_generation(self):
+        row, _, _ = self._revoked_watch_with_rejected_buy()
+        rev = row.submission_payload['revocation']
+        dispatch = row.submission_payload['exec_dispatch']
+        rev['recovery'] = {'status': 'authority_revalidated', 'recovery_generation': 'a' * 64}
+        archive = {'plan_id': rev['plan_id'], 'recovery_generation': 'a' * 64,
+                   'retirement_reason': 'transient_buy_authority_recovered'}
+        row.submission_payload['revision_history'] = [{'dispatch_evidence': archive}]
+        self.assertTrue(self.service._revocation_guards_broker_watch(row.submission_payload, dispatch))
+        dispatch['plan_id'] = 'different'
+        self.assertFalse(self.service._revocation_guards_broker_watch(row.submission_payload, dispatch))
+        archive['recovery_generation'] = 'b' * 64
+        self.assertTrue(self.service._revocation_guards_broker_watch(row.submission_payload, dispatch))
+
+    def test_revoked_watch_requires_exact_ack_and_zero_exposure(self):
+        for name in ('already_recovered', 'replaced', 'partial_read', 'position', 'execution', 'protected_exit'):
+            with self.subTest(name=name):
+                row, links, order = self._revoked_watch_with_rejected_buy()
+                if name == 'already_recovered':
+                    row.submission_payload['revocation']['recovery'] = {'status': 'authority_revalidated'}
+                if name == 'replaced':
+                    row.submission_payload['exec_dispatch']['plan_id'] = 'replacement'
+                if name == 'protected_exit':
+                    response = row.submission_payload['revocation_history'][0]['response']
+                    response['item_acks'][-1]['status'] = 'preserved_protective_exit'
+                    response.update(revoked_item_count=2, preserved_item_count=1)
+                _, audit = self._sync_revoked_watch(
+                    row, links, [order], positions=[{'quantity': 1}] if name == 'position' else [],
+                    executions=[{'quantity': 'unknown'}] if name == 'execution' else [],
+                    fresh_links=links[:-1] if name == 'partial_read' else links,
+                )
+                self.assertNotIn('acknowledged_revocation_stable', audit or {})
 
     def test_acknowledged_revocation_remains_revoked_on_repeated_readback(
         self,

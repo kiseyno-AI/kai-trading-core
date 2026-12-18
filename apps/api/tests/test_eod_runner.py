@@ -680,6 +680,8 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
                     return_exceptions=True,
                 )
 
+        self.assertNotIn('refresh_master_if_due', runner._buy_authority_critical_failures)
+
     async def test_open_optional_snapshot_timeout_keeps_plan_and_dispatch_running(self) -> None:
         runner = EODBackgroundRunner(interval_seconds=0)
         market_state = MarketState(
@@ -800,6 +802,8 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_open_plan_refresh_reuses_preopen_single_flight(self) -> None:
         runner = EODBackgroundRunner(interval_seconds=0)
+        critical_step = 'signal_decider_open_execution_refresh_plan_if_due'
+        runner._buy_authority_critical_failures[critical_step] = 2
         open_market = MarketState(
             market='KRX',
             state='OPEN',
@@ -851,6 +855,7 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
             refresh_plan.assert_not_called()
             dispatch_plan.assert_not_awaited()
             revoke_delegated_buys.assert_not_awaited()
+            self.assertEqual(runner._buy_authority_critical_failures[critical_step], 2)
         finally:
             release_plan.set()
             await preopen_plan_task
@@ -858,6 +863,133 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
                 NEXT_OPEN_PLAN_REFRESH_SINGLE_FLIGHT_KEY,
                 None,
             )
+
+    async def test_plan_timeout_and_cooldown_count_only_distinct_failed_refreshes(self) -> None:
+        runner = EODBackgroundRunner(interval_seconds=0)
+        key = NEXT_OPEN_PLAN_REFRESH_SINGLE_FLIGHT_KEY
+        name = 'signal_decider_open_execution_refresh_plan_if_due'
+        market = MarketState(
+            market='KRX', state='OPEN', is_trading_day=True, is_open=True,
+            server_time='2026-04-30T10:05:00+09:00',
+            session_open_at='2026-04-30T09:00:00+09:00',
+            session_close_at='2026-04-30T15:30:00+09:00',
+        )
+        release = asyncio.Event()
+
+        async def slow_refresh(_func) -> None:
+            await release.wait()
+            raise RuntimeError('late failure')
+
+        async def tick() -> None:
+            await runner._run_buy_authority_critical_step(
+                name=name, market=market,
+                awaitable=runner._run_blocking_step(
+                    key, lambda: None, timeout_seconds=0.01, fail_closed=True,
+                ),
+            )
+
+        with (
+            patch('app.eod.runner.asyncio.to_thread', side_effect=slow_refresh) as worker,
+            patch(
+                'app.eod.runner.signal_decider_exec_integration_service.'
+                'revoke_delegated_buys_for_unavailable_market_evidence',
+                new=AsyncMock(),
+            ) as revoke,
+        ):
+            for attempt in (1, 2):
+                release.clear()
+                runner._step_timeout_cooldowns.pop(key, None)
+                with self.assertRaisesRegex(RuntimeError, 'timed out'):
+                    await tick()
+                release.set()
+                with self.assertRaisesRegex(RuntimeError, 'late failure'):
+                    await runner._blocking_step_tasks[key]
+                self.assertEqual(runner._buy_authority_critical_failures[name], attempt)
+            for _ in range(3):
+                with self.assertRaisesRegex(RuntimeError, 'cooldown'):
+                    await tick()
+            revoke.assert_not_awaited()
+            self.assertEqual(worker.await_count, 2)
+            self.assertEqual(runner._buy_authority_critical_failures[name], 2)
+            runner._step_timeout_cooldowns.pop(key)
+            with self.assertRaisesRegex(RuntimeError, 'late failure'):
+                await tick()
+            revoke.assert_awaited_once_with(
+                target_trade_date='2026-04-30', trigger=f'background_runner:{name}_failed',
+            )
+
+    async def test_stalled_worker_after_cooldown_fences_without_counting_polls(self) -> None:
+        runner = EODBackgroundRunner(interval_seconds=0)
+        key = NEXT_OPEN_PLAN_REFRESH_SINGLE_FLIGHT_KEY
+        name = 'signal_decider_open_execution_refresh_plan_if_due'
+        market = unittest.mock.Mock(server_time='2026-04-30T10:05:00+09:00')
+        release = asyncio.Event()
+
+        async def tick():
+            await runner._run_buy_authority_critical_step(
+                name=name, market=market, awaitable=runner._run_blocking_step(
+                    key, lambda: None, fail_closed=True, timeout_seconds=0.01,
+                ),
+            )
+
+        async def hang(_func):
+            await release.wait()
+
+        with (
+            patch('app.eod.runner.asyncio.to_thread', side_effect=hang) as worker,
+            patch.object(
+                runner_module.signal_decider_exec_integration_service,
+                'revoke_delegated_buys_for_unavailable_market_evidence', new=AsyncMock(),
+            ) as revoke,
+        ):
+            try:
+                with self.assertRaisesRegex(RuntimeError, 'timed out'):
+                    await tick()
+                with self.assertRaisesRegex(RuntimeError, 'in flight'):
+                    await tick()
+                revoke.assert_not_awaited()
+                runner._step_timeout_cooldowns[key] = datetime.now(timezone.utc) - timedelta(seconds=1)
+                revoke.side_effect = [RuntimeError('temporary failure'), {}]
+                for _ in range(2):
+                    with self.assertRaisesRegex(RuntimeError, 'stalled'):
+                        await tick()
+                with self.assertRaisesRegex(RuntimeError, 'in flight'):
+                    await tick()
+                self.assertEqual(revoke.await_count, 2)
+                self.assertEqual(worker.await_count, 1)
+                self.assertEqual(runner._buy_authority_critical_failures[name], 1)
+            finally:
+                release.set()
+                await runner._blocking_step_tasks[key]
+            self.assertNotIn(name, runner._buy_authority_critical_failures)
+            self.assertNotIn(key, runner._step_timeout_cooldowns)
+
+    async def test_success_at_plan_deadline_stops_tick_but_clears_failure_streak(self) -> None:
+        runner = EODBackgroundRunner(interval_seconds=0)
+        key = NEXT_OPEN_PLAN_REFRESH_SINGLE_FLIGHT_KEY
+        name = 'signal_decider_open_execution_refresh_plan_if_due'
+        runner._buy_authority_critical_failures[name] = 2
+
+        async def finish_at_deadline(awaitable, *, timeout):
+            await awaitable
+            raise asyncio.TimeoutError
+
+        with (
+            patch('app.eod.runner.asyncio.wait_for', side_effect=finish_at_deadline),
+            patch(
+                'app.eod.runner.signal_decider_exec_integration_service.'
+                'revoke_delegated_buys_for_unavailable_market_evidence',
+                new=AsyncMock(),
+            ) as revoke,
+            self.assertRaisesRegex(RuntimeError, 'timed out'),
+        ):
+            await runner._run_buy_authority_critical_step(
+                name=name, market=object(),
+                awaitable=runner._run_blocking_step(key, lambda: None, fail_closed=True),
+            )
+        revoke.assert_not_awaited()
+        self.assertNotIn(key, runner._step_timeout_cooldowns)
+        self.assertNotIn(name, runner._buy_authority_critical_failures)
 
     async def test_preopen_loop_refreshes_master_and_next_open_plan(self) -> None:
         runner = EODBackgroundRunner(interval_seconds=0)

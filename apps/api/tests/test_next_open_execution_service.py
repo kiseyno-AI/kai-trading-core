@@ -3527,7 +3527,7 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
                 trigger=trigger,
             )['items'][0]
 
-    async def _compacted_quarantine_terminal_readback_fixture(self, *, short_term=False):
+    def _accepted_watch_fixture(self, *, short_term):
         settings.signal_decider_exec_integration_mode = 'dispatch'
         if short_term:
             self._seed_short_term_snapshot(symbol='005930', tactical_action='watch_for_trigger')
@@ -3584,6 +3584,10 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
                     payload=payload, response_payload=response, trigger='accepted_fixture',
                 )
         self.assertEqual(persisted['dispatch_status'], 'accepted')
+        return service, row_id, payload, integration, response, client
+
+    async def _compacted_quarantine_terminal_readback_fixture(self, *, short_term=False):
+        service, row_id, payload, integration, response, client = self._accepted_watch_fixture(short_term=short_term)
         with session_scope() as session:
             row = session.get(SignalDeciderExecutionPlanItem, row_id)
             submission = copy.deepcopy(row.submission_payload)
@@ -3679,6 +3683,199 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(session.get(SignalDeciderExecutionPlanItem, row_id).validation_payload[
                 'exec_terminal_state_sync']['authority_preimage'], original_preimage)
         return service, row_id, payload, integration
+
+    async def _market_revocation_readback(self, *, short_term=False, legacy=True, readback=True):
+        service, row_id, original, integration, response, client = self._accepted_watch_fixture(short_term=short_term)
+        with patch('app.orders.next_open_execution._utcnow',
+                   return_value=datetime(2026, 4, 30, 0, 10, tzinfo=timezone.utc)):
+            service.stage_market_evidence_unavailable_revocations(
+                target_trade_date=self.target_trade_date, failure_source='background_runner:open_refresh_failed',
+            )
+        pending = service.list_plan_items(target_trade_date=self.target_trade_date)['items'][0]
+        revocation = pending['submission']['revocation']
+        links = revocation['item_links']
+        request = serialize_execution_revocation_payload({
+            'schema_version': EXECUTION_REVOCATION_SCHEMA_VERSION,
+            'contract_version': EXECUTION_HANDOFF_CONTRACT_VERSION,
+            'required_capability': EXECUTION_REVOCATION_CAPABILITY,
+            'plan_id': revocation['plan_id'], 'requested_at': revocation['requested_at'],
+            'reason_code': revocation['reason_code'], 'replacement_action': 'reject',
+            'replacement_decision_snapshot_id': revocation['replacement_decision_snapshot_id'],
+            'items': [{'core_item_key': link['core_item_key'], 'execution_plan_item_id': link['exec_plan_item_id'],
+                       'decision_snapshot_id': revocation['prior_decision_snapshot_id']} for link in links],
+        })
+        revoke_response = {
+            'plan_id': original['plan_id'], 'execution_plan_id': 'exec-accepted-plan',
+            'contract_ack': {
+                'schema_version': EXECUTION_REVOCATION_SCHEMA_VERSION,
+                'contract_version': EXECUTION_HANDOFF_CONTRACT_VERSION,
+                'capability': EXECUTION_REVOCATION_CAPABILITY,
+                'plan_id': original['plan_id'], 'status': 'revoked',
+            },
+            'item_acks': [{**item, 'status': 'revoked'} for item in response['item_acks']],
+            'reason_code': revocation['reason_code'], 'revoked_item_count': len(links),
+            'manual_review_item_count': 0, 'preserved_item_count': 0,
+        }
+        with patch('app.orders.next_open_execution._utcnow',
+                   return_value=datetime(2026, 4, 30, 0, 10, 2, tzinfo=timezone.utc)):
+            service.apply_exec_revocation_ack(row_id=row_id, request_payload=request,
+                                              response_payload=revoke_response, ack_status='revoked')
+        if not readback:
+            return row_id, original, integration
+        client.list_execution_plans.return_value = {'items': [{
+            **response, 'status': 'revoked',
+            'item_states': [{**item, 'status': 'revoked', 'terminal': True,
+                             'updated_at': '2026-04-30T09:10:03+09:00'} for item in response['item_acks']],
+        }]}
+        with patch('app.orders.exec_integration._utcnow',
+                   return_value=datetime(2026, 4, 30, 0, 10, 5, tzinfo=timezone.utc)):
+            await integration.list_signal_decider_exec_overview(
+                target_trade_date=self.target_trade_date, account_reference=self.account_reference,
+                refresh=True, trigger='market_terminal_readback',
+            )
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, row_id)
+            self.assertTrue(row.validation_payload['exec_terminal_state_sync']['acknowledged_revocation_stable'])
+            if legacy:
+                # A budget-limited deployment retained both ACKs but lost the optional archive.
+                row.submission_payload = {k: v for k, v in row.submission_payload.items() if k != 'revision_history'}
+                for name in ('validation_payload', 'traceability_payload'):
+                    data = copy.deepcopy(getattr(row, name))
+                    data['exec_terminal_state_sync'].pop('authority_preimage', None)
+                    setattr(row, name, data)
+        return row_id, original, integration
+
+    def _refresh_market_revocation(self, *, observed_second=10, risk_off=False):
+        live = self._live_market_snapshot_context(
+            observed_at=datetime(2026, 4, 30, 9, 10, observed_second, tzinfo=timezone(timedelta(hours=9))),
+            advancers=250 if risk_off else 650, unchanged=50, decliners=650 if risk_off else 250,
+        )
+        with patch('app.orders.next_open_execution._utcnow',
+                   return_value=datetime(2026, 4, 30, 0, 10, 30, tzinfo=timezone.utc)):
+            return self._refresh_with_live_snapshot(
+                service=self._service(state='OPEN', server_time='2026-04-30T09:10:30+09:00'),
+                snapshot_context=live, trigger='healthy_after_revocation',
+            )
+
+    async def test_market_revocation_restores_only_verified_legacy_watch_once(self):
+        row_id, original, integration = await self._market_revocation_readback()
+        for options in ({'risk_off': True}, {'observed_second': 1}):
+            self.assertEqual(self._refresh_market_revocation(**options)['execution_status'], 'revoked')
+        recovered = self._refresh_market_revocation()
+        self.assertEqual(recovered['execution_status'], EXECUTION_STATUS_AWAITING_TRIGGER)
+        self.assertNotIn('exec_dispatch', recovered['submission'])
+        self.assertNotIn('core_quantity_sizing', recovered['submission'])
+        history = recovered['submission']['revision_history'][-1]
+        self.assertEqual(history['dispatch_evidence']['plan_id'], original['plan_id'])
+        self.assertEqual(history['dispatch_evidence']['retirement_reason'], 'transient_buy_authority_recovered')
+        self.assertEqual(history['evidence_basis'], 'verified_terminal_readback_and_frozen_revocation')
+        self.assertNotIn('archived_at', history)
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, row_id)
+            snapshot = session.get(SignalDeciderDecisionSnapshot, row.decision_snapshot_id)
+            new, _ = integration._build_exec_plan_payload(
+                rows=[row], snapshots={snapshot.id: snapshot}, trigger='market_recovery',
+            )
+        self.assertNotEqual(new['plan_id'], original['plan_id'])
+        self.assertEqual(new['items'][0]['intent'], 'intraday_watch_buy')
+        for key in ('trigger_price', 'limit_price', 'decision_snapshot_id'):
+            self.assertEqual([x.get(key) for x in original['items']], [x.get(key) for x in new['items']])
+        self.assertEqual(self._refresh_market_revocation()['submission']['revocation']['recovery'],
+                         recovered['submission']['revocation']['recovery'])
+
+    async def test_legacy_market_recovery_refuses_incomplete_or_conflicting_evidence(self):
+        row_id, _, _ = await self._market_revocation_readback()
+        with session_scope() as session:
+            row = session.get(SignalDeciderExecutionPlanItem, row_id)
+            original = copy.deepcopy((row.submission_payload, row.validation_payload, row.traceability_payload))
+        for fault in (
+            'approval', 'block', 'price', 'ack', 'preimage', 'prior', 'revision', 'archive',
+            'reconciliation', 'disconnected', 'exposure', 'newer', 'unconfirmed_order', 'malformed',
+        ):
+            with self.subTest(fault=fault):
+                sub, validation, trace = copy.deepcopy(original)
+                revocation = sub['revocation']
+                latest = sub['exec_dispatch']['readback']
+                if fault == 'malformed':
+                    validation['exec_terminal_state_sync'] = trace['exec_terminal_state_sync'] = 'unexpected'
+                elif fault == 'reconciliation':
+                    sub['dispatch_reconciliation'] = {'status': 'manual_review_required'}
+                elif fault == 'disconnected':
+                    latest['derived_state']['endpoint_statuses']['orders'] = 'unavailable'
+                elif fault == 'exposure':
+                    latest['derived_state']['open_quantity'] = '1'
+                elif fault == 'newer':
+                    latest['last_synced_at'] = '2026-04-30T09:10:08+09:00'
+                elif fault == 'unconfirmed_order':
+                    latest['derived_state']['matched_order_count'] = 1
+                elif fault == 'approval':
+                    trace['exec_agent_approved'] = True
+                elif fault == 'block':
+                    validation['blocking_reasons'].append({'code': 'unrelated'})
+                elif fault == 'price':
+                    sub['exec_dispatch']['item_links'][0]['trigger_price'] += 1
+                elif fault == 'ack':
+                    sub['revocation_history'][-1]['response']['item_acks'][0]['status'] = 'preserved'
+                elif fault == 'preimage':
+                    for payload in (validation, trace):
+                        payload['exec_terminal_state_sync']['authority_preimage'] = {}
+                elif fault == 'prior':
+                    revocation['prior_row_authority_fingerprint'] = 'f' * 64
+                elif fault == 'revision':
+                    sub['exec_dispatch']['dispatch_revision_fingerprint'] = 'e' * 64
+                elif fault == 'archive':
+                    sub['revision_history'] = [{
+                        'decision_snapshot_id': revocation['prior_decision_snapshot_id'],
+                        'row_authority_fingerprint': 'd' * 64,
+                        'dispatch_evidence': {'plan_id': revocation['plan_id']},
+                    }]
+                with session_scope() as session:
+                    row = session.get(SignalDeciderExecutionPlanItem, row_id)
+                    row.submission_payload, row.validation_payload, row.traceability_payload = sub, validation, trace
+                self.assertEqual(self._refresh_market_revocation()['execution_status'], 'revoked')
+                with session_scope() as session:
+                    self.assertEqual(session.get(SignalDeciderExecutionPlanItem, row_id).submission_payload, sub)
+
+    def test_scoped_validation_copies_only_matched_evidence(self):
+        class Unrelated(dict):
+            def __deepcopy__(self, memo):
+                raise AssertionError('copied unrelated generation')
+        item = {'symbol': '005930', 'snapshot_id': 3, 'status': 'valid', 'detail': [123]}
+        scoped = SignalDeciderNextOpenExecutionService._scope_snapshot_generation_validation(
+            generation_validation={'validations': [item, Unrelated(symbol='000660')]},
+            candidate_symbols=['005930'],
+        )
+        self.assertEqual(scoped['validations'], [item])
+        scoped['validations'][0]['detail'].append(456)
+        self.assertEqual(item['detail'], [123])
+
+    async def test_market_watch_ack_alone_does_not_reauthorize_before_readback(self):
+        await self._market_revocation_readback(legacy=False, readback=False)
+        self.assertEqual(self._refresh_market_revocation()['execution_status'], 'revoked')
+
+    async def test_current_market_witness_does_not_override_conflicting_dispatch(self):
+        row_id, _, _ = await self._market_revocation_readback(legacy=False)
+        with session_scope() as session:
+            original = copy.deepcopy(session.get(SignalDeciderExecutionPlanItem, row_id).submission_payload)
+        for fault in ('revision', 'links', 'status', 'proof'):
+            with self.subTest(fault=fault):
+                submission = copy.deepcopy(original)
+                archive = submission['revision_history'][-1]['dispatch_evidence']
+                if fault == 'revision':
+                    submission['exec_dispatch']['dispatch_revision_fingerprint'] = 'a' * 64
+                elif fault == 'links':
+                    archive['item_links'][0]['exec_plan_item_id'] = 'unrelated'
+                elif fault == 'status':
+                    archive['dispatch_status'] = 'pending_remote_ack'
+                else:
+                    archive['contract_proof'] = {'plan_id': 'unrelated'}
+                with session_scope() as session:
+                    session.get(SignalDeciderExecutionPlanItem, row_id).submission_payload = submission
+                self.assertEqual(self._refresh_market_revocation()['execution_status'], 'revoked')
+
+    async def test_market_revocation_preserves_watch_through_current_readback(self):
+        await self._market_revocation_readback(short_term=True, legacy=False)
+        self.assertEqual(self._refresh_market_revocation()['execution_status'], EXECUTION_STATUS_AWAITING_TRIGGER)
 
     async def _assert_compacted_quarantine_public_planner_recovery(self, *, short_term, risk_off=False):
         _service, row_id, original_payload, integration = await self._compacted_quarantine_terminal_readback_fixture(
@@ -12733,9 +12930,9 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
             }
             slimmed = slim_signal_decider_exec_submission_payload(submission)
             self.assertTrue(slimmed.truncated)
-            self.assertNotIn(
-                'row_authority_fingerprint',
-                slimmed.payload['revision_history'][-1],
+            self.assertEqual(
+                slimmed.payload['revision_history'][-1]['row_authority_fingerprint'],
+                submission['revocation']['prior_row_authority_fingerprint'],
             )
             row.submission_payload = slimmed.payload
 

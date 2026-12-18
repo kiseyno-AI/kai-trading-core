@@ -108,6 +108,7 @@ from app.orders.next_open_execution import (
     _current_route_live_market_buy_authority,
     _is_canonical_closed_market_cost_absence,
     _load_live_market_snapshot_context,
+    _market_evidence_revocation_reason,
     _is_signal_trigger_entry_snapshot,
     _row_is_monitor_only_intraday_watch,
     _specific_snapshot_krx_market,
@@ -2397,6 +2398,12 @@ def _delta_dispatch_batch_key(rows: Sequence[SignalDeciderExecutionPlanItem]) ->
         validation = validation if isinstance(validation, dict) else {}
         submission = row.submission_payload if isinstance(row.submission_payload, dict) else {}
         revocation = submission.get('revocation') if isinstance(submission.get('revocation'), dict) else {}
+        recovery = revocation.get('recovery')
+        generation = (
+            _validated_sha256_hex(recovery.get('recovery_generation'))
+            if isinstance(recovery, dict) and recovery.get('status') == 'authority_revalidated'
+            else None
+        )
         identities.append(
             ':'.join(
                 (
@@ -2406,6 +2413,7 @@ def _delta_dispatch_batch_key(rows: Sequence[SignalDeciderExecutionPlanItem]) ->
                     str(validation.get('preopen_policy_fingerprint') or ''),
                     str(validation.get('dispatch_generation_nonce') or ''),
                     str(revocation.get('replacement_decision_snapshot_id') or ''),
+                    *((generation,) if generation else ()),
                 )
             )
         )
@@ -12827,6 +12835,33 @@ class SignalDeciderExecIntegrationService:
             return None
         return buys[0]
 
+    @staticmethod
+    def _revocation_guards_broker_watch(submission: dict[str, Any], dispatch: dict[str, Any]) -> bool:
+        """A retired market revocation belongs to the archived plan, never its replacement."""
+        revocation = submission.get('revocation')
+        if not revocation:
+            return False
+        recovery = _extract_field(submission, 'revocation', 'recovery')
+        history = submission.get('revision_history')
+        if not (
+            isinstance(revocation, dict) and revocation.get('status') == 'acknowledged'
+            and revocation.get('reason_code') == 'current_live_market_evidence_unavailable'
+            and revocation.get('ack_status') == 'revoked'
+            and revocation.get('plan_id') and dispatch.get('plan_id')
+            and dispatch['plan_id'] != revocation['plan_id']
+            and isinstance(recovery, dict) and recovery.get('status') == 'authority_revalidated'
+            and _validated_sha256_hex(recovery.get('recovery_generation'))
+            and isinstance(history, list)
+        ):
+            return True
+        retired = [record['dispatch_evidence'] for record in history
+                   if isinstance(record, dict) and isinstance(record.get('dispatch_evidence'), dict)
+                   and record['dispatch_evidence'].get('plan_id') == revocation['plan_id']]
+        return not (
+            len(retired) == 1 and retired[0].get('retirement_reason') == 'transient_buy_authority_recovered'
+            and retired[0].get('recovery_generation') == recovery['recovery_generation']
+        )
+
     @classmethod
     def _reconcile_broker_watch(
         cls, *, row: SignalDeciderExecutionPlanItem, exec_dispatch: dict[str, Any],
@@ -12851,7 +12886,7 @@ class SignalDeciderExecIntegrationService:
                 (ELIGIBILITY_MONITOR_CANDIDATE, EXECUTION_STATUS_AWAITING_TRIGGER),
                 (ELIGIBILITY_MONITOR_CANDIDATE, EXECUTION_STATUS_DELEGATED_FOR_EXEC_AGENT_SIZING),
             }
-            or submission.get('revocation')
+            or cls._revocation_guards_broker_watch(submission, exec_dispatch)
             or not isinstance(reconciliation, dict) or reconciliation.get('status') == 'manual_review_required'
             or not _row_has_accepted_exec_dispatch(row, exec_dispatch=exec_dispatch)
             or not cls._flat_watch_readback(derived_state)
@@ -13088,6 +13123,67 @@ class SignalDeciderExecIntegrationService:
         values.append(warning)
         return values
 
+    @staticmethod
+    def _rejected_before_watch_revocation(
+        *, row: SignalDeciderExecutionPlanItem, item_links: Sequence[dict[str, Any]],
+        orders: Sequence[dict[str, Any]], requested_at: str, plan_id: str,
+    ) -> bool:
+        """Require the original, unabridged Exec records before treating a rejection as history."""
+        cutoff = _parse_aware_iso_datetime(requested_at)
+        buys = [link for link in item_links if link.get('side') == 'buy']
+        if cutoff is None or len(buys) != 1 or buys[0].get('intent') != EXEC_INTENT_INTRADAY_WATCH_BUY:
+            return False
+        entry = buys[0]
+        seen: set[str] = set()
+        for order in orders:
+            order_id = order.get('broker_order_pk')
+            source = order.get('source_identity')
+            created = _parse_aware_iso_datetime(order.get('created_at'))
+            updated = _parse_aware_iso_datetime(order.get('updated_at'))
+            if not (
+                isinstance(order_id, str) and order_id.strip() and order_id not in seen
+                and order.get('execution_plan_item_id') == entry.get('exec_plan_item_id')
+                and isinstance(source, dict) and source.get('source_plan_item_id') == entry.get('core_item_key')
+                and source.get('core_plan_item_id') in (None, entry.get('core_item_key'))
+                and all(source.get(key) in (None, plan_id) for key in ('source_plan_id', 'core_plan_id'))
+                and str(source.get('decision_snapshot_id')) == str(row.decision_snapshot_id)
+                and order.get('core_item_key') in (None, entry.get('core_item_key'))
+                and order.get('execution_plan_id') in (None, entry.get('exec_plan_id'))
+                and order.get('broker_name') == order.get('venue') == 'kis' and order.get('asset_class') == 'stock'
+                and order.get('symbol') == row.symbol and order.get('side') == 'buy'
+                and order.get('status') == 'rejected'
+                and 'broker_order_id' in order and order['broker_order_id'] is None
+                and 'submitted_at' in order and order['submitted_at'] is None
+                and created is not None and updated is not None and created <= updated < cutoff
+                and created.astimezone(MARKET_TIME_ZONE).date() == row.target_trade_date
+                and all(_safe_decimal(order[key]) == Decimal('0')
+                        for key in ('filled_quantity', 'executed_quantity', 'cumulative_filled_quantity',
+                                    'remaining_quantity') if key in order)
+            ):
+                return False
+            seen.add(order_id)
+            if order.get('last_error_classification') == 'broker_rejected':
+                synced = _parse_aware_iso_datetime(order.get('last_broker_sync_at'))
+                if not (
+                    order.get('last_error_retryable') is False
+                    and re.fullmatch(r'APBK[0-9]{4}', str(order.get('last_error_code')))
+                    and synced is not None and created <= synced < cutoff
+                ):
+                    return False
+            else:
+                fence = _extract_field(order, 'request_metadata', 'runtime_safety_fence')
+                if not (
+                    order.get('last_error_classification') == 'runtime_safety_control'
+                    and order.get('last_error_retryable') is True
+                    and 'last_broker_sync_at' in order and order['last_broker_sync_at'] is None
+                    and isinstance(fence, dict) and fence.get('broker_call_started') is False
+                    and fence.get('block_reason') and fence['block_reason'] == order.get('last_error_code')
+                    and (observed := _parse_aware_iso_datetime(fence.get('observed_at'))) is not None
+                    and created <= observed < cutoff
+                ):
+                    return False
+        return True
+
     @classmethod
     def _acknowledged_revocation_terminal_evidence(
         cls,
@@ -13095,13 +13191,21 @@ class SignalDeciderExecIntegrationService:
         row: SignalDeciderExecutionPlanItem,
         item_links: Sequence[dict[str, Any]],
         derived_state: dict[str, Any],
+        orders: Sequence[dict[str, Any]],
+        plans_result: dict[str, Any] | None,
     ) -> dict[str, Any] | None:
+        submission = getattr(row, 'submission_payload', None)
+        if not isinstance(submission, dict) or not isinstance(submission.get('revocation'), dict):
+            return None
+        revocation = submission['revocation']
+        market_revocation = revocation.get('reason_code') == 'current_live_market_evidence_unavailable'
+        state = (_normalize_status(row.eligibility_status), _normalize_status(row.execution_status))
         if (
-            _normalize_status(row.eligibility_status) != ELIGIBILITY_BLOCKED
-            or _normalize_status(row.execution_status)
-            not in {EXECUTION_STATUS_REVOKED, EXECUTION_STATUS_SUBMIT_FAILED}
-            or _normalize_status(derived_state.get('derived_status'))
-            != UI_BOARD_STATUS_CANCELLED
+            state not in {
+                (ELIGIBILITY_BLOCKED, EXECUTION_STATUS_REVOKED),
+                (ELIGIBILITY_BLOCKED, EXECUTION_STATUS_SUBMIT_FAILED),
+            }
+            and not (market_revocation and state == (ELIGIBILITY_MONITOR_CANDIDATE, EXECUTION_STATUS_AWAITING_TRIGGER))
         ):
             return None
         endpoint_statuses = (
@@ -13116,11 +13220,13 @@ class SignalDeciderExecIntegrationService:
             return None
         if (
             derived_state.get('has_plan_attributed_fill_evidence') is not False
-            or derived_state.get('matched_order_count') != 0
+            or derived_state.get('matched_order_count') != len(orders)
             or derived_state.get('matched_execution_count') != 0
             or derived_state.get('entry_filled_quantity') is not None
             or derived_state.get('exit_filled_quantity') is not None
-            or bool(derived_state.get('order_status_counts'))
+            or derived_state.get('order_status_counts') != ({'rejected': len(orders)} if orders else {})
+            or _normalize_status(derived_state.get('derived_status')) != ('failed' if orders else UI_BOARD_STATUS_CANCELLED)
+            or (orders and not market_revocation)
         ):
             return None
         for quantity_key in (
@@ -13132,16 +13238,6 @@ class SignalDeciderExecIntegrationService:
             if quantity is None or quantity != Decimal('0'):
                 return None
 
-        submission = (
-            row.submission_payload
-            if isinstance(row.submission_payload, dict)
-            else {}
-        )
-        revocation = (
-            submission.get('revocation')
-            if isinstance(submission.get('revocation'), dict)
-            else {}
-        )
         if (
             revocation.get('schema_version')
             != 'core_execution_revocation_state_v1'
@@ -13235,6 +13331,40 @@ class SignalDeciderExecIntegrationService:
             'revoked': len(observed_links)
         }:
             return None
+        if market_revocation:
+            dispatch = submission.get('exec_dispatch')
+            if (
+                not isinstance(dispatch, dict) or dispatch.get('plan_id') != plan_id
+                or dispatch.get('dispatch_status') != EXEC_DISPATCH_STATUS_ACCEPTED
+                or prior_decision_snapshot_id != str(row.decision_snapshot_id)
+                or revocation.get('recovery') is not None
+                or not plans_result or plans_result.get('status') != REMOTE_FETCH_STATUS_OK
+                or (orders and not cls._rejected_before_watch_revocation(
+                    row=row, item_links=observed_links, orders=orders, requested_at=requested_at, plan_id=plan_id,
+                ))
+            ):
+                return None
+            # A missing remote item leaves its old link intact during a normal readback.
+            # Such cached state cannot prove a live revocation.
+            current_items = cls._collect_exec_plan_readback_items(plans_result=plans_result)
+            for link in observed_links:
+                candidates = [
+                    item for item in current_items
+                    if link['core_item_key'] in cls._exec_plan_item_core_keys(item)
+                    or link['exec_plan_item_id'] in cls._exec_plan_item_ids(item)
+                ]
+                if len(candidates) != 1:
+                    return None
+                item = candidates[0]
+                if (
+                    item.get('_exec_readback_evidence_source') == 'parent_projection'
+                    or cls._exec_plan_item_core_keys(item) != {link['core_item_key']}
+                    or cls._exec_plan_item_ids(item) != {link['exec_plan_item_id']}
+                    or cls._exec_plan_ids(item) != {link['exec_plan_id']}
+                    or item.get('external_plan_id') not in (None, plan_id)
+                    or item.get('status') != 'revoked' or item.get('terminal') is not True
+                ):
+                    return None
 
         revocation_history = submission.get('revocation_history')
         if (
@@ -13307,7 +13437,7 @@ class SignalDeciderExecIntegrationService:
         ):
             return None
         try:
-            ack_status, _ = validate_execution_revocation_ack(
+            ack_status, ack_items = validate_execution_revocation_ack(
                 response_payload,
                 plan_id=plan_id,
                 submitted_core_item_keys=[
@@ -13318,7 +13448,9 @@ class SignalDeciderExecIntegrationService:
             )
         except ValueError:
             return None
-        if ack_status != 'revoked':
+        if ack_status != 'revoked' or (
+            market_revocation and any(item['status'] != 'revoked' for item in ack_items.values())
+        ):
             return None
         return {
             'plan_id': plan_id,
@@ -13336,6 +13468,8 @@ class SignalDeciderExecIntegrationService:
         now: datetime,
         trigger: str,
         retryable_authority_keys: set[str] | None = None,
+        orders: Sequence[dict[str, Any]] = (),
+        plans_result: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         derived_status = _normalize_status(derived_state.get('derived_status'))
         if derived_status not in {'failed', UI_BOARD_STATUS_CANCELLED}:
@@ -13352,6 +13486,8 @@ class SignalDeciderExecIntegrationService:
             row=row,
             item_links=item_links,
             derived_state=derived_state,
+            orders=orders,
+            plans_result=plans_result,
         )
         terminal_link = next(
             (
@@ -13391,10 +13527,15 @@ class SignalDeciderExecIntegrationService:
         if acknowledged_revocation is not None:
             terminal_status = 'revoked'
             reason_code = str(acknowledged_revocation['reason_code'])
-            reason = (
-                'Exec readback exactly matched the acknowledged revocation '
-                'with no order, fill, or position exposure.'
-            )
+            if orders:
+                derived_status = UI_BOARD_STATUS_CANCELLED
+                broker_count = sum(order['last_error_classification'] == 'broker_rejected' for order in orders)
+                derived_state.update(
+                    derived_status=derived_status,
+                    historical_broker_rejection_count=broker_count,
+                    historical_prebroker_rejection_count=len(orders) - broker_count,
+                    current_order_status_counts={},
+                )
             target_execution_status = EXECUTION_STATUS_REVOKED
         elif watch_expired_reconciliation:
             reason_code = 'watch_expired'
@@ -13417,9 +13558,19 @@ class SignalDeciderExecIntegrationService:
             'execution_status': row.execution_status,
         }
         authority_preimage = None
-        if acknowledged_revocation is not None and reason_code == 'exec_contract_quarantined':
-            submission = row.submission_payload if isinstance(row.submission_payload, dict) else {}
-            revocation = submission.get('revocation') or {}
+        submission = getattr(row, 'submission_payload', None)
+        revocation = submission.get('revocation') if isinstance(submission, dict) else None
+        if (
+            isinstance(revocation, dict)
+            and (
+                (acknowledged_revocation is not None and reason_code == 'exec_contract_quarantined')
+                or (
+                    terminal_status == 'revoked'
+                    and revocation.get('reason_code') == 'current_live_market_evidence_unavailable'
+                    and revocation.get('ack_status') == 'revoked' and not revocation.get('recovery')
+                )
+            )
+        ):
             frozen_fingerprint = revocation.get('revoked_row_authority_fingerprint')
             validation_before = row.validation_payload if isinstance(row.validation_payload, dict) else {}
             trace_before = row.traceability_payload if isinstance(row.traceability_payload, dict) else {}
@@ -13493,6 +13644,14 @@ class SignalDeciderExecIntegrationService:
                 == 'exec_contract_quarantined'
             )
         ]
+        if acknowledged_revocation is not None and reason_code == 'current_live_market_evidence_unavailable':
+            remaining = [
+                blocker for blocker in blocking_reasons
+                if not (blocker.get('source') == 'exec_item_state'
+                        and blocker.get('code') == blocker.get('terminal_status') == 'revoked')
+            ]
+            if not remaining or remaining == [_market_evidence_revocation_reason()]:
+                blocking_reasons = [_market_evidence_revocation_reason()]
         if acknowledged_revocation is None and not any(
             _normalize_optional_text(item.get('code')) == reason_code
             for item in blocking_reasons
@@ -14053,7 +14212,6 @@ class SignalDeciderExecIntegrationService:
                     },
                     'derived_state': derived_state,
                 }
-                compact_readback = compact_exec_readback(readback)
                 quarantine_retirement = (
                     self._contract_quarantine_retirement_evidence(
                         row=row,
@@ -14071,8 +14229,11 @@ class SignalDeciderExecIntegrationService:
                         now=now,
                         trigger=trigger,
                         retryable_authority_keys=retryable_authority_keys,
+                        orders=matched_orders,
+                        plans_result=plans_result,
                     )
                 )
+                compact_readback = compact_exec_readback(readback)
                 terminal_state_sync = (
                     observed_terminal_state_sync
                     or (None if broker_history else exec_dispatch.get('terminal_state_sync'))

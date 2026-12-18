@@ -2903,6 +2903,78 @@ def _reason(code: str, message: str) -> dict[str, str]:
     return {'code': code, 'message': message}
 
 
+def _market_evidence_revocation_reason() -> dict[str, str]:
+    return _reason(
+        'current_live_market_evidence_unavailable',
+        'The critical market evidence or decision-plan refresh failed; '
+        'unfilled delegated BUY authority must be revoked.',
+    )
+
+
+def _latest_revoked_watch_is_flat(
+    dispatch: dict[str, Any], terminal_sync: dict[str, Any],
+) -> bool:
+    """A later failed or non-flat readback supersedes the old terminal witness."""
+    readback = dispatch.get('readback')
+    if not isinstance(readback, dict) or readback.get('last_synced_at') != terminal_sync.get('observed_at'):
+        return False
+    state = readback.get('derived_state')
+    if not isinstance(state, dict):
+        return False
+    endpoints = state.get('endpoint_statuses')
+    count = state.get('matched_order_count')
+    rejected = (
+        state.get('historical_broker_rejection_count', 0),
+        state.get('historical_prebroker_rejection_count', 0),
+    )
+    links = dispatch.get('item_links')
+    return bool(
+        isinstance(links, list) and links
+        and isinstance(endpoints, dict)
+        and all(endpoints.get(key) == 'ok' for key in ('plans', 'orders', 'executions', 'positions'))
+        and state.get('derived_status') == 'cancelled'
+        and state.get('plan_item_status_counts') == {'revoked': len(links)}
+        and state.get('has_plan_attributed_fill_evidence') is False
+        and state.get('matched_execution_count') == 0
+        and state.get('entry_filled_quantity') is None and state.get('exit_filled_quantity') is None
+        and all(_to_decimal(state.get(key)) == 0
+                for key in ('open_quantity', 'closed_quantity', 'scoped_position_exposure_quantity'))
+        and type(count) is int and all(type(n) is int and n >= 0 for n in rejected)
+        and count == sum(rejected)
+        and state.get('order_status_counts') == ({'rejected': count} if count else {})
+    )
+
+
+def _legacy_market_watch_matches(
+    row: SignalDeciderExecutionPlanItem,
+    revocation: dict[str, Any],
+    dispatch: dict[str, Any],
+) -> bool:
+    """Recognize the exact accepted and revoked watch before terminal telemetry existed."""
+    prior = revocation.get('prior_row_authority_fingerprint')
+    validation = dict(_row_validation_payload(row))
+    if (
+        not prior or prior != dispatch.get('dispatch_revision_fingerprint')
+        or validation.get('blocking_reasons') != [_market_evidence_revocation_reason()]
+    ):
+        return False
+    # Only reverse the seven fields written by _sync_exec_terminal_state.
+    validation.pop('exec_terminal_state_sync', None)
+    trace = dict(row.traceability_payload)
+    for field in ('exec_terminal_state_sync', 'exec_agent_reason_code', 'exec_agent_approved'):
+        trace.pop(field, None)
+    trace.update(handoff_active=True, exec_monitoring_active=True, approval_state='pending_exec_agent')
+    if _execution_plan_row_authority_fingerprint_for_validation(
+        row, validation, stabilize_monitor_live_authority=True, traceability_payload=trace,
+    ) != revocation.get('revoked_row_authority_fingerprint'):
+        return False
+    # The original watch had no other blocker. Demand its complete accepted material too.
+    validation['blocking_reasons'] = []
+    return _execution_plan_row_authority_fingerprint_for_validation(
+        row, validation, stabilize_monitor_live_authority=True, traceability_payload=trace,
+    ) == prior
+
+
 def _delegate_short_term_watch_entry_quality_blocks_to_warnings(
     *,
     tactical_action: str | None,
@@ -8251,7 +8323,7 @@ class SignalDeciderNextOpenExecutionService:
             if str(symbol or '').strip()
         }
         validations = [
-            copy.deepcopy(item)
+            item
             for item in generation_validation.get('validations') or []
             if isinstance(item, dict)
         ]
@@ -8261,7 +8333,7 @@ class SignalDeciderNextOpenExecutionService:
         if not normalized_symbols or not has_symbol_identity:
             return copy.deepcopy(generation_validation)
         scoped_validations = [
-            item
+            copy.deepcopy(item)
             for item in validations
             if str(item.get('symbol') or '').strip().upper()
             in normalized_symbols
@@ -10075,16 +10147,11 @@ class SignalDeciderNextOpenExecutionService:
             if isinstance(row.submission_payload, dict)
             else {}
         )
-        revocation = (
-            copy.deepcopy(submission.get('revocation'))
-            if isinstance(submission.get('revocation'), dict)
-            else {}
-        )
-        exec_dispatch = (
-            copy.deepcopy(submission.get('exec_dispatch'))
-            if isinstance(submission.get('exec_dispatch'), dict)
-            else {}
-        )
+        # Only the detached copy is changed. Publish it once all evidence has matched.
+        revocation = submission.get('revocation')
+        exec_dispatch = submission.get('exec_dispatch')
+        if not isinstance(revocation, dict) or not isinstance(exec_dispatch, dict):
+            return False
         expected_policy_fingerprint = _next_open_policy_fingerprint([target])
         revoked_row_authority_fingerprint = _normalize_optional_text(
             revocation.get('revoked_row_authority_fingerprint')
@@ -10317,14 +10384,14 @@ class SignalDeciderNextOpenExecutionService:
             == row.target_trade_date.isoformat()
         )
         compacted_preopen_archive = False
-        if archived_revision is None and preopen_monitor_only_watch_recovery:
+        if preopen_monitor_only_watch_recovery:
             compacted_archive = next(
                 (
                     item
                     for item in reversed(revision_history)
                     if str(item.get('decision_snapshot_id') or '')
                     == str(row.decision_snapshot_id)
-                    and item.get('row_authority_fingerprint') is None
+                    and item.get('row_authority_fingerprint') in (None, prior_row_authority_fingerprint)
                     and isinstance(item.get('dispatch_evidence'), dict)
                     and item['dispatch_evidence'].get('plan_id')
                     == revocation.get('plan_id')
@@ -10340,14 +10407,8 @@ class SignalDeciderNextOpenExecutionService:
             if compacted_archive is not None:
                 archived_revision = compacted_archive
                 compacted_preopen_archive = True
-        terminal_state_sync = (
-            row_validation.get('exec_terminal_state_sync')
-            if isinstance(
-                row_validation.get('exec_terminal_state_sync'),
-                dict,
-            )
-            else {}
-        )
+        sync_payload = row_validation.get('exec_terminal_state_sync')
+        terminal_state_sync = sync_payload if isinstance(sync_payload, dict) else {}
         acknowledged_revocation = (
             terminal_state_sync.get('acknowledged_revocation')
             if isinstance(
@@ -10381,13 +10442,35 @@ class SignalDeciderNextOpenExecutionService:
             and synced_core_state.get('execution_status') == 'revoked'
             and synced_core_state.get('eligibility_status') == 'blocked'
         )
-        compacted_quarantine_readback = False
+        verified_terminal_readback = False
         preimage = terminal_state_sync.get('authority_preimage')
         terminal_observed_at = _parse_aware_datetime(terminal_state_sync.get('observed_at'))
         traceability = row.traceability_payload if isinstance(row.traceability_payload, dict) else {}
         raw_ack_history = submission.get('revocation_history')
+        reconciliation = submission.get('dispatch_reconciliation')
+        if reconciliation is not None and (
+            not isinstance(reconciliation, dict) or reconciliation.get('status') != 'reconciled'
+        ):
+            return False
+        acknowledged_at = _parse_aware_datetime(revocation.get('acknowledged_at'))
+        market_watch_recovered = bool(
+            market_evidence_recovered
+            and prior_row_authority_fingerprint == exec_dispatch.get('dispatch_revision_fingerprint')
+            and _row_has_intraday_watch_intent(row)
+            and _is_actionable_snapshot(snapshot)
+            and (decision_agent_name == SHORT_TERM_DECIDER_AGENT_NAME or _is_direct_exec_wait_snapshot(snapshot))
+            and row.policy_version == snapshot.policy_version
+            and policy_contract_matches
+            and _agent_context_authority_matches(stored=stored_agent_context, current=current_agent_context)
+            and acknowledged_at is not None and terminal_observed_at is not None
+            and live_market_observed_at is not None
+            and acknowledged_at.astimezone(KST).date() == row.target_trade_date
+            and acknowledged_at <= terminal_observed_at
+            and acknowledged_at < live_market_observed_at <= now
+            and _latest_revoked_watch_is_flat(exec_dispatch, terminal_state_sync)
+        )
         if (
-            contract_quarantine_recovered
+            (contract_quarantine_recovered or market_watch_recovered)
             and _is_bounded_intraday_watch_snapshot(snapshot)
             and _snapshot_agent_name(snapshot) == _normalize_agent_name(row.decision_agent_name)
             and now.astimezone(KST).date() == row.target_trade_date
@@ -10408,9 +10491,16 @@ class SignalDeciderNextOpenExecutionService:
             and traceability.get('exec_agent_approved') is False
             and traceability.get('approval_state') == 'rejected'
             and traceability.get('exec_agent_reason_code') == reason_code
-            and _validated_terminal_authority_preimage_fingerprint(row, preimage, now=now)
-            == revoked_row_authority_fingerprint
             and revoked_row_authority_fingerprint is not None
+            and (
+                _validated_terminal_authority_preimage_fingerprint(row, preimage, now=now)
+                == revoked_row_authority_fingerprint
+                or (
+                    market_watch_recovered
+                    and 'authority_preimage' not in terminal_state_sync
+                    and _legacy_market_watch_matches(row, revocation, exec_dispatch)
+                )
+            )
             and _revoked_dispatch_links_match_staged_links(dispatch_links, expected_links)
             and isinstance(raw_ack_history, list) and raw_ack_history
             and isinstance(raw_ack_history[-1], dict)
@@ -10465,10 +10555,18 @@ class SignalDeciderNextOpenExecutionService:
                     str(item.get('decision_snapshot_id') or '') != str(row.decision_snapshot_id)
                     or item.get('row_authority_fingerprint') not in (None, prior_row_authority_fingerprint)
                     or item['dispatch_evidence'].get('destination_binding') != revocation.get('destination_binding')
+                    or (
+                        market_watch_recovered
+                        and (
+                            item['dispatch_evidence'].get('dispatch_status') != 'accepted'
+                            or item['dispatch_evidence'].get('item_links') != expected_links
+                            or item['dispatch_evidence'].get('contract_proof', proof) != proof
+                        )
+                    )
                 )
                 for item in revision_history
             )
-            compacted_quarantine_readback = bool(
+            verified_terminal_readback = bool(
                 _row_has_accepted_exec_dispatch(row)
                 and proof.get('destination_binding') == revocation.get('destination_binding')
                 == exec_dispatch.get('destination_binding')
@@ -10482,7 +10580,7 @@ class SignalDeciderNextOpenExecutionService:
                 and all(item['status'] == 'revoked' for item in full_items.values())
                 and not contradictory_archive
             )
-            if compacted_quarantine_readback and archived_revision is None:
+            if verified_terminal_readback and archived_revision is None:
                 archived_revision = {
                     'decision_snapshot_id': str(row.decision_snapshot_id),
                     'decision_agent_name': row.decision_agent_name, 'symbol': row.symbol,
@@ -10490,7 +10588,7 @@ class SignalDeciderNextOpenExecutionService:
                     'evidence_basis': 'verified_terminal_readback_and_frozen_revocation',
                     'frozen_prior_row_authority_fingerprint': prior_row_authority_fingerprint,
                     'frozen_revoked_row_authority_fingerprint': revoked_row_authority_fingerprint,
-                    'authority_preimage': copy.deepcopy(preimage),
+                    **({'authority_preimage': copy.deepcopy(preimage)} if preimage is not None else {}),
                     'dispatch_evidence': {
                         'plan_id': revocation.get('plan_id'), 'dispatch_status': 'accepted',
                         'dispatch_revision_fingerprint': exec_dispatch.get('dispatch_revision_fingerprint'),
@@ -10501,6 +10599,13 @@ class SignalDeciderNextOpenExecutionService:
                     'acknowledged_revocation': copy.deepcopy(acknowledged_record),
                 }
                 revision_history.append(archived_revision)
+        if (
+            market_evidence_recovered
+            and _row_has_intraday_watch_intent(row)
+            and not verified_terminal_readback
+        ):
+            # The ACK alone cannot rule out a newer conflicting observation.
+            return False
         prior_dispatch_revision_fingerprint = _normalize_optional_text(
             revocation.get('prior_dispatch_revision_fingerprint')
         )
@@ -10619,7 +10724,7 @@ class SignalDeciderNextOpenExecutionService:
                 )
             )
             or compacted_preopen_revoked_readback
-            or compacted_quarantine_readback
+            or verified_terminal_readback
         )
 
         if (
@@ -10666,7 +10771,7 @@ class SignalDeciderNextOpenExecutionService:
                         _execution_plan_row_authority_fingerprint(row)
                         != revoked_row_authority_fingerprint
                         and not compacted_preopen_revoked_readback
-                        and not compacted_quarantine_readback
+                        and not verified_terminal_readback
                     )
                     or not prior_row_authority_fingerprint
                 )
@@ -10953,16 +11058,14 @@ class SignalDeciderNextOpenExecutionService:
         failure_source: str,
     ) -> dict[str, int]:
         """Freeze delegated BUY authority when the critical live-decision chain fails."""
+        reason = _market_evidence_revocation_reason()
         return self._stage_delegated_buy_revocations(
             target_trade_date=target_trade_date,
             account_reference=account_reference,
             row_ids=row_ids,
-            reason_code='current_live_market_evidence_unavailable',
-            reason_message=(
-                'The critical market evidence or decision-plan refresh failed; '
-                'unfilled delegated BUY authority must be revoked.'
-            ),
-            observation_scope='current_live_market_evidence_unavailable',
+            reason_code=reason['code'],
+            reason_message=reason['message'],
+            observation_scope=reason['code'],
             observation_state=failure_source,
         )
 

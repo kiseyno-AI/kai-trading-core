@@ -137,6 +137,104 @@ def test_quantity_replay_and_revocation_keep_distinct_bounded_proof_budgets() ->
         assert payload['core_quantity_sizing'] == sizing
 
 
+@pytest.mark.parametrize('sizing_bytes', [0, 24_700])
+def test_market_revocation_keeps_bound_revision_before_diagnostics(sizing_bytes: int) -> None:
+    links = [{'core_item_key': 'watch', 'exec_plan_item_id': 'item', 'exec_plan_id': 'exec', 'side': 'buy'}]
+    dispatch = {
+        'plan_id': 'old', 'dispatch_status': 'accepted', 'item_links': links,
+        'destination_binding': {'destination_fingerprint': 'a' * 64},
+    }
+    archive = {
+        'decision_snapshot_id': '41', 'row_authority_fingerprint': 'b' * 64,
+        'dispatch_evidence': dispatch,
+    }
+    revocation = {
+        'plan_id': 'old', 'prior_decision_snapshot_id': '41', 'status': 'pending',
+        'reason_code': 'current_live_market_evidence_unavailable', 'item_links': links,
+        'prior_row_authority_fingerprint': 'b' * 64, 'revoked_row_authority_fingerprint': 'c' * 64,
+    }
+    sizing = {'policy': {'target_quantity': 2, 'sizing_inputs': {'audit': 'q' * sizing_bytes}}}
+    proof = {'accepted_item_bindings': [{'core_item_key': 'watch', 'proof': 'a' * 12_400}]}
+    accepted = {**dispatch, 'contract_proof': proof}
+    readback = {'derived_state': {'entry_filled_quantity': '0', 'open_quantity': '0'}}
+    payload = {
+        'exec_dispatch': {**accepted, 'readback': readback},
+        'revocation': revocation, 'core_quantity_sizing': sizing,
+        'revision_history': [{
+            **archive, 'dispatch_evidence': accepted, 'validation_payload': {'features': 'x' * 70_000},
+        }],
+    }
+    payload = slim_signal_decider_exec_submission_payload(payload).payload
+    assert payload['revision_history'] == [archive]
+
+    ack = {'response': {'contract_ack': {'status': 'revoked'}, 'item_acks': links}}
+    payload['revocation'].update(status='acknowledged', ack_status='revoked')
+    payload['revocation_history'] = [ack]
+    conflict = {**archive, 'decision_snapshot_id': '40', 'row_authority_fingerprint': 'e' * 64}
+    payload['revision_history'].insert(0, conflict)
+    payload['revision_history'].extend([{'decision_snapshot_id': '42'}, {'decision_snapshot_id': '43'}])
+    for _ in range(2):
+        payload['exec_dispatch']['last_request_summary'] = {'diagnostics': 'x' * 80_000}
+        payload = slim_signal_decider_exec_submission_payload(payload).payload
+        assert archive in payload['revision_history']
+        assert conflict in payload['revision_history']
+        assert payload['revocation_history'] == [ack]
+        assert payload['core_quantity_sizing'] == sizing
+        assert payload['exec_dispatch']['contract_proof'] == proof
+        assert payload['exec_dispatch']['readback'] == compact_exec_readback(readback)
+        assert payload['revocation']['revoked_row_authority_fingerprint'] == 'c' * 64
+        assert json_size_bytes(payload) <= 60 * 1024
+    with pytest.raises(ValueError, match='budget'):
+        slim_signal_decider_exec_submission_payload(payload, max_bytes=json_size_bytes(proof) + sizing_bytes)
+
+
+@pytest.mark.parametrize('policy_bytes', [8_000, 9_200])
+def test_reconstructed_market_retirement_survives_replacement_quantity_replay(policy_bytes: int) -> None:
+    def policy(revision):
+        return {'target_quantity': 3, 'revision': revision, 'sizing_inputs': {'audit': 'x' * policy_bytes}}
+
+    recovery = {'status': 'authority_revalidated', 'recovery_generation': 'd' * 64}
+    retirement = {
+        'decision_snapshot_id': '41', 'frozen_prior_row_authority_fingerprint': 'a' * 64,
+        'frozen_revoked_row_authority_fingerprint': 'b' * 64,
+        'retired_core_quantity_policy': policy(7),
+        'dispatch_evidence': {
+            'plan_id': 'old', 'dispatch_status': 'accepted',
+            'retirement_reason': 'transient_buy_authority_recovered',
+            'recovery_generation': recovery['recovery_generation'],
+        },
+    }
+    sizing = {'initial_policy': policy(1), 'policy': policy(2), 'pending_request': policy(3)}
+    readback = {'derived_state': {'entry_filled_quantity': '0', 'open_quantity': '0'}}
+    payload = {
+        'exec_dispatch': {'plan_id': 'new', 'dispatch_status': 'pending_remote_ack', 'readback': readback},
+        'revocation': {
+            'status': 'acknowledged', 'ack_status': 'revoked', 'recovery': recovery,
+            'plan_id': 'old', 'prior_decision_snapshot_id': '41',
+            'reason_code': 'current_live_market_evidence_unavailable',
+            'prior_row_authority_fingerprint': 'a' * 64, 'revoked_row_authority_fingerprint': 'b' * 64,
+        },
+        'core_quantity_sizing': sizing,
+        'revision_history': [{**retirement, 'diagnostics': 'x' * 90_000}],
+    }
+    if policy_bytes == 9_200:
+        retirement.pop('retired_core_quantity_policy')
+    for _ in range(2):
+        payload = slim_signal_decider_exec_submission_payload(payload).payload
+        assert payload['revision_history'] == [retirement]
+        assert payload['revocation']['recovery'] == recovery
+        assert payload['exec_dispatch']['readback'] == compact_exec_readback(readback)
+        assert payload['core_quantity_sizing'] == sizing
+        assert json_size_bytes(payload) <= 60 * 1024
+    if policy_bytes == 8_000:
+        # An explicit limit just below the full record must retain current fill evidence.
+        limited = slim_signal_decider_exec_submission_payload(payload, max_bytes=json_size_bytes(payload) - 1)
+        retirement.pop('retired_core_quantity_policy')
+        assert limited.payload['revision_history'] == [retirement]
+        assert limited.payload['exec_dispatch']['readback'] == compact_exec_readback(readback)
+        assert limited.payload['core_quantity_sizing'] == sizing
+
+
 def test_current_readback_precedes_optional_dispatch_diagnostics() -> None:
     derived = {
         'derived_status': 'pending', 'matched_order_count': 1,
