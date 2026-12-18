@@ -1,0 +1,222 @@
+"""KRX archive CLI tests use a transport stub and never talk to the exchange."""
+
+import json
+from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock
+
+import httpx
+import pytest
+
+from app.krx_archive import openapi
+
+
+@pytest.fixture
+def session(monkeypatch, tmp_path):
+    archive = tmp_path / 'offline'
+    archive.mkdir()
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('KRX_OPEN_API_KEY', 'fake-key-for-transport-test')
+    now = datetime(2020, 12, 19, 12, tzinfo=timezone(timedelta(hours=9)))
+    monkeypatch.setattr(openapi, '_now', Mock(return_value=now))
+    response = Mock(return_value=httpx.Response(200, json={'OutBlock_1': [_stock()]}))
+    client = httpx.Client
+    monkeypatch.setattr(openapi.httpx, 'Client', lambda **kw: client(
+        transport=httpx.MockTransport(response), **kw,
+    ))
+    return archive, response
+
+
+def _stock(**kwargs):
+    return dict({
+        'BAS_DD': '20201218', 'ISU_CD': '005930', 'ISU_NM': '삼성전자', 'MKT_NM': 'KOSPI',
+        'TDD_CLSPRC': '70,000', 'TDD_OPNPRC': '71100', 'TDD_HGPRC': '72000',
+        'TDD_LWPRC': '69000', 'ACC_TRDVOL': '300', 'ACC_TRDVAL': '21000000',
+    }, **kwargs)
+
+
+def _args(archive, market='kospi', day='2020-12-18'):
+    return ['--archive', str(archive), '--market', market, '--date', day]
+
+
+def _fetch(archive, market='kospi', day='2020-12-18'):
+    return openapi.main([*_args(archive, market, day), '--fetch', '--idle-confirmed'])
+
+
+def test_one_closed_day_is_explicit_and_cached_across_invocations(session, capsys):
+    path, send = session
+    assert openapi.main(_args(path)) == 0
+    send.assert_not_called()
+    assert not list(path.iterdir())
+    assert _fetch(path) == 0
+    output = path / 'krx-openapi/2020-12-18/kospi.json'
+    assert json.loads(output.read_text()) == {'OutBlock_1': [_stock()]}
+    assert output.stat().st_mode & 0o077 == 0
+    assert _fetch(path) == 0
+    send.assert_called_once()
+    request = send.call_args.args[0]
+    assert str(request.url) == 'https://data-dbg.krx.co.kr/svc/apis/sto/stk_bydd_trd?basDd=20201218'
+    assert request.headers['AUTH_KEY'] == 'fake-key-for-transport-test'
+    assert 'fake-key-for-transport-test' not in str(capsys.readouterr())
+
+
+@pytest.mark.parametrize(('market', 'path', 'fields'), [
+    ('kosdaq', 'sto/ksq_bydd_trd', _stock(MKT_NM='KOSDAQ GLOBAL')),
+    ('etf', 'etp/etf_bydd_trd', _stock(NAV='50000')),
+    ('kospi-index', 'idx/kospi_dd_trd', dict(BAS_DD='20201218', IDX_NM='코스피', CLSPRC_IDX='2,901.77')),
+    ('kosdaq-index', 'idx/kosdaq_dd_trd', dict(BAS_DD='20201218', IDX_NM='코스닥', CLSPRC_IDX='790.87')),
+])
+def test_market_specific_contracts(session, market, path, fields):
+    archive, send = session
+    send.return_value = httpx.Response(200, json={'OutBlock_1': [fields]})
+    assert _fetch(archive, market) == 0
+    assert send.call_args.args[0].url.path == f'/svc/apis/{path}'
+
+
+def test_only_authorized_idle_prior_session_can_send(session, monkeypatch):
+    path, send = session
+    for day in ('2009-12-31', '2020-12-13', '2020-12-19', '2020-12-21'):
+        assert _fetch(path, day=day) == 1
+    assert openapi.main([*_args(path), '--fetch']) == 1
+    weekend = openapi._now()
+    for now in [weekend - timedelta(days=1), weekend.replace(hour=10), weekend.replace(hour=17)]:
+        openapi._now.return_value = now
+        assert _fetch(path, day='2020-12-17') == 1
+    openapi._now.return_value = weekend
+    monkeypatch.delenv('KRX_OPEN_API_KEY')
+    assert _fetch(path) == 1
+    send.assert_not_called()
+
+
+def test_budget_survives_process_and_destination_changes(session, tmp_path):
+    path, send = session
+    second = tmp_path / 'another-volume'
+    second.mkdir()
+    assert _fetch(path) == 0
+    assert _fetch(second) == 1
+    openapi._now.return_value += timedelta(seconds=59)
+    assert _fetch(second) == 1
+    openapi._now.return_value += timedelta(seconds=1)
+    assert _fetch(second) == 0
+    ledger = tmp_path / '.local/state/kai-krx-openapi/budget.json'
+    state = json.loads(ledger.read_bytes())
+    assert state['count'] == 2
+    ledger.write_text(json.dumps(dict(state, count=60)))
+    openapi._now.return_value += timedelta(minutes=1)
+    assert _fetch(path, day='2020-12-17') == 1
+    assert send.call_count == 2
+
+
+@pytest.mark.parametrize('status', [401, 403, 429])
+def test_denial_stops_for_day_without_retry_or_logging_response(session, status, capsys):
+    path, send = session
+    send.return_value = httpx.Response(status, text='fake-key-for-transport-test')
+    assert _fetch(path) == 1
+    openapi._now.return_value += timedelta(hours=1)
+    assert _fetch(path) == 1
+    send.assert_called_once()
+    assert not list(path.rglob('*.json'))
+    assert 'fake-key-for-transport-test' not in str(capsys.readouterr())
+
+
+@pytest.mark.parametrize('rows', [
+    [], [_stock(), _stock()], [_stock(BAS_DD='20201217')], [_stock(MKT_NM='KOSDAQ')],
+    [_stock(TDD_CLSPRC='inf')], [_stock(ISU_CD='../')], [_stock(echo='fake-key-for-transport-test')],
+])
+def test_bad_snapshot_never_becomes_a_cache_hit(session, rows):
+    path, send = session
+    send.return_value = httpx.Response(200, json={'OutBlock_1': rows})
+    assert _fetch(path) == 1
+    assert not list(path.rglob('*.json'))
+
+
+def test_redirect_timeout_and_busy_writer_are_bounded(session, tmp_path):
+    from app.internal.exact_repair_manifest import checkpoint_file_lock
+
+    path, send = session
+    ledger = tmp_path / '.local/state/kai-krx-openapi/budget.json'
+    with checkpoint_file_lock(ledger):
+        assert _fetch(path) == 1
+    send.assert_not_called()
+    send.return_value = httpx.Response(302, headers={'Location': 'https://somewhere.invalid'})
+    assert _fetch(path) == 1
+    send.assert_called_once()
+    openapi._now.return_value += timedelta(minutes=2)
+    send.side_effect = httpx.ReadTimeout('simulated')
+    assert _fetch(path) == 1
+    openapi._now.return_value += timedelta(minutes=2)
+    assert _fetch(path) == 1
+    assert json.loads(ledger.read_bytes())['count'] == send.call_count == 2
+    assert not list(path.rglob('*.json'))
+
+
+def test_import_keeps_index_identity_and_raw_market_rows_separate(session):
+    import sqlite3
+
+    from app.krx_archive.openapi_import import import_openapi
+
+    root, send = session
+    send.return_value = httpx.Response(200, json={'OutBlock_1': [
+        _stock(LIST_SHRS='1,000', MKTCAP='70,000,000'),
+        _stock(ISU_CD='000660', TDD_OPNPRC='-', ACC_TRDVOL='0', ACC_TRDVAL='0'),
+    ]})
+    assert _fetch(root) == 0
+    openapi._now.return_value += timedelta(minutes=2)
+    send.return_value = httpx.Response(200, json={'OutBlock_1': [{
+        'BAS_DD': '20201218', 'IDX_NM': '코스피', 'IDX_CLSS': 'KOSPI',
+        'OPNPRC_IDX': '2,900', 'HGPRC_IDX': '2903.50', 'LWPRC_IDX': '2890.12',
+        'CLSPRC_IDX': '2,901.77', 'ACC_TRDVOL': '190000', 'ACC_TRDVAL': '18000000',
+    }]})
+    assert _fetch(root, market='kospi-index') == 0
+    db = sqlite3.connect(':memory:')
+    try:
+        db.execute('BEGIN')
+        assert import_openapi(db, root) == {'files': 2, 'rows': 3, 'usable': 2}
+        assert db.in_transaction
+        assert db.execute(
+            'SELECT market,day,symbol,close,volume,turnover,listed_shares,market_cap,source,usable '
+            'FROM openapi_bars ORDER BY market,symbol'
+        ).fetchall() == [
+            ('kospi', '2020-12-18', '000660', 70000, 0, 0, None, None, 'stk_bydd_trd', 0),
+            ('kospi', '2020-12-18', '005930', 70000, 300, 21000000, 1000, 70000000, 'stk_bydd_trd', 1),
+            ('kospi-index', '2020-12-18', '코스피', 2901.77, 190000, 18000000, None, None, 'kospi_dd_trd', 1),
+        ]
+        db.rollback()
+        assert db.execute("SELECT count(*) FROM sqlite_master WHERE name='openapi_bars'").fetchone() == (0,)
+        assert send.call_count == 2
+    finally:
+        db.close()
+
+
+def test_import_rejects_path_substitution_and_corrupt_cache(session, tmp_path):
+    import sqlite3
+
+    from app.krx_archive.openapi_import import import_openapi
+
+    root, send = session
+    assert _fetch(root) == 0
+    file = root / 'krx-openapi' / '2020-12-18' / 'kospi.json'
+    file.write_text(json.dumps({'OutBlock_1': [_stock(BAS_DD='20201217')]}))
+    assert _fetch(root) == 1
+    db = sqlite3.connect(':memory:')
+    try:
+        with pytest.raises(ValueError):
+            import_openapi(db, root)
+        file.rename(tmp_path / 'elsewhere')
+        file.symlink_to(tmp_path / 'elsewhere')
+        with pytest.raises(ValueError):
+            import_openapi(db, root)
+        assert _fetch(root) == 1
+        send.assert_called_once()
+    finally:
+        db.close()
+
+
+def test_invalid_quota_fails_closed_without_deleting_state(session, tmp_path):
+    path, send = session
+    ledger = tmp_path / '.local/state/kai-krx-openapi/budget.json'
+    ledger.parent.mkdir(parents=True)
+    previous = '{"count":-10,"failures":0,"last":"2020-12-19T10:34:57+09:00"}'
+    ledger.write_text(previous)
+    assert _fetch(path) == 1
+    assert ledger.read_text() == previous
+    send.assert_not_called()
