@@ -414,7 +414,10 @@ class AutoPykrxEODScheduler:
                         if not previous_complete:
                             recovery_target = None
                             uncollected_previous_session = previous_date
-                        elif market.is_trading_day and not market.is_open and previous_date < current_market_date:
+                        elif (
+                            market.is_trading_day and previous_date < current_market_date
+                            and getattr(market, 'is_open', None) is not True
+                        ):
                             preopen_target = await asyncio.to_thread(
                                 load_completed_preopen_numeric_recovery_target,
                                 trade_date=previous_session_date,
