@@ -12103,6 +12103,31 @@ class DailyPipelineStageServiceTests(unittest.TestCase):
             {'processed': 18, 'total': 18, 'succeeded': 18, 'failed': 0},
         )
 
+    def test_price_stage_keeps_turnover_diagnostics_separate_from_price_retry(self) -> None:
+        preview = [f'{i:06d}' for i in range(1, 51)]
+        coverage = {'status': 'partial', 'invalid_turnover_bars': 93}
+        result = DailyPipelineStageService()._extract_pykrx_stage_result(
+            'price_collection',
+            {
+                'run_id': 625, 'status': 'completed_with_errors',
+                'symbols_total': 2772, 'symbols_succeeded': 2772, 'symbols_failed': 0,
+                'turnover_coverage': coverage, 'turnover_invalid_symbols': preview,
+                'turnover_invalid_symbols_count': 93, 'retry_debt_stock_codes': [],
+            },
+        )
+        details = DailyPipelineStageService._build_stage_run_details(
+            stage_id='price_collection', result=result,
+        )
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(details['result_summary']['turnover_invalid_symbols'], preview)
+        self.assertEqual(details['result_summary']['turnover_invalid_symbols_count'], 93)
+        self.assertEqual(result['turnover_coverage'], coverage)
+        self.assertEqual(result['turnover_invalid_symbols'], preview)
+        self.assertEqual(result['turnover_invalid_symbols_count'], 93)
+        self.assertEqual(result['retry_debt_stock_codes'], [])
+        self.assertEqual(result['symbols_failed'], 0)
+        self.assertEqual(result['source_run_ids']['eod_run_id'], 625)
+
     def test_price_stage_ignores_unrelated_grouped_stage_failure(self) -> None:
         service = DailyPipelineStageService()
 

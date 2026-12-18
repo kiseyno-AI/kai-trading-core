@@ -9577,6 +9577,10 @@ class DailyPipelineStageService:
                 'symbols_failed': result.get('symbols_failed'),
                 'failed_symbols': result.get('failed_symbols'),
                 'bars_upserted': result.get('bars_upserted'),
+                # Keep the bounded diagnostic preview independent of OHLC admission.
+                'turnover_coverage': result.get('turnover_coverage'),
+                'turnover_invalid_symbols': result.get('turnover_invalid_symbols'),
+                'turnover_invalid_symbols_count': result.get('turnover_invalid_symbols_count'),
                 'scope_outcome_manifest_version': result.get(
                     'scope_outcome_manifest_version'
                 ),
