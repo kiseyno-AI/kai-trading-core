@@ -6,7 +6,7 @@ Returns a conservative current-session sector proxy for one KRX symbol without t
 The endpoint:
 - resolves sector identity from the exact requested PyKRX mapping date;
 - requires complete market-wide PyKRX membership count and SHA-256 proof;
-- starts with up to eight top-market-cap members and expands the deterministic prefix only until 60% market-cap coverage, with a default hard cap of 32 members;
+- starts with up to eight top-market-cap members and expands the deterministic prefix only until 60% market-cap coverage, with a default hard cap of 33 members;
 - uses fresh same-session KIS websocket ticks or provider-dated real-domain KIS stock minute bars for member returns;
 - uses the fresh same-session KIS index leg from the Core market snapshot as the market benchmark; and
 - publishes the oldest contributing provider observation as `observed_at`.
@@ -29,7 +29,7 @@ calculates each return from the dated minute price and `stck_prdy_clpr` in that
 same response. Ordinary `inquire-price` responses without provider date/time do
 not establish freshness; server receipt time never replaces the observation.
 
-Each Core process starts sector-only minute reads at least 0.5 seconds apart across sectors, with four concurrent reads and at most two bounded cohorts queued or running. Every send also requires the existing shared KIS budget. A disconnected caller does not discard the build. A full queue gives the affected member `missing_reason=kis_quote_queue_full`. After five seconds a caller can retry incomplete coverage, including a ready projection above the minimum that still lacks members. Fresh same-session websocket evidence takes priority over individual minute results cached for up to 60 seconds independently of the 30-second complete projection lifetime. Disabling caching turns off both. Core rechecks the benchmark and all contributing provider timestamps at completion.
+Each Core process starts sector-only minute reads at least 0.5 seconds apart across sectors, with four concurrent reads and at most 64 reads queued or running. Every send also requires the existing shared KIS budget. A disconnected caller does not discard the build. A full queue gives the affected member `missing_reason=kis_quote_queue_full`. After five seconds a caller can retry incomplete coverage, including a ready projection above the minimum that still lacks members. Fresh same-session websocket evidence takes priority over individual minute results cached for up to 60 seconds independently of the 30-second complete projection lifetime. Disabling caching turns off both. Core rechecks the benchmark and all contributing provider timestamps at completion.
 
 ## Example request
 ```http

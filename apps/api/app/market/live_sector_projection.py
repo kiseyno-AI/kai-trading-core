@@ -32,7 +32,8 @@ LIVE_SECTOR_PROJECTION_CACHE_TTL_SECONDS = 30
 LIVE_SECTOR_PROJECTION_RETRY_SECONDS = 5
 LIVE_SECTOR_MINUTE_CACHE_TTL_SECONDS = 60
 LIVE_SECTOR_PROJECTION_INITIAL_COHORT_SYMBOLS = 8
-LIVE_SECTOR_PROJECTION_MAX_COHORT_SYMBOLS = 32
+LIVE_SECTOR_PROJECTION_MAX_COHORT_SYMBOLS = 33
+LIVE_SECTOR_MAX_PENDING_REST = 64
 LIVE_SECTOR_PROJECTION_MIN_MARKET_CAP_COVERAGE_RATIO = Decimal('0.60')
 LIVE_SECTOR_PROJECTION_QUOTE_CONCURRENCY = 4
 LIVE_SECTOR_REST_START_INTERVAL_SECONDS = 0.5
@@ -654,8 +655,8 @@ class LiveSectorProjectionService:
                 max_age_seconds=self.max_age_seconds,
             ):
                 return cached.payload
-        # Bound queued work to one cold prefetch and one touch-sized cohort.
-        if self._pending_rest >= 2 * self.max_cohort_symbols:
+        # A wider membership proof must not expand the shared REST queue.
+        if self._pending_rest >= min(LIVE_SECTOR_MAX_PENDING_REST, 2 * self.max_cohort_symbols):
             return _unavailable_quote('kis_quote_queue_full')
         self._pending_rest += 1
         try:
