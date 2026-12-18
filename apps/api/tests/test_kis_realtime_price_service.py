@@ -76,6 +76,26 @@ def _message_for_rows(rows: list[dict[str, str]]) -> str:
     return f"0|H0STCNT0|{len(rows):03d}|{'^'.join(payload_values)}"
 
 
+@pytest.mark.parametrize('market', [[], ['K']])
+def test_price_frame_preserves_both_rows_with_or_without_market_column(market):
+    # Deliberately independent of the production column list to detect wire format drift.
+    rows = [
+        [code, '091530', price, *([''] * 42), '12000', *market]
+        for code, price in [('005930', '10100'), ('000660', '10300')]
+    ]
+    ticks = parse_realtime_price_message('0|H0STCNT0|002|' + '^'.join(rows[0] + rows[1]))
+    assert [(tick.symbol, tick.current_price) for tick in ticks] == [
+        ('005930', 10100), ('000660', 10300),
+    ]
+    assert ticks[1].raw_fields['VI_STND_PRC'] == '12000'
+    assert ticks[0].raw_fields.get('MARKET_CLS_CODE', '') == (market or [''])[0]
+
+
+def test_price_frame_rejects_ambiguous_row_boundaries():
+    frame = _message_for_rows([_price_fields(), _price_fields(symbol='000660')])
+    assert parse_realtime_price_message(frame + '^unexpected') == []
+
+
 def _runtime_source_payload(
     symbols: list[str],
     *,

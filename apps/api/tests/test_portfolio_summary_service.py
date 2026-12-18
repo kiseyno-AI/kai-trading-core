@@ -337,6 +337,25 @@ class PortfolioSummaryServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.inquiry_service.positions_calls), 1)
         self.assertEqual(len(self.order_service.list_calls), 1)
 
+    async def test_concurrent_cold_reads_share_one_snapshot_but_explicit_refresh_reads_again(self) -> None:
+        self._seed_synced_account()
+        service = self._build_service()
+
+        results = await asyncio.gather(*(service.get_portfolio_summary() for _ in range(3)))
+
+        self.assertEqual(len(self.inquiry_service.positions_calls), 1)
+        self.assertEqual(len(self.inquiry_service.summary_calls), 1)
+        self.assertEqual(len(self.order_service.list_calls), 1)
+        self.assertCountEqual(
+            [result['freshness']['servedFromCache'] for result in results], [False, True, True],
+        )
+
+        refreshed = await service.get_portfolio_summary(refresh=True)
+        self.assertFalse(refreshed['freshness']['servedFromCache'])
+        self.assertEqual(len(self.inquiry_service.positions_calls), 2)
+        self.assertEqual(len(self.inquiry_service.summary_calls), 2)
+        self.assertEqual(len(self.order_service.list_calls), 2)
+
     async def test_foreground_refresh_marks_concurrent_cache_read_in_flight_and_completed_response_clear(
         self,
     ) -> None:

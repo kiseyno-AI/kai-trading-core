@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import inspect
@@ -152,79 +153,102 @@ class KisKrxTradingCalendarProvider:
         self.max_pages = max_pages
         self.max_scan_days = max_scan_days
 
+        # This provider owns one KIS environment and both TTL caches. Synchronous
+        # workers and the API event loop may miss the same date at the same time.
+        self._flight_lock = Lock()
+        self._inflight: dict[date, Future[None]] = {}
+
     def lookup_day(self, value: date, *, allow_fallback: bool = True) -> KrxCalendarDay:
         cached = self._load_cached_day(value, allow_fallback=allow_fallback)
         if cached is not None:
             return cached
-
         try:
-            self._fetch_and_cache(value)
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(self.lookup_day_async(value, allow_fallback=allow_fallback))
+
+        # Never block the event loop waiting on its own request. An explicitly
+        # synchronous test/provider client can still resolve a cold lookup here.
+        try:
+            payload = self._request(value)
+            if inspect.isawaitable(payload):
+                if inspect.iscoroutine(payload):
+                    payload.close()
+                raise KrxCalendarAsyncLookupRequiredError(
+                    'KIS KRX calendar lookup must be awaited from async callers'
+                )
         except Exception as exc:
-            fallback = (
-                self._exchange_calendar_fallback(
-                    value,
-                    status=CALENDAR_SOURCE_STATUS_FALLBACK,
-                    error=str(exc),
-                )
-                if isinstance(exc, KrxCalendarAsyncLookupRequiredError)
-                else self._cache_fallback(
-                    value,
-                    status=CALENDAR_SOURCE_STATUS_FALLBACK,
-                    error=str(exc),
-                )
-            )
-            if allow_fallback:
-                return fallback
-            raise KrxCalendarUnavailableError(f'KIS KRX calendar unavailable for {value.isoformat()}: {exc}') from exc
-
-        cached = self._load_cached_day(value, allow_fallback=allow_fallback)
-        if cached is not None:
-            return cached
-
-        message = f'KIS chk-holiday response did not include {value.isoformat()}'
-        fallback = self._cache_fallback(
-            value,
-            status=CALENDAR_SOURCE_STATUS_MISSING_DATE,
-            error=message,
-        )
-        if allow_fallback:
-            return fallback
-        raise KrxCalendarUnavailableError(message)
+            return self._failed_lookup(value, exc, allow_fallback=allow_fallback)
+        return self._resolved_day(value, payload, allow_fallback=allow_fallback)
 
     async def lookup_day_async(self, value: date, *, allow_fallback: bool = True) -> KrxCalendarDay:
-        cached = self._load_cached_day(value, allow_fallback=allow_fallback)
-        if cached is not None:
-            return cached
+        while True:
+            with self._flight_lock:
+                cached = self._load_cached_day(value, allow_fallback=allow_fallback)
+                if cached is not None:
+                    return cached
+                pending = self._inflight.get(value)
+                owner = pending is None
+                if pending is None:
+                    self._inflight[value] = pending = Future()
 
-        try:
-            await self._fetch_and_cache_async(value)
-        except Exception as exc:
-            fallback = self._cache_fallback(
-                value,
-                status=CALENDAR_SOURCE_STATUS_FALLBACK,
-                error=str(exc),
-            )
-            if allow_fallback:
-                return fallback
-            raise KrxCalendarUnavailableError(f'KIS KRX calendar unavailable for {value.isoformat()}: {exc}') from exc
+            if not owner:
+                # Share only completion. Each waiter enforces its own strictness
+                # on the cached result, and cancellation cannot cancel the fetch.
+                await asyncio.shield(asyncio.wrap_future(pending))
+                continue
 
-        cached = self._load_cached_day(value, allow_fallback=allow_fallback)
-        if cached is not None:
-            return cached
+            try:
+                error = None
+                payload = None
+                try:
+                    payload = await _await_maybe_async(self._request(value))
+                except Exception as exc:
+                    error = exc
+                with self._flight_lock:
+                    if self._inflight.get(value) is not pending:
+                        continue  # Explicit invalidation discarded this response.
+                    if error is not None:
+                        return self._failed_lookup(value, error, allow_fallback=allow_fallback)
+                    return self._resolved_day(value, payload, allow_fallback=allow_fallback)
+            finally:
+                with self._flight_lock:
+                    if self._inflight.get(value) is pending:
+                        del self._inflight[value]
+                        pending.set_result(None)
 
-        message = f'KIS chk-holiday response did not include {value.isoformat()}'
-        fallback = self._cache_fallback(
-            value,
-            status=CALENDAR_SOURCE_STATUS_MISSING_DATE,
-            error=message,
+    def _failed_lookup(self, value: date, exc: Exception, *, allow_fallback: bool) -> KrxCalendarDay:
+        fallback = (
+            self._exchange_calendar_fallback
+            if isinstance(exc, KrxCalendarAsyncLookupRequiredError)
+            else self._cache_fallback
         )
+        record = fallback(value, status=CALENDAR_SOURCE_STATUS_FALLBACK, error=str(exc))
+        if allow_fallback:
+            return record
+        raise KrxCalendarUnavailableError(f'KIS KRX calendar unavailable for {value.isoformat()}: {exc}') from exc
+
+    def _resolved_day(self, value: date, payload: Any, *, allow_fallback: bool) -> KrxCalendarDay:
+        try:
+            self._cache_payload(payload)
+        except Exception as exc:
+            return self._failed_lookup(value, exc, allow_fallback=allow_fallback)
+        cached = self._load_cached_day(value, allow_fallback=allow_fallback)
+        if cached is not None:
+            return cached
+        message = f'KIS chk-holiday response did not include {value.isoformat()}'
+        fallback = self._cache_fallback(value, status=CALENDAR_SOURCE_STATUS_MISSING_DATE, error=message)
         if allow_fallback:
             return fallback
         raise KrxCalendarUnavailableError(message)
 
     def clear_cache(self) -> None:
-        self.cache.clear()
-        self._fallback_cache.clear()
+        with self._flight_lock:
+            self.cache.clear()
+            self._fallback_cache.clear()
+            for pending in self._inflight.values():
+                pending.set_result(None)
+            self._inflight.clear()
 
     def _load_cached_day(
         self,
@@ -274,23 +298,11 @@ class KisKrxTradingCalendarProvider:
             self._client = KISClient(use_mock=False)
         return self._client
 
-    def _fetch_and_cache(self, value: date) -> None:
-        client = self._client_for_request()
-        result = client.fetch_krx_holiday_calendar(
+    def _request(self, value: date) -> Any:
+        return self._client_for_request().fetch_krx_holiday_calendar(
             base_date=value.strftime('%Y%m%d'),
             max_pages=self.max_pages,
         )
-        payload = _run_maybe_async(result)
-        self._cache_payload(payload)
-
-    async def _fetch_and_cache_async(self, value: date) -> None:
-        client = self._client_for_request()
-        result = client.fetch_krx_holiday_calendar(
-            base_date=value.strftime('%Y%m%d'),
-            max_pages=self.max_pages,
-        )
-        payload = await _await_maybe_async(result)
-        self._cache_payload(payload)
 
     def _cache_payload(self, payload: Any) -> None:
         rows = _extract_kis_calendar_rows(payload)
@@ -304,22 +316,6 @@ class KisKrxTradingCalendarProvider:
 
     def _exchange_calendar_fallback(self, value: date, *, status: str, error: str | None) -> KrxCalendarDay:
         return get_krx_exchange_calendar_day(value, status=status, error=error)
-
-
-def _run_maybe_async(value: Any) -> Any:
-    if not inspect.isawaitable(value):
-        return value
-    try:
-        running_loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(value)
-    if running_loop.is_running():
-        if inspect.iscoroutine(value):
-            value.close()
-        raise KrxCalendarAsyncLookupRequiredError(
-            'KIS KRX calendar lookup must be awaited from async callers'
-        )
-    return asyncio.run(value)
 
 
 async def _await_maybe_async(value: Any) -> Any:

@@ -123,11 +123,13 @@ async def market_snapshot() -> dict:
 async def live_sector_projection(
     symbol: str = Query(min_length=1, max_length=32),
     source_market_date: date = Query(),
+    identity_only: bool = False,
 ) -> dict:
     try:
         return await live_sector_projection_service.get_projection(
             symbol=symbol,
             source_market_date=source_market_date,
+            identity_only=identity_only,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

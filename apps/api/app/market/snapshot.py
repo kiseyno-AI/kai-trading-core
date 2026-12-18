@@ -13,7 +13,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from app.brokers.kis.client import KISClient, KISClientError
+from app.brokers.kis.client import KISClient, KISClientError, quote_connections
 from app.brokers.kis.provider import kis_client
 from app.core.settings import settings
 from app.eod.master_state import master_refresh_state
@@ -899,6 +899,12 @@ class MarketSnapshotService:
         )
 
     async def _fetch_market_index_row(
+        self, kis_api_client: KISClient, target: MarketSnapshotTarget,
+    ) -> dict[str, Any]:
+        async with quote_connections(kis_api_client):
+            return await self._read_market_index_row(kis_api_client, target)
+
+    async def _read_market_index_row(
         self, kis_api_client: KISClient, target: MarketSnapshotTarget,
     ) -> dict[str, Any]:
         index_payload_before = await kis_api_client.fetch_market_index_price(

@@ -20,6 +20,7 @@ from app.brokers.kis.client import (
     KISClientError,
     KISConfigurationError,
     KISHTTPError,
+    quote_connections,
 )
 from app.brokers.kis.provider import kis_client
 from app.core.settings import settings
@@ -103,6 +104,7 @@ KIS_REALTIME_PRICE_COLUMNS = (
     'HOUR_CLS_CODE',
     'MRKT_TRTM_CLS_CODE',
     'VI_STND_PRC',
+    'MARKET_CLS_CODE',
 )
 
 
@@ -291,17 +293,18 @@ def parse_realtime_price_message(
         return []
 
     values = payload.split('^')
-    column_count = len(KIS_REALTIME_PRICE_COLUMNS)
-    inferred_count = len(values) // column_count
-    data_count = _parse_data_count(data_count_text, default=inferred_count)
+    data_count = _parse_data_count(data_count_text, default=0)
+    if not data_count or len(values) % data_count:
+        return []
+    # H0STCNT0 in koreainvestment/open-trading-api b0a0d33b (ccnl_krx)
+    # appends MARKET_CLS_CODE to the legacy 46 columns. Never shift the next tick.
+    column_count = len(values) // data_count
+    if column_count not in {46, 47}:
+        return []
     ticks: list[KISRealtimePriceTick] = []
-    for index in range(min(data_count, inferred_count)):
-        start = index * column_count
+    for start in range(0, len(values), column_count):
         row_values = values[start:start + column_count]
-        fields = {
-            column: row_values[column_index] if column_index < len(row_values) else ''
-            for column_index, column in enumerate(KIS_REALTIME_PRICE_COLUMNS)
-        }
+        fields = dict(zip(KIS_REALTIME_PRICE_COLUMNS, row_values))
         tick = parse_realtime_price_fields(fields, received_at=received_at)
         if tick is not None:
             ticks.append(tick)
@@ -406,6 +409,7 @@ class KISRealtimePriceService:
                 'price_messages_received': 0,
                 'prices_ingested': 0,
                 'parse_errors': 0,
+                'invalid_trade_frames': 0,
                 'subscription_refreshes': 0,
                 'source_results_ignored': 0,
                 'subscribe_requests': 0,
@@ -1341,7 +1345,25 @@ class KISRealtimePriceService:
             trigger=f'kis_realtime_price:{trigger}',
         )
 
+    def _fresh_display_tick_locked(self, symbol: str, now: datetime) -> bool:
+        tick = self._prices.get(symbol)
+        freshness = timedelta(seconds=min(2.0, settings.kis_realtime_price_stale_after_seconds))
+        return bool(
+            symbol in self._subscribed_symbols and symbol not in self._limited_symbols
+            and tick and tick.symbol == symbol and not tick.trade_halt
+            and tick.current_price is not None and tick.current_price > 0
+            and tick.bid_price is not None and tick.ask_price is not None
+            and 0 < tick.bid_price <= tick.ask_price
+            and tick.price_as_of.astimezone(KST).date() == now.date()
+            and timedelta(0) <= now - tick.price_as_of <= freshness
+            and timedelta(0) <= now - tick.received_at <= freshness
+        )
+
     async def _run_wait_orderbooks(self) -> None:
+        async with quote_connections(self.client):
+            await self._sample_wait_orderbooks()
+
+    async def _sample_wait_orderbooks(self) -> None:
         from app.agent_context.wait_price_observations import wait_price_observations
 
         previous_confirmation = ''
@@ -1349,7 +1371,11 @@ class KISRealtimePriceService:
             local_now = _utc_now().astimezone(KST)
             wait_symbols = wait_price_observations.symbols(local_now.date())
             with self._state_lock:
-                symbols = sorted(set(wait_symbols) | self._desired_symbols)
+                # WAIT evidence still needs the independent ask/size sample.
+                symbols = sorted(set(wait_symbols) | {
+                    symbol for symbol in self._desired_symbols
+                    if not self._fresh_display_tick_locked(symbol, local_now)
+                })
             if (
                 not symbols or not self._recorded_market_session_is_active()
                 or not datetime_time(9) <= local_now.time() < datetime_time(15, 30)
@@ -2028,6 +2054,8 @@ class KISRealtimePriceService:
         if not ticks:
             with self._state_lock:
                 self._health['metrics']['parse_errors'] += 1
+                if message.startswith(f'0|{self._price_tr_id()}|'):
+                    self._health['metrics']['invalid_trade_frames'] += 1
             return []
         with self._state_lock:
             self._health['metrics']['price_messages_received'] += 1

@@ -554,3 +554,44 @@ def test_display_sampling_covers_non_wait_monitored_symbols_without_execution_ev
             await prices.stop()
 
     asyncio.run(check())
+
+def test_rest_sampling_skips_only_fresh_subscribed_display_ticks(monkeypatch):
+    import asyncio
+
+    from app.quotes import kis_realtime_prices as prices
+
+    now = datetime(2026, 12, 18, 2, 0, tzinfo=timezone.utc)
+    batches = []
+
+    async def fetch(batch):
+        batches.append(batch)
+        return []
+
+    service = KISRealtimePriceService(client=SimpleNamespace(
+        _environment=lambda: 'real', fetch_domestic_multi_quotes=fetch, websocket_url=lambda: 'ws://localhost',
+    ))
+    symbols = ['000001', '000002', '000003', '000004', '000005', '000006', '000007']
+    service._desired_symbols.update(symbols)
+    service._subscribed_symbols.update(symbols[:-1])
+    service._limited_symbols.add(symbols[5])
+    for symbol in symbols:
+        tick = prices.parse_realtime_price_fields({
+            'MKSC_SHRN_ISCD': symbol, 'STCK_CNTG_HOUR': '110000', 'BSOP_DATE': '20261218',
+            'STCK_PRPR': '10000', 'ASKP1': '10010', 'BIDP1': '9990',
+        }, received_at=now)
+        assert tick is not None
+        service._prices[symbol] = tick
+    service._prices['000003'] = replace(service._prices['000003'], price_as_of=now - timedelta(days=1))
+    service._prices['000004'] = replace(service._prices['000004'], received_at=now - timedelta(seconds=20))
+    service._prices['000005'] = replace(service._prices['000005'], bid_price=None)
+    monkeypatch.setattr(prices, '_utc_now', lambda: now)
+    monkeypatch.setattr(service, '_recorded_market_session_is_active', lambda: True)
+    monkeypatch.setattr(wait_price_observations, 'wait_price_observations',
+                        SimpleNamespace(symbols=lambda _: ['000002']))
+
+    async def finish(_):
+        service._stop_requested = True
+
+    monkeypatch.setattr(prices.asyncio, 'sleep', finish)
+    asyncio.run(service._run_wait_orderbooks())
+    assert batches == [symbols[1:]]  # WAIT still sampled even with a new trade.

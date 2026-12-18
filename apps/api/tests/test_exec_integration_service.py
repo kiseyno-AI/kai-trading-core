@@ -1463,6 +1463,48 @@ class MarketRegimeSizingPolicyTests(unittest.TestCase):
         )
 
 
+class DispatchRecoveryReadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_idle_recovery_skips_the_second_plan_read(self) -> None:
+        day = date(2026, 4, 30)
+        calendar = SimpleNamespace(
+            calendar_source='exchange_calendars',
+            calendar_source_status='fallback',
+            calendar_source_error=None,
+        )
+        client = FakeExecClient()
+        service = SignalDeciderExecIntegrationService(client=client)
+        for status, dispatch_status, expected_reads in (
+            (EXECUTION_STATUS_SUBMITTED, 'accepted', 1),
+            (EXECUTION_STATUS_DISPATCH_PENDING_REMOTE_ACK, None, 2),
+            (EXECUTION_STATUS_SUBMITTED, 'pending_remote_ack', 2),
+            ('revocation_manual_review', 'failed', 2),
+        ):
+            row = SignalDeciderExecutionPlanItem(
+                id=1, execution_status=status, eligibility_status='blocked',
+                submission_payload={'exec_dispatch': {'plan_id': 'plan', 'dispatch_status': dispatch_status}},
+            )
+            with (
+                self.subTest(status=status, dispatch_status=dispatch_status),
+                patch.object(settings, 'signal_decider_exec_integration_mode', 'dispatch'),
+                patch.object(settings, 'signal_decider_next_open_enabled', True),
+                patch('app.orders.exec_integration.async_normalize_next_open_target_trade_date', return_value=day),
+                patch('app.orders.exec_integration.async_get_krx_calendar_day', return_value=calendar),
+                patch('app.orders.exec_integration._async_previous_trading_day', return_value=date(2026, 4, 29)),
+                patch.object(service, '_synchronize_open_buy_authority', return_value={}),
+                patch.object(signal_decider_next_open_execution_service, 'list_plan_items', return_value={}),
+                patch('app.orders.exec_integration.session_scope') as scope,
+            ):
+                # A concurrent reconciliation removed the candidate before the second read.
+                session = scope.return_value.__enter__.return_value
+                session.execute.return_value.scalars.return_value.all.side_effect = [[row], []]
+                result = await service.dispatch_next_open_plan(target_trade_date=day, dry_run=False)
+                self.assertEqual(result['summary']['reason'], 'calendar_unavailable')
+                self.assertEqual(session.execute.call_count, expected_reads)
+                session.scalar.assert_not_called()
+                self.assertEqual(client.plan_calls, [])
+                self.assertEqual(client.dispatch_events, [])
+
+
 class ExecIntegrationDashboardCacheTests(unittest.IsolatedAsyncioTestCase):
     async def test_dashboard_payload_build_is_singleflight_per_cache_key(self) -> None:
         service = SignalDeciderExecIntegrationService(client=FakeExecClient())

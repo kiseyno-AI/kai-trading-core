@@ -113,7 +113,7 @@ agent-sized plans remain compatible. See [quantity planning](CORE_QUANTITY_SIZIN
 - `GET /market/snapshot`
 - KIS market rows preserve actual five-bucket breadth counts. A completed same-session master proves an upper bound: `breadth_completeness.status` is `bounded` for partial counts, `verified` for an exact count, and `unverified` for invalid or missing proof. Core and Exec independently validate that proof for each market. Live BUY uses `risk_count_basis="observed_only"` and divides raw advances or declines by `observed_symbol_count` (advances + unchanged + declines). `unobserved_symbol_count` records the coverage gap. Existing thresholds apply without a percentage coverage cutoff.
 - The HTTP response explicitly retains `legs`, per-market limit counts, `breadth_raw_buckets`, `breadth_completeness` and its master evidence, provider date/time, and `index_leg`. These proof fields are optional for legacy payloads and are not synthesized; unknown internal fields stay excluded. Request-time reads retain the existing cache-only behavior and authentication.
-- `GET /market/live-sector-projection?symbol=005930&source_market_date=YYYY-MM-DD`
+- `GET /market/live-sector-projection?symbol=005930&source_market_date=YYYY-MM-DD[&identity_only=true]`
 - `GET /quotes/tracked`
 - `GET /quotes/realtime/monitored?refresh_symbols=false`
 - `GET /quotes/realtime/monitored/stream`
@@ -284,6 +284,7 @@ agent-sized plans remain compatible. See [quantity planning](CORE_QUANTITY_SIZIN
 - Korea Exim quota exhaustion is now sticky for the same search date within the persisted refresh state: once a refresh records `result=4`, later due refreshes reuse cached or missing USD/KRW state for that date instead of retrying Korea Exim immediately.
 
 ## Live sector projection notes
+- Optional `identity_only=true` requests account exposure classification. Core checks the same source date and PyKRX membership proof, then returns `status=identity_only` and `source=core_verified_pykrx_sector_identity` without fetching the benchmark, peer ticks or minute bars. Live returns and `observed_at` stay null. A failed check returns `unavailable`. Omit the flag for active entry evidence.
 - `GET /market/live-sector-projection` is a read-only, per-symbol current-session projection. The caller must supply the exact PyKRX mapping date through `source_market_date`; Core does not silently substitute a different mapping snapshot.
 - Sector identity and prior-session market-cap weights come only from a complete `source=pykrx` sector-classification snapshot whose market-wide symbol count and membership SHA-256 match the stored PyKRX reference proof.
 - Core starts with up to eight highest-market-cap sector members and expands that deterministic prefix only until selected market-cap coverage reaches 60%, bounded by 33 members by default. It exposes both selected and live quote market-cap coverage; a projection is `ready` only when each ratio is at least 60%. An explicit smaller cohort cap remains authoritative, and insufficient bounded coverage stays unavailable.
