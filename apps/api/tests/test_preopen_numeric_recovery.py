@@ -145,3 +145,105 @@ def test_preopen_does_not_replay_a_skip_for_another_session(preopen):
     stages['market_risk_filter']['details']['result_summary']['market_date'] = '2026-12-17'
     resume()
     assert run.call_args.kwargs['stages'] == list(DUE[1:])
+
+
+@pytest.fixture
+def closed_session(preopen):
+    from app.eod import pykrx_pipeline_runner as runner
+
+    resume, stages, market, previous, attempts, run, _ = preopen
+    market.market = 'KRX'
+    market.state = 'WEEKEND'
+    market.is_trading_day = False
+    market.server_time = '2026-12-19T05:00:00+09:00'
+    market.current_calendar_date = '2026-12-19'
+    market.latest_valid_trading_date = FRIDAY
+    market.calendar_source = 'kis_chk_holiday'
+    market.calendar_source_status = 'ok'
+    market.calendar_source_error = None
+    clock = datetime.fromisoformat(market.server_time)
+    with patch('app.eod.finality.current_krx_datetime', return_value=clock):
+        yield resume, market, previous, attempts, run, runner
+
+
+@pytest.mark.parametrize('state', ['WEEKEND', 'HOLIDAY'])
+def test_confirmed_closed_session_resumes_only_frozen_numeric_work(closed_session, state):
+    resume, market, previous, _, run, _ = closed_session
+    market.state = state
+    resume()
+    run.assert_called_once()
+    request = run.call_args.kwargs
+    assert request['stages'] == list(DUE)
+    assert request['symbols'] == request['exact_membership_symbols'] == SYMBOLS
+    assert request['point_in_time_recovery'] and not request['force']
+    assert request['reused_eod_collection_run_id'] == 625
+    assert request['provider_admission_fence_owned']
+    previous.assert_called_with(date(2026, 12, 19), allow_fallback=False)
+
+
+@pytest.mark.parametrize('change', [
+    {'state': 'OPEN'}, {'is_open': True}, {'is_trading_day': True}, {'market': 'US'},
+    {'calendar_source': 'exchange_calendars'}, {'calendar_source_status': 'fallback'},
+    {'calendar_source_error': 'stale'}, {'latest_valid_trading_date': '2026-12-17'},
+    {'current_calendar_date': '2026-12-20'}, {'server_time': '2026-12-20T08:00:00+09:00'},
+    {'server_time': 'invalid'},
+])
+def test_closed_session_rejects_unconfirmed_or_stale_clock(closed_session, change):
+    resume, market, _, _, run, _ = closed_session
+    vars(market).update(change)
+    resume()
+    run.assert_not_called()
+
+
+def test_closed_session_rechecks_before_launch_and_rejects_gaps(closed_session):
+    resume, market, previous, attempts, run, _ = closed_session
+    previous.side_effect = RuntimeError('holiday not verified')
+    resume()
+    run.assert_not_called()
+    previous.side_effect = None
+    previous.return_value = date(2026, 12, 17)
+    resume()
+    run.assert_not_called()
+    previous.return_value = date.fromisoformat(FRIDAY)
+
+    def close_window(**kwargs):
+        market.state = 'OPEN'
+        return 1
+
+    attempts.side_effect = close_window
+    resume()
+    attempts.assert_called()
+    run.assert_not_called()
+
+
+def test_break_requires_linked_locked_stage_and_uses_stored_signals(closed_session):
+    from app.eod import daily_pipeline_stages as stages
+
+    _, market, _, _, _, runner = closed_session
+    for stage_id in (*DUE, 'market_risk_snapshots', 'intraday_snapshots', 'macro_context_refresh'):
+        assert runner.should_skip_point_in_time_current_only_stage(
+            stage_id=stage_id, market_date=FRIDAY, market=market,
+        )
+    kwargs = dict(
+        market_date=FRIDAY, symbols=SYMBOLS, markets=['KOSPI'], force=False,
+        bypass_prerequisite_gate=False, fs_div='CFS', symbol_limit=None, symbol_offset=0,
+        capture_limit=500, retry_cycles=None, feedback_max_cycles=3, feedback_outer_batch_size=20,
+        reuse_existing_feedback=True, point_in_time_recovery=True,
+        run_id=625, provider_admission_fence_owned=True, exact_scope_symbols=SYMBOLS,
+    )
+    ds = daily_pipeline_stage_service
+    with (
+        patch.object(stages, 'get_market_state', return_value=market),
+        patch.object(ds, '_required_provider_blocked_stage_result', return_value=None),
+        patch.object(stages.daily_signal_feature_service, 'refresh_for_market_date', side_effect=AssertionError),
+        patch.object(stages.daily_signal_feature_service, 'rebuild_stored_owned_fallback_for_market_date',
+                     return_value={'status': 'completed'}) as stored,
+    ):
+        for change in ({'run_id': None}, {'run_id': -1}, {'run_id': True},
+                       {'provider_admission_fence_owned': False}, {'force': True},
+                       {'exact_scope_symbols': None}, {'exact_scope_symbols': []}):
+            assert ds._execute_stage('signal_features', **{**kwargs, **change})['safe_skip']
+        for stage_id in ('market_risk_snapshots', 'intraday_snapshots', 'macro_context_refresh'):
+            assert ds._execute_stage(stage_id, **kwargs)['safe_skip']
+        assert ds._execute_stage('signal_features', **kwargs)['status'] == 'completed'
+        stored.assert_called_once_with(market_date=FRIDAY, exact_symbols=SYMBOLS)
