@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -9,7 +10,7 @@ from enum import StrEnum
 from time import monotonic
 
 from app.core.settings import settings
-from app.eod.daily_pipeline_outcomes import daily_pipeline_outcome_is_satisfied
+from app.eod.historical_recovery import run_historical_recovery
 from app.eod.pykrx_backfill import DEFAULT_MARKETS, PYKRX_BACKFILL_SERVICE
 from app.eod.pykrx_pipeline_support import (
     build_daily_skip_result,
@@ -33,15 +34,6 @@ _INCOMPLETE_UNIVERSE_RETRY_BASE_MINUTES = 30
 _INCOMPLETE_UNIVERSE_RETRY_MAX_MINUTES = 240
 _RECOVERY_WINDOW_SESSION_COUNT = 5
 _HISTORICAL_RECOVERY_RETRY_SECONDS = 30 * 60
-_RECOVERY_IN_PROGRESS_REASONS = frozenset(
-    {
-        'already_running',
-        'followup_recovery_already_running',
-        'overlapping_run_already_active',
-        'pipeline_run_ownership_lost',
-        'stale_run_requires_explicit_reconciliation',
-    }
-)
 
 
 class RecoveryOnlyScheduleDisposition(StrEnum):
@@ -86,41 +78,6 @@ def _scheduled_pipeline_result_status(result: dict) -> str:
     return 'completed' if result.get('triggered') else 'skipped'
 
 
-def _historical_recovery_stalled(result: dict) -> bool:
-    if (
-        result.get('status') in {'running', 'queued'}
-        or result.get('reason') in _RECOVERY_IN_PROGRESS_REASONS
-    ):
-        return False
-    # Idempotent success can still leave the same historical candidate at the
-    # head of the queue. Give the latest session a turn before checking again.
-    if result.get('triggered') is False or not daily_pipeline_outcome_is_satisfied(result):
-        return True
-
-    recovery = result.get('followup_recovery') or {}
-    convergence = recovery.get('state_convergence') or {}
-    if convergence.get('updated') is False:
-        return True
-
-    # A full run's top-level status can describe only price collection.
-    for key in (
-        'fundamentals_followup',
-        'piotroski_filter_followup',
-        'factor_scoring_followup',
-        'signal_feature_followup',
-        'feedback_followup',
-        'signal_decider_followup',
-        'next_open_execution_plan_followup',
-    ):
-        followup = result.get(key) or {}
-        if followup.get('status') in {
-            'blocked', 'failed', 'waiting', 'interrupted', 'abandoned',
-            'partial', 'completed_with_errors',
-        } and not daily_pipeline_outcome_is_satisfied(followup):
-            return True
-    return False
-
-
 def _parse_markets(raw: str | None) -> tuple[str, ...]:
     if not raw:
         return DEFAULT_MARKETS
@@ -136,11 +93,9 @@ def _terminal_run_skip_reason(run: dict | None) -> str | None:
         return 'already_completed'
     if status != 'completed_with_errors':
         return None
-    metadata = (
-        run.get('run_metadata')
-        if isinstance(run.get('run_metadata'), dict)
-        else {}
-    )
+    metadata = run.get('run_metadata')
+    if not isinstance(metadata, dict):
+        metadata = {}
     retry_symbols = {
         str(symbol).strip()
         for key in (
@@ -210,10 +165,14 @@ class AutoPykrxEODState:
 
 
 class AutoPykrxEODScheduler:
-    def __init__(self) -> None:
+    def __init__(
+        self, *, historical_recovery: Callable[[str], Awaitable[None]] | None = None,
+    ) -> None:
         self._task: asyncio.Task | None = None
         self._state = AutoPykrxEODState()
-        self._historical_deferral: tuple[str, float] | None = None
+        self._historical_recovery = historical_recovery
+        self._history_task: asyncio.Task | None = None
+        self._history_next_check = 0.0
 
     @property
     def state(self) -> AutoPykrxEODState:
@@ -223,7 +182,30 @@ class AutoPykrxEODScheduler:
         self._state.enabled = settings.eod_auto_pykrx_enabled
         return self._state.snapshot()
 
+    def _start_history_if_idle(self, latest: str) -> None:
+        if self._historical_recovery is None or monotonic() < self._history_next_check:
+            return
+        if self._history_task and not self._history_task.done():
+            return
+        self._history_next_check = monotonic() + _HISTORICAL_RECOVERY_RETRY_SECONDS
+        self._history_task = asyncio.create_task(
+            self._run_history(latest), name='krx-history-maintenance',
+        )
+
+    async def _run_history(self, latest: str) -> None:
+        # The historical worker owns neither the daily status nor its backoff.
+        try:
+            if self._historical_recovery is not None:
+                await self._historical_recovery(latest)
+        except Exception:
+            logger.exception('Historical numeric repair failed before %s', latest)
+
     async def stop(self) -> None:
+        if self._history_task:
+            self._history_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._history_task
+            self._history_task = None
         if self._task:
             self._task.cancel()
             with suppress(asyncio.CancelledError):
@@ -309,7 +291,27 @@ class AutoPykrxEODScheduler:
             self._task = None
             self._state.active_task = False
 
+        if market.state == 'CLOSED' and not market.session_close_at:
+            self._state.last_status = 'idle'
+            self._state.last_reason = 'missing_session_close'
+            return None
+
+        if market.state == 'CLOSED':
+            close_at = datetime.fromisoformat(market.session_close_at)
+            eligible_at = close_at + timedelta(
+                minutes=settings.eod_auto_pykrx_after_close_minutes
+            )
+            if datetime.now(KST) < eligible_at:
+                self._state.last_status = 'idle'
+                self._state.last_reason = f'waiting_until:{eligible_at.isoformat()}'
+                return (
+                    RecoveryOnlyScheduleDisposition.DUE_BLOCKED
+                    if recovery_only
+                    else None
+                )
+
         previous_session_date = None
+        source_run = None
         uncollected_previous_session = None
         historical_classifications = ()
         current_source_terminal_ready = None
@@ -319,30 +321,29 @@ class AutoPykrxEODScheduler:
                 if market.is_trading_day
                 else market.latest_valid_trading_date or current_market_date
             )
-            defer_history = (
-                not recovery_only
-                and market.state in {'CLOSED', 'WEEKEND', 'HOLIDAY'}
-                and self._historical_deferral is not None
-                and self._historical_deferral[0] == recovery_window_latest_date
-                and monotonic() < self._historical_deferral[1]
+            classify = (
+                recovery_only and market.state in {'PREOPEN', 'OPEN'}
+                and settings.eod_auto_pykrx_expired_current_only_admission_enabled
             )
-            if defer_history:
-                recovery_window_start_date = recovery_window_latest_date
-            else:
+            recovery_window_start_date = recovery_window_latest_date
+            if recovery_only and market.state == 'PREOPEN':
+                previous_session_date = await async_previous_krx_trading_date(
+                    date.fromisoformat(current_market_date), allow_fallback=not classify,
+                )
+                if previous_session_date is None or previous_session_date.isoformat() >= current_market_date:
+                    self._state.last_status = 'blocked'
+                    self._state.last_reason = 'previous_session_calendar_unavailable'
+                    return RecoveryOnlyScheduleDisposition.UNKNOWN
+                recovery_window_start_date = previous_session_date.isoformat()
+                recovery_window_latest_date = recovery_window_start_date
+            elif recovery_only and market.state == 'OPEN':
+                # Explicit diagnostics only. Trading ticks never request this report.
                 recovery_window_start_date = await _oldest_recovery_window_date(
                     recovery_window_latest_date
                 )
-            recovery_target = await asyncio.to_thread(
-                load_oldest_outstanding_auto_eod_recovery_target,
-                on_or_after=recovery_window_start_date,
-                on_or_before=recovery_window_latest_date,
-                numeric_only=True,
-            )
-            if (
-                recovery_only and market.state in {'PREOPEN', 'OPEN'}
-                and settings.eod_auto_pykrx_expired_current_only_admission_enabled
-            ):
-                source_date = await async_previous_krx_trading_date(
+
+            if classify:
+                source_date = previous_session_date or await async_previous_krx_trading_date(
                     date.fromisoformat(current_market_date), allow_fallback=False,
                 )
                 source_run = await asyncio.to_thread(
@@ -369,62 +370,45 @@ class AutoPykrxEODScheduler:
                         'current_source_terminal_ready': current_source_terminal_ready,
                     },
                 }
-            if recovery_only and market.state == 'PREOPEN':
-                previous_session_date = await async_previous_krx_trading_date(
-                    date.fromisoformat(current_market_date),
-                    allow_fallback=True,
+            else:
+                recovery_target = await asyncio.to_thread(
+                    load_oldest_outstanding_auto_eod_recovery_target,
+                    on_or_after=recovery_window_start_date,
+                    on_or_before=recovery_window_latest_date,
+                    numeric_only=True,
                 )
-                if previous_session_date is None:
-                    self._state.last_status = 'blocked'
-                    self._state.last_reason = 'previous_session_calendar_unavailable'
-                    return RecoveryOnlyScheduleDisposition.UNKNOWN
-                if (
-                    recovery_target is None
-                    or recovery_target.trade_date != previous_session_date.isoformat()
-                ):
-                    previous_date = previous_session_date.isoformat()
-                    previous_target = await asyncio.to_thread(
-                        load_oldest_outstanding_auto_eod_recovery_target,
-                        on_or_after=previous_date,
-                        on_or_before=previous_date,
-                        numeric_only=True,
+            # Never dispatch outside this session, including stale caller evidence.
+            if recovery_target and not (
+                recovery_window_start_date <= recovery_target.trade_date <= recovery_window_latest_date
+            ):
+                if market.state in {'WEEKEND', 'HOLIDAY'}:
+                    self._state.last_status = 'idle'
+                    self._state.last_reason = 'no_latest_recovery_target'
+                    return None
+                recovery_target = None
+            if previous_session_date is not None and recovery_target is None:
+                previous_date = previous_session_date.isoformat()
+                previous_run = source_run if classify else await asyncio.to_thread(
+                    load_latest_eod_collection_run, market='KRX', trade_date=previous_date,
+                    source='pykrx', automatic_only=True,
+                )
+                previous_run = previous_run or {}
+                previous_metadata = previous_run.get('run_metadata') or {}
+                previous_total = int(previous_run.get('symbols_total') or 0)
+                previous_complete = (
+                    previous_metadata.get('mode') == 'daily_auto'
+                    and str(previous_run.get('trigger') or '').startswith('auto_')
+                    and previous_total > 0
+                    and int(previous_run.get('symbols_succeeded') or 0) == previous_total
+                    and _terminal_run_skip_reason(previous_run) is not None
+                )
+                if not previous_complete:
+                    uncollected_previous_session = previous_date
+                elif market.is_trading_day and getattr(market, 'is_open', None) is not True:
+                    recovery_target = await asyncio.to_thread(
+                        load_completed_preopen_numeric_recovery_target,
+                        trade_date=previous_session_date, eod_run=previous_run,
                     )
-                    if previous_target is not None:
-                        recovery_target = previous_target
-                    else:
-                        previous_run = await asyncio.to_thread(
-                            load_latest_eod_collection_run,
-                            market='KRX',
-                            trade_date=previous_date,
-                            source='pykrx',
-                            **(
-                                {'automatic_only': True}
-                                if settings.eod_auto_pykrx_expired_current_only_admission_enabled else {}
-                            ),
-                        )
-                        previous_metadata = (previous_run or {}).get('run_metadata') or {}
-                        previous_total = int((previous_run or {}).get('symbols_total') or 0)
-                        previous_complete = (
-                            previous_metadata.get('mode') == 'daily_auto'
-                            and str(previous_run.get('trigger') or '').startswith('auto_')
-                            and previous_total > 0
-                            and int(previous_run.get('symbols_succeeded') or 0) == previous_total
-                            and _terminal_run_skip_reason(previous_run) is not None
-                        )
-                        if not previous_complete:
-                            recovery_target = None
-                            uncollected_previous_session = previous_date
-                        elif (
-                            market.is_trading_day and previous_date < current_market_date
-                            and getattr(market, 'is_open', None) is not True
-                        ):
-                            preopen_target = await asyncio.to_thread(
-                                load_completed_preopen_numeric_recovery_target,
-                                trade_date=previous_session_date,
-                                eod_run=previous_run,
-                            )
-                            if preopen_target is not None:
-                                recovery_target = preopen_target
         except Exception as exc:
             logger.exception('Could not inspect automatic EOD recovery state: %s', exc)
             self._state.last_status = 'blocked'
@@ -524,12 +508,7 @@ class AutoPykrxEODScheduler:
                     else 'partial'
                 )
                 self._state.last_reason = terminal_skip_reason
-                return None
-            if defer_history:
-                # A stalled older target does not authorize a fresh whole-day
-                # collection or agent run for an unproven weekend fallback.
-                self._state.last_status = 'idle'
-                self._state.last_reason = 'no_latest_recovery_target'
+                self._start_history_if_idle(target_market_date)
                 return None
 
         configured_markets = _parse_markets(settings.eod_auto_pykrx_markets)
@@ -561,25 +540,6 @@ class AutoPykrxEODScheduler:
             self._state.last_status = 'idle'
             self._state.last_reason = 'missing_latest_valid_trading_date'
             return None
-
-        if market.state == 'CLOSED' and not market.session_close_at:
-            self._state.last_status = 'idle'
-            self._state.last_reason = 'missing_session_close'
-            return None
-
-        if market.state == 'CLOSED':
-            close_at = datetime.fromisoformat(market.session_close_at)
-            eligible_at = close_at + timedelta(
-                minutes=settings.eod_auto_pykrx_after_close_minutes
-            )
-            if datetime.now(KST) < eligible_at:
-                self._state.last_status = 'idle'
-                self._state.last_reason = f'waiting_until:{eligible_at.isoformat()}'
-                return (
-                    RecoveryOnlyScheduleDisposition.DUE_BLOCKED
-                    if recovery_only
-                    else None
-                )
 
         if expected_market_state is not None:
             latest_market = await async_get_market_state()
@@ -619,12 +579,6 @@ class AutoPykrxEODScheduler:
                     if recovery_target is not None
                     else {}
                 ),
-                **(
-                    {'fallback_market_date': recovery_window_latest_date}
-                    if older_recovery_due and not recovery_only
-                    and target_market_date < recovery_window_latest_date
-                    else {}
-                ),
             ),
             name='auto-pykrx-eod',
         )
@@ -641,7 +595,6 @@ class AutoPykrxEODScheduler:
         markets: tuple[str, ...] | None = None,
         point_in_time_recovery: bool = False,
         recovery_eod_run_id: int | None = None,
-        fallback_market_date: str | None = None,
     ) -> None:
         resolved_markets = markets or _parse_markets(settings.eod_auto_pykrx_markets)
         try:
@@ -663,12 +616,12 @@ class AutoPykrxEODScheduler:
             self._state.last_result = compact_daily_pipeline_result(result)
             self._state.last_status = _scheduled_pipeline_result_status(result)
             self._state.last_reason = result.get('reason') or result.get('status')
-            if fallback_market_date is not None and _historical_recovery_stalled(result):
-                self._defer_history(fallback_market_date)
+            if not point_in_time_recovery and result.get('reason') in {
+                'already_completed', 'already_completed_with_errors',
+            }:
+                self._start_history_if_idle(market_date)
         except Exception as exc:
             logger.exception('Automatic pykrx EOD scheduler failed for %s: %s', market_date, exc)
-            if fallback_market_date is not None:
-                self._defer_history(fallback_market_date)
             error_message = str(exc)
             if error_message.startswith(_INCOMPLETE_UNIVERSE_ERROR_PREFIX):
                 same_failure_scope = (
@@ -705,11 +658,6 @@ class AutoPykrxEODScheduler:
             self._state.active_task = False
             self._state.last_completed_at = _utcnow()
 
-    def _defer_history(self, latest_session: str) -> None:
-        self._historical_deferral = (
-            latest_session, monotonic() + _HISTORICAL_RECOVERY_RETRY_SECONDS,
-        )
-
     def _clear_preflight_backoff(self) -> None:
         self._state.preflight_failure_market_date = None
         self._state.preflight_failure_markets = ()
@@ -717,4 +665,4 @@ class AutoPykrxEODScheduler:
         self._state.preflight_retry_not_before = None
 
 
-auto_pykrx_eod_scheduler = AutoPykrxEODScheduler()
+auto_pykrx_eod_scheduler = AutoPykrxEODScheduler(historical_recovery=run_historical_recovery)

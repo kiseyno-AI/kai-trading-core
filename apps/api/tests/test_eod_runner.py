@@ -1958,9 +1958,7 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
             RecoveryOnlyScheduleDisposition.UNKNOWN,
         )
 
-        self.schedule_recovery_if_due.assert_awaited_once_with(
-            expected_market_state='OPEN'
-        )
+        self.schedule_recovery_if_due.assert_not_called()
         self.assertEqual(calls['market_clock'].await_count, 2)
         calls['refresh_master'].assert_called_once_with()
         calls['refresh_snapshot'].assert_awaited_once()
@@ -1983,9 +1981,7 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
             RecoveryOnlyScheduleDisposition.DUE_BLOCKED,
         )
 
-        self.schedule_recovery_if_due.assert_awaited_once_with(
-            expected_market_state='OPEN'
-        )
+        self.schedule_recovery_if_due.assert_not_called()
         calls['refresh_master'].assert_called_once_with()
         calls['refresh_snapshot'].assert_awaited_once()
         calls['dispatch_plan'].assert_not_awaited()
@@ -2102,9 +2098,7 @@ class EODBackgroundRunnerTests(unittest.IsolatedAsyncioTestCase):
             RecoveryOnlyScheduleDisposition.NO_DEBT,
         )
 
-        self.schedule_recovery_if_due.assert_awaited_once_with(
-            expected_market_state='OPEN'
-        )
+        self.schedule_recovery_if_due.assert_not_called()
         self.assertEqual(calls['market_clock'].await_count, 2)
         calls['refresh_master'].assert_called_once_with()
         calls['refresh_snapshot'].assert_awaited_once()
