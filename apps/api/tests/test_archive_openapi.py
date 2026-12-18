@@ -250,7 +250,8 @@ def test_isolated_interpreter_import_has_no_trading_dependencies():
     subprocess.run([sys.executable, '-I', '-B', '-c', """
 import sys
 sys.path.insert(0,sys.argv[1])
-from app.krx_archive import openapi, history, flow, filings, risk, supplements, validation, gaps
+from app.krx_archive import (openapi, history, flow, filings, risk, supplements, validation, gaps,
+                             membership, index_closes, plan)
 assert not any(name.startswith(('app.db', 'app.core.settings', 'app.brokers', 'app.agent_context',
                                 'app.main', 'app.eod', 'app.execution')) for name in sys.modules)
 """, str(Path(__file__).resolve().parents[1])], check=True)
@@ -259,7 +260,7 @@ assert not any(name.startswith(('app.db', 'app.core.settings', 'app.brokers', 'a
 def test_queue_resumes_one_at_a_time_and_keeps_the_same_meter(session, tmp_path, capsys):
     root, send = session
     plan = tmp_path / 'gaps.csv'
-    plan.write_text('day,market,reason\n2020-12-18,kospi,extension\n2020-12-17,kospi,extension\n')
+    plan.write_text('day,market,reason,expected_closes\n2020-12-18,kospi,extension,\n2020-12-17,kospi,extension,\n')
     args = ['--archive', str(root), '--plan', str(plan)]
     assert openapi.main(args) == 0
     assert '2020-12-18' in capsys.readouterr().out
@@ -286,7 +287,7 @@ def test_queue_resumes_one_at_a_time_and_keeps_the_same_meter(session, tmp_path,
 def test_plan_fails_before_first_call_if_any_row_is_invalid(session, tmp_path, bad):
     root, send = session
     plan = tmp_path / 'invalid.csv'
-    plan.write_text('day,market,reason\n2020-12-18,kospi,extension\n' + bad + '\n')
+    plan.write_text('day,market,reason,expected_closes\n2020-12-18,kospi,extension,\n' + bad + ',\n')
     assert openapi.main(['--archive', str(root), '--plan', str(plan), '--fetch', '--idle-confirmed']) == 1
     send.assert_not_called()
 
@@ -294,9 +295,56 @@ def test_plan_fails_before_first_call_if_any_row_is_invalid(session, tmp_path, b
 def test_existing_inconsistent_snapshot_never_triggers_another_request(session, tmp_path):
     root, send = session
     plan = tmp_path / 'gaps.csv'
-    plan.write_text('day,market,reason\n2020-12-18,kospi,extension\n2020-12-17,kospi,extension\n')
+    plan.write_text('day,market,reason,expected_closes\n2020-12-18,kospi,extension,\n2020-12-17,kospi,extension,\n')
     file = root / 'krx-openapi/2020-12-18/kospi.json'
     file.parent.mkdir(parents=True)
     file.write_text('{}')
     assert openapi.main(['--archive', str(root), '--plan', str(plan), '--fetch', '--idle-confirmed']) == 1
     send.assert_not_called()
+
+
+def test_anchor_stops_a_mismatched_provider_series_without_overwriting_or_retrying(session, tmp_path):
+    import csv
+    root, send = session
+    plan = tmp_path / 'etf.csv'
+    with plan.open('w', newline='') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(['day', 'market', 'reason', 'expected_closes'])
+        writer.writerow(['2020-12-17', 'etf', 'overlap', '{"069500":71000}'])
+        writer.writerow(['2020-12-18', 'etf', 'missing', ''])
+    fetch = ['--archive', str(root), '--plan', str(plan), '--fetch', '--idle-confirmed']
+    send.return_value = httpx.Response(200, json={'OutBlock_1': [
+        _stock(BAS_DD='20201217', ISU_CD='069500', NAV='70000')]})
+    assert openapi.main(fetch) == 1
+    openapi._now.return_value += timedelta(minutes=2)
+    assert openapi.main(fetch) == 1
+    assert (root / 'krx-openapi/2020-12-17/etf.json').exists()
+    send.assert_called_once()
+
+
+def test_confirmed_anchor_is_not_reparsed_until_it_changes(session, tmp_path, monkeypatch):
+    import csv
+    root, send = session
+    plan = tmp_path / 'etf.csv'
+    with plan.open('w', newline='') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(['day', 'market', 'reason', 'expected_closes'])
+        writer.writerow(['2020-12-17', 'etf', 'overlap', '{"069500":70000}'])
+        writer.writerow(['2020-12-18', 'etf', 'missing', ''])
+    fetch = ['--archive', str(root), '--plan', str(plan), '--fetch', '--idle-confirmed']
+    read = Mock(wraps=openapi.read_snapshot)
+    monkeypatch.setattr(openapi, 'read_snapshot', read)
+    send.return_value = httpx.Response(200, json={'OutBlock_1': [
+        _stock(BAS_DD='20201217', ISU_CD='069500', NAV='70000')]})
+    assert openapi.main(fetch) == 0
+    openapi._now.return_value += timedelta(minutes=2)
+    send.return_value = httpx.Response(200, json={'OutBlock_1': [_stock(ISU_CD='069500', NAV='70000')]})
+    assert openapi.main(fetch) == 0
+    assert openapi.main(fetch) == 0
+    assert read.call_count == 1
+    plan.write_text(plan.read_text().replace('70000', '71000'))
+    assert openapi.main(fetch) == 1
+    plan.write_text(plan.read_text().replace('71000', '70000'))
+    (root / 'krx-openapi/2020-12-17/etf.json').write_text('{}')
+    assert openapi.main(fetch) == 1
+    assert send.call_count == 2

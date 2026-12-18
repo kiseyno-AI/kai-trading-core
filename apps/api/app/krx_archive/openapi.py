@@ -10,6 +10,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -144,21 +145,41 @@ def _requests(path: Path):
     today = _now().date()
     eligible = {d.isoformat() for d in trading_days(FIRST_DAY, today - timedelta(days=1))}
     requests = {}
+    has_anchor = False
     with path.open(encoding='utf-8', newline='') as stream:
         reader = csv.reader(stream, strict=True)
-        if next(reader, None) != ['day', 'market', 'reason']:
+        if next(reader, None) != ['day', 'market', 'reason', 'expected_closes']:
             raise _Refused('invalid plan columns')
-        for day, market, reason in reader:
+        for day, market, reason, reference in reader:
             if (day not in eligible or market not in PATHS or (day, market) in requests
                     or (reason != 'extension' and not (market == 'etf' and reason in ('overlap', 'missing')))):
                 raise _Refused('invalid or duplicate session')
-            requests[day, market] = reason
+            expected = {}
+            if reason == 'overlap':
+                expected = json.loads(reference)
+                if (requests or not isinstance(expected, dict) or not expected or any(
+                    not re.fullmatch(r'[0-9A-Z]{6}', code) or type(value) is not int or value <= 0
+                    for code, value in expected.items()
+                )):
+                    raise _Refused('invalid reference prices')
+                has_anchor = True
+            elif reference or (reason == 'missing' and not has_anchor):
+                raise _Refused('missing or misplaced reference')
+            requests[day, market] = reason, expected
     return requests
 
 
-def _fingerprint(path):
+def _fingerprint(path, expected):
     stat = path.stat()
-    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, expected]
+
+
+def _verify(path, day, market, expected):
+    records = read_snapshot(path, date.fromisoformat(day), market)
+    if expected:
+        closes = {row[2]: row[7] for row in records}
+        if any(closes.get(ticker) != close for ticker, close in expected.items()):
+            raise _Refused('reference close mismatch, review the isolated response')
 
 
 def _advance(args: argparse.Namespace) -> str:
@@ -173,21 +194,23 @@ def _advance(args: argparse.Namespace) -> str:
     verified = json.loads(receipt.read_bytes()) if receipt.exists() else {}
     if not isinstance(verified, dict):
         raise _Refused('invalid queue state')
-    for i, ((day, market), reason) in enumerate(jobs.items(), 1):
+    for i, ((day, market), (reason, expected)) in enumerate(jobs.items(), 1):
         path = base / day / f'{market}.json'
         if path.parent.is_symlink() or path.is_symlink():
             raise _Refused('unsafe snapshot')
         identifier = f'{day}/{market}'
         if path.exists():
-            fingerprint = _fingerprint(path)
+            fingerprint = _fingerprint(path, expected)
             if verified.get(identifier) != fingerprint:
-                read_snapshot(path, date.fromisoformat(day), market)
+                _verify(path, day, market, expected)
                 verified[identifier] = fingerprint
             continue
         args.date, args.market = date.fromisoformat(day), market
         result = _capture(args)
         if result == 'saved':
-            verified[identifier] = _fingerprint(path)
+            if expected:
+                _verify(path, day, market, expected)
+            verified[identifier] = _fingerprint(path, expected)
             write_checkpoint(receipt, verified)
         return f'{result} {identifier} {reason} {i}/{len(jobs)}'
     return f'complete {len(jobs)}'

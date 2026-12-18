@@ -69,10 +69,14 @@ def build_plan(root: Path, covered_from: date, etfs: list[str]):
         overlap = [d for d, ok in zip(days, valid.all(axis=0)) if covered_from <= d < min(missing) and ok]
         if not overlap:
             raise ValueError('no common ETF session before the gap')
-        result.append((overlap[-1].isoformat(), 'etf', 'overlap'))
-        result.extend((d.isoformat(), 'etf', 'missing') for d in sorted(missing, reverse=True))
+        closes = values[:, days.index(overlap[-1])]
+        if not all(float(x).is_integer() for x in closes):
+            raise ValueError('expected whole-won reference closes')
+        expected = json.dumps(dict(zip(etfs, map(int, closes))), sort_keys=True)
+        result.append((overlap[-1].isoformat(), 'etf', 'overlap', expected))
+        result.extend((d.isoformat(), 'etf', 'missing', '') for d in sorted(missing, reverse=True))
     # Admit a contiguous extension nearest the research window, never issue one call per symbol.
-    result.extend((d.isoformat(), market, 'extension') for d in reversed(calendar)
+    result.extend((d.isoformat(), market, 'extension', '') for d in reversed(calendar)
                   if d < covered_from for market in PATHS)
     return result
 
@@ -87,7 +91,7 @@ def main(argv=None):
     rows = build_plan(args.replay, args.covered_from, args.etf)
     with tempfile.NamedTemporaryFile(dir=args.output.parent, mode='w', newline='') as tmp:
         writer = csv.writer(tmp)
-        writer.writerow(['day', 'market', 'reason'])
+        writer.writerow(['day', 'market', 'reason', 'expected_closes'])
         writer.writerows(rows)
         tmp.flush()
         os.fsync(tmp.fileno())

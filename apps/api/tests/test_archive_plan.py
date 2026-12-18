@@ -22,10 +22,10 @@ def panel(root):
 def test_verified_panel_coalesces_etf_holes_by_day_and_excludes_prelisting(tmp_path):
     panel(tmp_path)
     plan = build_plan(tmp_path, date(2010, 1, 6), ['069500', '229200'])
-    assert plan[:3] == [('2010-01-07', 'etf', 'overlap'),
-                        ('2010-01-12', 'etf', 'missing'), ('2010-01-08', 'etf', 'missing')]
-    assert {d for d, m, why in plan if why == 'extension'} == {'2010-01-04', '2010-01-05'}
-    assert len(plan) == len(set((d, m) for d, m, _ in plan)) == 13
+    assert plan[:3] == [('2010-01-07', 'etf', 'overlap', '{"069500": 11, "229200": 12}'),
+                        ('2010-01-12', 'etf', 'missing', ''), ('2010-01-08', 'etf', 'missing', '')]
+    assert {d for d, m, why, _ in plan if why == 'extension'} == {'2010-01-04', '2010-01-05'}
+    assert len(plan) == len(set((d, m) for d, m, _, _ in plan)) == 13
     with pytest.raises(ValueError):
         build_plan(tmp_path, date(2010, 1, 6), ['999999'])
     (tmp_path / 'universe.csv').write_text('changed')
