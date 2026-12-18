@@ -8590,8 +8590,11 @@ class PykrxBackfillService:
                 if (
                     stage_id in recovery_scope and isinstance(row, Mapping)
                     and row.get('status') == 'completed' and row.get('failed', 0) == 0
-                    and row.get('market_date', market_date) == market_date
-                    and row.get('pipeline_run_id', pipeline_run.get('id')) == pipeline_run.get('id')
+                    and (not numeric_only or (
+                        row.get('market_date') == market_date
+                        and row.get('pipeline_run_id') == pipeline_run.get('id')
+                        and row.get('pipeline_run_id') is not None
+                    ))
                     and _is_canonical_point_in_time_current_only_skip(
                         _stage_result_summary(row), stage_id=stage_id, market_date=market_date,
                     )

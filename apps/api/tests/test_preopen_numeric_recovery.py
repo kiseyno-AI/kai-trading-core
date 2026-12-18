@@ -35,6 +35,7 @@ def preopen():
     stages = {stage: {'status': 'completed'} for stage in core.AUTO_DAILY_TRACKED_STAGE_ORDER
               if stage in core.AUTO_NUMERIC_RECOVERY_STAGES and stage != 'pykrx_enrichment'}
     for stage in (*DUE, 'intraday_snapshots', 'macro_context_refresh'):
+        stages[stage].update(market_date=FRIDAY, pipeline_run_id=746, failed=0)
         stages[stage]['details'] = {'result_summary': {
             'triggered': False, 'status': 'skipped', 'skipped': True, 'safe_skip': True,
             'stage': stage, 'market_date': FRIDAY, 'reason': 'point_in_time_recovery_current_only_stage',
@@ -119,9 +120,22 @@ def test_late_or_stale_safety_skips_stay_skipped(preopen, reason):
     run.assert_not_called()
 
 
-def test_preopen_requires_exact_eod_membership(preopen):
+@pytest.mark.parametrize('key', ['market_date', 'pipeline_run_id'])
+def test_preopen_requires_persisted_stage_identity(preopen, key):
+    resume, stages, _, _, _, run, _ = preopen
+    for stage in DUE:
+        del stages[stage][key]
+    resume()
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize('key', ['requested_symbols', 'symbols_total'])
+def test_preopen_requires_exact_eod_membership(preopen, key):
     resume, _, _, _, _, run, eod = preopen
-    eod['run_metadata']['requested_symbols'] = SYMBOLS[:-1]
+    if key == 'symbols_total':
+        eod[key] += 1
+    else:
+        eod['run_metadata'][key] = SYMBOLS[:-1]
     resume()
     run.assert_not_called()
 

@@ -2824,16 +2824,19 @@ def load_completed_preopen_numeric_recovery_target(
             return None
         # Do not resurrect a skip superseded by a newer run, including a
         # successful single-stage repair linked to this EOD.
-        latest = next(
-            run for run in candidates
-            if _is_automatic_daily_pipeline_run(run)
+        latest = attempts[0]
+        newer = candidates[:candidates.index(latest)]
+        if any(
+            _is_automatic_daily_pipeline_run(run)
             or run.run_metadata.get('eod_collection_run_id') == eod_id
             or run.run_metadata.get('reused_eod_collection_run_id') == eod_id
-        )
+            for run in newer
+        ):
+            return None
         proof = latest.run_metadata
         stages, symbols = proof.get('resolved_stages'), proof.get('symbols')
         if (
-            latest is not attempts[0] or latest.status != 'completed' or latest.completed_at is None
+            latest.status != 'completed' or latest.completed_at is None
             or proof.get('entrypoint') != 'daily_pipeline_stage_service.run'
             or proof.get('eod_collection_run_id') not in (None, eod_id)
             or proof.get('point_in_time_recovery') is not True
@@ -2846,7 +2849,7 @@ def load_completed_preopen_numeric_recovery_target(
         eligible = PREOPEN_PREVIOUS_SESSION_CURRENT_ONLY_STAGE_IDS.intersection(stages)
         if not eligible:
             return None
-        newer_ids = [run.id for run in candidates[:candidates.index(latest)]]
+        newer_ids = [run.id for run in newer]
         rows = session.execute(
             select(
                 DailyPipelineStageRun.pipeline_run_id,
@@ -2868,8 +2871,8 @@ def load_completed_preopen_numeric_recovery_target(
                 summary, stage_id=stage_id, market_date=trade_date.isoformat(),
             ):
                 skipped.add(stage_id)
-        # Dispatch resumes the exact parent, so a newer manual success on
-        # even one of its requested stages must fence the whole nomination.
+        # Dispatch resumes this exact parent. A newer completed manual
+        # stage, including a deliberate skip, supersedes its evidence.
         if skipped and skipped.isdisjoint(superseded):
             return AutoEODRecoveryTarget(trade_date.isoformat(), eod_id)
         return None
