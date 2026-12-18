@@ -18126,7 +18126,6 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
             market_date=self.target_trade_date,
             generated_at=generated_at,
             served_from_cache=False,
-            runtime_status='ready',
             overview_items=[{'symbol': '005930'}],
             output_item_count=1,
             refresh_state={
@@ -18269,7 +18268,6 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
             market_date=self.target_trade_date,
             generated_at=generated_at,
             served_from_cache=False,
-            runtime_status='ready',
             overview_items=[{'symbol': '005930'}],
             output_item_count=1,
             refresh_state={'requested': False, 'status': 'not_requested'},
@@ -19333,6 +19331,93 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('xxxx', board_payload)
         self.assertLess(len(board_payload.encode('utf-8')), 20000)
 
+    async def test_readback_coverage_counts_only_rows_sent_to_exec(self) -> None:
+        other_id = self._seed_short_term_plan_item(snapshot_id=self._seed_short_term_snapshot())
+        synced_at = '2026-04-30T00:00:00+00:00'
+        with session_scope() as session:
+            blocked = session.get(SignalDeciderExecutionPlanItem, self.plan_item_id)
+            blocked.eligibility_status = 'blocked'
+            sent = session.get(SignalDeciderExecutionPlanItem, other_id)
+            sent.submission_payload = {'exec_dispatch': {
+                'plan_id': 'exec-plan-1',
+                'dispatch_status': 'accepted',
+                'readback': {'last_synced_at': synced_at},
+            }}
+
+        board = await self.service.get_runtime_daily_board(
+            market_date=self.target_trade_date, refresh=False,
+        )
+        detail = await self.service.get_runtime_symbol_detail(
+            market_date=self.target_trade_date, symbol=self.symbol, refresh=False,
+        )
+        for payload in (board, detail):
+            freshness = payload['freshness']
+            self.assertEqual(freshness['overview_item_count'], 2)
+            self.assertEqual(freshness['readback_synced_count'], 1)
+            self.assertEqual(freshness['readback_missing_count'], 0)
+            self.assertEqual(freshness['last_readback_synced_at'], synced_at)
+            self.assertFalse(freshness['is_partial'])
+
+    async def test_readback_coverage_keeps_missing_dispatch_after_later_block(self) -> None:
+        other_id = self._seed_short_term_plan_item(snapshot_id=self._seed_short_term_snapshot())
+        with session_scope() as session:
+            blocked = session.get(SignalDeciderExecutionPlanItem, self.plan_item_id)
+            blocked.eligibility_status = 'blocked'
+            blocked.submission_payload = {'exec_dispatch': {
+                'plan_id': 'exec-plan-1',
+                'dispatch_status': 'pending_remote_ack',
+            }}
+            unsent = session.get(SignalDeciderExecutionPlanItem, other_id)
+            unsent.submission_payload = {'exec_dispatch': {
+                'plan_id': '  ',
+                'readback': {'last_synced_at': '2026-04-30T00:00:00+00:00'},
+            }}
+
+        board = await self.service.get_runtime_daily_board(market_date=self.target_trade_date, refresh=False)
+        freshness = board['freshness']
+        self.assertEqual(freshness['overview_item_count'], 2)
+        self.assertEqual(freshness['readback_synced_count'], 0)
+        self.assertEqual(freshness['readback_missing_count'], 1)
+        self.assertIsNone(freshness['last_readback_synced_at'])
+        self.assertTrue(freshness['is_partial'])
+
+    async def test_readback_coverage_rejects_failed_or_invalid_sync_evidence(self) -> None:
+        other_id = self._seed_short_term_plan_item(snapshot_id=self._seed_short_term_snapshot())
+        with session_scope() as session:
+            failed = session.get(SignalDeciderExecutionPlanItem, self.plan_item_id)
+            failed.submission_payload = {'exec_dispatch': {
+                'plan_id': 'exec-plan-1',
+                'readback': {
+                    'last_synced_at': '2026-04-30T00:00:00+00:00',
+                    'derived_state': {
+                        'derived_status': 'unavailable',
+                        'endpoint_statuses': {'orders': 'contract_error'},
+                    },
+                },
+            }}
+            malformed = session.get(SignalDeciderExecutionPlanItem, other_id)
+            malformed.submission_payload = {'exec_dispatch': {
+                'plan_id': 'exec-plan-2',
+                'readback': {'last_synced_at': 'unparseable'},
+            }}
+        board = await self.service.get_runtime_daily_board(market_date=self.target_trade_date, refresh=False)
+        freshness = board['freshness']
+        self.assertEqual(freshness['readback_synced_count'], 0)
+        self.assertEqual(freshness['readback_missing_count'], 2)
+        self.assertIsNone(freshness['last_readback_synced_at'])
+        self.assertTrue(freshness['is_partial'])
+
+    async def test_readback_coverage_unsubmitted_board_has_no_exec_gap(self) -> None:
+        with session_scope() as session:
+            session.get(SignalDeciderExecutionPlanItem, self.plan_item_id).eligibility_status = 'blocked'
+        board = await self.service.get_runtime_daily_board(market_date=self.target_trade_date, refresh=False)
+        freshness = board['freshness']
+        self.assertEqual(freshness['overview_item_count'], 1)
+        self.assertEqual(freshness['readback_synced_count'], 0)
+        self.assertEqual(freshness['readback_missing_count'], 0)
+        self.assertFalse(freshness['is_partial'])
+        self.assertIsNone(freshness['last_readback_synced_at'])
+
     async def test_runtime_monitored_symbols_keep_unsubmitted_blocked_geometry_idle(self) -> None:
         with session_scope() as session:
             row = session.get(SignalDeciderExecutionPlanItem, self.plan_item_id)
@@ -19365,8 +19450,11 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(monitored['summary']['items_total'], 1)
         self.assertEqual(monitored['summary']['watching_fill'], 0)
         self.assertEqual(monitored['summary']['idle'], 1)
-        self.assertEqual(monitored['freshness']['status'], 'partial')
-        self.assertEqual(monitored['freshness']['readback_missing_count'], 1)
+        # The missing WAIT view still leaves coverage incomplete, independently of Exec.
+        self.assertTrue(monitored['freshness']['is_partial'])
+        self.assertFalse(monitored['source_coverage']['membership_complete'])
+        self.assertEqual(monitored['freshness']['readback_missing_count'], 0)
+        self.assertEqual(monitored['freshness']['readback_synced_count'], 0)
         self.assertEqual(monitored['items'][0]['symbol'], self.symbol)
         self.assertEqual(monitored['items'][0]['monitoring_state'], 'idle')
         self.assertFalse(monitored['items'][0]['exec_monitoring_active'])

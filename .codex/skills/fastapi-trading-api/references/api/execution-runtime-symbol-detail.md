@@ -3,6 +3,8 @@
 ## Summary
 Read the per-symbol execution detail from core for dashboard/operator pages. The route preserves the normalized daily-board status while adding account-scoped dispatch/readback detail and the planning context needed for debugging, including one-or-many decider provenance when the same symbol is active from multiple deciders. Like the board routes, `refresh=true` is cache-first and schedules a bounded background refresh rather than blocking on exec readback. Row items share the daily-board `today_activity` contract for side-aware selected-date buy/sell facts.
 
+`freshness.overview_item_count` includes all Core plan rows. Only rows with a nonblank Exec plan ID contribute to `readback_synced_count`, `readback_missing_count` and the last sync timestamp. A pre-dispatch block creates no sync gap. A later block keeps an existing Exec plan in scope.
+
 Top-level and row price fields use the dashboard display price read model: realtime websocket first, then local current-quote/cache, then recent daily close, with explicit fallback and realtime subscription metadata.
 
 ## Contract source
