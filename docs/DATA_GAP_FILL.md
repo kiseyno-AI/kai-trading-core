@@ -80,9 +80,14 @@ All of the following must hold, otherwise the tick is a no-op:
   enforce the 18:00 KST cutoff even if a provider call stalls. Shutdown reaps
   the child. The scheduler skips launch during a daily run. The automatic
   history worker can only run after daily finality (20:10 KST or later) or
-  on a non-trading day. Each repair still checks its database writer fence.
-  A stopped transaction rolls back, and a later pass inspects
-  persisted rows before doing any further work.
+  on a non-trading day, when gap-fill cannot run. These windows keep the
+  two scheduled writers apart. Each repair still checks its database writer
+  fence. A failed launch uses the same minimum interval as a normal launch.
+* A timeout rolls back only the open transaction. Earlier commits survive.
+  Gap-fill rechecks each gap before adding missing data. Historical PyKRX
+  recovery reconciles an interrupted attempt under its date lock and selects
+  the remaining numeric work using the original EOD run. A partial write
+  alone cannot certify completion or trigger agent or order replay.
 * One tick processes gaps oldest session first, kind order
   `signal_features_missing` -> `participation_context_missing` ->
   `turnover_incomplete`.
