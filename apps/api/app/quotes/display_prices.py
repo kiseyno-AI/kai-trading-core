@@ -1,11 +1,21 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
+from functools import cached_property
 from typing import Any
 
-from app.market_data_store import load_current_quote, load_daily_bars_for_symbol
+from app.market_data_store import (
+    load_current_quote,
+    load_current_quotes,
+    load_daily_bars_for_symbol,
+    load_latest_daily_closes,
+)
 from app.quotes.cache import quote_cache
 
 logger = logging.getLogger(__name__)
@@ -32,6 +42,50 @@ MAX_RECENT_DISPLAY_FALLBACK_AGE_DAYS = 3
 def _normalize_symbol(value: Any) -> str | None:
     normalized = ''.join(ch for ch in str(value or '').strip().upper() if ch.isalnum())
     return normalized or None
+
+
+@dataclass
+class _DisplayPriceBatch:
+    symbols: frozenset[str]
+    market_date: date
+
+    @cached_property
+    def quotes(self) -> dict[str, dict]:
+        try:
+            rows = load_current_quotes(symbols=sorted(self.symbols), limit=len(self.symbols))
+            return {row['symbol']: row for row in rows}
+        except Exception as exc:
+            logger.warning('Current quote display batch failed: %s', exc)
+            return {}
+
+    @cached_property
+    def closes(self) -> dict[str, dict]:
+        try:
+            return load_latest_daily_closes(symbols=sorted(self.symbols), end_date=self.market_date)
+        except Exception as exc:
+            logger.warning('Daily close display batch failed: %s', exc)
+            return {}
+
+
+_batch: ContextVar[_DisplayPriceBatch | None] = ContextVar('display_price_batch', default=None)
+
+
+@contextmanager
+def display_price_batch(symbols: Iterable[Any], *, market_date: date) -> Iterator[None]:
+    """Lazily share local fallback reads within one synchronous display builder."""
+    codes = frozenset(code for symbol in symbols if (code := _normalize_symbol(symbol)))
+    token = _batch.set(_DisplayPriceBatch(codes, market_date) if len(codes) > 1 else None)
+    try:
+        yield
+    finally:
+        _batch.reset(token)
+
+
+def _batch_for(symbol: str, market_date: date) -> _DisplayPriceBatch | None:
+    current = _batch.get()
+    if current and current.market_date == market_date and symbol in current.symbols:
+        return current
+    return None
 
 
 def _parse_datetime(value: Any) -> datetime | None:
@@ -125,31 +179,27 @@ def _normalize_realtime_fields(realtime_fields: dict[str, Any] | None) -> dict[s
     return fields
 
 
+def _quote_candidates(symbol: str, market_date: date) -> Iterator[tuple[dict, str | None, str]]:
+    memory = quote_cache.get(symbol)
+    if memory:
+        yield memory, quote_cache.get_updated_at(symbol), 'in_memory_quote_cache'
+
+    batch = _batch_for(symbol, market_date)
+    try:
+        persisted = batch.quotes.get(symbol) if batch else load_current_quote(symbol)
+    except Exception as exc:
+        logger.warning('Current quote display fallback lookup failed for %s: %s', symbol, exc)
+        return
+    if persisted:
+        yield persisted, persisted.get('cached_at') or persisted.get('captured_at'), 'current_quote_cache'
+
+
 def _cached_quote_display_fields(
     symbol: str,
     *,
     market_date: date,
 ) -> dict[str, Any] | None:
-    candidates: list[tuple[dict[str, Any], str | None, str]] = []
-    memory_payload = quote_cache.get(symbol)
-    if memory_payload:
-        candidates.append((memory_payload, quote_cache.get_updated_at(symbol), 'in_memory_quote_cache'))
-
-    try:
-        persisted_payload = load_current_quote(symbol)
-    except Exception as exc:
-        logger.warning('Current quote display fallback lookup failed for %s: %s', symbol, exc)
-        persisted_payload = None
-    if persisted_payload:
-        candidates.append(
-            (
-                persisted_payload,
-                persisted_payload.get('cached_at') or persisted_payload.get('captured_at'),
-                'current_quote_cache',
-            )
-        )
-
-    for payload, cached_at, reason in candidates:
+    for payload, cached_at, reason in _quote_candidates(symbol, market_date):
         price = _positive_price(payload.get('current_price'), payload.get('price'))
         if price is None:
             continue
@@ -197,15 +247,18 @@ def _daily_close_display_fields(
     *,
     market_date: date,
 ) -> dict[str, Any] | None:
-    try:
-        bars = load_daily_bars_for_symbol(symbol, end_date=market_date, limit=2)
-    except Exception as exc:
-        logger.warning('Daily close display fallback lookup failed for %s: %s', symbol, exc)
+    batch = _batch_for(symbol, market_date)
+    if batch:
+        latest_bar = batch.closes.get(symbol)
+    else:
+        try:
+            bars = load_daily_bars_for_symbol(symbol, end_date=market_date, limit=2)
+        except Exception as exc:
+            logger.warning('Daily close display fallback lookup failed for %s: %s', symbol, exc)
+            return None
+        latest_bar = bars[-1] if bars else None
+    if latest_bar is None:
         return None
-    if not bars:
-        return None
-
-    latest_bar = bars[-1]
     latest_trade_date = _parse_date(latest_bar.get('trade_date'))
     if latest_trade_date is None:
         return None

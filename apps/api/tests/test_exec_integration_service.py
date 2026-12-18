@@ -19,7 +19,9 @@ from app.agent_context.model_identity import build_observed_model_identity
 from app.agent_context.wait_price_observations import WaitPriceWatch
 from app.core.settings import settings
 from app.db import engine, session_scope
+from app.orders import monitoring_wait_view
 from app.db_models import (
+    MonitoringWaitView,
     AgentContextFeedback,
     AgentContextFeedbackFailure,
     AgentContextFeedbackRun,
@@ -4249,6 +4251,7 @@ class ExecRuntimeReadbackNormalizationTests(unittest.TestCase):
 class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        MonitoringWaitView.__table__.create(bind=engine, checkfirst=True)
         AgentContextFeedback.__table__.create(bind=engine, checkfirst=True)
         AgentContextFeedbackFailure.__table__.create(bind=engine, checkfirst=True)
         AgentContextFeedbackRun.__table__.create(bind=engine, checkfirst=True)
@@ -4430,6 +4433,9 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
         for key, value in self.original_settings.items():
             setattr(settings, key, value)
         with session_scope() as session:
+            session.execute(delete(MonitoringWaitView).where(
+                MonitoringWaitView.market_date == self.target_trade_date,
+            ))
             session.execute(
                 delete(SignalDeciderActualExecutionOutcome).where(
                     SignalDeciderActualExecutionOutcome.account_reference == self.account_reference
@@ -15568,7 +15574,151 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await read(day), [])
             self.assertEqual(validate.call_count, 4)
 
-    async def test_dashboard_and_realtime_share_validation_but_only_realtime_sizes(self) -> None:
+    async def test_wait_view_survives_restart_and_rebuilds_only_after_source_change(self):
+        day = self.target_trade_date
+        rows = [{
+            'decision_snapshot_id': self.snapshot_id, 'decision_agent_name': 'signal-decider',
+            'symbol': self.symbol, 'trigger_price': '50000', 'quantity': '100',
+            'observed_at': '2026-04-29T07:18:00+00:00', 'account_reference': 'private',
+        }]
+        with (
+            patch('app.orders.exec_integration._async_previous_trading_day', return_value=self.market_date),
+            patch.object(self.service, '_load_passive_signal_wait_observations', return_value=rows) as load,
+        ):
+            await asyncio.gather(self.service.refresh_wait_view(day), self.service.refresh_wait_view(day))
+            load.assert_called_once_with(
+                source_market_date=self.market_date, target_trade_date=day, require_complete=True,
+            )
+            original = monitoring_wait_view.read_view(day)
+            self.assertEqual(len(original.observations), 1)
+            self.assertNotIn('quantity', original.observations[0])
+            self.assertNotIn('account_reference', original.observations[0])
+            self.assertIsNone(monitoring_wait_view.read_view(day + timedelta(days=1)))
+            restarted = SignalDeciderExecIntegrationService(client=self.client)
+            with patch.object(restarted, '_load_passive_signal_wait_observations') as verify:
+                unchecked = await restarted.list_runtime_monitored_symbols(market_date=day, refresh=False)
+                self.assertFalse(unchecked['source_coverage']['membership_complete'])
+                await restarted.refresh_wait_view(day)
+                result = await restarted.list_runtime_monitored_symbols(market_date=day, refresh=False)
+                verify.assert_not_called()
+            observed = next(item for item in result['items'] if item['symbol'] == self.symbol)
+            self.assertEqual(observed['wait_observations'][0]['trigger_price'], 50000)
+
+            with session_scope() as session:
+                snap = session.get(SignalDeciderDecisionSnapshot, self.snapshot_id)
+                snap.decision_action = 'reject'
+                snap.next_day_open_action = 'reject'
+            load.side_effect = RuntimeError('temporary validation outage')
+            with self.assertLogs('app.orders.exec_integration', level='WARNING'):
+                await self.service.refresh_wait_view(day)
+            self.assertEqual(monitoring_wait_view.read_view(day).revision, original.revision)
+            stale = await self.service.list_runtime_monitored_symbols(market_date=day, refresh=False)
+            self.assertTrue(stale['freshness']['is_partial'])
+            self.assertFalse(stale['source_coverage']['membership_complete'])
+            load.side_effect = None
+            load.return_value = []
+            await self.service.refresh_wait_view(day)
+            self.assertEqual(monitoring_wait_view.read_view(day).observations, [])
+            refreshed = await self.service.list_runtime_monitored_symbols(market_date=day, refresh=False)
+            self.assertFalse(any(item.get('wait_observations') for item in refreshed['items']))
+            self.assertEqual(load.call_count, 3)
+
+
+    async def test_wait_view_retries_changed_sources_and_transient_validation_errors(self):
+        self.passive_wait_loader_patcher.stop()
+        day = self.target_trade_date
+        with (
+            patch('app.orders.exec_integration._async_previous_trading_day', return_value=self.market_date),
+            patch.object(monitoring_wait_view, 'source_revisions',
+                         side_effect=[('a', None), ('b', None)]) as revisions,
+            patch.object(self.service, '_load_passive_signal_wait_observations', return_value=[]),
+            self.assertLogs('app.orders.exec_integration', level='WARNING'),
+        ):
+            await self.service.refresh_wait_view(day)
+            self.assertEqual(revisions.call_count, 2)
+            self.assertIsNone(monitoring_wait_view.read_view(day))
+        with (
+            patch('app.orders.exec_integration._async_previous_trading_day', return_value=self.market_date),
+            patch('app.orders.exec_integration.signal_decider_next_open_execution_service.'
+                  '_load_latest_snapshot_generation_state', return_value={
+                      'generation_validation': {'validations': [{'details': {
+                          'reason': 'durable_generation_revalidation_failed', 'error_type': 'TimeoutError',
+                      }}]},
+                  }),
+            self.assertLogs('app.orders.exec_integration', level='WARNING'),
+        ):
+            await self.service.refresh_wait_view(day)
+            self.assertIsNone(monitoring_wait_view.read_view(day))
+
+    async def test_wait_view_warmup_and_recovery_from_one_failed_display_read(self):
+        day = self.target_trade_date
+        with (
+            patch('app.orders.exec_integration._async_previous_trading_day', return_value=self.market_date),
+            patch('app.orders.exec_integration.get_krx_exchange_calendar_day', return_value=SimpleNamespace(is_open=True)),
+            patch.object(self.service, '_load_passive_signal_wait_observations', return_value=[]) as load,
+        ):
+            key = self.service._dashboard_cache_key('monitored_symbols', day, None)
+            worker = asyncio.create_task(self.service.maintain_wait_view())
+            try:
+                for _ in range(200):
+                    if key in self.service._dashboard_cache:
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertIn(key, self.service._dashboard_cache)
+            finally:
+                worker.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await worker
+            with (
+                patch.object(monitoring_wait_view, 'read_view', side_effect=TimeoutError),
+                self.assertLogs('app.orders.exec_integration', level='WARNING'),
+            ):
+                self.assertEqual(await self.service._dashboard_wait_rows(day), [])
+            self.assertFalse(self.service._wait_view_state[day][1])
+            await self.service.refresh_wait_view(day)
+            self.assertTrue(self.service._wait_view_state[day][1])
+            self.assertNotIn(key, self.service._dashboard_cache)
+            load.assert_called_once()
+
+    async def test_unprepared_historical_wait_view_is_queued_once_and_separate_from_today(self):
+        day = self.market_date
+        ready = asyncio.Event()
+
+        async def prepare(requested):
+            self.assertEqual(requested, day)
+            ready.set()
+
+        with (
+            patch.object(self.service, '_build_and_cache_runtime_monitored_symbols', return_value={}),
+            patch.object(self.service, 'refresh_wait_view', side_effect=prepare) as refresh,
+            patch('app.orders.exec_integration.get_krx_exchange_calendar_day',
+                  side_effect=lambda value: SimpleNamespace(is_open=value == day)),
+        ):
+            for _ in range(2):
+                await self.service.list_runtime_monitored_symbols(market_date=day, refresh=False)
+            refresh.assert_not_called()
+            worker = asyncio.create_task(self.service.maintain_wait_view())
+            try:
+                await asyncio.wait_for(ready.wait(), timeout=2)
+                refresh.assert_awaited_once_with(day)
+                self.assertFalse(self.service._wait_view_requests)
+            finally:
+                worker.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await worker
+
+    async def test_cold_monitored_read_never_rechecks_decider_sources(self) -> None:
+        with patch.object(self.service, '_read_passive_wait_observations',
+                          side_effect=AssertionError('expensive verification')) as verify:
+            result = await self.service.list_runtime_monitored_symbols(
+                market_date=self.target_trade_date, refresh=False,
+            )
+            verify.assert_not_called()
+        self.assertEqual(result['market_date'], self.target_trade_date.isoformat())
+        self.assertFalse(result['source_coverage']['membership_complete'])
+        self.assertTrue(result['freshness']['is_partial'])
+
+    async def test_dashboard_uses_saved_wait_view_while_realtime_sizes_independently(self) -> None:
         day = self.target_trade_date
         watch = WaitPriceWatch(self.snapshot_id, 'signal-decider', '005930',
                                self.market_date.isoformat(), '2026-04-29T07:18:00+00:00', '50000')
@@ -15594,14 +15744,26 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                     market_date=day, refresh=False, refresh_state={}, trigger='test',
                 )
 
-            await asyncio.gather(dashboard(), self.service._refresh_wait_price_observations(day))
-            self.assertEqual(validate.call_count, 1)
-            self.assertEqual(build.call_args.kwargs['passive_signal_wait_observations'], [asdict(watch)])
+            await asyncio.gather(self.service.refresh_wait_view(day), self.service._refresh_wait_price_observations(day))
+            calls_after_validation = validate.call_count
+            await dashboard()
+            self.assertEqual(validate.call_count, calls_after_validation)
+            self.assertEqual(build.call_args.kwargs['passive_signal_wait_observations'],
+                             [{key: asdict(watch)[key] for key in monitoring_wait_view.DISPLAY_FIELDS}])
             size.assert_called_once()
             self.assertEqual(configure.call_args.args, (day, [watch]))
             await dashboard()
-            self.assertEqual(validate.call_count, 2)
+            self.assertEqual(validate.call_count, calls_after_validation)
             size.assert_called_once()
+
+            # A changed live validation wakes the publisher, without writing the
+            # live result into the view or using dashboard rows for sizing.
+            validate.return_value = []
+            await self.service._refresh_wait_price_observations(day)
+            self.assertTrue(self.service._wait_view_wakeup.is_set())
+            self.assertEqual(len(monitoring_wait_view.read_view(day).observations), 1)
+            await self.service.refresh_wait_view(day)
+            self.assertEqual(monitoring_wait_view.read_view(day).observations, [])
 
     def test_no_history_query_for_confirmed_empty_holdings(self) -> None:
         with patch('app.orders.exec_integration.session_scope') as open_session:
@@ -16106,11 +16268,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                 'app.orders.exec_integration._async_previous_trading_day',
                 new=AsyncMock(return_value=self.market_date),
             ),
-            patch.object(
-                self.service,
-                '_load_passive_signal_wait_observations',
-                side_effect=RuntimeError('validation unavailable'),
-            ),
+            patch.object(monitoring_wait_view, 'read_view', side_effect=RuntimeError('storage unavailable')),
             patch(
                 'app.orders.exec_integration.kis_realtime_price_service'
             ) as price_service,
@@ -17639,7 +17797,9 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch('app.orders.exec_integration.kis_realtime_price_service') as price_service,
-            patch('app.quotes.display_prices.load_current_quote', side_effect=current_quote),
+            patch('app.quotes.display_prices.load_current_quotes',
+                  return_value=[current_quote(fallback_symbol)]),
+            patch('app.quotes.display_prices.load_latest_daily_closes') as batch_closes,
             patch('app.quotes.display_prices.load_daily_bars_for_symbol') as load_daily_bars,
             patch('app.brokers.kis.client.KISClient.fetch_domestic_quote', new_callable=AsyncMock) as fetch_quote,
         ):
@@ -17675,6 +17835,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(monitored['summary']['truly_unavailable_count'], 0)
         self.assertEqual(cached_monitored['summary']['cached_fallback_covered_count'], 1)
         self.assertEqual(monitored['realtime_subscription']['desired_symbol_count'], 2)
+        batch_closes.assert_not_called()
         load_daily_bars.assert_not_called()
         fetch_quote.assert_not_called()
 
@@ -19222,11 +19383,8 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
             )
         try:
             with (
-                patch.object(
-                    self.service,
-                    '_load_passive_signal_wait_observations',
-                    return_value=[passive_observation],
-                ),
+                patch.object(self.service, '_read_passive_wait_observations',
+                             side_effect=AssertionError('no source validation on refresh')) as verify,
                 patch.object(
                     self.service,
                     '_load_live_portfolio_holding_membership',
@@ -19261,6 +19419,10 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                     'realtime_subscribed': False,
                     'realtime_subscription_reason': 'not_subscribed',
                 }
+                monitoring_wait_view.publish_view(
+                    self.target_trade_date, self.market_date, 'initial', [passive_observation],
+                    datetime.now(timezone.utc),
+                )
                 initial = await self.service.list_runtime_monitored_symbols(
                     market_date=self.target_trade_date,
                     refresh=True,
@@ -19283,6 +19445,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                     refresh=False,
                     trigger='test',
                 )
+                verify.assert_not_called()
         finally:
             release_refresh.set()
             tasks = list(self.service._dashboard_refresh_tasks.values())

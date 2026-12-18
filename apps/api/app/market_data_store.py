@@ -1495,6 +1495,29 @@ def list_symbols_with_daily_bar_on_date(trade_date: str) -> list[str]:
         return [row[0] for row in rows]
 
 
+def load_latest_daily_closes(*, symbols: Sequence[str], end_date: date) -> dict[str, dict]:
+    """One indexed lookup per symbol in a single statement, preserving raw bar semantics."""
+    if not symbols:
+        return {}
+    latest = (
+        select(DailyPriceBar.trade_date, DailyPriceBar.close_price)
+        .where(DailyPriceBar.symbol_id == Symbol.id, DailyPriceBar.trade_date <= end_date)
+        .order_by(DailyPriceBar.trade_date.desc())
+        .limit(1)
+        .lateral()
+    )
+    with session_scope() as session:
+        rows = session.execute(
+            select(Symbol.symbol, latest.c.trade_date, latest.c.close_price)
+            .select_from(Symbol).join(latest, true())
+            .where(Symbol.symbol.in_(symbols))
+        )
+        return {
+            row.symbol: {'trade_date': row.trade_date.isoformat(), 'close_price': row.close_price}
+            for row in rows
+        }
+
+
 def load_daily_bars_for_symbol(
     symbol: str,
     *,

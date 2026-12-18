@@ -54,6 +54,7 @@ from app.eod.price_bar_repair_state import (
 from app.eod.runner import background_runner
 from app.market.snapshot import market_snapshot_service
 from app.market_data_store import load_tracked_symbols
+from app.orders.exec_integration import signal_decider_exec_integration_service
 from app.orders.portfolio_summary_service import portfolio_summary_service
 from app.orders.reconciliation import trading_order_reconciliation_service
 from app.orders.kis_realtime_order_notices import kis_realtime_order_notice_service
@@ -155,9 +156,19 @@ async def lifespan(_: FastAPI):
         await background_runner.start()
     if settings.us_equity_auto_pipeline_enabled:
         await us_equity_pipeline_scheduler.start()
+    wait_view_task = None
+    if settings.background_runner_enabled or settings.kis_realtime_price_enabled:
+        wait_view_task = asyncio.create_task(
+            signal_decider_exec_integration_service.maintain_wait_view(),
+            name='krx-dashboard-wait-view',
+        )
     try:
         yield
     finally:
+        if wait_view_task is not None:
+            wait_view_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await wait_view_task
         if startup_maintenance_task and not startup_maintenance_task.done():
             startup_maintenance_task.cancel()
             with suppress(asyncio.CancelledError):
