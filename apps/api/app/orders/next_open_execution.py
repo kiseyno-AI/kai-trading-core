@@ -2945,6 +2945,14 @@ def _latest_revoked_watch_is_flat(
     )
 
 
+def _live_market_watch_warning() -> dict[str, str]:
+    return _reason(
+        'current_live_market_buy_authority_delegated_to_exec_watch',
+        'Live market BUY authority is unavailable or risk-off; keep monitoring the '
+        'trigger-gated candidate while Exec continues to block order submission.',
+    )
+
+
 def _legacy_market_watch_matches(
     row: SignalDeciderExecutionPlanItem,
     revocation: dict[str, Any],
@@ -2964,10 +2972,22 @@ def _legacy_market_watch_matches(
     for field in ('exec_terminal_state_sync', 'exec_agent_reason_code', 'exec_agent_approved'):
         trace.pop(field, None)
     trace.update(handoff_active=True, exec_monitoring_active=True, approval_state='pending_exec_agent')
-    if _execution_plan_row_authority_fingerprint_for_validation(
-        row, validation, stabilize_monitor_live_authority=True, traceability_payload=trace,
-    ) != revocation.get('revoked_row_authority_fingerprint'):
-        return False
+
+    def revoked_matches() -> bool:
+        return _execution_plan_row_authority_fingerprint_for_validation(
+            row, validation, stabilize_monitor_live_authority=True, traceability_payload=trace,
+        ) == revocation.get('revoked_row_authority_fingerprint')
+
+    if not revoked_matches():
+        # During a rejected-order reassessment, Core may append this one live
+        # warning after revocation. Compare on the copy only. Never discard
+        # a warning that is part of either original authority.
+        warnings = validation.get('warnings')
+        if not isinstance(warnings, list) or not warnings or warnings[-1] != _live_market_watch_warning():
+            return False
+        validation['warnings'] = warnings[:-1]
+        if not revoked_matches():
+            return False
     # The original watch had no other blocker. Demand its complete accepted material too.
     validation['blocking_reasons'] = []
     return _execution_plan_row_authority_fingerprint_for_validation(
@@ -5648,11 +5668,7 @@ class SignalDeciderNextOpenExecutionService:
                         elif authority_action != 'allow':
                             validation['warnings'] = [
                                 *(validation.get('warnings') or []),
-                                _reason(
-                                    'current_live_market_buy_authority_delegated_to_exec_watch',
-                                    'Live market BUY authority is unavailable or risk-off; keep monitoring the '
-                                    'trigger-gated candidate while Exec continues to block order submission.',
-                                ),
+                                _live_market_watch_warning(),
                             ]
                     if account_target_blocking_reasons:
                         validation['blocking_reasons'] = [
