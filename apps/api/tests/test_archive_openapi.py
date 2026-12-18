@@ -254,3 +254,49 @@ from app.krx_archive import openapi, history, flow, filings, risk, supplements, 
 assert not any(name.startswith(('app.db', 'app.core.settings', 'app.brokers', 'app.agent_context',
                                 'app.main', 'app.eod', 'app.execution')) for name in sys.modules)
 """, str(Path(__file__).resolve().parents[1])], check=True)
+
+
+def test_queue_resumes_one_at_a_time_and_keeps_the_same_meter(session, tmp_path, capsys):
+    root, send = session
+    plan = tmp_path / 'gaps.csv'
+    plan.write_text('day,market,reason\n2020-12-18,kospi,extension\n2020-12-17,kospi,extension\n')
+    args = ['--archive', str(root), '--plan', str(plan)]
+    assert openapi.main(args) == 0
+    assert '2020-12-18' in capsys.readouterr().out
+    assert openapi.main(args + ['--fetch']) == 1
+    send.assert_not_called()
+    fetch = [*args, '--fetch', '--idle-confirmed']
+    assert openapi.main(fetch) == 0
+    assert openapi.main(fetch) == 1
+    send.assert_called_once()
+    openapi._now.return_value += timedelta(seconds=61)
+    send.return_value = httpx.Response(200, json={'OutBlock_1': [_stock(BAS_DD='20201217')]})
+    assert openapi.main(fetch) == 0
+    assert openapi.main(fetch) == 0
+    assert 'complete' in capsys.readouterr().out
+    assert send.call_count == 2
+    assert send.call_args.args[0].url.params['basDd'] == '20201217'
+
+
+@pytest.mark.parametrize('bad', [
+    '2020-12-12,kospi,extension', '2020-12-25,kospi,extension',
+    '2020-12-18,../../etc,extension', '2020-12-18,kospi,extension',
+    '2020-12-17,kospi,unknown',
+])
+def test_plan_fails_before_first_call_if_any_row_is_invalid(session, tmp_path, bad):
+    root, send = session
+    plan = tmp_path / 'invalid.csv'
+    plan.write_text('day,market,reason\n2020-12-18,kospi,extension\n' + bad + '\n')
+    assert openapi.main(['--archive', str(root), '--plan', str(plan), '--fetch', '--idle-confirmed']) == 1
+    send.assert_not_called()
+
+
+def test_existing_inconsistent_snapshot_never_triggers_another_request(session, tmp_path):
+    root, send = session
+    plan = tmp_path / 'gaps.csv'
+    plan.write_text('day,market,reason\n2020-12-18,kospi,extension\n2020-12-17,kospi,extension\n')
+    file = root / 'krx-openapi/2020-12-18/kospi.json'
+    file.parent.mkdir(parents=True)
+    file.write_text('{}')
+    assert openapi.main(['--archive', str(root), '--plan', str(plan), '--fetch', '--idle-confirmed']) == 1
+    send.assert_not_called()

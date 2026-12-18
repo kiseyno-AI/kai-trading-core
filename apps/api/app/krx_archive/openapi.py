@@ -7,8 +7,10 @@ Confirm independently that live work is idle before allowing one request.
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
+import shutil
 import sys
 import tempfile
 from datetime import date, datetime, time, timedelta
@@ -96,8 +98,9 @@ def _capture(args: argparse.Namespace) -> str:
     root, day, market = args.archive, args.date, args.market
     if not root.is_absolute() or not root.is_dir() or root.is_symlink():
         raise _Refused('expected existing absolute archive directory')
-    if not date(2010, 1, 4) <= day < _now().date() or day.weekday() >= 5:
-        raise _Refused('expected a prior weekday')
+    from .sessions import FIRST_DAY, xkrx
+    if not FIRST_DAY <= day < _now().date() or not xkrx().is_session(day.isoformat()):
+        raise _Refused('expected a closed trading session')
     path = root / 'krx-openapi' / day.isoformat() / f'{market}.json'
     if any(p.is_symlink() for p in (path.parent.parent, path.parent, path)):
         raise _Refused('unsafe destination')
@@ -109,6 +112,8 @@ def _capture(args: argparse.Namespace) -> str:
     key = os.environ.get('KRX_OPEN_API_KEY', '').strip()
     if not args.idle_confirmed or not key:
         raise _Refused('supply idle confirmation and an approved key')
+    if shutil.disk_usage(root).free < 4 * 1024**3:
+        raise _Refused('research disk reserve reached')
     budget = Path.home() / '.local/state/kai-krx-openapi/budget.json'
     with checkpoint_file_lock(budget) as acquired:
         if not acquired or path.exists():
@@ -131,24 +136,86 @@ def _capture(args: argparse.Namespace) -> str:
     return 'saved'
 
 
+def _requests(path: Path):
+    from .sessions import FIRST_DAY, trading_days
+
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > 2 * 1024**2:
+        raise _Refused('invalid plan file')
+    today = _now().date()
+    eligible = {d.isoformat() for d in trading_days(FIRST_DAY, today - timedelta(days=1))}
+    requests = {}
+    with path.open(encoding='utf-8', newline='') as stream:
+        reader = csv.reader(stream, strict=True)
+        if next(reader, None) != ['day', 'market', 'reason']:
+            raise _Refused('invalid plan columns')
+        for day, market, reason in reader:
+            if (day not in eligible or market not in PATHS or (day, market) in requests
+                    or (reason != 'extension' and not (market == 'etf' and reason in ('overlap', 'missing')))):
+                raise _Refused('invalid or duplicate session')
+            requests[day, market] = reason
+    return requests
+
+
+def _fingerprint(path):
+    stat = path.stat()
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+def _advance(args: argparse.Namespace) -> str:
+    """Only new or changed local files need parsing again. Never repair by overwriting a response."""
+    jobs = _requests(args.plan)
+    root = args.archive
+    base = root / 'krx-openapi'
+    receipt = root / '.verified-market-days.json'
+    if (not root.is_absolute() or not root.is_dir() or root.is_symlink()
+            or base.is_symlink() or receipt.is_symlink()):
+        raise _Refused('unsafe queue directory')
+    verified = json.loads(receipt.read_bytes()) if receipt.exists() else {}
+    if not isinstance(verified, dict):
+        raise _Refused('invalid queue state')
+    for i, ((day, market), reason) in enumerate(jobs.items(), 1):
+        path = base / day / f'{market}.json'
+        if path.parent.is_symlink() or path.is_symlink():
+            raise _Refused('unsafe snapshot')
+        identifier = f'{day}/{market}'
+        if path.exists():
+            fingerprint = _fingerprint(path)
+            if verified.get(identifier) != fingerprint:
+                read_snapshot(path, date.fromisoformat(day), market)
+                verified[identifier] = fingerprint
+            continue
+        args.date, args.market = date.fromisoformat(day), market
+        result = _capture(args)
+        if result == 'saved':
+            verified[identifier] = _fingerprint(path)
+            write_checkpoint(receipt, verified)
+        return f'{result} {identifier} {reason} {i}/{len(jobs)}'
+    return f'complete {len(jobs)}'
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--archive', type=Path, required=True)
-    parser.add_argument('--market', choices=PATHS, required=True)
-    parser.add_argument('--date', type=date.fromisoformat, required=True)
+    parser.add_argument('--market', choices=PATHS)
+    parser.add_argument('--date', type=date.fromisoformat)
+    parser.add_argument('--plan', type=Path, help='process at most one missing market-day from an offline CSV')
     parser.add_argument('--fetch', action='store_true')
     parser.add_argument('--idle-confirmed', action='store_true')
     parser.add_argument('--auth-fixed', action='store_true', help='confirm previous authentication failure corrected')
     args = parser.parse_args(argv)
+    if args.plan and (args.market or args.date):
+        parser.error('use --plan alone or --market with --date')
+    if not args.plan and not (args.market and args.date):
+        parser.error('--market and --date required without --plan')
     try:
-        print(_capture(args))
+        print(_advance(args) if args.plan else _capture(args))
     except _Refused as exc:
         print(f'KRX capture stopped ({exc})', file=sys.stderr)
         return 1
     except httpx.HTTPStatusError as exc:
         print(f'KRX HTTP {exc.response.status_code}, stopped', file=sys.stderr)
         return 1
-    except (httpx.HTTPError, OSError, ValueError, TypeError, KeyError) as exc:
+    except (httpx.HTTPError, OSError, ValueError, TypeError, KeyError, csv.Error) as exc:
         print(f'KRX capture stopped ({type(exc).__name__})', file=sys.stderr)
         return 1
     return 0
