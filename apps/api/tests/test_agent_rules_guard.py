@@ -10,8 +10,8 @@ guard = importlib.util.module_from_spec(spec)
 assert spec and spec.loader
 spec.loader.exec_module(guard)
 
-SIGNAL = 'runtime_contracts/openclaw/v1/signal-decider/AGENTS.md'
-SHORT = 'runtime_contracts/openclaw/v1/short-term-decider/AGENTS.md'
+SIGNAL = 'runtime_contracts/codex/v1/signal-decider/AGENTS.md'
+SHORT = 'runtime_contracts/codex/v1/short-term-decider/AGENTS.md'
 CHANGELOG = 'agent_rules/CHANGELOG.md'
 
 CONTRACT = """# Signal Decider Contract
@@ -92,7 +92,7 @@ class GuardTests(unittest.TestCase):
     def test_other_paths_are_refused(self) -> None:
         for path in (
             'apps/api/app/orders/next_open_execution.py',
-            'runtime_contracts/openclaw/v1/eod-summarizer/AGENTS.md',
+            'runtime_contracts/codex/v1/eod-summarizer/AGENTS.md',
             '.github/workflows/ci.yml',
             'scripts/agent_rules_guard.py',
         ):

@@ -1,8 +1,8 @@
 # Agent role specifications
 
-Canonical role contracts for the OpenClaw agents live in `runtime_contracts/openclaw/v1/<agent>/AGENTS.md`.
-They are copied into the live workspaces with `scripts/sync_openclaw_runtime_contract.py`; the SHA-256 of
-the canonical file is the runtime provenance recorded with each decision.
+The nine analytical contracts live in `runtime_contracts/codex/v1/<agent>/AGENTS.md`.
+The Codex CLI loads them from the reviewed release. Each verified decider result
+records the canonical SHA-256 alongside its profile evidence.
 
 | Agent | Role | Authority |
 | --- | --- | --- |
@@ -42,16 +42,11 @@ the canonical file is the runtime provenance recorded with each decision.
 
 ## Deploying
 
-Nothing is installed automatically. After merge, per agent:
-
-```bash
-python scripts/sync_openclaw_runtime_contract.py --agent technical-summarizer            # check
-python scripts/sync_openclaw_runtime_contract.py --agent technical-summarizer --install  # install
-```
-
-The decider contract SHA changes with this revision, so decider workspaces must be re-synced before the next
-decision run or provenance will report drift. Other workspace files (`IDENTITY.md`, `SOUL.md`, `USER.md`,
-`DREAMS.md`, ...) are not managed here; the contracts say they do not apply to the role.
+Deploy the complete Codex directory with Core. The five KRX roles also read their
+profile, memory and skill files. The three supplementary analysts and the separate
+weekly learning runner read their own versioned contracts directly.
+Only legacy gateway installations use `scripts/sync_openclaw_runtime_contract.py`
+to export a copy. See the [deployment checks](../RUNBOOK.md).
 
 ## Not verified
 

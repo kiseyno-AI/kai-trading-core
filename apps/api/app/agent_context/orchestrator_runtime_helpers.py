@@ -501,6 +501,12 @@ def dispatch_and_store(
     return items, failures
 
 
+def subagent_experiment_block_reason() -> str | None:
+    if settings.krx_daily_codex_enabled:
+        return 'The subagent experiment requires OpenClaw. Use /agent-context/feedback/dispatch/symbols for Codex.'
+    return None
+
+
 def dispatch_for_symbols_via_subagents(
     orchestrator,
     *,
@@ -519,6 +525,8 @@ def dispatch_for_symbols_via_subagents(
     normalize_agent_response: Callable[..., dict[str, Any]],
     build_response_storage_payload: Callable[..., dict[str, Any]],
 ) -> dict[str, Any]:
+    if reason := subagent_experiment_block_reason():
+        raise ValueError(reason)
     normalized_market_date = market_date if isinstance(market_date, date) else date.fromisoformat(market_date)
     requested_symbols = normalize_requested_symbols(symbols)
     dispatch_symbols, skipped_symbols = split_requested_symbols_by_agent_feedback_eligibility(

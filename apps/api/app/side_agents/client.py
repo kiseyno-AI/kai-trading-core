@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import json
 import uuid
-from pathlib import Path
 from typing import Any, Mapping
 
 import httpx
 
 from app.agent_cli import runner as codex
+from app.agent_context.model_identity import RUNTIME_CONTRACT_ROOT
 from app.agent_context.safe_file import SafeFileReadError, read_bounded_regular_file
 from app.core.settings import settings
 from app.side_agents.schemas import (
@@ -17,7 +17,7 @@ from app.side_agents.schemas import (
     SIDE_AGENT_NAMES,
 )
 
-CONTRACTS = Path(__file__).resolve().parents[4] / 'runtime_contracts' / 'openclaw' / 'v1'
+CONTRACTS = RUNTIME_CONTRACT_ROOT
 _TASK_ROLES = {
     'market_context': MARKET_AGENT, 'news_events': NEWS_AGENT,
     'daily_review': POSTMORTEM_AGENT, 'postmortem': POSTMORTEM_AGENT,
