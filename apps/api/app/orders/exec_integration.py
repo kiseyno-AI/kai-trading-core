@@ -13755,11 +13755,8 @@ class SignalDeciderExecIntegrationService:
             ).scalars().all()
             for row in persisted_rows:
                 existing_submission = row.submission_payload if isinstance(row.submission_payload, dict) else {}
-                exec_dispatch = (
-                    existing_submission.get('exec_dispatch')
-                    if isinstance(existing_submission.get('exec_dispatch'), dict)
-                    else {}
-                )
+                dispatch_payload = existing_submission.get('exec_dispatch')
+                exec_dispatch = dispatch_payload if isinstance(dispatch_payload, dict) else {}
                 expected_binding = expected_row_bindings.get(int(row.id))
                 current_binding = _row_readback_revision_binding(row)
                 if expected_binding is None or current_binding != expected_binding:

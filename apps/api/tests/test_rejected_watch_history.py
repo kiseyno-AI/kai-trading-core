@@ -75,3 +75,29 @@ def test_absent_submission_field_is_not_explicit_null(watch, field):
 def test_requires_a_current_fully_unconsumed_watch(watch, override):
     watch['current'].update(override)
     assert not verified_newer_watch_quantity(**watch)
+
+
+@pytest.mark.parametrize('previous_warning', [False, True])
+def test_only_the_appended_watch_warning_can_be_removed_after_terminal_sync(previous_warning):
+    from app.db_models import SignalDeciderExecutionPlanItem
+    from app.orders.exec_integration import SignalDeciderExecIntegrationService, _row_dispatch_revision_fingerprint
+
+    warning = {'code': 'current_live_market_buy_authority_delegated_to_exec_watch'}
+    validation = {'blocking_reasons': [], 'warnings': [warning] if previous_warning else []}
+    trace = {'handoff_active': True, 'exec_monitoring_active': True, 'approval_state': 'pending_exec_agent'}
+    row = SignalDeciderExecutionPlanItem(planned_side='buy', validation_payload=validation, traceability_payload=trace)
+    fingerprint = _row_dispatch_revision_fingerprint(row)
+    audit = {'terminal_status': 'broker_order_rejected'}
+    reason = {**audit, 'code': 'broker_order_rejected', 'source': 'exec_item_state'}
+    row.traceability_payload = {
+        'exec_terminal_state_sync': audit, 'handoff_active': False, 'exec_monitoring_active': False,
+        'exec_agent_approved': False, 'exec_agent_reason_code': 'broker_order_rejected', 'approval_state': 'rejected',
+    }
+    row.validation_payload = {
+        'exec_terminal_state_sync': audit, 'blocking_reasons': [reason], 'warnings': [warning],
+    }
+    restore = SignalDeciderExecIntegrationService._watch_source_before_rejection
+    assert restore(row, fingerprint) == (validation, trace)
+    for blocks in (None, {}, ['unexpected'], [reason, reason], [{**reason, 'source': 'unrelated'}]):
+        row.validation_payload = {**row.validation_payload, 'blocking_reasons': blocks}
+        assert restore(row, fingerprint) is None
