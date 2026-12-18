@@ -4,7 +4,7 @@ import hashlib
 import numpy as np
 import pytest
 
-from app.krx_archive.plan import build_plan
+from app.krx_archive.plan import build_plan, main
 
 
 def panel(root):
@@ -31,3 +31,31 @@ def test_verified_panel_coalesces_etf_holes_by_day_and_excludes_prelisting(tmp_p
     (tmp_path / 'universe.csv').write_text('changed')
     with pytest.raises(ValueError, match='digest'):
         build_plan(tmp_path, date(2010, 1, 6), ['069500'])
+
+
+@pytest.mark.parametrize('filename, message', [
+    ('plan.csv', 'already exists'),
+    ('missing/plan.csv', 'cannot write'),
+])
+def test_plan_cli_reports_output_errors_without_overwriting(tmp_path, capsys, filename, message):
+    panel(tmp_path)
+    output = tmp_path / 'plan.csv'
+    output.write_text('preserve me')
+    with pytest.raises(SystemExit) as error:
+        main(['--replay', str(tmp_path), '--covered-from', '2010-01-06',
+              '--etf', '069500', '--output', str(tmp_path / filename)])
+    assert error.value.code == 2
+    assert message in capsys.readouterr().err
+    assert output.read_text() == 'preserve me'
+
+
+def test_plan_cli_reports_invalid_replay_before_creating_output(tmp_path, capsys):
+    panel(tmp_path)
+    (tmp_path / 'universe.csv').write_text('changed')
+    output = tmp_path / 'plan.csv'
+    with pytest.raises(SystemExit) as error:
+        main(['--replay', str(tmp_path), '--covered-from', '2010-01-06',
+              '--etf', '069500', '--output', str(output)])
+    assert error.value.code == 2
+    assert 'replay digest mismatch' in capsys.readouterr().err
+    assert not output.exists()

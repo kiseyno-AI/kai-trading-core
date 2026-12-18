@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
-from .openapi_import import PATHS
+from .access import PATHS
 from .sessions import FIRST_DAY, trading_days
 
 
@@ -88,14 +88,22 @@ def main(argv=None):
     parser.add_argument('--etf', action='append', required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args(argv)
-    rows = build_plan(args.replay, args.covered_from, args.etf)
-    with tempfile.NamedTemporaryFile(dir=args.output.parent, mode='w', newline='') as tmp:
-        writer = csv.writer(tmp)
-        writer.writerow(['day', 'market', 'reason', 'expected_closes'])
-        writer.writerows(rows)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        os.link(tmp.name, args.output)
+    try:
+        rows = build_plan(args.replay, args.covered_from, args.etf)
+    except (ValueError, OSError, KeyError, csv.Error) as exc:
+        parser.error(f'cannot build plan: {exc}')
+    try:
+        with tempfile.NamedTemporaryFile(dir=args.output.parent, mode='w', newline='') as tmp:
+            writer = csv.writer(tmp)
+            writer.writerow(['day', 'market', 'reason', 'expected_closes'])
+            writer.writerows(rows)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.link(tmp.name, args.output)
+    except FileExistsError:
+        parser.error(f'--output already exists: {args.output}')
+    except OSError as exc:
+        parser.error(f'cannot write --output {args.output}: {exc.strerror}')
     print(json.dumps(dict(total=len(rows), reasons=Counter(row[2] for row in rows))))
 
 
