@@ -2185,7 +2185,8 @@ def test_missing_book_unsubscribe_ack_triggers_bounded_trade_fallback(monkeypatc
     asyncio.run(check())
 
 
-def test_research_observations_do_not_change_delivery_or_subscriptions(tmp_path, monkeypatch):
+@pytest.mark.parametrize('with_history', [False, True])
+def test_research_observations_do_not_change_delivery_or_subscriptions(tmp_path, monkeypatch, with_history):
     from app.quotes.monitoring_session_history import MonitoringSessionHistory
 
     now = datetime(2026, 11, 10, 5, 25, tzinfo=timezone.utc)
@@ -2193,7 +2194,7 @@ def test_research_observations_do_not_change_delivery_or_subscriptions(tmp_path,
     monkeypatch.setattr(settings, 'kis_realtime_price_subscribe_pause_seconds', 0)
     sink = Mock()
     service = KISRealtimePriceService(
-        client=FakeKISRealtimePriceClient(), session_history=MonitoringSessionHistory(tmp_path),
+        client=FakeKISRealtimePriceClient(), session_history=MonitoringSessionHistory(tmp_path) if with_history else None,
         research_tape=sink,
     )
 
@@ -2227,6 +2228,11 @@ def test_research_observations_do_not_change_delivery_or_subscriptions(tmp_path,
         sink.offer.side_effect = OSError('disk unavailable')
         assert service.ingest_price_message(_message_for_rows([row]), received_at=now)[0]['current_price'] == 71500
         assert len(socket.sent) == 2
+        sink.offer.reset_mock()
+        service._record_market_session(_market_state('CLOSED', now=now), active=False)
+        service.ingest_price_message(_message_for_rows([row]), received_at=now)
+        sink.offer.assert_not_called()
+        assert service.health_snapshot()['research_excluded_trades'] == 3
         await service.stop()
         sink.stop.assert_called_once()
     asyncio.run(receive())

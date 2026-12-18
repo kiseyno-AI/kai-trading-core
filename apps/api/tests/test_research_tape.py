@@ -26,7 +26,7 @@ def test_session_tape_separates_quotes_from_trades_and_builds_restart_safe_minut
     tape.offer(trade(price='10050', volume='3', cumulative_volume=104))
     tape.offer(trade())
     tape.offer(trade(source='rest', observed_at=None, price='9888'))
-    tape.offer(trade(source='H0STASP0', ask=10100, bid=10050, depth=[['10100', '10050', '3', '4']]))
+    tape.offer(trade(source='H0STASP0', ask=10100, bid=10050, depth=[['10100', '10050', '0', '']]))
     tape.stop()
 
     replay = ResearchTape(str(tmp_path))
@@ -37,7 +37,7 @@ def test_session_tape_separates_quotes_from_trades_and_builds_restart_safe_minut
     with closing(sqlite3.connect(tmp_path / 'krx-2026-12-18.sqlite3')) as db:
         assert db.execute('SELECT COUNT(*) FROM observations').fetchone() == (4,)
         assert db.execute("SELECT ask, bid, depth FROM observations WHERE source = 'H0STASP0'").fetchone() == (
-            10100, 10050, '[[10100,10050,3,4]]'
+            10100, 10050, '[[10100,10050,0,null]]'
         )
         assert db.execute("""
             SELECT symbol, minute_kst, open, high, low, close, volume, vwap, trade_count FROM minute_bars
@@ -73,7 +73,7 @@ def test_invalid_timestamps_are_skipped_and_trades_never_invented(tmp_path):
         """).fetchone() == (10000, None, None)
         assert db.execute("""
             SELECT bid_size, ask_size, auction_price, depth FROM observations WHERE source = 'H0STASP0'
-        """).fetchone() == (None, None, 5, '[[2,1,null,null],[null,null,3,4]]')
+        """).fetchone() == (None, None, 5, '[[2,1,null,0],[null,null,3,4]]')
         assert 'secret' not in str(db.execute('SELECT * FROM observations').fetchall())
 
 

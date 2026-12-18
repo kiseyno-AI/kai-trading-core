@@ -107,7 +107,7 @@ def _row(event: dict[str, Any]) -> tuple[str, tuple[Any, ...]]:
     if isinstance(depth, (tuple, list)) and 1 <= len(depth) <= 10 and all(
         isinstance(row, (tuple, list)) and len(row) == 4 for row in depth
     ):
-        levels = json.dumps([[_number(v) for v in row] for row in depth], separators=(',', ':'))
+        levels = json.dumps([[_number(v, allow_zero=i >= 2) for i, v in enumerate(row)] for row in depth], separators=(',', ':'))
     halted = trade.get('halted')
     return session.isoformat(), (
         source, symbol, observed.isoformat() if observed else None, received.isoformat(), minute,
@@ -156,6 +156,8 @@ class ResearchTape:
             thread = self._thread
         if thread and thread.is_alive():
             thread.join(timeout=2)
+            if thread.is_alive():
+                _LOG.warning('KRX tape shutdown timed out, unflushed observations may be lost')
 
     def stats(self) -> dict[str, int | bool]:
         with self._gate:
@@ -177,7 +179,8 @@ class ResearchTape:
                 day, row = _row(event)
                 result.setdefault(day, []).append(row)
             except (TypeError, KeyError, ValueError, OverflowError, InvalidOperation):
-                self._counts['invalid'] += 1
+                with self._gate:
+                    self._counts['invalid'] += 1
             if monotonic() >= deadline:
                 break
         return result
@@ -185,6 +188,7 @@ class ResearchTape:
     def _run(self) -> None:
         db = None
         active = None
+        degraded = False
         try:
             while not self._stop.is_set() or not self._queue.empty():
                 for day, rows in self._batch().items():
@@ -204,14 +208,19 @@ class ResearchTape:
                             db = sqlite3.connect(path, timeout=0.25)
                             db.execute('PRAGMA journal_mode=WAL')
                             db.execute('PRAGMA synchronous=NORMAL')
+                            if db.execute('PRAGMA user_version').fetchone()[0] not in (0, 1):
+                                raise ValueError('unsupported tape schema')
                             db.executescript(_SCHEMA)
+                            db.execute('PRAGMA user_version=1')
                             active = day
                         before = db.total_changes
                         with db:
                             db.executemany(_INSERT, rows)
                         written = db.total_changes - before
-                        self._counts['written'] += written
-                        self._counts['duplicates'] += len(rows) - written
+                        with self._gate:
+                            self._counts['written'] += written
+                            self._counts['duplicates'] += len(rows) - written
+                        degraded = False
                     except (sqlite3.Error, OSError, ValueError, OverflowError) as exc:
                         if db is not None:
                             db.close()
@@ -219,7 +228,8 @@ class ResearchTape:
                         with self._gate:
                             self._counts['dropped'] += len(rows)
                             self._counts['write_errors'] += 1
-                        if self._counts['write_errors'] == 1:
+                        if not degraded:
+                            degraded = True
                             _LOG.warning('KRX research tape unavailable (%s)', type(exc).__name__)
                         self._stop.wait(1.0)
         finally:

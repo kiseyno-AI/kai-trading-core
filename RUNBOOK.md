@@ -1517,3 +1517,11 @@ view computes observed OHLCV and volume-weighted prices from confirmed trades.
 Its volume_gap can detect internal gaps but cannot prove full-minute coverage.
 Exec remains the source of broker order events and linked fills. Use its
 weekly slippage export for validated decision-time execution evidence.
+
+Trade capture is independent of closing-price persistence. Only subscribed
+regular-session trades with matching business date and exchange time qualify.
+Health reports pre-queue exclusions in `research_excluded_trades`. Stale
+frames over 30 seconds are invalid. The existing book check is stricter at
+two seconds. During a storage outage drops can accumulate rapidly. The writer
+backs off and retries subsequent batches. Shutdown allows two seconds to
+drain before reporting possible loss. Files use SQLite schema version 1.

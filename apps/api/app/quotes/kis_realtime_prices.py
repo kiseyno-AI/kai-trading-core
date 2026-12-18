@@ -335,6 +335,7 @@ class KISRealtimePriceService:
         self._session_history = session_history
         self._research_tape = research_tape
         self._research_errors = 0
+        self._research_excluded = 0
         self._session_history_task: asyncio.Task[None] | None = None
         self._pending_session_history: dict[date, dict[str, MonitoringLastQuote | None]] = {}
         self._websocket: Any = None
@@ -2108,8 +2109,12 @@ class KISRealtimePriceService:
             self._health['last_price_received_at'] = _isoformat(received_at)
             for tick in ticks:
                 self._prices[tick.symbol] = tick
-                if self._collect_session_trade_locked(tick) and self._research_tape is not None:
-                    verified.append(tick)
+                accepted = self._collect_session_trade_locked(tick)
+                if self._research_tape is not None:
+                    if accepted:
+                        verified.append(tick)
+                    else:
+                        self._research_excluded += 1
         for tick in verified:
             raw = tick.raw_fields
             self._offer_research(
@@ -2145,7 +2150,7 @@ class KISRealtimePriceService:
 
     def _collect_session_trade_locked(self, tick: KISRealtimePriceTick) -> bool:
         if (
-            self._session_history is None
+            (self._session_history is None and self._research_tape is None)
             or not self._health.get('market_session_active')
             or tick.symbol not in self._subscribed_symbols
             or tick.trade_halt
@@ -2165,6 +2170,8 @@ class KISRealtimePriceService:
             or tick.raw_fields.get('STCK_CNTG_HOUR') != local.strftime('%H%M%S')
         ):
             return False
+        if self._session_history is None:
+            return True
         session = self._pending_session_history.setdefault(local.date(), {})
         previous = session.get(tick.symbol)
         if previous is None or tick.price_as_of >= previous.as_of:
@@ -2367,6 +2374,7 @@ class KISRealtimePriceService:
         if self._research_tape is not None:
             try:
                 payload['research_tape'] = self._research_tape.stats()
+                payload['research_excluded_trades'] = self._research_excluded
             except Exception:
                 self._research_errors += 1
         if self._research_errors:

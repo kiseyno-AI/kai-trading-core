@@ -85,6 +85,8 @@ GET /broker/kis/health
     }
   },
   "realtime_prices": {
+    "research_tape": {"running": true, "written": 318, "invalid": 0, "queued": 2, "dropped": 0, "duplicates": 1, "write_errors": 0},
+    "research_excluded_trades": 0,
     "enabled": true,
     "configured": true,
     "status": "subscribed",
