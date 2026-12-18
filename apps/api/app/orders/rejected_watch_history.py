@@ -44,7 +44,9 @@ def verified_newer_watch_quantity(
         request = order.get('request_metadata')
         metadata = request.get('metadata') if isinstance(request, dict) else None
         prior = metadata.get('core_quantity_revision') if isinstance(metadata, dict) else None
-        rejected = _parse_aware_datetime(order.get('last_broker_sync_at'))
+        # The order summary has no rejection timestamp. Require even the last
+        # broker sync to predate the new revision, including any later resync.
+        last_sync = _parse_aware_datetime(order.get('last_broker_sync_at'))
         if not (
             isinstance(order_id, str) and order_id.strip() and order_id not in seen
             and order.get('execution_plan_item_id') == link.get('exec_plan_item_id')
@@ -57,8 +59,8 @@ def verified_newer_watch_quantity(
             and 'submitted_at' in order and order['submitted_at'] is None
             and 'broker_order_id' in order and order['broker_order_id'] is None
             and type(prior) is int and 0 < prior < revision
-            and rejected is not None and rejected < calculated
-            and rejected.astimezone(_SEOUL).date() == calculated.astimezone(_SEOUL).date()
+            and last_sync is not None and last_sync < calculated
+            and last_sync.astimezone(_SEOUL).date() == calculated.astimezone(_SEOUL).date()
         ):
             return False
         seen.add(order_id)

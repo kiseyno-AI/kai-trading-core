@@ -12756,8 +12756,10 @@ class SignalDeciderExecIntegrationService:
         row: SignalDeciderExecutionPlanItem, fingerprint: str,
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
         """Only undo owned readback fields if the entire accepted source is reproduced."""
-        validation = dict(row.validation_payload or {})
-        trace = dict(row.traceability_payload or {})
+        if not isinstance(row.validation_payload, dict) or not isinstance(row.traceability_payload, dict):
+            return None
+        validation = dict(row.validation_payload)
+        trace = dict(row.traceability_payload)
         audit = validation.get('exec_terminal_state_sync')
         blocks = validation.get('blocking_reasons')
         if audit is not None:
@@ -12802,21 +12804,36 @@ class SignalDeciderExecIntegrationService:
         return None
 
     @classmethod
+    def _broker_watch_entry(cls, item_links: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+        buys = [link for link in item_links if link.get('side') == 'buy']
+        if len(buys) != 1 or buys[0].get('intent') != EXEC_INTENT_INTRADAY_WATCH_BUY:
+            return None
+        if cls._current_exec_link_status(buys[0]) not in {
+            'broker_order_rejected', 'watch_monitoring_pending', 'watch_monitoring_active',
+        }:
+            return None
+        if any(cls._current_exec_link_status(link) in EXEC_MONITORING_TERMINAL_STATUSES
+               for link in item_links if link is not buys[0]):
+            return None
+        return buys[0]
+
+    @classmethod
     def _reconcile_broker_watch(
         cls, *, row: SignalDeciderExecutionPlanItem, exec_dispatch: dict[str, Any],
         item_links: Sequence[dict[str, Any]], plans_result: dict[str, Any],
         derived_state: dict[str, Any], orders: Sequence[dict[str, Any]], now: datetime,
     ) -> set[str]:
         """Reflect an already rearmed Exec watch. Never issue a revision or retry a rejected order."""
-        if not orders or orders[0].get('last_error_classification') != 'broker_rejected':
+        if not orders or any(order.get('last_error_classification') != 'broker_rejected' for order in orders):
             return set()
         from app.orders.rejected_watch_history import verified_newer_watch_quantity
 
         submission = row.submission_payload or {}
         source = _validated_sha256_hex(exec_dispatch.get('dispatch_revision_fingerprint'))
-        buys = [link for link in item_links if link.get('side') == 'buy']
+        link = cls._broker_watch_entry(item_links)
+        reconciliation = submission.get('dispatch_reconciliation') or {}
         if (
-            not source or len(buys) != 1 or buys[0].get('intent') != EXEC_INTENT_INTRADAY_WATCH_BUY
+            not source or link is None
             or row.target_trade_date != now.astimezone(MARKET_TIME_ZONE).date()
             or not cls._is_intraday_watch_buy_row(row)
             or (row.eligibility_status, row.execution_status) not in {
@@ -12825,17 +12842,11 @@ class SignalDeciderExecIntegrationService:
                 (ELIGIBILITY_MONITOR_CANDIDATE, EXECUTION_STATUS_DELEGATED_FOR_EXEC_AGENT_SIZING),
             }
             or submission.get('revocation')
-            or (submission.get('dispatch_reconciliation') or {}).get('status') == 'manual_review_required'
+            or not isinstance(reconciliation, dict) or reconciliation.get('status') == 'manual_review_required'
             or not _row_has_accepted_exec_dispatch(row, exec_dispatch=exec_dispatch)
-            or any(cls._current_exec_link_status(link) in EXEC_MONITORING_TERMINAL_STATUSES
-                   for link in item_links if link is not buys[0])
-            or cls._current_exec_link_status(buys[0]) not in {
-                'broker_order_rejected', 'watch_monitoring_pending', 'watch_monitoring_active',
-            }
             or not cls._flat_watch_readback(derived_state)
         ):
             return set()
-        link = buys[0]
         current, mismatch = cls._match_exec_plan_readback_item(
             link=link, plan_items=cls._collect_exec_plan_readback_items(plans_result=plans_result),
         )

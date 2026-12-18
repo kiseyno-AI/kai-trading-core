@@ -13493,9 +13493,12 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                          'revision': 5, 'target_quantity': 10, 'remaining_quantity': 10,
                          'filled_quantity': 0, 'open_quantity': 0, 'entry_closed': False, 'submission_uncertain': False,
                      })
-        for case in ('same_revision', 'open_order', 'fill', 'uncertain', 'wrong_item', 'expired_ack', 'changed_price'):
+        for case in ('same_revision', 'open_order', 'fill', 'uncertain', 'wrong_item', 'expired_ack',
+                     'changed_price', 'extra_block', 'unrelated_warning', 'later_broker_sync'):
             with self.subTest(fence=case):
-                if case == 'same_revision':
+                if case == 'later_broker_sync':
+                    order['last_broker_sync_at'] = now.isoformat()
+                elif case == 'same_revision':
                     order['request_metadata']['metadata']['core_quantity_revision'] = 5
                 elif case in ('open_order', 'fill'):
                     field = 'open_quantity' if case == 'open_order' else 'filled_quantity'
@@ -13511,12 +13514,16 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                             expired = copy.deepcopy(submission)
                             expired['core_quantity_sizing']['policy']['valid_until'] = now.isoformat()
                             row.submission_payload = expired
+                        elif case in ('extra_block', 'unrelated_warning'):
+                            field = 'blocking_reasons' if case == 'extra_block' else 'warnings'
+                            row.validation_payload = {**validation, field: [*validation[field], {'code': 'independent'}]}
                         else:
                             row.traceability_payload = {**traceability, 'trigger_price': 48_000}
                 failed = await readback()
                 self.assertEqual(failed['execution_status'], 'submit_failed')
                 self.assertFalse(failed['exec_monitoring_active'])
                 self.assertEqual(failed['remote_state']['derived_status'], 'failed')
+            order['last_broker_sync_at'] = rejected_at
             order['request_metadata']['metadata']['core_quantity_revision'] = 3
             order['source_identity']['source_plan_item_id'] = entry['core_item_key']
             entry['core_quantity_state'].update(open_quantity=0, filled_quantity=0,
