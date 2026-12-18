@@ -1,11 +1,10 @@
 """Project existing preopen KIS index captures without loading broker clients."""
 
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
 from pathlib import Path
-import re
 import sqlite3
 
 from .sessions import xkrx
@@ -43,8 +42,15 @@ def _series(path: Path, market: str):
     if not cal.session_close(source) <= captured < cal.session_open(target) or captured > datetime.now(UTC):
         raise ValueError('invalid index capture time')
     for day, close in zip(days, closes, strict=True):
-        if (not isinstance(close, str) or not re.fullmatch(r'[0-9]{1,12}(?:\.[0-9]{1,12})?', close)
-                or Decimal(close) <= 0):
+        if not isinstance(close, str):
+            raise ValueError('invalid index close')
+        try:
+            points = Decimal(close)
+        except InvalidOperation as exc:
+            raise ValueError('invalid index close') from exc
+        # Match the canonical writer and avoid silently rounding a NUMERIC projection.
+        if (not points.is_finite() or points <= 0 or str(points) != close
+                or Decimal(format(float(points), '.15g')) != points):
             raise ValueError('invalid index close')
         yield day, close, captured.isoformat(), digest
 

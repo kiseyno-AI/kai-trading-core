@@ -50,3 +50,16 @@ def test_cli_rejects_live_data_sources_and_changed_snapshot(tmp_path):
         main(args)
     with sqlite3.connect(output / 'supplements.sqlite3') as db:
         assert db.execute('select value from industry').fetchone() == ('50',)
+
+
+def test_offline_index_snapshot_ignores_stock_files(tmp_path):
+    from app.krx_archive.history import _input_hash
+    source = tmp_path / '2026-12-14'
+    source.mkdir()
+    index = source / 'KOSPI-index.json'
+    index.write_text('1')
+    digest = _input_hash(tmp_path, 'index_closes')
+    (source / '005930-stock.json').write_text('2')
+    assert digest == _input_hash(tmp_path, 'index_closes')
+    index.write_text('3')
+    assert digest != _input_hash(tmp_path, 'index_closes')
