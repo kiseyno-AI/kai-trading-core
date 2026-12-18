@@ -8467,6 +8467,9 @@ class DailyPipelineStageService:
                 stage_id=stage_id,
                 market_date=market_date,
                 market=get_market_state(),
+                closed_session_recovery=bool(
+                    provider_admission_fence_owned and run_id and exact_scope_symbols and not force
+                ),
             )
         ):
             return {

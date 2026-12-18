@@ -50,9 +50,13 @@ from app.eod.scope_outcomes import (
     validate_stage_bound_scope_outcome,
 )
 from app.eod.stage_heartbeat import PeriodicStageHeartbeat
-from app.market.clock import get_market_state
+from app.market.clock import KST, get_market_state
 from app.market.daily_bar import daily_bar_integer, valid_daily_ohlcv, verified_daily_turnover
-from app.market.session import previous_krx_trading_date
+from app.market.session import (
+    CALENDAR_SOURCE_KIS_CHK_HOLIDAY,
+    CALENDAR_SOURCE_STATUS_OK,
+    previous_krx_trading_date,
+)
 from app.market.symbol_codes import normalize_krx_short_code
 from app.market_data_store import (
     build_daily_derived_market_scope_authority,
@@ -297,6 +301,28 @@ def _parse_market_date(value: str | date) -> date:
     return date.fromisoformat(normalized[:10])
 
 
+def _is_latest_closed_session(market: Any, market_date: str | date) -> bool:
+    """Confirm the entire non-trading gap. An undated risk quote must never cross a session."""
+    from app.eod.finality import current_krx_datetime
+
+    try:
+        target = _parse_market_date(market_date)
+        today = current_krx_datetime().astimezone(KST).date()
+        stamp = datetime.fromisoformat(market.server_time)
+        return (
+            market.market == 'KRX' and market.is_trading_day is False and market.is_open is False
+            and market.calendar_source == CALENDAR_SOURCE_KIS_CHK_HOLIDAY
+            and market.calendar_source_status == CALENDAR_SOURCE_STATUS_OK
+            and not market.calendar_source_error
+            and stamp.tzinfo is not None and stamp.astimezone(KST).date() == today
+            and market.current_calendar_date == today.isoformat()
+            and target < today and market.latest_valid_trading_date == target.isoformat()
+            and previous_krx_trading_date(today, allow_fallback=False) == target
+        )
+    except Exception:
+        return False
+
+
 def should_skip_point_in_time_current_only_stage(
     *,
     stage_id: str,
@@ -304,8 +330,9 @@ def should_skip_point_in_time_current_only_stage(
     market: Any | None = None,
     current_market_date: str | date | None = None,
     previous_trading_date: str | date | None = None,
+    closed_session_recovery: bool = False,
 ) -> bool:
-    """Allow only the immediately previous KRX session before today's open."""
+    """Allow the immediately previous session before open or during a verified trading break."""
 
     if stage_id not in POINT_IN_TIME_RECOVERY_CURRENT_ONLY_STAGE_IDS:
         return False
@@ -313,8 +340,13 @@ def should_skip_point_in_time_current_only_stage(
         return True
 
     resolved_market = market if market is not None else get_market_state()
+    state = str(getattr(resolved_market, 'state', '') or '').upper()
+    if closed_session_recovery and state in {'WEEKEND', 'HOLIDAY'} and stage_id in {
+        'market_risk_filter', 'fundamentals_daily_refresh', 'signal_features',
+    }:
+        return not _is_latest_closed_session(resolved_market, market_date)
     if (
-        str(getattr(resolved_market, 'state', '') or '').upper() != 'PREOPEN'
+        state != 'PREOPEN'
         or getattr(resolved_market, 'is_trading_day', None) is False
         or getattr(resolved_market, 'is_open', None) is True
     ):
