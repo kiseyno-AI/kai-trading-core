@@ -96,6 +96,16 @@ def _safe_json(response: httpx.Response) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
+def _has_order_number(payload: dict[str, Any]) -> bool:
+    output = payload.get('output')
+    rows = output if isinstance(output, list) else [output]
+    return any(
+        str(key).casefold() == 'odno' and value is not None and str(value).strip()
+        for row in (payload, *rows) if isinstance(row, dict)
+        for key, value in row.items()
+    )
+
+
 def _parse_token_expiry_seconds(value: object) -> int | None:
     if isinstance(value, bool):
         return None
@@ -878,13 +888,13 @@ class KISClient:
             except httpx.TimeoutException as exc:
                 raise KISTimeoutError(
                     f'KIS request timed out for {path}',
-                    retryable=True,
+                    retryable=method == 'GET',
                     ambiguous_submission=method.upper() == 'POST',
                 ) from exc
             except httpx.HTTPError as exc:
                 raise KISTransportError(
                     f'KIS transport failure for {path}',
-                    retryable=True,
+                    retryable=method == 'GET',
                     ambiguous_submission=method.upper() == 'POST',
                 ) from exc
 
@@ -901,13 +911,21 @@ class KISClient:
                 f'KIS request failed [{response.status_code}] {path}: {message}',
                 payload=error_payload,
                 status_code=response.status_code,
-                retryable=response.status_code >= 500 or (method == 'GET' and response.status_code == 429),
-                ambiguous_submission=method.upper() == 'POST' and response.status_code >= 500,
+                retryable=method == 'GET' and (response.status_code >= 500 or response.status_code == 429),
+                ambiguous_submission=method == 'POST' and (
+                    response.status_code >= 500 or _has_order_number(error_payload)
+                ),
             )
 
         payload = _safe_json(response)
-        result_code = str(payload.get('rt_cd') if payload.get('rt_cd') is not None else '').strip()
-        if result_code not in {'0', '1', '2'}:
+        # Only trading and market TRs enter here. OAuth, approval and hashkey
+        # each have a dedicated decoder. A nonzero numeric status indicates
+        # rejection only when there is no contradictory order identity.
+        raw_code = payload.get('rt_cd')
+        result_code = raw_code.strip() if isinstance(raw_code, str) else ''
+        if not re.fullmatch(r'0|-?[1-9][0-9]{0,2}', result_code) or (
+            method == 'POST' and result_code != '0' and _has_order_number(payload)
+        ):
             raise KISTransportError(
                 f'KIS response has no valid result code for {path}',
                 status_code=response.status_code,

@@ -409,6 +409,7 @@ class KISRealtimePriceService:
                 'price_messages_received': 0,
                 'prices_ingested': 0,
                 'parse_errors': 0,
+                'invalid_trade_frames': 0,
                 'subscription_refreshes': 0,
                 'source_results_ignored': 0,
                 'subscribe_requests': 0,
@@ -2053,6 +2054,8 @@ class KISRealtimePriceService:
         if not ticks:
             with self._state_lock:
                 self._health['metrics']['parse_errors'] += 1
+                if message.startswith(f'0|{self._price_tr_id()}|'):
+                    self._health['metrics']['invalid_trade_frames'] += 1
             return []
         with self._state_lock:
             self._health['metrics']['price_messages_received'] += 1

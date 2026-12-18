@@ -124,7 +124,7 @@ def test_order_without_ack_is_ambiguous_and_never_replayed(lab, event):
     controller.post('/__lab/scenarios', json={'rules': [{'path': ORDER, **event}]}).raise_for_status()
     with pytest.raises(KISClientError) as failed:
         asyncio.run(client.submit_domestic_cash_order(**BUY))
-    assert failed.value.ambiguous_submission
+    assert failed.value.ambiguous_submission and not failed.value.retryable
     assert controller.get('/__lab/stats').json()['by_path'][ORDER] == 1
     if event.get('outcome') == 'accepted_disconnect':
         balance = asyncio.run(client.fetch_domestic_account_balance(
@@ -230,3 +230,58 @@ def test_missing_hash_is_a_pre_submit_failure(lab):
         asyncio.run(client.submit_domestic_cash_order(**BUY))
     assert not failed.value.ambiguous_submission
     assert ORDER not in controller.get('/__lab/stats').json()['by_path']
+
+
+def test_invalid_trade_layout_is_visible_without_publishing_a_price():
+    from app.quotes.kis_realtime_prices import KISRealtimePriceService
+
+    service = KISRealtimePriceService()
+    for count in ('invalid', '001'):
+        assert service.ingest_price_message(f'0|H0STCNT0|{count}|005930^110000^10000') == []
+    metrics = service.health_snapshot()['metrics']
+    assert metrics['parse_errors'] == metrics['invalid_trade_frames'] == 2
+    assert metrics['prices_ingested'] == 0
+
+
+def test_conflicting_order_evidence_cannot_be_used_as_a_rejection(lab):
+    client, controller = lab
+    controller.post('/__lab/scenarios', json={'rules': [
+        {'path': ORDER, 'payload': {'rt_cd': '1', 'output': {'ODNO': '0000000001'}}},
+    ]}).raise_for_status()
+    with pytest.raises(KISClientError) as failed:
+        asyncio.run(client.submit_domestic_cash_order(**BUY))
+    assert failed.value.ambiguous_submission and not failed.value.retryable
+
+
+def test_service_replay_after_missing_ack_never_submits_twice(lab):
+    from decimal import Decimal
+    from uuid import uuid4
+
+    from sqlalchemy import delete
+
+    from app.db import engine, session_scope
+    from app.db_models import BrokerOrder, BrokerOrderEvent, OrderRequest
+    from app.orders.service import TradingOrderPendingSubmissionError, TradingOrderService
+
+    client, controller = lab
+    controller.post('/__lab/scenarios', json={'rules': [
+        {'path': ORDER, 'payload': {'rt_cd': '0', 'output': {}}},
+    ]}).raise_for_status()
+    for model in (OrderRequest, BrokerOrder, BrokerOrderEvent):
+        model.__table__.create(bind=engine, checkfirst=True)
+    service = TradingOrderService(client=client)
+    order_id = f'LAB-{uuid4().hex[:12]}'
+    args = dict(client_order_id=order_id, account_number='12345678', account_product_code='01',
+                symbol='005930', quantity=Decimal('1'), price=Decimal('14300'),
+                order_type='limit', time_in_force='day', source='api')
+    try:
+        with pytest.raises(TradingOrderPendingSubmissionError):
+            asyncio.run(service.submit_buy_order(**args))
+        result = asyncio.run(service.submit_buy_order(**args))
+        assert result['idempotent_replay']
+        assert result['order']['current_status'] == 'pending_submit'
+        assert controller.get('/__lab/stats').json()['by_path'][ORDER] == 1
+    finally:
+        with session_scope() as db:
+            for model in (BrokerOrderEvent, BrokerOrder, OrderRequest):
+                db.execute(delete(model).where(model.client_order_id == order_id))
