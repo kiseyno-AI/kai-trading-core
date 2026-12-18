@@ -54,7 +54,7 @@ def _request(market: str, day: date, key: str) -> bytes:
     return bytes(data)
 
 
-def _reserve(path: Path, now: datetime) -> dict:
+def _reserve(path: Path, now: datetime, *, auth_fixed: bool = False) -> dict:
     if now.weekday() < 5 or not time(11) <= now.time() < time(16, 59):
         raise _Refused('outside idle weekend window')
     state = {'count': 0, 'failures': 0}
@@ -64,6 +64,10 @@ def _reserve(path: Path, now: datetime) -> dict:
             type(saved.get(k)) is not int or saved[k] < 0 for k in ('count', 'failures')
         ):
             raise _Refused('invalid quota state')
+        if not isinstance(saved.get('last'), str) or type(saved.get('auth_blocked', False)) is not bool:
+            raise _Refused('invalid quota state')
+        if saved.get('auth_blocked') and not auth_fixed:
+            raise _Refused('authentication requires manual correction')
         last = datetime.fromisoformat(saved['last'])
         if last.utcoffset() is None:
             raise _Refused('invalid quota timestamp')
@@ -109,14 +113,16 @@ def _capture(args: argparse.Namespace) -> str:
     with checkpoint_file_lock(budget) as acquired:
         if not acquired or path.exists():
             raise _Refused('busy or already filled')
+        state = _reserve(budget, _now(), auth_fixed=args.auth_fixed)
         path.parent.parent.mkdir(mode=0o700, exist_ok=True)
         path.parent.mkdir(mode=0o700, exist_ok=True)
-        state = _reserve(budget, _now())
         try:
             data = _request(market, day, key)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code in {401, 403, 429}:
                 state['failures'] = 2
+                if exc.response.status_code in {401, 403}:
+                    state['auth_blocked'] = True
                 write_checkpoint(budget, state)
             raise
         _publish(path, data)
@@ -132,6 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--date', type=date.fromisoformat, required=True)
     parser.add_argument('--fetch', action='store_true')
     parser.add_argument('--idle-confirmed', action='store_true')
+    parser.add_argument('--auth-fixed', action='store_true', help='confirm previous authentication failure corrected')
     args = parser.parse_args(argv)
     try:
         print(_capture(args))

@@ -24,6 +24,10 @@ python -m app.krx_archive.validation --archive "$ROOT"
 ```
 
 The importer extracts allowlisted COPY rows as text. It never executes dump SQL.
+Only the named backslash escapes emitted by pg_restore are decoded. Do not
+use hand-edited COPY text containing numeric escape sequences. After a forced
+termination, inspect hidden .part files and their journals with the writer
+stopped. Never promote an abandoned file to a published snapshot.
 The CLI lowers scheduling priority and paces extraction at roughly 30,000 rows/s.
 A nonblocking archive lock, a 4 GiB free-space preflight, an integrity check and
 a no-overwrite link keep incomplete stages private. A failed stage can be retried
@@ -94,7 +98,9 @@ fallback exists. The CLI allows one previous weekday per invocation during
 The per-OS-user budget is shared across archive directories. It reserves
 before sending, caps attempts at 60 per KST day with at least 60 seconds
 between attempts, and stops for the day on HTTP 401, 403, 429 or two
-consecutive failures. There is no retry loop. Do not share a key with other
+consecutive failures. Authentication failures (401 or 403) remain locked
+across days. Only supply `--auth-fixed` after correcting access on a later day.
+It never bypasses the daily failure or attempt limits. There is no retry loop. Do not share a key with other
 consumers or reset its budget. Check the [KRX service list](https://openapi.krx.co.kr/contents/OPP/INFO/service/OPPINFO004.cmd)
 and [usage terms](https://openapi.krx.co.kr/contents/OPP/INFO/OPPINFO002.jsp)
 before use.

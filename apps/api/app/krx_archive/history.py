@@ -93,6 +93,11 @@ def import_instruments(db, rows):
     return symbols
 
 
+# For this session the independent KRX comparison disagreed on 2,407 positive
+# stored closes. Preserve it for audit but exclude it from the research sample.
+_QUARANTINED_DAYS = {'2026-07-23'}
+
+
 def import_bars(db, rows):
     symbols = import_instruments(db, rows)
     db.execute('''CREATE TABLE bars(
@@ -110,7 +115,7 @@ def import_bars(db, rows):
             o, h, lo, c, v, amount = (int(r[k]) if r[k] is not None else None for k in (
                 'open_price', 'high_price', 'low_price', 'close_price', 'volume', 'turnover'))
             usable = (all(x is not None and x > 0 for x in (o, h, lo, c, v))
-                      and lo <= min(o, c) <= max(o, c) <= h and day != '2026-07-23')
+                      and lo <= min(o, c) <= max(o, c) <= h and day not in _QUARANTINED_DAYS)
             counts['usable' if usable else 'quarantined'] += 1
             yield (symbol, day, o, h, lo, c, v, amount if amount and amount > 0 else None,
                    r['source'], r['captured_at'], usable)

@@ -220,3 +220,37 @@ def test_invalid_quota_fails_closed_without_deleting_state(session, tmp_path):
     assert _fetch(path) == 1
     assert ledger.read_text() == previous
     send.assert_not_called()
+
+
+@pytest.mark.parametrize('status', [401, 403, 429])
+def test_auth_requires_manual_resolution_and_rate_limit_expires_next_day(session, status):
+    root, send = session
+    send.return_value = httpx.Response(status)
+    assert _fetch(root) == 1
+    openapi._now.return_value += timedelta(minutes=2)
+    assert _fetch(root, day='2020-12-17') == 1
+    assert not (root / 'krx-openapi/2020-12-17').exists()
+    assert openapi.main([*_args(root), '--fetch', '--idle-confirmed', '--auth-fixed']) == 1
+    send.assert_called_once()
+    send.return_value = httpx.Response(200, json={'OutBlock_1': [_stock()]})
+    openapi._now.return_value += timedelta(days=1)
+    if status in (401, 403):
+        assert _fetch(root) == 1
+        send.assert_called_once()
+        assert openapi.main([*_args(root), '--fetch', '--idle-confirmed', '--auth-fixed']) == 0
+    else:
+        assert _fetch(root) == 0
+    assert send.call_count == 2
+
+
+def test_isolated_interpreter_import_has_no_trading_dependencies():
+    import subprocess
+    import sys
+    from pathlib import Path
+    subprocess.run([sys.executable, '-I', '-B', '-c', """
+import sys
+sys.path.insert(0,sys.argv[1])
+from app.krx_archive import openapi, history, flow, filings, risk, supplements, validation, gaps
+assert not any(name.startswith(('app.db', 'app.core.settings', 'app.brokers', 'app.agent_context',
+                                'app.main', 'app.eod', 'app.execution')) for name in sys.modules)
+""", str(Path(__file__).resolve().parents[1])], check=True)
