@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import defer
 
 from app.agent_context.decision_input_quality import build_decision_input_quality_envelope
@@ -2885,6 +2885,7 @@ class SignalDeciderExecIntegrationService:
         self._dashboard_cache: dict[tuple[str, str, str | None], DashboardReadModelCacheRecord] = {}
         self._dashboard_build_locks: dict[tuple[str, str, str | None], asyncio.Lock] = {}
         self._dashboard_refresh_tasks: dict[tuple[str, str | None, str | None], asyncio.Task] = {}
+        self._passive_wait_reads: dict[date, asyncio.Task[list[dict[str, Any]]]] = {}
         self._wait_price_observation_task: asyncio.Task[None] | None = None
         self._dashboard_refresh_state: dict[tuple[str, str | None, str | None], dict[str, Any]] = {}
         self._latest_exec_monitoring_membership: tuple[
@@ -7456,22 +7457,32 @@ class SignalDeciderExecIntegrationService:
         live_holding_symbols: set[str] | None,
         live_holding_membership_complete: bool = False,
     ) -> list[dict[str, Any]]:
-        lookback_start = market_date - timedelta(days=365)
-        with session_scope() as session:
-            rows = session.execute(
-                select(SignalDeciderExecutionPlanItem)
+        plan = SignalDeciderExecutionPlanItem
+        latest = (
+            select(plan)
+            .where(
+                plan.execution_window == EXECUTION_WINDOW_NEXT_OPEN,
+                plan.target_trade_date < market_date,
+                plan.target_trade_date >= market_date - timedelta(days=365),
+                plan.submission_payload.is_not(None),
+            )
+            .order_by(plan.target_trade_date.desc(), plan.id.desc())
+            .limit(500)
+        )
+        if live_holding_membership_complete and live_holding_symbols is not None:
+            if not live_holding_symbols:
+                return []
+            # Keep the same 500-row window, only fetching matching payloads.
+            latest = (
+                select(plan)
                 .where(
-                    SignalDeciderExecutionPlanItem.execution_window == EXECUTION_WINDOW_NEXT_OPEN,
-                    SignalDeciderExecutionPlanItem.target_trade_date < market_date,
-                    SignalDeciderExecutionPlanItem.target_trade_date >= lookback_start,
-                    SignalDeciderExecutionPlanItem.submission_payload.is_not(None),
+                    plan.id.in_(latest.with_only_columns(plan.id)),
+                    func.trim(plan.symbol).in_(live_holding_symbols),
                 )
-                .order_by(
-                    SignalDeciderExecutionPlanItem.target_trade_date.desc(),
-                    SignalDeciderExecutionPlanItem.id.desc(),
-                )
-                .limit(500)
-            ).scalars().all()
+                .order_by(plan.target_trade_date.desc(), plan.id.desc())
+            )
+        with session_scope() as session:
+            rows = session.execute(latest).scalars().all()
             serialized_rows = [self._serialize_execution_plan_row_for_runtime(row) for row in rows]
 
         candidate_items = [self._augment_exec_overview_item(item) for item in serialized_rows]
@@ -7702,13 +7713,8 @@ class SignalDeciderExecIntegrationService:
         )
         passive_signal_wait_observations: list[dict[str, Any]] = []
         try:
-            source_market_date = await _async_previous_trading_day(
-                market_date
-            )
-            passive_signal_wait_observations = await asyncio.to_thread(
-                self._load_passive_signal_wait_observations,
-                source_market_date=source_market_date,
-                target_trade_date=market_date,
+            passive_signal_wait_observations = await self._read_passive_wait_observations(
+                market_date,
             )
         except Exception as exc:
             logger.warning(
@@ -7739,20 +7745,45 @@ class SignalDeciderExecIntegrationService:
         )
         return payload
 
+    async def _read_passive_wait_observations(self, day: date) -> list[dict[str, Any]]:
+        # Share only in-progress validation. A later read must see replacements and exits.
+        async def load() -> list[dict[str, Any]]:
+            return await asyncio.to_thread(
+                self._load_passive_signal_wait_observations,
+                source_market_date=await _async_previous_trading_day(day),
+                target_trade_date=day,
+            )
+
+        def done(task: asyncio.Task) -> None:
+            if self._passive_wait_reads.get(day) is task:
+                self._passive_wait_reads.pop(day)
+            if not task.cancelled():
+                task.exception()  # The last caller may have disconnected.
+
+        task = self._passive_wait_reads.get(day)
+        if task is None or task.done():
+            task = asyncio.create_task(load())
+            self._passive_wait_reads[day] = task
+            task.add_done_callback(done)
+        return await asyncio.shield(task)
+
     async def _refresh_wait_price_observations(self, target_trade_date: date) -> None:
         try:
             if not get_krx_exchange_calendar_day(target_trade_date).is_open:
                 return
-            source_market_date = await _async_previous_trading_day(target_trade_date)
-            observations = await asyncio.to_thread(
-                self._load_passive_signal_wait_observations,
-                source_market_date=source_market_date,
-                target_trade_date=target_trade_date,
-            )
+            observations = await self._read_passive_wait_observations(target_trade_date)
+            watches = [WaitPriceWatch(**row) for row in observations]
+            try:
+                watches = await asyncio.to_thread(
+                    hydrate_wait_paper_watches, target_trade_date, watches,
+                    now=_utcnow(), allow_reference_quantity=True,
+                )
+            except Exception:
+                logger.warning('Could not load stored WAIT paper sizing', exc_info=True)
             await asyncio.to_thread(
                 wait_price_observations.configure,
                 target_trade_date,
-                [WaitPriceWatch(**observation) for observation in observations],
+                watches,
                 now=_utcnow(),
             )
         except Exception:
@@ -7828,18 +7859,10 @@ class SignalDeciderExecIntegrationService:
         closed_ids = signal_decider_execution_outcome_service.closed_snapshot_ids(
             decision_snapshot_ids=list(observations), target_trade_date=target_trade_date,
         )
-        remaining = [
+        return [
             observation for snapshot_id, observation in observations.items()
             if snapshot_id not in closed_ids
         ]
-        try:
-            return [asdict(watch) for watch in hydrate_wait_paper_watches(
-                target_trade_date, [WaitPriceWatch(**row) for row in remaining], now=_utcnow(),
-                allow_reference_quantity=True,
-            )]
-        except Exception:
-            logger.warning('Could not load stored WAIT paper sizing', exc_info=True)
-            return remaining
 
     async def _build_and_cache_runtime_symbol_detail(
         self,
@@ -8859,13 +8882,8 @@ class SignalDeciderExecIntegrationService:
                 trigger=background_trigger,
             )
             try:
-                source_market_date = await _async_previous_trading_day(
-                    target_trade_date
-                )
-                passive_signal_wait_observations = await asyncio.to_thread(
-                    self._load_passive_signal_wait_observations,
-                    source_market_date=source_market_date,
-                    target_trade_date=target_trade_date,
+                passive_signal_wait_observations = await self._read_passive_wait_observations(
+                    target_trade_date,
                 )
             except Exception as exc:
                 logger.warning(

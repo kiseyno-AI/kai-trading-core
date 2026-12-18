@@ -1,5 +1,6 @@
 import asyncio
 import copy
+from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import json
@@ -15528,7 +15529,101 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(detail['items'][0]['status'], 'filled')
         self.assertEqual(detail['items'][0]['remote_state']['derived_status'], 'open')
 
-    def test_passive_wait_paper_sizing_reads_frozen_core_quantity_for_low_confidence(self) -> None:
+    async def test_passive_wait_reads_share_only_unfinished_validation_for_one_day(self) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def previous_day(day):
+            started.set()
+            await release.wait()
+            return day - timedelta(days=1)
+
+        day = self.target_trade_date
+        with (
+            patch('app.orders.exec_integration._async_previous_trading_day',
+                  side_effect=previous_day) as calendar,
+            patch.object(self.service, '_load_passive_signal_wait_observations',
+                         return_value=[]) as validate,
+        ):
+            async def read(value):
+                return await self.service._read_passive_wait_observations(value)
+
+            first = asyncio.create_task(read(day))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            shared = asyncio.create_task(read(day))
+            other = asyncio.create_task(read(day + timedelta(days=1)))
+            await asyncio.sleep(0)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            release.set()
+            await asyncio.gather(shared, other)
+            self.assertEqual(calendar.await_count, 2)
+            self.assertEqual(validate.call_count, 2)
+            self.assertEqual({call.kwargs['target_trade_date'] for call in validate.call_args_list},
+                             {day, day + timedelta(days=1)})
+            validate.side_effect = [RuntimeError('unavailable'), []]
+            with self.assertRaisesRegex(RuntimeError, 'unavailable'):
+                await read(day)
+            self.assertEqual(await read(day), [])
+            self.assertEqual(validate.call_count, 4)
+
+    async def test_dashboard_and_realtime_share_validation_but_only_realtime_sizes(self) -> None:
+        day = self.target_trade_date
+        watch = WaitPriceWatch(self.snapshot_id, 'signal-decider', '005930',
+                               self.market_date.isoformat(), '2026-04-29T07:18:00+00:00', '50000')
+        board = {'market_date': day.isoformat()}
+        with (
+            patch.object(self.service, 'get_runtime_daily_board', new=AsyncMock(return_value=board)),
+            patch.object(self.service, '_load_live_portfolio_holding_membership', return_value=None),
+            patch.object(self.service, '_load_live_exec_monitoring_symbols', return_value=None),
+            patch.object(self.service, '_build_runtime_monitored_symbols_payload',
+                         return_value={}) as build,
+            patch('app.orders.exec_integration._async_previous_trading_day',
+                  new=AsyncMock(return_value=self.market_date)),
+            patch('app.orders.exec_integration.get_krx_exchange_calendar_day',
+                  return_value=SimpleNamespace(is_open=True)),
+            patch.object(self.service, '_load_passive_signal_wait_observations',
+                         return_value=[asdict(watch)]) as validate,
+            patch('app.orders.exec_integration.hydrate_wait_paper_watches',
+                  return_value=[watch]) as size,
+            patch('app.orders.exec_integration.wait_price_observations.configure') as configure,
+        ):
+            async def dashboard():
+                await self.service._build_and_cache_runtime_monitored_symbols(
+                    market_date=day, refresh=False, refresh_state={}, trigger='test',
+                )
+
+            await asyncio.gather(dashboard(), self.service._refresh_wait_price_observations(day))
+            self.assertEqual(validate.call_count, 1)
+            self.assertEqual(build.call_args.kwargs['passive_signal_wait_observations'], [asdict(watch)])
+            size.assert_called_once()
+            self.assertEqual(configure.call_args.args, (day, [watch]))
+            await dashboard()
+            self.assertEqual(validate.call_count, 2)
+            size.assert_called_once()
+
+    def test_no_history_query_for_confirmed_empty_holdings(self) -> None:
+        with patch('app.orders.exec_integration.session_scope') as open_session:
+            self.assertEqual(self.service._load_historical_held_runtime_board_items(
+                market_date=self.target_trade_date, runtime_status='ready', existing_plan_item_ids=set(),
+                existing_held_scopes=set(), live_holding_symbols=set(), live_holding_membership_complete=True,
+            ), [])
+            open_session.assert_not_called()
+
+    async def test_passive_wait_paper_sizing_reads_frozen_core_quantity_for_low_confidence(self) -> None:
+        async def configured_observations():
+            service = SignalDeciderExecIntegrationService(client=self.client)
+            with (
+                patch('app.orders.exec_integration._async_previous_trading_day',
+                      new=AsyncMock(return_value=self.market_date)),
+                patch('app.orders.exec_integration.get_krx_exchange_calendar_day',
+                      return_value=SimpleNamespace(is_open=True)),
+                patch('app.orders.exec_integration.wait_price_observations.configure') as configure,
+            ):
+                await service._refresh_wait_price_observations(self.target_trade_date)
+                return [asdict(watch) for watch in configure.call_args.args[1]]
+
         known = datetime(2026, 4, 29, 7, tzinfo=timezone.utc)
         with session_scope() as session:
             snapshot = session.get(SignalDeciderDecisionSnapshot, self.snapshot_id)
@@ -15562,9 +15657,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                              return_value={'snapshots': [snapshot]}),
                 patch('app.orders.exec_integration.wait_price_observations.recovery_watches', return_value=[]),
             ):
-                observations = SignalDeciderExecIntegrationService._load_passive_signal_wait_observations(
-                    source_market_date=self.market_date, target_trade_date=self.target_trade_date,
-                )
+                observations = await configured_observations()
         finally:
             event.remove(engine, 'before_cursor_execute', record)
         self.assertEqual(len(statements), 1)
@@ -15600,9 +15693,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                          return_value={'snapshots': [snapshot]}),
             patch('app.orders.exec_integration.wait_price_observations.recovery_watches', return_value=[]),
         ):
-            modeled = SignalDeciderExecIntegrationService._load_passive_signal_wait_observations(
-                source_market_date=self.market_date, target_trade_date=self.target_trade_date,
-            )
+            modeled = await configured_observations()
         self.assertEqual(modeled[0]['quantity'], '7')
         self.assertEqual(modeled[0]['quantity_source'], 'paper_budget_risk_reference_v1')
         self.assertEqual(modeled[0]['confidence_score_10'], '4')
@@ -15771,6 +15862,22 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item['decision_snapshot_id'] for item in remaining], [15, 18])
         outcome_loader.assert_called_once_with(decision_snapshot_ids=[13, 15, 18], refresh=False)
 
+    def _assert_dashboard_ignores_paper_sizing(self, inputs):
+        payload = self.service._build_runtime_monitored_symbols_payload(**inputs)
+        sized = copy.deepcopy(inputs)
+        sized['passive_signal_wait_observations'][0].update(
+            quantity='7', quantity_source='core_frozen_quantity',
+            target_price='48500', stop_loss_price='39500', confidence_score_10='4',
+            quantity_basis={'accounts': [{'allocation_budget_krw': '1500000.00'}]},
+            round_trip_cost_bps='50', quantity_account_count=1,
+        )
+        before = copy.deepcopy(sized)
+        self.assertEqual(
+            self.service._build_runtime_monitored_symbols_payload(**sized), payload,
+        )
+        self.assertEqual(sized, before)
+        return payload
+
     def test_runtime_monitored_symbols_subscribes_signal_wait_without_a_trigger(self) -> None:
         wait_symbol = '032080'
         self._seed_symbol(symbol=wait_symbol, name_ko='Passive wait')
@@ -15792,7 +15899,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                 'realtime_subscribed': False,
                 'realtime_subscription_reason': 'not_subscribed',
             }
-            payload = self.service._build_runtime_monitored_symbols_payload(
+            inputs = dict(
                 board={
                     'market_date': self.target_trade_date.isoformat(),
                     'runtime': {
@@ -15824,6 +15931,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                     },
                 ],
             )
+            payload = self._assert_dashboard_ignores_paper_sizing(inputs)
 
         self.assertEqual(
             payload['realtime_subscription']['desired_symbols'],
@@ -15898,7 +16006,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                 'realtime_subscribed': False,
                 'realtime_subscription_reason': 'not_subscribed',
             }
-            payload = self.service._build_runtime_monitored_symbols_payload(
+            inputs = dict(
                 board={
                     'market_date': self.target_trade_date.isoformat(),
                     'runtime': {
@@ -15930,6 +16038,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                     }
                 ],
             )
+            payload = self._assert_dashboard_ignores_paper_sizing(inputs)
 
         self.assertEqual(
             payload['realtime_subscription']['desired_symbols'],
@@ -17400,6 +17509,19 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                     },
                 },
             }
+
+        with patch.object(self.service, '_serialize_execution_plan_row_for_runtime',
+                          wraps=self.service._serialize_execution_plan_row_for_runtime) as serialize:
+            def history(symbols):
+                return self.service._load_historical_held_runtime_board_items(
+                    market_date=self.target_trade_date, runtime_status='ready',
+                    existing_plan_item_ids=set(), existing_held_scopes=set(),
+                    live_holding_symbols=symbols, live_holding_membership_complete=True,
+                )
+
+            self.assertEqual(history({'NOTHELD'}), [])
+            serialize.assert_not_called()
+            self.assertEqual([item['symbol'] for item in history({self.symbol})], [self.symbol])
 
         with (
             patch('app.orders.exec_integration.kis_realtime_price_service') as price_service,
