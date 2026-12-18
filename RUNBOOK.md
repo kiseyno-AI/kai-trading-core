@@ -25,8 +25,8 @@ after normal rearming; generic and permanent rejections remain fenced.
 Verified historical pre-broker rejections stay in order history/counts, while
 the overview and daily board classify the proven recovered current watch.
 
-For an already active, accepted KRX watch, a stop-price, account or
-liquidity check can leave a rejected attempt in Exec order history. Core
+For an already active, accepted KRX watch, a superseded Core observation,
+stop-price, account or liquidity check can leave a rejected attempt in Exec order history. Core
 requires matching plan, item, current quantity and no-exposure evidence plus
 an explicit pre-dispatch safety fence before separating such history from
 current board status. This readback never reopens a terminal plan or retries
@@ -34,7 +34,7 @@ an order. Inspect the original failure in order history. A broker ID,
 submission timestamp, uncertain submission or incomplete evidence prevents
 this classification.
 
-A confirmed KIS buy rejection stays in order history. Core may reflect an
+A confirmed KIS buy rejection stays in order history. Only within that same KST trading date may Core reflect an
 already active Exec watch for that same item when a newer, unexpired quantity
 revision was calculated after every rejection and acknowledged by Exec.
 The price digest, both original source fingerprints, plan and item identities,

@@ -422,6 +422,7 @@ EXEC_PLAN_WIDE_TERMINAL_OVERRIDE_STATUSES = {
     'contract_quarantined',
 }
 EXEC_WATCH_PRE_DISPATCH_ERRORS = (
+    'core_buy_authority_superseded',
     'live_buy_stop_geometry_invalid',
     'account_drawdown_snapshot_unavailable',
     'live_buy_liquidity_usage_unavailable',

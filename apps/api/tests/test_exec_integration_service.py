@@ -13358,6 +13358,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
             ('account_drawdown_snapshot_unavailable', 'watch_monitoring_pending'),
             ('live_buy_liquidity_usage_unavailable', 'watch_monitoring_active'),
             ('live_buy_liquidity_usage_unavailable', 'watch_buy_triggered'),
+            ('core_buy_authority_superseded', 'watch_monitoring_pending'),
         ):
             with self.subTest(code=code, status=status):
                 order['last_error_code'] = order['request_metadata']['runtime_safety_fence']['block_reason'] = code
