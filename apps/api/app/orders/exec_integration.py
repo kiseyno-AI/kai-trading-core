@@ -12710,7 +12710,7 @@ class SignalDeciderExecIntegrationService:
     @staticmethod
     def _acknowledged_watch_quantity(
         *, quantity: Any, current: dict[str, Any], now: datetime,
-        expected_source: str, observed: datetime | None,
+        expected_source: str, observed: datetime | None, verify_retained_ack: bool = False,
     ) -> bool:
         if not isinstance(quantity, dict):
             return False
@@ -12727,8 +12727,17 @@ class SignalDeciderExecIntegrationService:
         calculated_at = _parse_aware_iso_datetime(policy.get('calculated_at'))
         valid_until = _parse_aware_iso_datetime(policy.get('valid_until'))
         price_digest = _validated_sha256_hex(policy_inputs.get('price_contract_digest'))
+        # Exec rolls back a busy quantity transaction. Only broker-history
+        # reconciliation may rely on the retained, still live revision, and
+        # only when Exec independently confirms it below. Preserve the failure.
+        retained_ack = (
+            verify_retained_ack and quantity.get('status') == 'blocked'
+            and quantity.get('last_error') == 'quantity_scope_busy'
+            and 'pending_request' in quantity and quantity['pending_request'] is None
+            and calculated_at is not None and calculated_at == acknowledged_at
+        )
         return (
-            quantity.get('status') == 'acknowledged' and not quantity.get('pending_request')
+            (quantity.get('status') == 'acknowledged' or retained_ack) and not quantity.get('pending_request')
             and quantity.get('source_binding') == expected_source
             and policy.get('type') == initial.get('type') == 'core_sized'
             and price_digest is not None
@@ -12867,6 +12876,7 @@ class SignalDeciderExecIntegrationService:
             current.get('decision')
             or not cls._acknowledged_watch_quantity(
                 quantity=sizing, current=current, now=now, expected_source=source, observed=None,
+                verify_retained_ack=True,
             )
             or not verified_newer_watch_quantity(
                 sizing=sizing, link=link, current=current, orders=orders, symbol=row.symbol, now=now,

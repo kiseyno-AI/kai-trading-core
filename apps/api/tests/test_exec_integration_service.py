@@ -13494,7 +13494,8 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                          'filled_quantity': 0, 'open_quantity': 0, 'entry_closed': False, 'submission_uncertain': False,
                      })
         for case in ('same_revision', 'open_order', 'fill', 'uncertain', 'wrong_item', 'expired_ack',
-                     'changed_price', 'extra_block', 'unrelated_warning', 'later_broker_sync'):
+                     'changed_price', 'extra_block', 'unrelated_warning', 'later_broker_sync',
+                     'revision_conflict', 'busy_pending', 'busy_missing_ack'):
             with self.subTest(fence=case):
                 if case == 'later_broker_sync':
                     order['last_broker_sync_at'] = now.isoformat()
@@ -13514,6 +13515,17 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                             expired = copy.deepcopy(submission)
                             expired['core_quantity_sizing']['policy']['valid_until'] = now.isoformat()
                             row.submission_payload = expired
+                        elif case in ('revision_conflict', 'busy_pending', 'busy_missing_ack'):
+                            failed_update = copy.deepcopy(submission)
+                            sizing = failed_update['core_quantity_sizing']
+                            sizing.update(status='blocked', last_error='quantity_scope_busy', pending_request=None)
+                            if case == 'revision_conflict':
+                                sizing['last_error'] = 'quantity_revision_conflict'
+                            elif case == 'busy_pending':
+                                sizing['pending_request'] = {'revision': 6}
+                            else:
+                                sizing.pop('last_ack_at')
+                            row.submission_payload = failed_update
                         elif case in ('extra_block', 'unrelated_warning'):
                             field = 'blocking_reasons' if case == 'extra_block' else 'warnings'
                             row.validation_payload = {**validation, field: [*validation[field], {'code': 'independent'}]}
@@ -13536,6 +13548,15 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                 row.eligibility_status = 'blocked'
                 row.execution_status = 'submit_failed'
         for status in ('watch_monitoring_pending', 'watch_monitoring_active'):
+            if status == 'watch_monitoring_active':
+                # A later lock collision rolled back without replacing the ACK.
+                with session_scope() as session:
+                    row = session.get(SignalDeciderExecutionPlanItem, row_ids[0])
+                    failed_update = copy.deepcopy(row.submission_payload)
+                    failed_update['core_quantity_sizing'].update(
+                        status='blocked', last_error='quantity_scope_busy', pending_request=None,
+                    )
+                    row.submission_payload = failed_update
             entry['status'] = status
             for refresh in (True, False):
                 item = await readback(refresh=refresh)
@@ -13555,6 +13576,8 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(derived.get('historical_prebroker_rejection_count', 0), 0)
                 self.assertEqual(derived['historical_broker_rejection_count'], 1)
                 self.assertEqual(derived['current_order_status_counts'], {})
+                if status == 'watch_monitoring_active':
+                    self.assertEqual(row.submission_payload['core_quantity_sizing']['last_error'], 'quantity_scope_busy')
         self.assertEqual(len(self.client.post_calls), 1)
 
     async def test_transient_authority_rejection_survives_readback_until_quantity_ack(self) -> None:

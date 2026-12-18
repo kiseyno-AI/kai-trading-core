@@ -42,8 +42,13 @@ remaining allowance, and all four readbacks must agree with zero exposure.
 Only the matching rejection projection and an appended live-watch warning can
 be reversed, subject to reproducing the full accepted fingerprint. Inspect
 `historical_broker_rejection_count` and `current_order_status_counts` alongside
-the complete order counts. This reconciliation never replays orders, changes
-sizing or relaxes the current market checks.
+the complete order counts. The order summary has no dedicated rejection time.
+Even the last broker sync must predate the new revision. A later sync can
+therefore keep recovery blocked. A rolled-back `quantity_scope_busy` update
+does not replace an existing ACK. Readback may confirm that retained revision
+only when calculation and ACK times match, no request is pending and Exec
+independently proves the exact live allowance. The failed update stays recorded.
+This reconciliation never replays orders, changes sizing or relaxes market checks.
 
 Market setup evidence now follows the input block order across restarts.
 When rebuilding the same snapshot, Core retains the existing ordering only
