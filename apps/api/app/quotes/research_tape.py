@@ -157,7 +157,10 @@ class ResearchTape:
         if thread and thread.is_alive():
             thread.join(timeout=2)
             if thread.is_alive():
-                _LOG.warning('KRX tape shutdown timed out, unflushed observations may be lost')
+                _LOG.warning(
+                    'KRX tape shutdown timed out (queued=%d), pending and in-flight observations may be lost',
+                    self._queue.qsize(),
+                )
 
     def stats(self) -> dict[str, int | bool]:
         with self._gate:

@@ -1520,8 +1520,12 @@ weekly slippage export for validated decision-time execution evidence.
 
 Trade capture is independent of closing-price persistence. Only subscribed
 regular-session trades with matching business date and exchange time qualify.
+Inactive or unverified sessions exclude trades even if their prices are valid.
+The live recorder can run without closing-price history. Mock mode never starts it.
 Health reports pre-queue exclusions in `research_excluded_trades`. Stale
 frames over 30 seconds are invalid. The existing book check is stricter at
-two seconds. During a storage outage drops can accumulate rapidly. The writer
-backs off and retries subsequent batches. Shutdown allows two seconds to
-drain before reporting possible loss. Files use SQLite schema version 1.
+two seconds. While disk space remains low, the writer drops failed batches
+and waits one second between attempts. The queue can fill and dropped counts
+can rise rapidly. Shutdown allows two seconds to drain. A timeout warning
+reports the queue length, excluding the batch already held by the writer.
+Files use SQLite schema version 1.

@@ -2119,11 +2119,11 @@ class KISRealtimePriceService:
             raw = tick.raw_fields
             self._offer_research(
                 source=KIS_REALTIME_PRICE_TR_ID, symbol=tick.symbol, observed_at=tick.price_as_of,
-                received_at=tick.received_at, price=tick.current_price, volume=raw['CNTG_VOL'],
-                cumulative_volume=raw['ACML_VOL'], turnover=tick.turnover, vwap=raw['WGHN_AVRG_STCK_PRC'],
-                strength=raw['CTTR'], buy_volume=raw['SHNU_CNTG_SMTN'], sell_volume=raw['SELN_CNTG_SMTN'],
-                bid=tick.bid_price, ask=tick.ask_price, bid_size=raw['BIDP_RSQN1'],
-                ask_size=raw['ASKP_RSQN1'], vi_reference=raw['VI_STND_PRC'], halted=tick.trade_halt,
+                received_at=tick.received_at, price=tick.current_price, volume=raw.get('CNTG_VOL'),
+                cumulative_volume=raw.get('ACML_VOL'), turnover=tick.turnover, vwap=raw.get('WGHN_AVRG_STCK_PRC'),
+                strength=raw.get('CTTR'), buy_volume=raw.get('SHNU_CNTG_SMTN'), sell_volume=raw.get('SELN_CNTG_SMTN'),
+                bid=tick.bid_price, ask=tick.ask_price, bid_size=raw.get('BIDP_RSQN1'),
+                ask_size=raw.get('ASKP_RSQN1'), vi_reference=raw.get('VI_STND_PRC'), halted=tick.trade_halt,
             )
         from app.agent_context.wait_price_observations import wait_price_observations
 

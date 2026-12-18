@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 from threading import Event
 from time import monotonic, sleep
+from unittest.mock import Mock
 
 from app.quotes.research_tape import ResearchTape
 
@@ -115,13 +116,13 @@ def test_writer_recovers_after_directory_becomes_available(tmp_path):
     assert tape.stats()['written'] == 1
 
 
-def test_full_queue_and_low_disk_do_not_wait_or_create_files(tmp_path, monkeypatch):
+def test_full_queue_and_low_disk_do_not_wait_or_create_files(tmp_path, monkeypatch, caplog):
     blocked, proceed = Event(), Event()
     usage = shutil.disk_usage(tmp_path)._replace(free=0)
 
     def slow_disk_usage(_path):
         blocked.set()
-        proceed.wait(timeout=3)
+        proceed.wait(timeout=6)
         return usage
 
     monkeypatch.setattr(shutil, 'disk_usage', slow_disk_usage)
@@ -134,6 +135,8 @@ def test_full_queue_and_low_disk_do_not_wait_or_create_files(tmp_path, monkeypat
         tape.offer(trade())
         assert tape.stats()['queued'] == 1
         assert tape.stats()['dropped'] == 1
+        tape.stop()
+        assert 'queued=1' in caplog.text
     finally:
         proceed.set()
         tape.stop()
@@ -152,3 +155,33 @@ def test_confirmed_zero_buy_flow_is_distinct_from_unreported_flow(tmp_path):
         assert db.execute("""
             SELECT symbol, buy_volume, sell_volume, strength FROM observations ORDER BY symbol
         """).fetchall() == [('000660', None, None, None), ('005930', 0, 101, 0.0)]
+
+
+def test_missing_optional_packet_fields_preserve_trade_delivery(monkeypatch):
+    from app.agent_context.wait_price_observations import wait_price_observations
+    from app.quotes import kis_realtime_prices as prices
+
+    tape = Mock()
+    tape.stats.return_value = {}
+    service = prices.KISRealtimePriceService(research_tape=tape)
+    service._health.update(
+        market_session_active=True, market_session_open_at='2026-12-18T09:00:00+09:00',
+        market_session_close_at='2026-12-18T15:30:00+09:00',
+    )
+    service._subscribed_symbols.add('005930')
+    tick = prices.parse_realtime_price_fields({
+        'MKSC_SHRN_ISCD': '005930', 'STCK_PRPR': '10000',
+        'BSOP_DATE': '20261218', 'STCK_CNTG_HOUR': '090001',
+    }, received_at=AT)
+    assert tick is not None
+    tick.raw_fields.pop('CNTG_VOL')
+    tick.raw_fields.pop('BIDP_RSQN1')
+    monkeypatch.setattr(prices, 'parse_realtime_price_message', lambda *a, **kw: [tick])
+    observer = Mock()
+    monkeypatch.setattr(wait_price_observations, 'observe', observer)
+
+    assert service.ingest_price_message('packet', received_at=AT)[0]['current_price'] == 10000
+    observer.assert_called_once_with(tick)
+    event = tape.offer.call_args.args[0]
+    assert event['volume'] is None and event['bid_size'] is None
+    assert service.health_snapshot()['research_excluded_trades'] == 0
