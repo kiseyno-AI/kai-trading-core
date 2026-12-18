@@ -1981,6 +1981,94 @@ def _technical_retry_evidence(
     )
 
 
+class InterruptedTechnicalRecoveryTests(TestCase):
+    def test_resume_only_an_unpublished_first_technical_batch(self):
+        day = '2026-04-03'
+        codes = ['000001', '000002']
+        snapshot = _stored_daily_universe_snapshot(
+            [PykrxSymbol(code, 'KOSPI', code) for code in codes],
+        )
+        manifest = build_exact_symbol_scope_outcome(
+            manifest_version='pykrx_enrichment_scope_outcomes_v1',
+            selected_symbols=codes, successful_symbols=codes, retry_debt_symbols=[],
+        )
+        eod = {
+            'id': 7, 'trade_date': day, 'status': 'completed',
+            'symbols_total': 2, 'symbols_succeeded': 2, 'symbols_failed': 0,
+            'run_metadata': {
+                'daily_pipeline_run_id': 91, 'requested_symbols': codes, 'markets': ['KOSPI'],
+                'universe_snapshot': snapshot, 'point_in_time_recovery': True,
+                'expected_daily_pipeline_stages': list(AUTO_DAILY_TRACKED_STAGE_ORDER),
+                'stage': 'technical_snapshots',
+            },
+        }
+        interrupted = {
+            'status': 'interrupted', 'processed': 0, 'failed': 0, 'succeeded': 0, 'total': 2,
+            'details': {'terminal_parent_reconciliation': {
+                'reason': 'parent_terminal_while_stage_running', 'parent_run_id': 91,
+                'parent_status': 'failed', 'previous_stage_status': 'running',
+            }},
+        }
+        stages = {
+            'price_collection': {'status': 'partial', 'succeeded': 2, 'failed': 0},
+            'pykrx_enrichment': {
+                'status': 'completed', 'details': {**manifest, 'downstream_allowed': True},
+            },
+            'technical_snapshots': interrupted,
+        }
+        pipeline = {
+            'id': 91, 'market_date': day, 'trigger': 'auto_close_scheduler', 'status': 'failed',
+            'current_stage': 'technical_snapshots', 'updated_at': '2026-04-03T08:00:00+00:00',
+            'run_metadata': {'resolved_stages': list(AUTO_DAILY_TRACKED_STAGE_ORDER), 'eod_collection_run_id': 7},
+            'stages': stages,
+        }
+        service = PykrxBackfillService()
+
+        def resume():
+            return service._resume_auto_daily_followups_if_due(
+                market_date=day, latest_available_trade_date=day, latest_eod_run=deepcopy(eod),
+                markets=('KOSPI',), point_in_time_recovery=True, numeric_only=True,
+            )
+
+        class Dispatched(Exception):
+            pass
+
+        with (
+            patch('app.eod.pykrx_backfill.daily_pipeline_run_state_service.get_latest_run_for_context',
+                  return_value=pipeline),
+            patch('app.eod.pykrx_backfill.daily_pipeline_run_state_service.count_runs', return_value=0),
+            patch('app.eod.pykrx_backfill.load_eod_run_persisted_symbols', return_value=codes) as prices,
+            patch('app.eod.pykrx_backfill.has_early_derived_rows', return_value=False) as published,
+            patch('app.eod.daily_pipeline_stages.daily_pipeline_stage_service.run', side_effect=Dispatched) as run,
+            patch.object(service, '_run_market_data_pipeline', side_effect=AssertionError),
+        ):
+            with self.assertRaises(Dispatched):
+                resume()
+            args = run.call_args.kwargs
+            self.assertEqual(args['stages'][0], 'technical_snapshots')
+            self.assertTrue(set(args['stages']) <= AUTO_NUMERIC_RECOVERY_STAGES)
+            self.assertNotIn('pykrx_enrichment', args['stages'])
+            self.assertEqual(args['symbols'], codes)
+            self.assertEqual(args['reused_eod_collection_run_id'], 7)
+            self.assertEqual(args['recovery_price_scope_outcome']['successful_stock_codes'], codes)
+            run.reset_mock()
+            for data, updates in (
+                (interrupted, {'processed': 1}),
+                (stages, {'action_summaries': {'status': 'completed'}}),
+                (pipeline, {'id': 92}),
+                (stages['pykrx_enrichment']['details'], {'successful_stock_codes': ['000001']}),
+            ):
+                with self.subTest(updates=updates), patch.dict(data, updates):
+                    resume()
+                    run.assert_not_called()
+            published.return_value = True
+            self.assertEqual(resume()['reason'], 'followup_recovery_scope_unavailable')
+            published.return_value = False
+            prices.return_value = ['000001', '000003']
+            self.assertEqual(resume()['reason'], 'followup_recovery_price_scope_unavailable')
+            run.assert_not_called()
+
+
 class PykrxBackfillServiceTests(TestCase):
     def test_preopen_rebuilds_safety_skipped_inputs_before_debt_validation(self) -> None:
         service = PykrxBackfillService()
@@ -22550,6 +22638,56 @@ class PykrxBackfillServiceTests(TestCase):
                     self.assertEqual(result['reason'], 'already_completed')
                     collect.assert_not_called()
 
+    def test_historical_numeric_recovery_uses_exact_lineage_without_pykrx_date_probe(self) -> None:
+        service = PykrxBackfillService()
+        run = {
+            'id': 7, 'trade_date': '2026-04-03', 'status': 'completed',
+            'symbols_failed': 0, 'run_metadata': {'mode': 'daily_auto'},
+        }
+        with (
+            patch('app.eod.pykrx_backfill._current_krx_calendar_date', return_value=date(2026, 4, 4)),
+            patch.object(service, 'resolve_latest_trade_date', return_value='2026-04-03') as probe,
+            patch('app.eod.pykrx_backfill.advisory_eod_collection_lock', return_value=_lock()),
+            patch('app.eod.pykrx_backfill.load_exact_automatic_daily_eod_collection_run',
+                  return_value=run) as exact,
+            patch.object(service, 'reconcile_latest_daily_run_status', return_value=run),
+            patch.object(service, '_resume_auto_daily_followups_if_due', return_value=None) as resume,
+            patch.object(service, '_run_market_data_pipeline') as collect,
+        ):
+            result = service.run_daily_pipeline_if_due(
+                market_date='2026-04-03', trigger='auto_close_scheduler',
+                recovery_eod_run_id=7, point_in_time_recovery=True,
+            )
+        self.assertEqual(result['reason'], 'already_completed')
+        exact.assert_called_once_with(eod_run_id=7, trade_date='2026-04-03')
+        self.assertTrue(resume.call_args.kwargs['numeric_only'])
+        self.assertTrue(resume.call_args.kwargs['point_in_time_recovery'])
+        collect.assert_not_called()
+        probe.assert_not_called()
+
+    def test_reference_probe_remains_required_outside_verified_historical_recovery(self) -> None:
+        service = PykrxBackfillService()
+        for market_date, trigger, run_id, force in (
+            ('2026-04-06', 'auto_close_scheduler', 7, False),  # same day
+            ('2026-04-04', 'auto_close_scheduler', 7, False),  # Saturday
+            ('2026-04-03', 'auto_close_scheduler', None, False),
+            ('2026-04-03', 'auto_close_scheduler', 7, True),
+            ('2026-04-03', 'manual', 7, False),
+        ):
+            with (
+                self.subTest(market_date=market_date, trigger=trigger, run_id=run_id, force=force),
+                patch('app.eod.pykrx_backfill._current_krx_calendar_date', return_value=date(2026, 4, 6)),
+                patch.object(service, 'resolve_latest_trade_date', return_value='2026-04-02') as probe,
+                patch('app.eod.pykrx_backfill.advisory_eod_collection_lock') as lock,
+            ):
+                result = service.run_daily_pipeline_if_due(
+                    market_date=market_date, trigger=trigger, recovery_eod_run_id=run_id,
+                    point_in_time_recovery=True, force=force,
+                )
+                probe.assert_called_once_with(end_date=market_date.replace('-', ''))
+                self.assertEqual(result['reason'], 'trade_date_not_available_yet')
+                lock.assert_not_called()
+
     def test_recovery_target_reloads_exact_automatic_lineage_inside_lock(
         self,
     ) -> None:
@@ -25481,6 +25619,8 @@ class AutoPykrxEODSchedulerTests(IsolatedAsyncioTestCase):
         current = AutoEODRecoveryTarget(trade_date=current_date, eod_run_id=82)
         cases = (
             ({'status': 'blocked', 'reason': 'feedback_prerequisites_not_ready'}, True, None),
+            ({'reason': 'followup_stage_debt_state_unavailable', 'triggered': False}, True, current),
+            ({'status': 'skipped', 'reason': 'already_completed', 'triggered': False}, True, current),
             ({'status': 'failed', 'reason': 'price_collection_failed'}, True, current),
             (
                 {
@@ -25553,6 +25693,73 @@ class AutoPykrxEODSchedulerTests(IsolatedAsyncioTestCase):
                     self.assertNotIn('point_in_time_recovery', second_call.kwargs)
                 else:
                     self.assertEqual(second_call, first_call)
+
+    async def test_nontrading_day_defers_stalled_history_for_exact_latest_numeric_recovery(self) -> None:
+        old = AutoEODRecoveryTarget(trade_date='2026-09-07', eod_run_id=81)
+        latest = AutoEODRecoveryTarget(trade_date='2026-09-11', eod_run_id=82)
+        for state in ('WEEKEND', 'HOLIDAY'):
+            with self.subTest(state=state):
+                scheduler = AutoPykrxEODScheduler()
+                market = MarketState(
+                    market='KRX', state=state, is_trading_day=False, is_open=False,
+                    server_time='2026-09-13T14:00:00+09:00',
+                    session_open_at=None, session_close_at=None,
+                    latest_valid_trading_date=latest.trade_date,
+                )
+
+                def load_target(*, on_or_after, on_or_before, numeric_only):
+                    self.assertTrue(numeric_only)
+                    self.assertEqual(on_or_before, latest.trade_date)
+                    return latest if on_or_after == latest.trade_date else old
+
+                with (
+                    patch('app.eod.auto_pykrx.async_get_market_state', return_value=market),
+                    patch('app.eod.auto_pykrx.load_oldest_outstanding_auto_eod_recovery_target',
+                          side_effect=load_target),
+                    patch('app.eod.auto_pykrx.PYKRX_BACKFILL_SERVICE.run_daily_pipeline_if_due',
+                          side_effect=[
+                              {'reason': 'followup_stage_debt_state_unavailable', 'triggered': False},
+                              {'triggered': True, 'status': 'completed'},
+                              {'triggered': True, 'status': 'completed'},
+                          ]) as run_daily,
+                    patch('app.eod.auto_pykrx.monotonic') as clock,
+                ):
+                    for elapsed_seconds in (0, 60, 30 * 60):
+                        clock.return_value = elapsed_seconds
+                        await scheduler.schedule_daily_pipeline_if_due(expected_market_state=state)
+                        self.assertIsNotNone(scheduler._task)
+                        await scheduler._task
+                self.assertEqual(
+                    [(c.kwargs['market_date'], c.kwargs['recovery_eod_run_id'])
+                     for c in run_daily.call_args_list],
+                    [(old.trade_date, 81), (latest.trade_date, 82), (old.trade_date, 81)],
+                )
+                self.assertTrue(all(c.kwargs['point_in_time_recovery'] for c in run_daily.call_args_list))
+
+    async def test_weekend_deferral_never_starts_an_unproven_full_run(self) -> None:
+        scheduler = AutoPykrxEODScheduler()
+        market = MarketState(
+            market='KRX', state='WEEKEND', is_trading_day=False, is_open=False,
+            server_time='2026-09-13T14:00:00+09:00', session_open_at=None, session_close_at=None,
+            latest_valid_trading_date='2026-09-11',
+        )
+        with (
+            patch('app.eod.auto_pykrx.async_get_market_state', return_value=market),
+            patch('app.eod.auto_pykrx.load_oldest_outstanding_auto_eod_recovery_target',
+                  side_effect=[AutoEODRecoveryTarget(trade_date='2026-09-07', eod_run_id=81), None]),
+            patch('app.eod.auto_pykrx.load_latest_eod_collection_run', return_value=None),
+            patch(
+                'app.eod.auto_pykrx.PYKRX_BACKFILL_SERVICE.run_daily_pipeline_if_due',
+                return_value={'reason': 'followup_stage_debt_state_unavailable', 'triggered': False},
+            ) as run_daily,
+        ):
+            await scheduler.schedule_daily_pipeline_if_due()
+            await scheduler._task
+            await scheduler.schedule_daily_pipeline_if_due()
+            if scheduler._task is not None:
+                await scheduler._task
+        run_daily.assert_called_once()
+        self.assertEqual(scheduler.snapshot()['last_reason'], 'no_latest_recovery_target')
 
     async def test_closed_scheduler_rechecks_session_before_starting_recovery(
         self,

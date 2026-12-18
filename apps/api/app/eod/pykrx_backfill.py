@@ -139,6 +139,7 @@ from app.market_data_store import (
 )
 from app.market.symbol_codes import normalize_krx_short_code
 from app.repositories.eod_run_repository import (
+    has_early_derived_rows,
     load_automatic_daily_eod_collection_run_by_id,
     load_exact_automatic_daily_eod_collection_run,
     load_latest_pykrx_enrichment_repair_checkpoint,
@@ -240,6 +241,8 @@ def _is_price_cohort_factor_stage(
     accounted: set[str],
     dependency_scope: set[str],
     *,
+    parent: set[str],
+    stage_proofs: Sequence[Mapping[str, Any]],
     full_price_pending: bool = False,
 ) -> bool:
     """True when a price-only factor ran on the price cohort (e8b19f29).
@@ -248,12 +251,19 @@ def _is_price_cohort_factor_stage(
     cohort instead of the Piotroski success set. Their exact Piotroski dependency
     still describes older runs, so a stage that accounts for symbols outside the
     Piotroski-derived scope is judged against the parent admission cohort and
-    inherits no DART closure. A fully pending first publication keeps the same
-    universe, including preferred shares, before its first proof is available.
+    inherits no DART closure. After the last Piotroski retry, its successes
+    plus exclusions can cover the entire parent. Keep the original validated
+    selection authoritative even then. An inherited terminal entry alone is
+    not evidence that a legacy factor selected that symbol.
     """
 
-    return stage_id in NON_DART_FACTOR_FOLLOWUP_STAGE_IDS and bool(
-        full_price_pending or accounted - dependency_scope
+    if stage_id not in NON_DART_FACTOR_FOLLOWUP_STAGE_IDS:
+        return False
+    original = stage_proofs[0].get('selected_stock_codes') if stage_proofs else None
+    return bool(
+        full_price_pending
+        or accounted - dependency_scope
+        or (isinstance(original, list) and set(original) == parent)
     )
 
 
@@ -2367,6 +2377,49 @@ def _validated_followup_admitted_symbols(
     return successful_symbols or None
 
 
+def _unpublished_technical_start(
+    *, pipeline: Mapping[str, Any], stages: Mapping[str, Any], eod: Mapping[str, Any],
+    market_date: str, membership: Sequence[str],
+) -> bool:
+    """Prove the first technical batch was interrupted before any publication."""
+    metadata = eod['run_metadata']
+    if (
+        not membership or metadata.get('followup_admission_scope_outcome') is not None
+        or metadata.get('daily_pipeline_run_id') != pipeline.get('id')
+        or pipeline.get('market_date') != market_date or eod.get('trade_date') != market_date
+        or pipeline.get('trigger') != 'auto_close_scheduler' or pipeline.get('status') != 'failed'
+        or pipeline.get('current_stage') != 'technical_snapshots'
+        or (pipeline.get('run_metadata') or {}).get('eod_collection_run_id') != eod['id']
+        or set(stages) != {'price_collection', 'pykrx_enrichment', 'technical_snapshots'}
+    ):
+        return False
+    technical = stages['technical_snapshots']
+    details = technical.get('details') or {}
+    interruption = details.get('terminal_parent_reconciliation') if isinstance(details, Mapping) else None
+    enrichment = stages['pykrx_enrichment']
+    proof = enrichment.get('details')
+    if (
+        technical.get('status') != 'interrupted' or technical.get('total') != len(membership)
+        or any(technical.get(key) != 0 for key in ('processed', 'succeeded', 'failed'))
+        or not isinstance(interruption, Mapping)
+        or interruption.get('parent_run_id') != pipeline['id']
+        or interruption.get('reason') != 'parent_terminal_while_stage_running'
+        or interruption.get('previous_stage_status') != 'running'
+        or interruption.get('parent_status') != 'failed'
+        or enrichment.get('status') != 'completed' or not isinstance(proof, Mapping)
+        or proof.get('downstream_allowed') is not True
+        or proof.get('scope_outcome_manifest_version') != 'pykrx_enrichment_scope_outcomes_v1'
+    ):
+        return False
+    partition = _validated_exact_scope_outcome(
+        result=proof, invocation_symbols=sorted(membership), status='completed',
+    )
+    return bool(
+        partition and set(partition['successful_stock_codes']) == set(membership)
+        and not has_early_derived_rows(market_date)
+    )
+
+
 def _build_recovery_price_scope_outcome(
     *,
     latest_eod_run: Mapping[str, Any],
@@ -3479,6 +3532,8 @@ def _validated_followup_stage_debt_state(
             stage_id,
             stage_pending | stage_successful | stage_terminal,
             eligible | inherited_terminal,
+            parent=parent_set,
+            stage_proofs=normalized_proofs.get(stage_id, ()),
             full_price_pending=(
                 interrupted_id is not None and stage_pending == parent_set and not normalized_proofs.get(stage_id)
             ),
@@ -3576,6 +3631,8 @@ def _canonicalize_followup_stage_debt_graph(
                     terminal.get(stage_id) or [],
                 ),
                 eligible | inherited_terminal,
+                parent=parent,
+                stage_proofs=proofs.get(stage_id) or (),
                 full_price_pending=(
                     initial_factors and set(pending.get(stage_id, [])) == parent and not proofs.get(stage_id)
                 ),
@@ -9871,7 +9928,18 @@ class PykrxBackfillService:
             latest_eod_metadata
         )
         early_stage = stage_rows.get(resume_from_stage)
-        if resume_from_stage in {'technical_snapshots', 'action_summaries'}:
+        # A zero-publication interruption has no per-symbol retry ledger yet.
+        # The normal historical suffix below still requires exact persisted prices.
+        first_technical_batch = (
+            numeric_only and point_in_time_recovery and resume_from_stage == 'technical_snapshots'
+            and 'trending_ranks' in recovery_stages and not price_retry_symbols and not downstream_retry_symbols
+            and not recovering_safe_downstream_scope and point_in_time_membership_symbols
+            and _unpublished_technical_start(
+                pipeline=pipeline_run, stages=stage_rows, eod=latest_eod_run,
+                market_date=market_date, membership=sorted(point_in_time_membership_symbols),
+            )
+        )
+        if resume_from_stage in {'technical_snapshots', 'action_summaries'} and not first_technical_batch:
             exact_result = _followup_exact_result_authority(
                 stage_id=resume_from_stage, stage=early_stage,
             ) if isinstance(early_stage, Mapping) else None
@@ -11795,6 +11863,9 @@ class PykrxBackfillService:
         point_in_time_recovery: bool = False,
         recovery_eod_run_id: int | None = None,
     ) -> dict:
+        from app.market.session import get_krx_exchange_calendar_day
+
+        current_market_date = _current_krx_calendar_date()
         if market_date is None:
             latest_trade_date = self.resolve_latest_trade_date()
             normalized_market_date = latest_trade_date.replace('-', '')
@@ -11802,7 +11873,20 @@ class PykrxBackfillService:
         else:
             normalized_market_date = _normalize_yyyymmdd(market_date)
             market_date_iso = _normalize_iso_date(normalized_market_date)
-            latest_trade_date = self.resolve_latest_trade_date(end_date=normalized_market_date)
+            # A finalized historical recovery is fenced by the exact automatic
+            # EOD lineage under the lock below. Do not fetch two years of OHLCV
+            # just to rediscover that session on every follow-up attempt.
+            if (
+                trigger == 'auto_close_scheduler'
+                and point_in_time_recovery
+                and recovery_eod_run_id is not None
+                and not force
+                and date.fromisoformat(market_date_iso) < current_market_date
+                and get_krx_exchange_calendar_day(market_date_iso).is_open
+            ):
+                latest_trade_date = market_date_iso
+            else:
+                latest_trade_date = self.resolve_latest_trade_date(end_date=normalized_market_date)
 
         point_in_time_recovery = resolve_point_in_time_recovery(
             market_date=market_date_iso,
@@ -11810,7 +11894,7 @@ class PykrxBackfillService:
             recovery_context=(
                 trigger in POINT_IN_TIME_RECOVERY_BOUNDARY_TRIGGERS
             ),
-            current_market_date=_current_krx_calendar_date(),
+            current_market_date=current_market_date,
         )
 
         if latest_trade_date != market_date_iso:

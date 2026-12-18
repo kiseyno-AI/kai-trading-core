@@ -6,6 +6,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from enum import StrEnum
+from time import monotonic
 
 from app.core.settings import settings
 from app.eod.daily_pipeline_outcomes import daily_pipeline_outcome_is_satisfied
@@ -30,6 +31,7 @@ _INCOMPLETE_UNIVERSE_ERROR_PREFIX = (
 _INCOMPLETE_UNIVERSE_RETRY_BASE_MINUTES = 30
 _INCOMPLETE_UNIVERSE_RETRY_MAX_MINUTES = 240
 _RECOVERY_WINDOW_SESSION_COUNT = 5
+_HISTORICAL_RECOVERY_RETRY_SECONDS = 30 * 60
 _RECOVERY_IN_PROGRESS_REASONS = frozenset(
     {
         'already_running',
@@ -89,7 +91,9 @@ def _historical_recovery_stalled(result: dict) -> bool:
         or result.get('reason') in _RECOVERY_IN_PROGRESS_REASONS
     ):
         return False
-    if not daily_pipeline_outcome_is_satisfied(result):
+    # Idempotent success can still leave the same historical candidate at the
+    # head of the queue. Give the latest session a turn before checking again.
+    if result.get('triggered') is False or not daily_pipeline_outcome_is_satisfied(result):
         return True
 
     recovery = result.get('followup_recovery') or {}
@@ -208,7 +212,7 @@ class AutoPykrxEODScheduler:
     def __init__(self) -> None:
         self._task: asyncio.Task | None = None
         self._state = AutoPykrxEODState()
-        self._deferred_historical_recovery_for: str | None = None
+        self._historical_deferral: tuple[str, float] | None = None
 
     @property
     def state(self) -> AutoPykrxEODState:
@@ -314,12 +318,15 @@ class AutoPykrxEODScheduler:
                 if market.is_trading_day
                 else market.latest_valid_trading_date or current_market_date
             )
-            if (
+            defer_history = (
                 not recovery_only
-                and market.state == 'CLOSED'
-                and self._deferred_historical_recovery_for == current_market_date
-            ):
-                recovery_window_start_date = current_market_date
+                and market.state in {'CLOSED', 'WEEKEND', 'HOLIDAY'}
+                and self._historical_deferral is not None
+                and self._historical_deferral[0] == recovery_window_latest_date
+                and monotonic() < self._historical_deferral[1]
+            )
+            if defer_history:
+                recovery_window_start_date = recovery_window_latest_date
             else:
                 recovery_window_start_date = await _oldest_recovery_window_date(
                     recovery_window_latest_date
@@ -327,7 +334,7 @@ class AutoPykrxEODScheduler:
             recovery_target = await asyncio.to_thread(
                 load_oldest_outstanding_auto_eod_recovery_target,
                 on_or_after=recovery_window_start_date,
-                on_or_before=current_market_date,
+                on_or_before=recovery_window_latest_date,
                 numeric_only=True,
             )
             if (
@@ -506,6 +513,12 @@ class AutoPykrxEODScheduler:
                 )
                 self._state.last_reason = terminal_skip_reason
                 return None
+            if defer_history:
+                # A stalled older target does not authorize a fresh whole-day
+                # collection or agent run for an unproven weekend fallback.
+                self._state.last_status = 'idle'
+                self._state.last_reason = 'no_latest_recovery_target'
+                return None
 
         configured_markets = _parse_markets(settings.eod_auto_pykrx_markets)
         same_preflight_failure = (
@@ -595,8 +608,9 @@ class AutoPykrxEODScheduler:
                     else {}
                 ),
                 **(
-                    {'fallback_market_date': current_market_date}
-                    if older_recovery_due and not recovery_only and market.state == 'CLOSED'
+                    {'fallback_market_date': recovery_window_latest_date}
+                    if older_recovery_due and not recovery_only
+                    and target_market_date < recovery_window_latest_date
                     else {}
                 ),
             ),
@@ -638,11 +652,11 @@ class AutoPykrxEODScheduler:
             self._state.last_status = _scheduled_pipeline_result_status(result)
             self._state.last_reason = result.get('reason') or result.get('status')
             if fallback_market_date is not None and _historical_recovery_stalled(result):
-                self._deferred_historical_recovery_for = fallback_market_date
+                self._defer_history(fallback_market_date)
         except Exception as exc:
             logger.exception('Automatic pykrx EOD scheduler failed for %s: %s', market_date, exc)
             if fallback_market_date is not None:
-                self._deferred_historical_recovery_for = fallback_market_date
+                self._defer_history(fallback_market_date)
             error_message = str(exc)
             if error_message.startswith(_INCOMPLETE_UNIVERSE_ERROR_PREFIX):
                 same_failure_scope = (
@@ -678,6 +692,11 @@ class AutoPykrxEODScheduler:
         finally:
             self._state.active_task = False
             self._state.last_completed_at = _utcnow()
+
+    def _defer_history(self, latest_session: str) -> None:
+        self._historical_deferral = (
+            latest_session, monotonic() + _HISTORICAL_RECOVERY_RETRY_SECONDS,
+        )
 
     def _clear_preflight_backoff(self) -> None:
         self._state.preflight_failure_market_date = None
