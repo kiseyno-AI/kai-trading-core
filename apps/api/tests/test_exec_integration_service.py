@@ -15862,6 +15862,22 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item['decision_snapshot_id'] for item in remaining], [15, 18])
         outcome_loader.assert_called_once_with(decision_snapshot_ids=[13, 15, 18], refresh=False)
 
+    def _assert_dashboard_ignores_paper_sizing(self, inputs):
+        payload = self.service._build_runtime_monitored_symbols_payload(**inputs)
+        sized = copy.deepcopy(inputs)
+        sized['passive_signal_wait_observations'][0].update(
+            quantity='7', quantity_source='core_frozen_quantity',
+            target_price='48500', stop_loss_price='39500', confidence_score_10='4',
+            quantity_basis={'accounts': [{'allocation_budget_krw': '1500000.00'}]},
+            round_trip_cost_bps='50', quantity_account_count=1,
+        )
+        before = copy.deepcopy(sized)
+        self.assertEqual(
+            self.service._build_runtime_monitored_symbols_payload(**sized), payload,
+        )
+        self.assertEqual(sized, before)
+        return payload
+
     def test_runtime_monitored_symbols_subscribes_signal_wait_without_a_trigger(self) -> None:
         wait_symbol = '032080'
         self._seed_symbol(symbol=wait_symbol, name_ko='Passive wait')
@@ -15883,7 +15899,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                 'realtime_subscribed': False,
                 'realtime_subscription_reason': 'not_subscribed',
             }
-            payload = self.service._build_runtime_monitored_symbols_payload(
+            inputs = dict(
                 board={
                     'market_date': self.target_trade_date.isoformat(),
                     'runtime': {
@@ -15915,6 +15931,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                     },
                 ],
             )
+            payload = self._assert_dashboard_ignores_paper_sizing(inputs)
 
         self.assertEqual(
             payload['realtime_subscription']['desired_symbols'],
@@ -15989,7 +16006,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                 'realtime_subscribed': False,
                 'realtime_subscription_reason': 'not_subscribed',
             }
-            payload = self.service._build_runtime_monitored_symbols_payload(
+            inputs = dict(
                 board={
                     'market_date': self.target_trade_date.isoformat(),
                     'runtime': {
@@ -16021,6 +16038,7 @@ class ExecIntegrationServiceTests(unittest.IsolatedAsyncioTestCase):
                     }
                 ],
             )
+            payload = self._assert_dashboard_ignores_paper_sizing(inputs)
 
         self.assertEqual(
             payload['realtime_subscription']['desired_symbols'],
