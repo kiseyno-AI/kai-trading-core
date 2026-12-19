@@ -1,0 +1,52 @@
+from pathlib import Path
+import sqlite3
+import pytest
+from app.krx_archive.history import build, parse_copy, import_bars
+
+
+def test_research_dump_never_executes_sql_and_preserves_missing_values(tmp_path):
+    fields = ['COPY public.symbols (id, symbol, name_ko, market) FROM stdin;\n',
+              '7\t005930\tA\\\\B\tKOSPI\n', '\\.\n', 'DROP TABLE instruments;\n']
+    stocks = list(parse_copy('symbols', fields))
+    assert stocks[0]['name_ko'] == 'A\\B'
+    bars = [dict(symbol_id='7',trade_date=day,open_price='100',high_price='109',low_price='95',
+                 close_price='101',volume='8',turnover='0',source='archived',captured_at='2026-10-10')
+            for day in ['2025-08-01', '2025-08-04']]
+    bars[1]['open_price'] = '0'
+    src = dict(symbols=stocks, daily_price_bars=bars)
+    path = build(tmp_path, 'bars', import_bars, src.__getitem__, 'snapshot')
+    with sqlite3.connect(path) as db:
+        assert db.execute('select symbol,usable,turnover from bars order by day').fetchall() == [
+            ('005930',1,None),('005930',0,None)]
+    assert build(tmp_path,'bars',import_bars,lambda _: pytest.fail(), 'snapshot') == path
+    with pytest.raises(ValueError):
+        build(tmp_path,'bars',import_bars,src.__getitem__, 'different')
+    with pytest.raises(ValueError):
+        list(parse_copy('symbols', fields[:2]))
+
+
+def test_failed_stage_is_not_published(tmp_path):
+    def invalid(db, rows):
+        db.execute('create table bad (a int)')
+        raise ValueError
+    with pytest.raises(ValueError):
+        build(tmp_path, 'bars', invalid, None, 'sample')
+    assert not list(tmp_path.glob('*.sqlite3'))
+
+def test_cli_rejects_live_data_sources_and_changed_snapshot(tmp_path):
+    from app.krx_archive.history import main
+    output = tmp_path / 'output'
+    output.mkdir()
+    for stage in ['bars', 'risk', 'flow', 'filings']:
+        with pytest.raises(SystemExit):
+            main([stage, '--archive', str(output), '--input-dir', str(tmp_path)])
+    path = tmp_path / 'industry.csv'
+    path.write_text('industry,series,observation_date,value,unit,known_at,source\n'
+                    'energy,oil,2025-02-28,50,USD,2026-10-02T03:01:00Z,prices\n')
+    args = ['supplements', '--archive', str(output), '--input-dir', str(tmp_path)]
+    main(args)
+    path.write_text(path.read_text().replace(',50,', ',51,'))
+    with pytest.raises(ValueError, match='changed'):
+        main(args)
+    with sqlite3.connect(output / 'supplements.sqlite3') as db:
+        assert db.execute('select value from industry').fetchone() == ('50',)
