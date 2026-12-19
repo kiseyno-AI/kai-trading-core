@@ -77,6 +77,16 @@ calls subject to Core's lower parallelism setting. Each role has an independent
 failure counter per parent. Authentication, quota and other terminal
 provider errors stop new calls for that role. Three consecutive retryable
 failures in completion order also stop new calls. Active calls can finish.
+
+EOD symbol summaries use a strict JSON schema for the evidence ledger, market
+context, checks and gap classification. Market-wide summaries retain their own
+envelope. A completed EOD turn with an empty, oversized or malformed answer
+fails only its symbol and remains subject to the existing parent retry budget.
+These answers do not increment the role stop counter. Invalid CLI event streams,
+missing or unreadable output files and response contract violations still count.
+For rejected output, inspect `dispatch_diagnostics.output_failure` in the
+failure context. Only the failure category is retained, never raw CLI output.
+
 Skipped calls have no provider attempt. Check the recorded cause before
 [rollback or targeted recovery](../RUNBOOK.md#daily-krx-agents-with-codex).
 A failure never switches providers automatically. An earlier valid publication
