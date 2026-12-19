@@ -1,0 +1,193 @@
+from datetime import date
+import hashlib
+
+import numpy as np
+import pytest
+
+from app.krx_archive.sessions import trading_days
+
+
+def _seal(root):
+    files = ('raw-local.npz', 'universe.csv', 'sector.npz', 'sector.csv')
+    (root / 'SHA256.inputs').write_text(''.join(
+        f'{hashlib.sha256((root / name).read_bytes()).hexdigest()} {name}\n' for name in files
+    ))
+
+
+def _sample(root, n=750):
+    days = np.array([str(d) for d in trading_days(date(2014, 1, 2), date(2017, 12, 28))[:n]])
+    prices = np.full((24, n), 10_000, dtype='f4')
+    volumes = np.full_like(prices, 1_000_000)
+    bits = np.stack((prices, prices, prices, prices, volumes)).view('u4')
+    panel = np.diff(bits, axis=2, prepend=np.zeros_like(bits[:, :, :1]))
+    np.savez(root / 'raw-local.npz', dates=days, panel=panel)
+    (root / 'universe.csv').write_text('symbol,stock\n' + ''.join(f'{i:06},True\n' for i in range(24)))
+    sectors = prices[:6].T
+    np.savez(root / 'sector.npz', d=days, o=sectors, mark=sectors,
+             ok=sectors > 0, dv=sectors * 1e6)
+    (root / 'sector.csv').write_text('symbol\n' + ''.join(f'{i:06}\n' for i in range(100, 106)))
+    _seal(root)
+    return days
+
+
+def test_replay_rejects_unsealed_prices_and_short_history(tmp_path):
+    from app.krx_archive.replay_models import replay
+    _sample(tmp_path, 200)
+    assert replay(tmp_path)['status'] == 'insufficient_history'
+    (tmp_path / 'sector.csv').write_text('changed')
+    with pytest.raises(ValueError, match='digest'):
+        replay(tmp_path)
+
+
+def test_constant_prices_charge_two_sides_and_half_exposure(tmp_path):
+    from app.krx_archive.replay_models import replay
+    _sample(tmp_path)
+    result = replay(tmp_path, start=date(2014, 1, 2), slippage_bps=0)
+    assert result['status'] == 'research_only'
+    period = result['periods'][0]
+    assert period['last_training_exit'] <= period['as_of'] < period['enter'] < period['exit']
+    assert period['stocks']['entry_count'] == 15
+    assert period['sectors']['entry_count'] == 3
+    assert period['stocks']['net'] == pytest.approx(.99796654028 / 1.00003505814 - 1)
+    assert period['forecast']['market_up'] == pytest.approx(0)
+    assert period['forecast']['downside_mean'] == pytest.approx(0)
+    assert period['combined'] == pytest.approx(period['stocks']['net'] / 2)
+    assert result['comparison']['matched_periods'] == len(result['periods'])
+
+
+def test_future_prices_cannot_rewrite_prior_predictions_or_replace_failed_lots(tmp_path):
+    from app.krx_archive.replay_models import replay
+    days = _sample(tmp_path)
+    start = date(2014, 1, 2)
+    original = replay(tmp_path, start=start)['periods'][0]
+    entry = days.tolist().index(original['enter'])
+    exit_day = days.tolist().index(original['exit'])
+    with np.load(tmp_path / 'raw-local.npz') as data:
+        prices = data['panel'].cumsum(axis=2, dtype='u4').view('f4')
+    # A missing buy, an unresolved sale and a gap in the path must not redraw the basket.
+    prices[0, 0, entry] = np.nan
+    prices[0, 1, exit_day] = np.nan
+    prices[:, 2, entry + 3] = np.nan
+    prices[:, 3:, entry:] *= 1.2
+    bits = np.diff(prices.view('u4'), axis=2, prepend=np.zeros_like(prices[:, :, :1], dtype='u4'))
+    np.savez(tmp_path / 'raw-local.npz', panel=bits, dates=days)
+    _seal(tmp_path)
+    changed = replay(tmp_path, start=start)['periods'][0]
+    assert original['forecast'] == changed['forecast']
+    assert original['stocks']['symbols'] == changed['stocks']['symbols']
+    assert changed['stocks']['entry_count'] == 14
+    assert changed['stocks']['unresolved'] == 2
+    assert changed['stocks']['net_if_recovered'] - changed['stocks']['net'] == pytest.approx(2 / 15)
+    assert changed['validation']['stock_known'] == 21
+
+
+def test_validation_reports_uncertainty_and_avoids_using_partial_etf_periods(tmp_path):
+    from app.krx_archive.replay_models import replay
+    days = _sample(tmp_path)
+    p = tmp_path / 'sector.npz'
+    with np.load(p) as sector:
+        shorter = {key: sector[key][:-45] for key in sector}
+    np.savez(p, **shorter)
+    _seal(tmp_path)
+    out = replay(tmp_path, start=date(2014, 1, 2))
+    assert out['periods'][-1]['combined'] is None
+    matched = [p for p in out['periods'] if p['combined'] is not None]
+    assert matched and all(p['exit'] <= days[-46] for p in matched)
+    assert out['comparison']['matched_periods'] < len(out['periods'])
+    assert out['comparison']['excess_mean_ci95'] is None
+    assert out['comparison']['stock_valid_periods'] == len(out['periods'])
+    assert out['comparison']['stock_diagnostics']['downside_brier'] == pytest.approx(0)
+    assert out['comparison']['stock_diagnostics']['return_mae'] == pytest.approx([0, 0, 0])
+    assert out['comparison']['stock_diagnostics']['worst_close_mae'] == 0
+
+
+def test_model_dates_are_verified_sessions(tmp_path):
+    from app.krx_archive.replay_models import replay
+    _sample(tmp_path)
+    p = tmp_path / 'raw-local.npz'
+    with np.load(p) as src:
+        dates = src['dates']
+        dates[15] = dates[14]
+        np.savez(p, dates=dates, panel=src['panel'])
+    _seal(tmp_path)
+    with pytest.raises(ValueError, match='axes'):
+        replay(tmp_path)
+
+
+def test_sector_samples_need_valid_marks_and_opens(tmp_path):
+    from app.krx_archive.replay_models import replay
+    _sample(tmp_path)
+    path = tmp_path / 'sector.npz'
+    with np.load(path) as src:
+        data = dict(src)
+    data['o'][:] = 0
+    np.savez(path, **data)
+    _seal(tmp_path)
+    report = replay(tmp_path, start=date(2014, 1, 2))
+    assert report['status'] == 'insufficient_history'
+    assert not report['comparison']['matched_periods']
+
+
+def test_last_sealed_close_has_separate_advisory_evidence_without_future_labels(tmp_path):
+    from app.krx_archive.replay_models import replay
+
+    days = _sample(tmp_path)
+    period = replay(tmp_path, start=date(2014, 1, 2))
+    assert 'latest_risk' not in period
+    assert 'downside_only' in period['comparison']['exploratory']
+    result = replay(tmp_path, start=date(2014, 1, 2), latest_risk=True)
+    latest = result['latest_risk']
+    assert latest['advisory_only'] is True
+    assert latest['as_of'] == days[-1]
+    assert latest['last_training_exit'] <= latest['as_of']
+    assert latest['horizon_sessions'] == 20
+    assert latest['training_samples'] == 24 * latest['training_periods']
+    assert len(latest['symbols']) == 24
+    assert latest['symbols']['000001']['downside_score'] == pytest.approx(0)
+    assert result['periods'] == period['periods']
+
+
+def test_invalid_terminal_bars_cannot_settle_a_paper_position(tmp_path):
+    from app.krx_archive.replay_models import replay
+    days = _sample(tmp_path)
+    start = date(2014, 1, 2)
+    period = replay(tmp_path, start=start)['periods'][0]
+    end = days.tolist().index(period['exit'])
+    path = tmp_path / 'raw-local.npz'
+    with np.load(path) as src:
+        values = src['panel'].cumsum(axis=2, dtype='u4').view('f4')
+    values[4, 0, end] = 0
+    values[0, 0, end] = 12000
+    bits = values.view('u4')
+    np.savez(path, dates=days, panel=np.diff(bits, axis=2, prepend=np.zeros_like(bits[:, :, :1])))
+    path = tmp_path / 'sector.npz'
+    with np.load(path) as src:
+        funds = dict(src)
+    funds['ok'][end, 0] = False
+    np.savez(path, **funds)
+    _seal(tmp_path)
+    changed = replay(tmp_path, start=start)['periods'][0]
+    assert changed['stocks']['symbols'] == period['stocks']['symbols']
+    assert changed['validation']['stock_known'] == 23
+    assert changed['stocks']['unresolved'] == changed['sectors']['unresolved'] == 1
+    funds['ok'][end - 4] = False
+    np.savez(path, **funds)
+    _seal(tmp_path)
+    report = replay(tmp_path, start=start)
+    assert report['comparison']['unscorable_periods'] == 1
+    assert report['periods'][0]['sectors']['unresolved'] == 3
+    assert report['comparison']['matched_periods'] == sum(
+        p['combined'] is not None for p in report['periods']
+    ) - 1
+
+
+def test_legacy_test_symbols_never_enter_research_baskets(tmp_path):
+    from app.krx_archive.replay_models import replay
+    _sample(tmp_path)
+    p = tmp_path / 'universe.csv'
+    p.write_text(p.read_text().replace('000000', 'AB1234').replace('000001', '0001A0'))
+    _seal(tmp_path)
+    result = replay(tmp_path, start=date(2014, 1, 2), latest_risk=True)
+    assert result['excluded_stock_codes'] == 1
+    assert all('AB1234' not in p['stocks']['symbols'] for p in result['periods'])
+    assert '0001A0' in result['latest_risk']['symbols']

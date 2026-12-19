@@ -226,3 +226,16 @@ Each invocation revalidates changed files. A mismatch is left isolated, without
 overwriting the reference or retrying the network. Investigate both sources
 and resolve in a fresh archive. A source-specific plan can target just the
 unresolved dates. A completed file is research evidence only.
+
+## Independent research analyses
+
+The CLI results are separate from operational feedback and entry authority.
+Additional sources have separate snapshots and availability rules.
+
+- [Original stock and index observations](KRX_HISTORICAL_PRICES.md)
+- [Listing, transfer and delisting evidence](KRX_ACTIONS.md)
+- [Investor and ownership evidence](KRX_INVESTOR_HISTORY.md)
+- [Earnings, amendments and authorized estimates](KRX_EARNINGS.md)
+- [Industrial and trade data by publication](KRX_INDUSTRY.md)
+- [Pre-submit quotes and outcome validation](KRX_EXECUTION_EVIDENCE.md)
+- [Forecasts and paper baskets](KRX_MODEL_REPLAY.md)
