@@ -205,7 +205,7 @@ def _requests(path: Path):
         raise _Refused('invalid plan file')
     today = access.now().date()
     eligible = {d.isoformat() for d in trading_days(FIRST_DAY, today - timedelta(days=1))}
-    requests = {}
+    requests: dict[tuple[str, str], tuple[str, dict[str, int]]] = {}
     has_anchor = False
     with path.open(encoding='utf-8', newline='') as stream:
         reader = csv.reader(stream, strict=True)
