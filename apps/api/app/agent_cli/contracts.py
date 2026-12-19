@@ -173,10 +173,18 @@ def build_prompt(role: str, market_date: date, symbol: str, context: dict) -> st
         if role in SUMMARIZER_AGENT_NAMES:
             # Core can omit the example on compressed prompts. Use one identity-bearing
             # example on both paths and keep trading instructions out of summarization.
+            details: dict[str, object] = {'evidence': '핵심 근거 해석'}
+            if role == 'eod-summarizer':
+                details.update(
+                    evidence_ledger=['입력군별 상태 및 근거일'], market_context='시장 환경과 영향',
+                    smallest_checks=['필요한 원천 및 필드 확인'],
+                    house_view={'data_grade': 'B', 'blocking_gaps': [], 'confidence_gaps': [],
+                                'not_applicable': [], 'relevance_note': '판단에 미치는 영향'},
+                )
             example = {'items': [{'symbol': symbol, 'feedback': {
                 'role': role, 'symbol': symbol, 'market_date': market_date.isoformat(),
                 'summary': '근거 기반 요약', 'confidence': 0.5, 'risk_flags': [],
-                'details': {'evidence': '핵심 근거 해석'}, 'improvement_notes': [],
+                'details': details, 'improvement_notes': [],
             }}]}
             header = (
                 f'Role: {role}\nInstruction: {instruction}\n{build_contract_prompt_suffix(role=role)}\n'

@@ -1,6 +1,6 @@
 import json
 from contextlib import nullcontext
-from datetime import date
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -120,7 +120,12 @@ def test_child_publishes_fresh_cli_results_without_gateway_or_cleanup(monkeypatc
     def send(prompt, **options):
         [item] = json.loads(prompt.split('Assigned batch payload:\n')[1])
         assert 'request_run_id' not in item
-        assert (options.get('schema') is not None) == (role == 'technical-summarizer')
+        assert (options.get('schema') is not None) == (role in ('technical-summarizer', ROLE))
+        if role == ROLE:
+            fields = options['schema']['properties']['items']['items']['properties']['feedback']['properties']
+            view = fields['details']['properties']['house_view']
+            assert view['properties']['data_grade']['enum'] == ['A', 'B', 'C', 'D']
+            assert 'blocking_gaps' in prompt and 'relevance_note' in prompt
         assert options['effort'] == {'eod-summarizer': 'low', 'technical-summarizer': 'high',
                                      'fundamental-summarizer': 'medium'}[role]
         calls.append(item['symbol'])
@@ -191,6 +196,86 @@ def test_throttle_stops_only_this_parent_and_bad_identity_is_never_published(mon
     with pytest.raises(dispatch.AgentDispatchRetryableError, match='invalid_contract'):
         DailyCodex(ROLE).dispatch_batch(spec=SPEC, market_date=DAY, batch_items=[source('000660')])
     assert send.call_count == 2
+
+
+def test_all_malformed_eod_answers_exhaust_one_parent_followup(monkeypatch):
+    from app.agent_context import retry_service as retry
+    from tests.test_feedback_retry_cycles import RecordingRunStateService, _role_state, _snapshot
+
+    symbols = ('000050', '000660', '000100', '005930')
+    service = retry.AgentFeedbackRetryService()
+    send = Mock(side_effect=runner.InvalidOutput('answer_oversize'))
+    monkeypatch.setattr(runner, 'execute', send)
+    monkeypatch.setattr(retry, 'agent_context_feedback_run_state_service', RecordingRunStateService())
+    monkeypatch.setattr(retry.agent_context_progress_service, 'get_feedback_progress', lambda **kw: {
+        'request': {'expected_agents': [ROLE]}, 'summary': {'cycle_status': 'failed'},
+    })
+    attempts = []
+
+    def snapshot(**kwargs):
+        failed = tuple(s for s in symbols if s in attempts)
+        state = _role_state(role=ROLE, symbols=symbols, failed=failed, retry_pending=symbols,
+                            boundary_pending=tuple(s for s in symbols if s not in failed))
+        return _snapshot(market_date=DAY.isoformat(), symbols=symbols, role_states={ROLE: state})
+
+    def dispatch_chunk(*, daily_codex, symbols, **kwargs):
+        for symbol in symbols:
+            with pytest.raises(dispatch.AgentDispatchRetryableError, match='codex_invalid_output'):
+                daily_codex.dispatch_batch(spec=SPEC, market_date=DAY, batch_items=[source(symbol)])
+            attempts.append(symbol)
+        return {'request': {'roles': [ROLE], 'symbols': symbols},
+                'summary': {'status': 'failed', 'completed': 0, 'failed': len(symbols)}}
+
+    monkeypatch.setattr(service, '_build_role_sequence_snapshot', snapshot)
+    monkeypatch.setattr(retry.agent_feedback_orchestrator, 'dispatch_for_symbols', dispatch_chunk)
+    monkeypatch.setattr(retry, 'load_agent_feedback_eligibility_records', lambda **kw: [
+        dict(symbol=symbol, candidate_rank=i, candidate_score=100 - i, hard_blocked=False,
+             cap_excluded=False, forced_inclusion_reasons=[]) for i, symbol in enumerate(symbols, 1)
+    ])
+    result = service._run_retry_cycles_admitted(
+        config=retry.FeedbackRetryCycleConfig(
+            market_date=DAY, roles=(ROLE,), symbols=symbols, role_symbol_scopes={ROLE: list(symbols)},
+            daily_codex_enabled=True, max_cycles=3, outer_batch_size=2, reuse_existing=False,
+        ),
+        prerequisites=_feedback_prerequisites(), preloaded_eligible_symbols=symbols,
+        effective_knowledge_cutoff_at=datetime(2026, 12, 14, 6, 30, tzinfo=UTC),
+        knowledge_cutoff_source='market_close',
+    )
+    assert [cycle['mode'] for cycle in result['cycles']] == ['boundary_resume', 'retry_followup']
+    assert attempts == list(symbols) * 2 and send.call_count == 2 * len(symbols)
+
+
+def test_invalid_eod_answers_do_not_cancel_other_symbols_or_later_retries(monkeypatch):
+    from app.agent_cli.runner import InvalidOutput
+
+    send = Mock(side_effect=[InvalidOutput('answer_json'), InvalidOutput('answer_empty'),
+                             InvalidOutput('answer_json'), (answer('005930'), {}), (answer('000050'), {})])
+    monkeypatch.setattr(runner, 'execute', send)
+    client = DailyCodex(ROLE)
+    for symbol in ('000050', '000660', '000100'):
+        with pytest.raises(dispatch.AgentDispatchRetryableError, match='codex_invalid_output') as err:
+            client.dispatch_batch(spec=SPEC, market_date=DAY, batch_items=[source(symbol)])
+        assert err.value.details['output_failure'] in ('answer_json', 'answer_empty')
+        assert err.value.details['attempt_id'] and err.value.details['retryable']
+    for symbol in ('005930', '000050'):
+        reply = client.dispatch_batch(spec=SPEC, market_date=DAY, batch_items=[source(symbol)])
+        assert reply['decoded'] == answer(symbol)
+    assert send.call_count == 5
+
+
+@pytest.mark.parametrize('reason', ['event_stream', 'answer_missing', 'answer_io'])
+def test_invalid_cli_evidence_still_stops_dispatch(monkeypatch, reason):
+    send = Mock(side_effect=runner.InvalidOutput(reason))
+    monkeypatch.setattr(runner, 'execute', send)
+    client = DailyCodex(ROLE)
+    for index in range(3):
+        error = dispatch.AgentDispatchRetryableError if index < 2 else dispatch.AgentDispatchTerminalError
+        with pytest.raises(error, match='codex_invalid_output') as err:
+            client.dispatch_batch(spec=SPEC, market_date=DAY, batch_items=[source('005930')])
+        assert err.value.details['output_failure'] == reason
+    with pytest.raises(dispatch.AgentDispatchTerminalError, match='codex_dispatch_skipped'):
+        client.dispatch_batch(spec=SPEC, market_date=DAY, batch_items=[source('000660')])
+    assert send.call_count == 3
 
 
 def test_bad_responses_bound_calls_but_skipped_symbols_can_recover_in_a_new_parent(monkeypatch):
