@@ -21,6 +21,7 @@ _TABLES = {
     'symbols', 'daily_price_bars', 'daily_pykrx_enrichment_rows', 'daily_market_risk_snapshots',
     'dart_disclosure_events', 'dart_fundamentals_snapshots', 'dart_fundamentals_highlights',
     'eod_collection_runs',
+    'broker_orders', 'broker_order_events', 'execution_fills',
 }
 _ESCAPES = dict(zip('bfnrtv\\', '\b\f\n\r\t\v\\'))
 
