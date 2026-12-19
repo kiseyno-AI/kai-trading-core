@@ -218,7 +218,13 @@ kai-krx-openapi --archive "$INPUTS" --plan "$PLAN" --when-idle "$LIVE_FILE" --fe
 The second command may make one network request. `LIVE_FILE` is Core's local
 `var/pipeline-live/current.json`. A recognized, terminal snapshot no older than
 72 hours is required before scanning and again inside the shared quota lock.
-This file is a passive check, not a synchronization lock with Core. The timer
+The age bound covers the most recent Friday close through Sunday in Seoul.
+Both the scheduled pipeline and explicit stage service start via
+`DailyPipelineRunStateService.start_run` and its `_publish_live_run` wrapper.
+A status transition forces the atomic snapshot write before the caller starts
+the stages. Individual collections expose per-stage status in a separate map.
+This file is a passive check. A failed writer or activity after the second check
+can still race one low-priority request. The timer owns no Core locks. The timer
 cannot override credentials, quotas or time windows. It skips unapproved
 services, counts them as deferred, and retains the original order within each
 approved service. The first ETF overlap must match before later ETF rows.

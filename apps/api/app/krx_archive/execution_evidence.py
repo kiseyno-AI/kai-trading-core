@@ -170,10 +170,12 @@ def _order(order, event, fills):
 
 def _tape_books(path, orders):
     """One scan per date. Keep only the latest observable book per submission."""
+    if any(sidecar.exists() or sidecar.is_symlink() for sidecar in (
+        path.with_name(path.name + suffix) for suffix in ('-wal', '-shm', '-journal')
+    )):
+        raise ValueError('expected a closed tape')
     if not path.exists():
         return {}
-    if Path(str(path) + '-wal').exists():
-        raise ValueError('expected a closed tape')
     targets = defaultdict(list)
     submit_time = attrgetter('submit')
     for order in sorted(orders, key=submit_time):
@@ -278,6 +280,7 @@ def evaluate(rows, tape: Path) -> dict:
     samples = []
     spent = difference = 0
     for day, orders in sorted(days.items()):
+        # Match Exec's (broker day, order number) identity. Numbers may recur on another day.
         keys = Counter(o.key for o in orders)
         books = _tape_books(tape / f'krx-{day}.sqlite3', orders)
         for order in orders:

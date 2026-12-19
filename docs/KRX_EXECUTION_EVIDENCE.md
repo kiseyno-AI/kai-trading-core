@@ -3,8 +3,11 @@
 This research command uses a sealed Exec PostgreSQL custom-format backup and
 the [Core research tape](../RUNBOOK.md#optional-krx-research-tape). Run from
 `apps/api` with a compatible `pg_restore`. Supply closed copies in a private
-directory. A session with an outstanding SQLite WAL needs a consistent backup
-before analysis. Keep the WAL intact.
+directory. The command rejects a tape with an outstanding SQLite WAL, shared memory
+file or rollback journal. Create a consistent backup before analysis and keep
+the original files intact. As in Exec weekly slippage, the verified broker day
+and order number identify an order. Repeated numbers within a day are ambiguous.
+Reusing a number on a different session does not duplicate the submission.
 
 ```sh
 umask 077

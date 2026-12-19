@@ -530,3 +530,19 @@ def test_scheduled_job_never_resets_auth_or_uses_unapproved_key(session, tmp_pat
         with pytest.raises(SystemExit):
             openapi.main([*args, flag])
     send.assert_not_called()
+
+
+def test_idle_snapshot_is_checked_again_when_a_manual_run_starts(session, monkeypatch):
+    root, send = session
+    args = _scheduled(root, openapi.access.now())
+    original = openapi._requests
+
+    def start_during_scan(path):
+        jobs = original(path)
+        (root / 'current.json').write_text('{"active": true}')
+        return jobs
+
+    monkeypatch.setattr(openapi, '_requests', start_during_scan)
+    assert openapi.main(args) == 0
+    send.assert_not_called()
+    assert not openapi._budget().exists()

@@ -210,3 +210,20 @@ def test_transaction_start_metadata_does_not_replace_exchange_or_observation_clo
     assert evaluate(rows.__getitem__, tmp_path)['model']['full_fills'] == 1
     rows['execution_fills'][0]['filled_at'] = ack_tx
     assert evaluate(rows.__getitem__, tmp_path)['model']['orders'] == 0
+
+
+@pytest.mark.parametrize('suffix', ['-wal', '-shm', '-journal'])
+def test_unsealed_tape_never_supplies_observations(tmp_path, suffix):
+    import sqlite3
+    path = tmp_path / 'krx-2026-12-18.sqlite3'
+    with sqlite3.connect(path) as db:
+        db.execute('PRAGMA user_version = 1')
+    db.close()
+    path.with_name(path.name + suffix).touch()
+    with pytest.raises(ValueError, match='closed tape'):
+        evaluate(native().__getitem__, tmp_path)
+
+
+def test_same_broker_number_on_distinct_verified_order_dates_is_not_a_replay(tmp_path):
+    rows = combine(native(day='2026-12-17'), native(day='2026-12-18'))
+    assert evaluate(rows.__getitem__, tmp_path)['matched'] == {'exec_ack': 2}
