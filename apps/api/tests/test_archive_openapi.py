@@ -476,3 +476,73 @@ def test_history_checks_approved_market_before_reading_snapshot_bytes(session, t
     with pytest.raises(ValueError, match='approval unconfirmed'):
         history._input_hash(root, 'openapi')
     digest.assert_not_called()
+
+
+def _scheduled(root, now, **updates):
+    live = root / 'current.json'
+    plan = root / 'queue.csv'
+    plan.write_text('day,market,reason,expected_closes\n'
+                    '2020-12-18,etf,extension,\n2020-12-18,kospi,extension,\n')
+    state = dict(schema_version='daily_pipeline_live_v1', active=False, active_run=None,
+                 generated_at=now.isoformat(), runs=[{'status': 'partial', 'stages': [{'status': 'partial'}]}],
+                 collections=[{'eod_run_id': 3, 'stages': {'bars': {'status': 'completed'}}}])
+    live.write_text(json.dumps({**state, **updates}))
+    return ['--archive', str(root), '--plan', str(plan), '--when-idle', str(live), '--fetch']
+
+
+def test_weekend_only_consumes_approved_rows_and_resumes_once(session, tmp_path, capsys):
+    root, send = session
+    _access(tmp_path, ['kospi'])
+    args = _scheduled(root, openapi.access.now())
+    assert openapi.main(args) == 0
+    assert (root / 'krx-openapi/2020-12-18/kospi.json').is_file()
+    assert openapi.main(args) == 0
+    openapi.access.now.return_value += timedelta(minutes=5)
+    assert openapi.main(args) == 0
+    assert send.call_count == 1
+    assert 'unapproved=1' in capsys.readouterr().out
+    assert not (root / 'krx-openapi/2020-12-18/etf.json').exists()
+
+
+@pytest.mark.parametrize('updates', [
+    {'active': True}, {'runs': [{'status': 'running'}]}, {'collections': [{'status': 'queued'}]},
+    {'active_run': {'id': 7}}, {'runs': []}, {'schema_version': 'unknown'},
+    {'runs': [{'status': 'completed', 'stages': [{'status': 'running'}]}]},
+    {'collections': [{'stages': {'bars': {'status': 'running'}}}]},
+    {'collections': [{'stages': {}}]}, {'collections': [{'stages': [None]}]},
+    {'generated_at': '2020-12-19T11:00:00'}, {'generated_at': '2020-12-19T12:05:00+09:00'},
+    {'generated_at': '2020-12-15T12:00:00+09:00'},
+])
+def test_scheduled_job_waits_for_proof_of_idle_without_spending_quota(session, updates):
+    root, send = session
+    assert openapi.main(_scheduled(root, openapi.access.now(), **updates)) == 0
+    send.assert_not_called()
+    assert not openapi._budget().exists()
+
+
+def test_scheduled_job_never_resets_auth_or_uses_unapproved_key(session, tmp_path, capsys):
+    root, send = session
+    args = _scheduled(root, openapi.access.now())
+    _access(tmp_path, [], None)
+    assert openapi.main(args) == 0
+    assert 'service approval unconfirmed' in capsys.readouterr().out
+    for flag in ('--auth-fixed', '--idle-confirmed'):
+        with pytest.raises(SystemExit):
+            openapi.main([*args, flag])
+    send.assert_not_called()
+
+
+def test_idle_snapshot_is_checked_again_when_a_manual_run_starts(session, monkeypatch):
+    root, send = session
+    args = _scheduled(root, openapi.access.now())
+    original = openapi._requests
+
+    def start_during_scan(path):
+        jobs = original(path)
+        (root / 'current.json').write_text('{"active": true}')
+        return jobs
+
+    monkeypatch.setattr(openapi, '_requests', start_during_scan)
+    assert openapi.main(args) == 0
+    send.assert_not_called()
+    assert not openapi._budget().exists()

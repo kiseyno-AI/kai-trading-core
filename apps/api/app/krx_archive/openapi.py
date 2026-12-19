@@ -1,7 +1,7 @@
-"""Manual, single-day KRX OPEN API snapshot for the offline research archive.
+"""Single-day KRX OPEN API snapshot for the offline research archive.
 
-No scheduler or operational dependencies. Use an approved, dedicated key.
-Confirm independently that live work is idle before allowing one request.
+Use an approved, dedicated key. Opt-in weekend launches check a local snapshot
+without importing the broker, the pipeline, or a database connection.
 """
 
 from __future__ import annotations
@@ -123,6 +123,36 @@ def _publish(target: Path, data: bytes) -> None:
         os.link(tmp.name, target)  # No overwrite, even on an unexpected concurrent publication.
 
 
+def _idle(path: Path) -> bool:
+    """Read only the last atomic Core snapshot. Treat stale or ambiguous state as busy."""
+    try:
+        if not path.is_absolute() or path.is_symlink() or not path.is_file():
+            return False
+        with path.open('rb') as handle:
+            raw = handle.read(2**20 + 1)
+        if len(raw) > 2**20:
+            return False
+        state = json.loads(raw)
+        stamp = datetime.fromisoformat(state['generated_at'])
+        runs, collections = state['runs'], state['collections']
+        terminal = {'completed', 'partial', 'failed', 'blocked', 'skipped', 'cancelled', 'interrupted'}
+        return (
+            state['schema_version'] == 'daily_pipeline_live_v1'
+            and stamp.utcoffset() is not None
+            and timedelta() <= access.now() - stamp <= timedelta(hours=72)
+            and state['active'] is False and state['active_run'] is None
+            and isinstance(runs, list) and bool(runs) and isinstance(collections, list)
+            # The live writer emits ordered lists for runs, stage maps for collections.
+            and all(run['status'] in terminal and isinstance(run['stages'], list)
+                    and all(stage['status'] in terminal for stage in run['stages']) for run in runs)
+            and all(isinstance(item['stages'], dict) and item['stages']
+                    and all(stage['status'] in terminal for stage in item['stages'].values())
+                    for item in collections)
+        )
+    except (OSError, KeyError, ValueError, TypeError):
+        return False
+
+
 def _capture(args: argparse.Namespace) -> str:
     root, day, market = args.archive, args.date, args.market
     if not root.is_absolute() or not root.is_dir() or root.is_symlink():
@@ -139,7 +169,7 @@ def _capture(args: argparse.Namespace) -> str:
     if not args.fetch:
         return 'planned'
     key = os.environ.get('KRX_OPEN_API_KEY', '').strip()
-    if not args.idle_confirmed or not key:
+    if not (args.idle_confirmed or args.when_idle) or not key:
         raise _Refused('supply idle confirmation and an approved key')
     if shutil.disk_usage(root).free < 4 * 1024**3:
         raise _Refused('research disk reserve reached')
@@ -147,6 +177,8 @@ def _capture(args: argparse.Namespace) -> str:
     with checkpoint_file_lock(budget) as acquired:
         if not acquired or path.exists():
             raise _Refused('busy or already filled')
+        if args.when_idle and not _idle(args.when_idle):
+            return 'deferred'
         state = _reserve(budget, access.now(), market, auth_fixed=args.auth_fixed)
         path.parent.parent.mkdir(mode=0o700, exist_ok=True)
         path.parent.mkdir(mode=0o700, exist_ok=True)
@@ -173,7 +205,7 @@ def _requests(path: Path):
         raise _Refused('invalid plan file')
     today = access.now().date()
     eligible = {d.isoformat() for d in trading_days(FIRST_DAY, today - timedelta(days=1))}
-    requests = {}
+    requests: dict[tuple[str, str], tuple[str, dict[str, int]]] = {}
     has_anchor = False
     with path.open(encoding='utf-8', newline='') as stream:
         reader = csv.reader(stream, strict=True)
@@ -213,7 +245,16 @@ def _verify(path, day, market, expected):
 
 def _advance(args: argparse.Namespace) -> str:
     """Only new or changed local files need parsing again. Never repair by overwriting a response."""
+    allowed = None
+    if args.when_idle:
+        status = _status()
+        if status['blocks']:
+            return 'deferred ' + ', '.join(status['blocks'])
+        if not _idle(args.when_idle):
+            return 'deferred no recent idle snapshot'
+        allowed = status['approved_markets']
     jobs = _requests(args.plan)
+    unapproved = 0
     root = args.archive
     base = root / 'krx-openapi'
     receipt = root / '.verified-market-days.json'
@@ -226,6 +267,9 @@ def _advance(args: argparse.Namespace) -> str:
     changed = False
     checked = set()
     for i, ((day, market), (reason, expected)) in enumerate(jobs.items(), 1):
+        if allowed is not None and market not in allowed:
+            unapproved += 1
+            continue
         path = base / day / f'{market}.json'
         if path.parent.is_symlink() or path.is_symlink():
             raise _Refused('unsafe snapshot')
@@ -248,8 +292,10 @@ def _advance(args: argparse.Namespace) -> str:
             verified[identifier] = _fingerprint(path, expected)
             write_checkpoint(receipt, verified)
         return f'{result} {identifier} {reason} {i}/{len(jobs)}'
-    if changed and args.fetch and args.idle_confirmed:
+    if changed and args.fetch and (args.idle_confirmed or args.when_idle):
         write_checkpoint(receipt, verified)
+    if unapproved:
+        return f'deferred unapproved={unapproved} verified={len(jobs) - unapproved}'
     return f'complete {len(jobs)}'
 
 
@@ -262,8 +308,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--plan', type=Path, help='process at most one missing market-day from an offline CSV')
     parser.add_argument('--fetch', action='store_true')
     parser.add_argument('--idle-confirmed', action='store_true')
+    parser.add_argument('--when-idle', type=Path, help='weekend timer only, path to local pipeline current.json')
     parser.add_argument('--auth-fixed', action='store_true', help='confirm previous authentication failure corrected')
     args = parser.parse_args(argv)
+    if args.when_idle and (not args.plan or not args.fetch or args.idle_confirmed or args.auth_fixed):
+        parser.error('--when-idle requires --plan --fetch and disallows manual overrides')
     if args.status:
         if any(value for key, value in vars(args).items() if key != 'status'):
             parser.error('use --status alone')
