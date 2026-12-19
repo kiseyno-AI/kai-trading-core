@@ -1,7 +1,7 @@
 # Independent KRX research archive
 
 Run these commands from `apps/api` with a private directory on a research volume.
-There is no service registration, migration, scheduler, agent request, broker session,
+There is no Core service registration, migration, agent request, broker session,
 database URL, or loader from these files into live plans. Never put output under
 the repository, a PostgreSQL data directory or the quote recorder directory.
 Use immutable backups and the matching or a newer version of pg_restore.
@@ -139,7 +139,7 @@ python -m app.krx_archive.openapi --market etf --date 2025-01-03 --archive "$INP
 python -m app.krx_archive.history openapi --input-dir "$INPUTS" --archive "$ROOT"
 ```
 
-The second command requires existing captured JSON. A live capture separately
+The second command requires existing captured JSON. A manual live capture separately
 requires a dedicated approved `KRX_OPEN_API_KEY`, `--fetch` and `--idle-confirmed`.
 Verify operational work is idle before using those flags. No login or KIS
 fallback exists. The CLI allows one prior XKRX session per invocation during
@@ -179,7 +179,7 @@ the same key are invisible to this meter.
 recorded approvals and blocking conditions without a key or a remote
 request. Remaining attempts do not confer permission. Previewing a missing
 session is possible with no approval. Fetching or reading a KRX snapshot
-requires current approval for its service. The CLI has no automatic runner.
+requires current approval for its service.
 
 The [KRX shutdown notice](https://openapi.krx.co.kr/contents/OPP/MAIN/main/index.cmd)
 ends issuance and extensions on 2026-12-25 and allows use through 2027-01-29.
@@ -197,3 +197,32 @@ If a reference fails, preserve the isolated file and compare its session,
 symbol, price basis and source with the replay. Use a newly verified plan or
 a separate input root once the discrepancy is resolved. Never clear the
 meter or overwrite mismatched evidence to advance the queue.
+
+
+## Optional weekend timer
+
+The independent launchd template in `scripts/launchd/com.kiseyno.kai-krx-history.plist.template`
+checks Seoul time every five minutes. Its external entry point must be the pinned
+research CLI with the existing private key loader. Replace the absolute path
+placeholders in a private plist, use a dedicated capture directory on the research
+volume, create a private log directory, and pass the preverified CSV plan.
+Do not store credentials in a plist or use the operational source checkout as
+the CLI. Install under the user's LaunchAgents and bootstrap with launchctl.
+Boot out that label to disable the timer independently of Core.
+
+```sh
+kai-krx-openapi --status
+kai-krx-openapi --archive "$INPUTS" --plan "$PLAN" --when-idle "$LIVE_FILE" --fetch
+```
+
+The second command may make one network request. `LIVE_FILE` is Core's local
+`var/pipeline-live/current.json`. A recognized, terminal snapshot no older than
+72 hours is required before scanning and again inside the shared quota lock.
+This file is a passive check, not a synchronization lock with Core. The timer
+cannot override credentials, quotas or time windows. It skips unapproved
+services, counts them as deferred, and retains the original order within each
+approved service. The first ETF overlap must match before later ETF rows.
+Each invocation revalidates changed files. A mismatch is left isolated, without
+overwriting the reference or retrying the network. Investigate both sources
+and resolve in a fresh archive. A source-specific plan can target just the
+unresolved dates. A completed file is research evidence only.

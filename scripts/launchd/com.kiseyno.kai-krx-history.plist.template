@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.kiseyno.kai-krx-history</string>
+  <key>ProcessType</key><string>Background</string>
+  <key>Nice</key><integer>15</integer>
+  <key>LowPriorityIO</key><true/>
+  <key>StartInterval</key><integer>300</integer>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>case "$(TZ=Asia/Seoul /bin/date +%u%H)" in [67]1[1-6]) exec "$@" ;; esac</string>
+    <string>krx-history</string>
+    <string>__COLLECTOR__</string>
+    <string>--when-idle</string><string>__LIVE_FILE__</string>
+    <string>--archive</string><string>__ARCHIVE__</string>
+    <string>--plan</string><string>__PLAN__</string>
+    <string>--fetch</string>
+  </array>
+  <key>StandardOutPath</key><string>__LOG_DIR__/history.out</string>
+  <key>StandardErrorPath</key><string>__LOG_DIR__/history.err</string>
+</dict>
+</plist>
