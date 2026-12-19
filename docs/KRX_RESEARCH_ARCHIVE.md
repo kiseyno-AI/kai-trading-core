@@ -18,6 +18,7 @@ mkdir -p "$ROOT/earlier"
 python -m app.krx_archive.history bars --dump "$OLD" --archive "$ROOT/earlier"
 python -m app.krx_archive.gaps --earlier "$ROOT/earlier" --archive "$ROOT"
 python -m app.krx_archive.history risk --dump "$DUMP" --archive "$ROOT"
+python -m app.krx_archive.history membership --dump "$DUMP" --archive "$ROOT"
 python -m app.krx_archive.history flow --dump "$DUMP" --archive "$ROOT"
 python -m app.krx_archive.history filings --dump "$DUMP" --archive "$ROOT"
 python -m app.krx_archive.validation --archive "$ROOT"
@@ -48,6 +49,10 @@ immutable files. Retain separate storage headroom for the full job.
   `flow_*` tables preserve source units and distinguish reference and availability
   dates. A missing balance reference date is counted separately. Missing provider
   payloads, mismatched identities and unsupported observations are excluded.
+- The membership projection checks both market manifests and their source, dates,
+  membership digests and exact symbol scope. It keeps the earliest proven observation.
+  Conflicting same-day manifests are excluded. Never infer an effective listing or
+  delisting date from a missing observation.
 - Read DART revisions via `filing_metrics_as_of`. Filing dates without a reliable
   publication time count from the next day. Snapshot and highlight capture or
   update times can delay them further. A notice does not establish an action's
@@ -80,6 +85,50 @@ See `supplements.py` for the action vocabulary and units. Use `as_of` with
 a timezone-aware cutoff so postponements and revisions are respected. Data
 licensing and collection remain outside this command.
 
+## Reuse sealed index captures
+
+Copy existing index captures into a private input directory with the layout
+`YYYY-MM-DD/KOSPI-index.json` and `YYYY-MM-DD/KOSDAQ-index.json`.
+Use the source date as the folder name. The importer checks the capture window,
+21-session calendar, source identity and series hash. It retains the earliest
+known observation and rejects conflicting closes. It does not read stock files.
+
+```sh
+python -m app.krx_archive.history index_closes --archive "$ROOT" --input-dir "$INDEX_INPUTS"
+```
+
+## Plan and resume without triggering live work
+
+Use a trusted local replay containing `SHA256.inputs`, `universe.csv` and
+`raw-local.npz`. The panel stores uint32 differences of float32 OHLCV values,
+with axes field, symbol and session. `--covered-from` is the first independently
+verified broad-market session. The plan validates the session axis through
+the last replay date. Specify only ETFs represented in the replay.
+
+```sh
+python -m app.krx_archive.plan --replay "$REPLAY" --covered-from 2014-01-13 \
+  --etf 069500 --etf 102110 --etf 229200 --output "$PLAN"
+python -m app.krx_archive.openapi --plan "$PLAN" --archive "$INPUTS"
+```
+
+The first command exclusively creates a local CSV. The second previews the
+next market-day. The plan includes a common ETF reference close before the
+first gap, then ETF sessions with a missing or invalid close after first observation,
+then earlier trading days in reverse order for the five supported market series.
+It does not establish full stock coverage within the existing replay.
+A reference mismatch preserves the raw response for investigation and stops
+the queue. A match does not prove an adjustment basis for an entire price series.
+Do not mix original prices with adjusted returns or use the capture as trading authority.
+
+Each opt-in invocation advances by at most one network request and shares the
+single-day quota. The queue rechecks changed files and changed references.
+After a successful opt-in run, unchanged snapshots require only metadata checks.
+Run one queue per archive at a time. Concurrent receipt writers can lose
+validation hints and force another parse. Every network attempt still uses
+the dedicated key's shared lock.
+Keep the input directory private. A separate sealed import verifies all responses
+before analysis. A complete capture plan does not prove every listed symbol traded.
+
 ## Optional single-day KRX OPEN API capture
 
 The following command is a dry run. Supported market values are `kospi`,
@@ -93,7 +142,7 @@ python -m app.krx_archive.history openapi --input-dir "$INPUTS" --archive "$ROOT
 The second command requires existing captured JSON. A live capture separately
 requires a dedicated approved `KRX_OPEN_API_KEY`, `--fetch` and `--idle-confirmed`.
 Verify operational work is idle before using those flags. No login or KIS
-fallback exists. The CLI allows one previous weekday per invocation during
+fallback exists. The CLI allows one prior XKRX session per invocation during
 11:00–16:58 KST on weekends, only from 2010-01-04. Confirm the session first.
 The per-OS-user budget is shared across archive directories. It reserves
 before sending, caps attempts at 60 per KST day with at least 60 seconds
@@ -104,3 +153,47 @@ It never bypasses the daily failure or attempt limits. There is no retry loop. D
 consumers or reset its budget. Check the [KRX service list](https://openapi.krx.co.kr/contents/OPP/INFO/service/OPPINFO004.cmd)
 and [usage terms](https://openapi.krx.co.kr/contents/OPP/INFO/OPPINFO002.jsp)
 before use.
+
+### Dedicated key and permitted services
+
+The [application guide](https://openapi.krx.co.kr/contents/OPP/INFO/OPPINFO003.jsp)
+requires approval for each requested service as well as the key. Keep that
+key on one machine under one OS user. Use an owner-only regular file at
+`~/.config/kai-krx-openapi/access.json` (0600). It contains no credentials.
+Start with no permissions.
+
+```json
+{"approved_markets": [], "valid_until": null, "daily_limit": 60}
+```
+
+Record only confirmed market values listed above and the earliest confirmed
+expiry as an inclusive ISO date. Keep this attestation in sync with the key.
+Clear it on key replacement or revocation. Reduce the shared daily limit to
+the lowest applicable service restriction. The collector applies the lowest
+of that setting, 60, and the Article 8 aggregate ceiling of 10,000 requests
+per key per day. The local date boundary uses Asia/Seoul. The interval and
+weekend window are additional local safeguards. Other applications using
+the same key are invisible to this meter.
+
+`python -m app.krx_archive.openapi --status` reports the local budget,
+recorded approvals and blocking conditions without a key or a remote
+request. Remaining attempts do not confer permission. Previewing a missing
+session is possible with no approval. Fetching or reading a KRX snapshot
+requires current approval for its service. The CLI has no automatic runner.
+
+The [KRX shutdown notice](https://openapi.krx.co.kr/contents/OPP/MAIN/main/index.cmd)
+ends issuance and extensions on 2026-12-25 and allows use through 2027-01-29.
+Apply that date as a conservative upper bound on both requests and reuse.
+This deliberately blocks verification and import of previously saved KRX
+responses after the cutoff or approval expiry. Other archive sources and
+planning from local replay data remain independent.
+The terms restrict use to noncommercial purposes, require attribution
+(`한국거래소 통계정보`) on displays, forbid third-party provision and prohibit
+use after the agreement ends. Keep even derived research outputs isolated
+pending review of any further rights. These checks cover this tool only.
+Separate portal credentials and terms apply to data.go.kr.
+
+If a reference fails, preserve the isolated file and compare its session,
+symbol, price basis and source with the replay. Use a newly verified plan or
+a separate input root once the discrepancy is resolved. Never clear the
+meter or overwrite mismatched evidence to advance the queue.

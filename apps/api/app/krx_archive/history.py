@@ -20,7 +20,7 @@ from time import monotonic, sleep
 _TABLES = {
     'symbols', 'daily_price_bars', 'daily_pykrx_enrichment_rows', 'daily_market_risk_snapshots',
     'dart_disclosure_events', 'dart_fundamentals_snapshots', 'dart_fundamentals_highlights',
-    'macro_context_observations',
+    'eod_collection_runs',
 }
 _ESCAPES = dict(zip('bfnrtv\\', '\b\f\n\r\t\v\\'))
 
@@ -173,9 +173,18 @@ def build(root, name, importer, rows, snapshot):
 def _input_hash(root, stage):
     if not root.is_absolute() or root.is_symlink() or not root.is_dir():
         raise ValueError('expected an absolute input directory')
-    pattern = 'krx-openapi/*/*.json' if stage == 'openapi' else '*.csv'
+    pattern = {'openapi': 'krx-openapi/*/*.json', 'index_closes': '*/*-index.json',
+               'supplements': '*.csv'}[stage]
     digest = hashlib.sha256()
+    if stage == 'openapi':
+        from . import access
+        approval = access.approval()
+        approval.require(access.now().date())
     for path in sorted(root.glob(pattern)):
+        if stage == 'openapi':
+            approval.require(access.now().date(), path.stem)
+        if stage == 'index_closes' and path.name not in ('KOSPI-index.json', 'KOSDAQ-index.json'):
+            continue
         if any(p.is_symlink() for p in (path, path.parent, path.parent.parent)) or not path.is_file():
             raise ValueError('unexpected input path')
         if path.stat().st_size > 64 * 1024**2:
@@ -190,6 +199,7 @@ def _import_dump(args, parser):
     from .filings import import_filings
     from .flow import import_flow
     from .risk import import_risk
+    from .membership import import_membership
 
     dump = args.dump.resolve(strict=True)
     before = dump.stat()
@@ -204,11 +214,11 @@ def _import_dump(args, parser):
         if args.stage in ('risk', 'flow'):
             import_instruments(db, source)
         result = {'bars': import_bars, 'risk': import_risk, 'flow': import_flow,
-                  'filings': import_filings}[args.stage](db, source)
+                  'filings': import_filings, 'membership': import_membership}[args.stage](db, source)
         after = dump.stat()
         if (after.st_ino, after.st_mtime_ns, after.st_size) != (before.st_ino, before.st_mtime_ns, before.st_size):
             raise ValueError('backup changed during export')
-        if not any(n for k, n in result.items() if k not in ('skipped', 'undated_balances')):
+        if not any(n for k, n in result.items() if k not in ('skipped', 'undated_balances', 'conflicting_days')):
             raise ValueError('no supported rows')
         return result
 
@@ -221,17 +231,20 @@ def main(argv=None):
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument('--dump', type=Path)
     inputs.add_argument('--input-dir', type=Path)
-    parser.add_argument('stage', choices=['bars', 'risk', 'flow', 'filings', 'supplements', 'openapi'])
+    parser.add_argument('stage', choices=['bars', 'risk', 'flow', 'filings', 'membership',
+                                         'supplements', 'openapi', 'index_closes'])
     args = parser.parse_args(argv)
-    if (args.stage in ('supplements', 'openapi')) != bool(args.input_dir):
-        parser.error('only supplements and openapi require --input-dir, all other stages require --dump')
+    if (args.stage in ('supplements', 'openapi', 'index_closes')) != bool(args.input_dir):
+        parser.error('supplements, index_closes and openapi require --input-dir, all other stages require --dump')
     if args.input_dir:
         from .openapi_import import import_openapi
+        from .index_closes import import_index_closes
         from .supplements import import_supplements
         snapshot = _input_hash(args.input_dir, args.stage)
 
         def importer(db, root):
-            result = (import_openapi if args.stage == 'openapi' else import_supplements)(db, root)
+            result = {'openapi': import_openapi, 'index_closes': import_index_closes,
+                      'supplements': import_supplements}[args.stage](db, root)
             if snapshot != _input_hash(root, args.stage):
                 raise ValueError('source changed during import')
             return result
