@@ -12,10 +12,10 @@ GET /broker/kis/health
 ```json
 {
   "broker": "kis",
-  "base_url": "https://openapivts.koreainvestment.com:29443",
-  "websocket_url": "ws://ops.koreainvestment.com:31000",
-  "environment": "demo",
-  "use_mock": true,
+  "base_url": "https://openapi.koreainvestment.com:9443",
+  "websocket_url": "ws://ops.koreainvestment.com:21000",
+  "environment": "real",
+  "use_mock": false,
   "app_key_configured": true,
   "app_secret_configured": true,
   "hts_id_configured": true,
@@ -46,7 +46,7 @@ GET /broker/kis/health
     "enabled": true,
     "ready": true,
     "credentials_configured": true,
-    "kis_use_mock": true,
+    "kis_use_mock": false,
     "market_code": "J",
     "max_ranking_pages": 2,
     "news_limit": 5,
@@ -56,7 +56,7 @@ GET /broker/kis/health
     "enabled": true,
     "configured": true,
     "status": "subscribed",
-    "tr_id": "H0STCNI9",
+    "tr_id": "H0STCNI0",
     "last_message_received_at": "2026-04-28T00:01:00+00:00",
     "last_message_age_seconds": 2.314,
     "approval": {
@@ -85,6 +85,9 @@ GET /broker/kis/health
     }
   },
   "realtime_prices": {
+    "research_tape": {"running": true, "written": 318, "invalid": 0, "queued": 2, "dropped": 0, "duplicates": 1, "write_errors": 0},
+    "research_excluded_trades": 0,
+    "research_tape_errors": 1,
     "enabled": true,
     "configured": true,
     "status": "subscribed",
@@ -121,3 +124,8 @@ GET /broker/kis/health
 - `intraday_snapshot_runtime` is the readiness summary for the separate KIS intraday execution-context capture path. `ready=false` means Core will safely return `status=disabled` from the collect route instead of attempting live KIS calls.
 - `portfolio_summary_runtime.ready=false` means `/portfolio/summary` is still blocked by config such as missing `PORTFOLIO_ACCOUNT_REFERENCES`, missing KIS secrets, or `KIS_USE_MOCK=true` in `APP_ENV=production`.
 - `portfolio_summary_runtime.cache` exposes whether Core currently has a cached portfolio snapshot, whether it is stale, and the last refresh status/error without forcing a live broker read.
+
+When enabled for live KRX observations, `realtime_prices.research_tape`
+reports running, queued, written, invalid, dropped, duplicates and write_errors.
+Optional `realtime_prices.research_tape_errors` counts recorder integration
+failures and is omitted when zero. These diagnostic counters do not grant order authority.
