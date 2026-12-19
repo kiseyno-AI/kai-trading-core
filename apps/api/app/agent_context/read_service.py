@@ -4778,6 +4778,17 @@ def _build_recent_disclosures_freshness_provenance(
     )
 
 
+def _preferred_share_dart_context() -> dict[str, str]:
+    return {
+        'status': DECIDER_QUALITY_STATUS_NOT_APPLICABLE,
+        'reason': 'preferred_share_not_applicable',
+        'decision_guidance': (
+            'DART filings and Piotroski are not applicable to this preferred share. '
+            'Do not report them as data gaps or lower confidence because of their absence.'
+        ),
+    }
+
+
 def _build_recent_dart_events_context(
     *,
     disclosures: list[dict[str, Any]],
@@ -7291,14 +7302,7 @@ class AgentContextReadService:
                 storage_unavailable=dart_storage_unavailable,
             )
             if preferred_share:
-                not_applicable = {
-                    'status': DECIDER_QUALITY_STATUS_NOT_APPLICABLE,
-                    'reason': 'preferred_share_not_applicable',
-                    'decision_guidance': (
-                        'DART filings and Piotroski are not applicable to this preferred share. '
-                        'Do not report them as data gaps or lower confidence because of their absence.'
-                    ),
-                }
+                not_applicable = _preferred_share_dart_context()
                 fundamentals.update(not_applicable)
                 recent_dart_events.update(not_applicable)
             recent_external_news = _build_recent_external_news_context(
