@@ -23,6 +23,7 @@ from app.db_models import (
     DartFundamentalsRefreshRun,
     DartFundamentalsRow,
     DartFundamentalsSnapshot,
+    Symbol,
 )
 from sqlalchemy import delete, event, select
 
@@ -918,6 +919,53 @@ class DartFundamentalsRepositoryTests(unittest.TestCase):
         self.assertIsNone(rows[0]['disclosure']['receipt_date'])
         self.assertEqual(rows[0]['statement_row_count'], 1)
         self.assertEqual(rows[0]['highlights'][0]['current_amount'], 200)
+
+    def test_preferred_retry_matches_dispatch_even_with_stored_issuer_filings(self):
+        from app.agent_context.read_service import agent_context_read_service
+        from app.agent_context.reuse_service import (
+            FeedbackReuseStaticInputs,
+            build_fundamental_input_fingerprint_payload_from_context,
+        )
+
+        code = f'{uuid4().int % 10000:04d}PK'
+        day = date(2026, 4, 14)
+        with session_scope() as session:
+            row = Symbol(symbol=code, name_ko='테스트우', market='KOSPI')
+            session.add(row)
+            session.flush()
+            symbol_id = row.id
+
+        def cleanup():
+            with session_scope() as session:
+                session.execute(delete(Symbol).where(Symbol.id == symbol_id))
+
+        self.addCleanup(cleanup)
+        self._create_event_snapshot(stock_code=code, receipt_date=date(2026, 4, 7),
+                                    capture_status='captured', business_year=2025)
+        reuse = AgentContextReuseService()
+        cache = FeedbackReuseStaticInputs()
+        role = 'fundamental-summarizer'
+        args = dict(market_date=day, fs_div='CFS', disclosures_limit=5, knowledge_cutoff_at=None)
+        [context] = agent_context_read_service.get_symbol_day_context(symbols=[code], **args)['items']
+        self.assertTrue(context['company']['is_preferred_share'])
+        materialized = build_fundamental_input_fingerprint_payload_from_context(
+            symbol=code, context=context, **args,
+        )
+
+        def batch_fingerprint():
+            return reuse.build_latest_decisions(
+                symbols=[code], roles=[role], static_inputs=cache, **args,
+            )[code][role].input_fingerprint
+
+        direct = reuse.build_fundamental_input_fingerprint_payload(symbol=code, **args)
+        self.assertEqual(direct['fingerprint'], materialized['fingerprint'])
+        self.assertEqual(batch_fingerprint(), direct['fingerprint'])
+        # Reclassification must invalidate a cached exemption, even with identical source rows.
+        with session_scope() as session:
+            session.get(Symbol, symbol_id).name_ko = '테스트'
+        common = reuse.build_fundamental_input_fingerprint_payload(symbol=code, **args)
+        self.assertNotEqual(common['fingerprint'], direct['fingerprint'])
+        self.assertEqual(batch_fingerprint(), common['fingerprint'])
 
     def test_retry_fingerprint_uses_same_canonical_period_snapshots_as_dispatch(
         self,

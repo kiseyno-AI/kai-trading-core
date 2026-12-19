@@ -36,6 +36,7 @@ from app.db_models import (
     SignalDeciderDecisionSnapshot,
     Symbol,
 )
+from app.market.symbol_codes import is_krx_preferred_share
 
 
 FUNDAMENTAL_SUMMARIZER_AGENT_NAME = 'fundamental-summarizer'
@@ -597,6 +598,17 @@ def _failure_supersedes_feedback(
     return failure_received_at >= feedback_received_at
 
 
+def _load_reuse_symbols(session, symbols: Sequence[str]) -> tuple[dict[str, int], set[str]]:
+    rows = session.execute(
+        select(Symbol.id, Symbol.symbol, Symbol.name_ko, Symbol.market)
+        .where(Symbol.symbol.in_(symbols))
+    ).all()
+    return {str(row.symbol): int(row.id) for row in rows}, {
+        str(row.symbol) for row in rows
+        if is_krx_preferred_share(row.symbol, getattr(row, 'name_ko', None), getattr(row, 'market', None))
+    }
+
+
 class AgentContextReuseService:
     def build_fundamental_input_fingerprint_payload(
         self,
@@ -614,14 +626,13 @@ class AgentContextReuseService:
         normalized_symbol = normalized_symbols[0]
 
         with session_scope() as session:
-            symbol_id = session.execute(
-                select(Symbol.id).where(Symbol.symbol == normalized_symbol)
-            ).scalar_one_or_none()
+            symbol_ids, preferred_shares = _load_reuse_symbols(session, normalized_symbols)
             return self._build_fundamental_input_fingerprint_payload(
                 session=session,
                 market_date=normalized_market_date,
                 symbol=normalized_symbol,
-                symbol_id=int(symbol_id) if symbol_id is not None else None,
+                symbol_id=symbol_ids.get(normalized_symbol),
+                preferred_share=normalized_symbol in preferred_shares,
                 fs_div=_resolve_fingerprint_db_fs_div(fs_div),
                 disclosures_limit=int(disclosures_limit),
                 knowledge_cutoff_at=(
@@ -687,11 +698,7 @@ class AgentContextReuseService:
             return decisions
 
         with session_scope() as session:
-            symbol_rows = session.execute(
-                select(Symbol.id, Symbol.symbol)
-                .where(Symbol.symbol.in_(normalized_symbols))
-            ).all()
-            symbol_id_map = {str(row.symbol): int(row.id) for row in symbol_rows}
+            symbol_id_map, preferred_shares = _load_reuse_symbols(session, normalized_symbols)
 
             if static_inputs is not None:
                 self._refresh_latest_source_updated_at_cache(
@@ -700,6 +707,7 @@ class AgentContextReuseService:
                     symbols=normalized_symbols,
                     roles=requested_roles,
                     symbol_id_map=symbol_id_map,
+                    preferred_shares=preferred_shares,
                     static_inputs=static_inputs,
                 )
 
@@ -1111,6 +1119,7 @@ class AgentContextReuseService:
                                     market_date=normalized_market_date,
                                     symbol=symbol,
                                     symbol_id=symbol_id,
+                                    preferred_share=symbol in preferred_shares,
                                     fs_div=normalized_fs_div,
                                     disclosures_limit=(
                                         normalized_disclosures_limit
@@ -1585,6 +1594,7 @@ class AgentContextReuseService:
         symbols: Sequence[str],
         roles: Sequence[str],
         symbol_id_map: Mapping[str, int],
+        preferred_shares: set[str],
         static_inputs: FeedbackReuseStaticInputs,
     ) -> None:
         """Refresh source clocks and invalidate only affected fingerprints."""
@@ -1607,6 +1617,7 @@ class AgentContextReuseService:
         for symbol, current_version in (
             current_fundamental_versions.items()
         ):
+            current_version = (*current_version, symbol in preferred_shares)
             previous_version = (
                 static_inputs.fundamental_input_versions_by_symbol.get(
                     symbol,
@@ -2033,6 +2044,7 @@ class AgentContextReuseService:
         market_date: date,
         symbol: str,
         symbol_id: int | None,
+        preferred_share: bool,
         fs_div: str | None,
         disclosures_limit: int,
         knowledge_cutoff_at: datetime | None,
@@ -2041,6 +2053,7 @@ class AgentContextReuseService:
             _build_fundamentals_summary,
             _build_recent_dart_events_context,
             _build_valuation_context,
+            _preferred_share_dart_context,
             _serialize_disclosure,
         )
         from app.dart.fundamentals_store import (
@@ -2049,7 +2062,7 @@ class AgentContextReuseService:
         from app.dart.store import _serialize_event
 
         fundamentals_items = (
-            dart_fundamentals_repository.list_stored_fundamentals_summary(
+            [] if preferred_share else dart_fundamentals_repository.list_stored_fundamentals_summary(
                 stock_codes=[symbol],
                 fs_div=fs_div,
                 captured_before=knowledge_cutoff_at,
@@ -2080,7 +2093,7 @@ class AgentContextReuseService:
                     DartDisclosureEvent.rcept_no.desc(),
                 ).limit(disclosures_limit)
             ).scalars().all()
-            if disclosures_limit > 0
+            if not preferred_share and disclosures_limit > 0
             else []
         )
         disclosure_payloads = [
@@ -2092,6 +2105,11 @@ class AgentContextReuseService:
             fundamentals=fundamentals,
             storage_unavailable=False,
         )
+
+        if preferred_share:
+            not_applicable = _preferred_share_dart_context()
+            fundamentals.update(not_applicable)
+            recent_dart_events.update(not_applicable)
 
         valuation_rows_by_category: dict[str, dict[str, Any]] = {}
         if symbol_id is not None:
