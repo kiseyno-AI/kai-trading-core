@@ -82,6 +82,9 @@ EOD symbol summaries use a strict JSON schema for the evidence ledger, market
 context, checks and gap classification. Market-wide summaries retain their own
 envelope. A completed EOD turn with an empty, oversized or malformed answer
 fails only its symbol and remains subject to the existing parent retry budget.
+The normal parent records which symbols it has retried. With the default
+three cycles, even if all EOD answers are malformed, each symbol gets one
+initial attempt and at most one follow-up in that parent.
 These answers do not increment the role stop counter. Invalid CLI event streams,
 missing or unreadable output files and response contract violations still count.
 For rejected output, inspect `dispatch_diagnostics.output_failure` in the
