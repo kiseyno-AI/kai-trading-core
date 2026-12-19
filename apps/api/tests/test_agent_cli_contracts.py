@@ -60,6 +60,22 @@ def test_single_feedback_contract_matches_each_core_role(role):
     assert (feedback['symbol'], feedback['market_date']) == (SYMBOL, DAY.isoformat())
 
 
+def test_eod_prompt_and_schema_agree_on_the_readiness_contract():
+    from app.agent_cli.runner import output_schema
+
+    role = 'eod-summarizer'
+    output = example(role)
+    fields = output_schema(role)['properties']['items']['items']['properties']['feedback']['properties']
+    details = output['items'][0]['feedback']['details']
+    view = fields['details']['properties']['house_view']
+    assert set(details) == set(fields['details']['required'])
+    assert set(details['house_view']) == set(view['required'])
+    assert details['house_view']['data_grade'] in view['properties']['data_grade']['enum']
+    for grade in view['properties']['data_grade']['enum']:
+        details['house_view']['data_grade'] = grade
+        assert validate_output(role, DAY, SYMBOL, output)['response_contract_valid']
+
+
 def test_compressed_decider_input_preserves_full_evidence(monkeypatch):
     monkeypatch.setattr(settings, 'openclaw_agent_max_prompt_chars', 35000)
     data = context()
