@@ -153,6 +153,7 @@ def resolve_snapshot_entry_selection(snapshot: Any) -> dict[str, Any]:
     result['source_price_facts'] = source['source_price_facts']
     result['pattern_id'] = _ENTRY_EVIDENCE[role]['pattern_id']
     levels = _trigger_entry_price_values(snapshot)
+    # The KRX stock price contract is whole KRW backed by signed BIGINT columns.
     if any(v is None or finite_float(v) is None or v <= 0
            or individual and (v != v.to_integral_value() or v > 2**63 - 1)
            for v in levels.values()):

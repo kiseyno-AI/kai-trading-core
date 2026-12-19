@@ -122,7 +122,8 @@ def test_overview_validates_queries_and_redacts_read_failures():
 @pytest.mark.parametrize('dispatch', [None, 'accepted', 'pending_remote_ack'])
 def test_blocked_replan_never_presents_an_unsent_prior_quantity_as_current(dispatch):
     row = SignalDeciderExecutionPlanItem(
-        id=1, source_market_date=date(2026, 12, 18), target_trade_date=date(2026, 12, 21),
+        id=1, client_order_id='preallocated', planned_quantity=4, estimated_notional_krw=400,
+        source_market_date=date(2026, 12, 18), target_trade_date=date(2026, 12, 21),
         decision_agent_name='signal-decider', eligibility_status='blocked', execution_status='planned',
         traceability_payload={'handoff_active': True, 'exec_monitoring_active': True,
                               'approval_state': 'pending_exec_agent'},
@@ -133,7 +134,11 @@ def test_blocked_replan_never_presents_an_unsent_prior_quantity_as_current(dispa
                                                 'sizing_inputs': {'sizing_price': '100'}}},
         },
     )
-    item = SignalDeciderNextOpenExecutionService()._serialize_row(row)
+    with (
+        patch('app.orders.next_open_execution.load_order_request', return_value=None),
+        patch('app.orders.next_open_execution.load_broker_order', return_value=None),
+    ):
+        item = SignalDeciderNextOpenExecutionService()._serialize_row(row)
     if dispatch:
         assert item['planned_quantity'] == '4'
         assert item['handoff_active']

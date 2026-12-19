@@ -7001,6 +7001,13 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('performance_adjusted_confidence_below_threshold', codes)
         self.assertNotIn('reward_risk_ratio_below_threshold', codes)
 
+    def test_stricter_core_reward_floor_is_not_delegated(self) -> None:
+        with patch.object(settings, 'signal_decider_next_open_min_reward_risk_ratio', 3.0):
+            item, _, _ = self._prepare_watch(date(2026, 12, 18), 9.0, 1650)
+        self.assertFalse(item['handoff_active'])
+        self.assertIn('reward_risk_ratio_below_threshold',
+                      {r['code'] for r in item['validation']['blocking_reasons']})
+
     def test_unavailable_score_does_not_report_a_low_score_or_qualify_on_model(self) -> None:
         item, _, _ = self._prepare_watch(date(2026, 12, 18), 9.0, 0)
         codes = {r['code'] for r in item['validation']['blocking_reasons']}

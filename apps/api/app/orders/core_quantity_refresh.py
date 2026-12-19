@@ -32,7 +32,7 @@ from app.orders.stock_strength_evidence import (
     WAIT_SECONDS as STOCK_STRENGTH_WAIT_SECONDS,
 )
 from app.orders.next_open_execution import (
-    _execution_plan_row_authority_fingerprint, _trigger_entry_price_values,
+    EXECUTION_STATUS_SUBMIT_FAILED, _execution_plan_row_authority_fingerprint, _trigger_entry_price_values,
     _is_krx_next_open_snapshot, _snapshot_request_payload,
     _specific_snapshot_krx_market, _short_term_tactical_action,
 )
@@ -99,6 +99,22 @@ def _state(row: Any) -> dict:
 
 def _object(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
+
+
+def _dispatch_locks_initial_policy(row: Any) -> bool:
+    submission = _object(row.submission_payload)
+    dispatch = _object(submission.get('exec_dispatch'))
+    if submission.get('dispatch_reconciliation'):
+        return True
+    # A failed response alone can still mean ambiguous acceptance. Core marks
+    # those rows pending or manual-review, never a clean submit_failed.
+    if not dispatch:
+        return False
+    return not (
+        dispatch.get('dispatch_status') in {'failed', 'not_configured'}
+        and getattr(row, 'execution_status', None) == EXECUTION_STATUS_SUBMIT_FAILED
+        and not dispatch.get('contract_proof') and not dispatch.get('readback')
+    )
 
 
 def _selection_matches_plan(row: Any, selection: dict) -> bool:
@@ -670,6 +686,9 @@ class CoreQuantityRefreshService:
             ).with_for_update()).scalar_one()
             if _authority(current) != _authority(row) or _state(current) != previous:
                 raise ValueError('quantity_source_authority_changed')
+            if (state.get('initial_policy') != previous.get('initial_policy')
+                    and _dispatch_locks_initial_policy(current)):
+                raise ValueError('quantity_source_binding_changed_after_dispatch')
             if not self.integration._row_is_dispatchable(current):
                 raise ValueError('quantity_source_not_dispatchable')
             current.submission_payload = {**(current.submission_payload or {}), 'core_quantity_sizing': state}
@@ -688,8 +707,8 @@ class CoreQuantityRefreshService:
                 if previous.get('initial_policy', {}).get('type') == 'core_sized':
                     if self.policy_matches_source(row, snapshots.get(row.decision_snapshot_id)):
                         continue
-                    dispatch = _object((row.submission_payload or {}).get('exec_dispatch'))
-                    if dispatch or previous.get('pending_request') or self.integration._accepted_execution_plan_id_for_rows([row]):
+                    if (_dispatch_locks_initial_policy(row) or previous.get('pending_request')
+                            or self.integration._accepted_execution_plan_id_for_rows([row])):
                         summary['failed_count'] += 1
                         summary['items'].append({'core_plan_item_id': row.id, 'status': 'blocked',
                                                  'reason_code': 'quantity_source_binding_changed_after_dispatch'})

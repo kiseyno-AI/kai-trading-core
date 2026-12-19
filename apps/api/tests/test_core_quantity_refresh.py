@@ -1646,3 +1646,25 @@ def test_wait_gets_funded_quantity_from_same_selection_score(monkeypatch, role, 
         assert selection['status'] == 'scored'
         assert selection['pattern_matched'] is (role == 'signal-decider')
         assert selection['entry_score_10'] >= 6
+
+
+@pytest.mark.parametrize('ambiguous', [False, True])
+def test_floor_change_after_failed_dispatch_requires_definitive_nonacceptance(monkeypatch, ambiguous):
+    service = CoreQuantityRefreshService(Integration(), Accounts())
+    row, source = plan_row(execution_status='submit_failed'), snapshot()
+    asyncio.run(service.prepare_initial([row], {1: source}, now=NOW, dry_run=True))
+    previous = copy.deepcopy(row.submission_payload['core_quantity_sizing'])
+    row.submission_payload['exec_dispatch'] = {'dispatch_status': 'failed', 'plan_id': 'old-attempt'}
+    if ambiguous:
+        row.submission_payload['dispatch_reconciliation'] = {'status': 'manual_review_required'}
+    monkeypatch.setattr(core_quantity_refresh.settings, 'signal_decider_next_open_min_confidence_score_10', 7)
+    result = asyncio.run(service.prepare_initial([row], {1: source}, now=NOW, dry_run=True))
+    updated = row.submission_payload['core_quantity_sizing']
+    assert result['prepared_count'] == (0 if ambiguous else 1)
+    if ambiguous:
+        assert updated == previous
+    else:
+        assert service.policy_matches_source(row, source)
+        assert updated['initial_policy']['target_quantity'] > 0
+        assert updated['retired_initial_policies']
+        assert row.submission_payload['exec_dispatch']['plan_id'] == 'old-attempt'

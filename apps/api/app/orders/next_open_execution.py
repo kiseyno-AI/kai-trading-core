@@ -151,6 +151,9 @@ from app.orders.service import (
 )
 from app.orders.store import load_broker_order, load_order_request
 
+# Exec enforces this for intraday_watch_buy in monitoring and again at
+# broker submission (SHORT_TERM_LIVE_MIN_NET_REWARD_RISK, both KRX roles).
+_EXEC_LIVE_WATCH_MIN_NET_REWARD_RISK = Decimal('1.80')
 EXECUTION_WINDOW_NEXT_OPEN = 'next_open'
 ELIGIBILITY_ELIGIBLE = 'eligible'
 ELIGIBILITY_BLOCKED = 'blocked'
@@ -9511,7 +9514,8 @@ class SignalDeciderNextOpenExecutionService:
                             dispatches_to_exec and selection_ready
                             and code in {'reward_risk_ratio_below_threshold',
                                          'slippage_adjusted_reward_risk_ratio_below_threshold'}
-                            and settings.signal_decider_next_open_min_reward_risk_ratio <= 1.80
+                            and Decimal(str(settings.signal_decider_next_open_min_reward_risk_ratio))
+                            <= _EXEC_LIVE_WATCH_MIN_NET_REWARD_RISK
                         ):
                             deferred.append(block)
                         else:
@@ -11467,24 +11471,6 @@ class SignalDeciderNextOpenExecutionService:
         quantity_policy = quantity_policy if isinstance(quantity_policy, dict) else {}
         core_quantity = quantity_policy.get('target_quantity')
         core_sized = quantity_policy.get('type') == 'core_sized' and type(core_quantity) is int and core_quantity >= 0
-        dispatch = _json_object_payload(_json_object_payload(submission_payload).get('exec_dispatch'))
-        blocked_unsent = (
-            row.eligibility_status == ELIGIBILITY_BLOCKED and row.execution_status == EXECUTION_STATUS_PLANNED
-            and not row.submitted_at and not row.client_order_id
-            and dispatch.get('dispatch_status') not in {'accepted', 'pending_remote_ack'}
-        )
-        if blocked_unsent:
-            # Keep the original submission for audit without presenting it as current authority.
-            handoff_active = exec_monitoring_active = core_sized = False
-            approval_state = 'blocked'
-        core_notional = None
-        if core_sized:
-            approval_state = f"core_quantity_{quantity_state.get('status') or 'prepared'}"
-            price = _to_decimal((quantity_policy.get('sizing_inputs') or {}).get('sizing_price'))
-            if price is not None and price > 0:
-                core_notional = Decimal(core_quantity) * price
-            elif core_quantity == 0:
-                core_notional = Decimal(0)
         request = (
             load_order_request(
                 account_reference=row.account_reference,
@@ -11501,6 +11487,29 @@ class SignalDeciderNextOpenExecutionService:
             if row.client_order_id
             else None
         )
+        dispatch = _json_object_payload(_json_object_payload(submission_payload).get('exec_dispatch'))
+        blocked_unsent = (
+            row.eligibility_status == ELIGIBILITY_BLOCKED and row.execution_status == EXECUTION_STATUS_PLANNED
+            and not row.submitted_at and not row.order_request_id and not row.broker_order_row_id
+            and request is None and order is None
+            and dispatch.get('dispatch_status') not in {'accepted', 'pending_remote_ack'}
+        )
+        planned_quantity = _to_decimal(row.planned_quantity)
+        estimated_notional = _to_decimal(row.estimated_notional_krw)
+        if blocked_unsent:
+            if core_sized:
+                planned_quantity = estimated_notional = None
+            # Keep the original submission for audit without presenting it as current authority.
+            handoff_active = exec_monitoring_active = core_sized = False
+            approval_state = 'blocked'
+        core_notional = None
+        if core_sized:
+            approval_state = f"core_quantity_{quantity_state.get('status') or 'prepared'}"
+            price = _to_decimal((quantity_policy.get('sizing_inputs') or {}).get('sizing_price'))
+            if price is not None and price > 0:
+                core_notional = Decimal(core_quantity) * price
+            elif core_quantity == 0:
+                core_notional = Decimal(0)
         return {
             'plan_item_id': row.id,
             'execution_window': row.execution_window,
@@ -11540,8 +11549,8 @@ class SignalDeciderNextOpenExecutionService:
             'planned_time_in_force': row.planned_time_in_force,
             'allocation_budget_krw': _decimal_to_text(_to_decimal(row.allocation_budget_krw)),
             'estimated_reference_price': row.estimated_reference_price,
-            'planned_quantity': _decimal_to_text(Decimal(core_quantity) if core_sized else _to_decimal(row.planned_quantity)),
-            'estimated_notional_krw': _decimal_to_text(core_notional if core_sized else _to_decimal(row.estimated_notional_krw)),
+            'planned_quantity': _decimal_to_text(Decimal(core_quantity) if core_sized else planned_quantity),
+            'estimated_notional_krw': _decimal_to_text(core_notional if core_sized else estimated_notional),
             **({'quantity_basis': 'cumulative_buy_allowance', 'core_allocation_budget_krw': _decimal_to_text(core_notional)} if core_sized else {}),
             'eligibility_status': row.eligibility_status,
             'execution_status': row.execution_status,

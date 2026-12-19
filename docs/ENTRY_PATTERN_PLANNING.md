@@ -50,6 +50,12 @@ quote only when covered by Exec's 1.80 full-cost floor. Quantity checks
 compare the persisted plan and the source before allocation. Pending
 acknowledgements retain their original payload.
 
+When changing the configured cost, refresh unsubmitted plans from their
+original snapshots before sizing. A stale selection excludes that plan
+from allocation. A floor change can regenerate a definitively failed
+initial dispatch. An accepted request or an unresolved acknowledgement
+cannot be replaced this way.
+
 ### Offline comparison
 
 `entry_selection.shadow_score_10` never grants eligibility or sizing weight.

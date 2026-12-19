@@ -466,3 +466,16 @@ def test_legacy_mode_does_not_add_pending_cost_reservations():
     assert result['target_quantity'] == 1000
     assert result['additional_buy_quantity'] == 5
     assert result['audit']['schema_version'] == 'core_quantity_sizing_v1'
+
+
+@pytest.mark.parametrize('role', ['short-term-decider', 'signal-decider'])
+@pytest.mark.parametrize('stop,maximum', [('99', 300), ('80', 75)])
+def test_maximum_score_and_upside_cannot_relax_exposure_or_risk(role, stop, maximum):
+    row, = calculate_core_quantity_targets(
+        [candidate(1, '005930', decision_agent_name=role, entry_score_10=10,
+                   stop_loss_price=stop, target_price='10000')],
+        account_equity_krw='100000', available_cash_krw='100000',
+    )
+    assert row['target_quantity'] == maximum
+    assert row['target_quantity'] * 100 <= 30_000
+    assert row['target_quantity'] * (100 - int(stop)) <= 1_500
