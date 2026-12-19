@@ -233,3 +233,23 @@ def test_overlapping_flags_expose_counterexamples_and_unresolved_cases_separatel
     assert groups['plan:confidence_below_threshold'] == groups['context:has_specialist_disagreement']
     with pytest.raises(ValueError, match='identity'):
         review([watch()], [dict(rows[0], source_market_date='2026-12-03')])
+
+
+def test_model_payoff_trial_uses_only_scores_saved_before_entry_and_reports_flat_scores(tmp_path):
+    from app.analytics.weekly_opportunity_review import build_review
+    from tests.test_weekly_portfolio_replay import closed
+    rows = [closed(tmp_path, i, symbol='005930', start=4*i, end=4*i+1) for i in (1, 2, 3)]
+    plans = [plan(updated_at=DAY+at+'+09:00', decision_snapshot_id=i,
+                  entry_selection={'entry_score_10': 4.7, 'shadow_score_10': 7.1,
+                                   'policy_version': 'example', 'status': 'scored'})
+             for i, at in [(1, 'T08:30:00'), (2, 'T08:30:00'), (3, 'T15:30:00')]]
+    report = build_review(
+        week_start=WEEK, sessions=[dict(market_date=DAY, observations=[], paper_trades=rows)],
+        execution=dict(orders=0, fills=0, by_decision={}, unattributed=False, sha256='a'*64),
+        plans=plans, audits=[], starting_cash_krw=2000,
+    )
+    assert report['promotion_allowed'] is False
+    assert report['score_sensitivity']['shadow_score_10']['scenarios']['baseline']['executed_count'] == 2
+    assert report['score_sensitivity']['entry_score_10']['scenarios']['baseline']['executed_count'] == 0
+    counts = report['roles']['signal-decider']['entry_scores']
+    assert counts == {'scored': 3, 'distinct': 1, 'constant': True, 'at_or_above_floor': 0}

@@ -7,8 +7,13 @@ All decision list, detail, and diagnostics items preserve
 `decision.confidence_score_10` and expose its explicit
 `decision.model_confidence_score_10` alias. `decision.entry_score_10` and
 top-level `entry_selection` describe the separate deterministic entry policy.
-For covered trigger-WAITs from 2026-12-04, an unmatched/unavailable pattern has
-no entry score and cannot fall back to raw confidence. Ordinary BUY and older
+Valid trigger-WAITs from
+2026-12-18 use individual model confidence as the live entry score.
+`entry_selection.status=scored` includes diagnostic `pattern_matched` and
+`shadow_score_10`. Neither changes the live floor. Missing or invalid evidence
+gives `unavailable` and no score. Source dates 2026-12-04 through 2026-12-17
+retain historical pattern scores and the `not_matched` exclusion.
+Ordinary BUY and older
 decisions use `applied=false`, `status=model_only`, and the existing model score.
 The frozen request/response payloads remain unchanged. See
 [entry selection and evidence](../../../../../docs/ENTRY_PATTERN_PLANNING.md).

@@ -31,11 +31,13 @@ Inspect or dispatch the persisted next-open plan derived from the latest previou
 Each decider owns its decision and prices. A `REJECT` or `AVOID_CHASE` creates no buy handoff for its lane. If both lanes qualify on the same account and symbol, Exec can submit two separately identified buys, each at its own price conditions and within the shared account and symbol exposure limits. Specialist disagreement remains in `validation.warnings`. The compatibility field `safety_rails.block_on_specialist_disagreement` always reports `false`.
 
 Plan items expose `model_confidence_score_10`, `entry_score_10`, and
-`entry_selection` (`entry_selection_v1`). For complete original trigger-WAITs
-sourced from 2026-12-04, selection requires the lane's pattern and compares its
-200-bp-stressed closed-cash score with the existing threshold. Unmatched or
-unavailable covered WAITs have no entry score; raw confidence cannot admit
-them. The model score, snapshot, prices and source-generation v1 remain
+`entry_selection` (`entry_selection_v1`). Valid trigger-WAITs from
+2026-12-18 use individual model confidence as the live entry score.
+`entry_selection.status=scored` includes diagnostic `pattern_matched` and
+`shadow_score_10`. Neither changes the live floor. Missing or invalid evidence
+gives `unavailable` and no score. Source dates 2026-12-04 through 2026-12-17
+retain historical pattern scores and the `not_matched` exclusion.
+The model score, snapshot, prices and source-generation v1 remain
 unchanged, and every account/risk/cost/quantity/execution-time guard still
 applies. Outside this policy, `model_only` preserves the existing score path.
 See [entry-selection policy, evidence and refresh scope](../../../../../docs/ENTRY_PATTERN_PLANNING.md).

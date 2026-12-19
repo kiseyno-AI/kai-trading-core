@@ -1090,3 +1090,10 @@ def test_contract_return_option_cannot_supply_a_direct_order_forecast():
     )
     assert result['expected_return_economics']['status'] == 'unproven'
     assert 'expected_return_pct' in result['expected_return_economics']['invalid_fields']
+
+
+def test_missing_selection_cannot_inherit_raw_confidence():
+    gate = _contract_return_gate(confidence_score_10=9, entry_score_10=None)
+    assert 'performance_adjusted_confidence_below_threshold' in {
+        item['code'] for item in gate['blocking_reasons']
+    }

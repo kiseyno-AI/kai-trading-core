@@ -742,6 +742,32 @@ def test_scheduled_refresh_counts_unacknowledged_outside_grant_once(persisted_ru
     assert not _row_has_accepted_exec_dispatch(outside)
 
 
+def test_stricter_score_floor_revises_accepted_allowance_once_and_preserves_fills(persisted_runtime, monkeypatch):
+    integration, accounts, accept = persisted_runtime
+    source = snapshot()
+    source.confidence_score_10 = 7
+    monkeypatch.setattr(integration, '_load_snapshots', lambda rows: {1: source})
+    service = CoreQuantityRefreshService(integration, accounts)
+    rows = integration._load_next_open_rows(target_trade_date=NOW.date())
+    asyncio.run(service.prepare_initial(rows, {1: source}, now=NOW))
+    initial = copy.deepcopy(rows[0].submission_payload['core_quantity_sizing']['initial_policy'])
+    accept()
+    monkeypatch.setattr(core_quantity_refresh.settings, 'signal_decider_next_open_min_confidence_score_10', 8)
+    accounts.now = NOW + timedelta(seconds=10)
+
+    result = asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))
+
+    assert result['updated_count'] == 1
+    request = integration.client.calls[0]['items'][0]
+    assert request['target_quantity'] == 20
+    assert request['revision'] == 2
+    assert request['sizing_inputs']['reasons'] == ['observation_only_confidence']
+    stored = integration._load_next_open_rows(target_trade_date=NOW.date())[0]
+    assert stored.submission_payload['core_quantity_sizing']['initial_policy'] == initial
+    restarted = CoreQuantityRefreshService(integration, accounts)
+    assert asyncio.run(restarted.refresh_if_due(NOW.date(), now=accounts.now))['skipped_count'] == 1
+
+
 def test_accounting_upgrade_refreshes_persisted_quantities_once(persisted_runtime):
     integration, accounts, accept = persisted_runtime
     service = CoreQuantityRefreshService(integration, accounts)
@@ -942,7 +968,7 @@ def test_outside_authority_changes_trigger_reallocation_without_per_tick_broker_
     assert len(reads) == 4
 
 
-def test_lost_ack_retries_identical_write_ahead_request_after_restart(persisted_runtime):
+def test_lost_ack_retries_identical_write_ahead_request_after_restart(persisted_runtime, monkeypatch):
     integration, accounts, accept = persisted_runtime
     service = CoreQuantityRefreshService(integration, accounts)
     asyncio.run(service.prepare_initial(integration._load_next_open_rows(target_trade_date=NOW.date()), {1: snapshot()}, now=NOW))
@@ -952,10 +978,16 @@ def test_lost_ack_retries_identical_write_ahead_request_after_restart(persisted_
     result = asyncio.run(service.refresh_if_due(NOW.date(), now=accounts.now))
     assert result['failed_count'] == 1
     assert len(integration.client.calls) == 1
+    changed = snapshot()
+    changed.confidence_score_10 = 5
+    monkeypatch.setattr(integration, '_load_snapshots', lambda rows: {1: changed})
     restarted = CoreQuantityRefreshService(integration, accounts)
     result = asyncio.run(restarted.refresh_if_due(NOW.date(), now=accounts.now + timedelta(seconds=10)))
     assert result['updated_count'] == 1
     assert integration.client.calls[1] == integration.client.calls[0]
+    blocked = asyncio.run(restarted.refresh_if_due(NOW.date(), now=accounts.now + timedelta(hours=2)))
+    assert blocked['items'][0]['reason_code'] == 'quantity_source_binding_changed_after_dispatch'
+    assert len(integration.client.calls) == 2
 
 
 def test_prepared_initial_authority_is_never_regenerated_by_later_account_reads():
@@ -1433,6 +1465,30 @@ def test_unknown_legacy_quantity_reservation_does_not_authorize_a_late_core_buy(
     assert policy['sizing_inputs']['account_error'] == 'quantity_legacy_quantity_reservations_unproven'
 
 
+@pytest.mark.parametrize('changed', ['score', 'floor'])
+def test_unsent_policy_rechecks_score_and_floor_without_changing_prices(monkeypatch, changed):
+    service = CoreQuantityRefreshService(Integration(), Accounts())
+    row, source = plan_row(), snapshot()
+    source.confidence_score_10 = 7
+    asyncio.run(service.prepare_initial([row], {1: source}, now=NOW, dry_run=True))
+    initial = row.submission_payload['core_quantity_sizing']['initial_policy']
+    assert initial['target_quantity'] > 0
+    if changed == 'score':
+        source.confidence_score_10 = 5
+    else:
+        monkeypatch.setattr(core_quantity_refresh.settings, 'signal_decider_next_open_min_confidence_score_10', 8)
+
+    assert not service.policy_matches_source(row, source)
+    result = asyncio.run(service.prepare_initial([row], {1: source}, now=NOW, dry_run=True))
+
+    assert result['prepared_count'] == 1
+    updated = row.submission_payload['core_quantity_sizing']['initial_policy']
+    assert updated['revision'] == 1
+    assert updated['target_quantity'] == 0
+    assert updated['sizing_inputs']['price_contract_digest'] == initial['sizing_inputs']['price_contract_digest']
+    assert service.policy_matches_source(row, source)
+
+
 def test_unsent_source_replacement_retires_old_sizing_and_prepares_revision_one_again():
     row = plan_row()
     service = CoreQuantityRefreshService(Integration(), Accounts())
@@ -1497,35 +1553,118 @@ def test_source_replacement_cannot_discard_a_pending_remote_dispatch():
     assert row.submission_payload['core_quantity_sizing'] == old_state
 
 
-def test_pattern_qualified_wait_gets_funded_quantity_from_same_selection_score(monkeypatch):
+@pytest.mark.parametrize('score,minimum,quantity', [(7, 8, 0), (5.5, 5.5, 99)])
+def test_initial_sizing_uses_configured_next_open_score_floor(monkeypatch, score, minimum, quantity):
+    monkeypatch.setattr(core_quantity_refresh.settings, 'signal_decider_next_open_min_confidence_score_10', minimum)
+    row, source = plan_row(), snapshot()
+    source.confidence_score_10 = score
+    service = CoreQuantityRefreshService(Integration(), Accounts())
+
+    asyncio.run(service.prepare_initial([row], {1: source}, now=NOW, dry_run=True))
+
+    policy = row.submission_payload['core_quantity_sizing']['initial_policy']
+    assert policy['target_quantity'] == quantity
+    assert Decimal(policy['sizing_inputs']['min_entry_score_10']) == minimum
+
+
+@pytest.mark.parametrize('drift', ['v1_plan', 'model_only_source', 'changed_v2_score'])
+def test_stale_wait_selection_preserves_valid_peer_budget(monkeypatch, drift):
     from unittest.mock import AsyncMock
-    now = datetime(2026, 12, 7, 0, 0, tzinfo=timezone.utc)
+    from tests.test_entry_pattern_entry_score import current_wait, snapshot as legacy_wait
+
+    accounts, integration = Accounts(), Integration()
+    accounts.now = datetime(2026, 12, 21, tzinfo=timezone.utc)
+    monkeypatch.setattr(integration.client, 'get_runtime_status', AsyncMock(return_value=runtime_snapshot(accounts.now)))
+    stale, peer = plan_row(), plan_row(2)
+    source = current_wait(model_score='7')
+    stale.symbol = source.symbol
+    stale.estimated_reference_price = 1620
+    stale.source_market_date = peer.source_market_date = source.market_date
+    stale.target_trade_date = peer.target_trade_date = accounts.now.date()
+    planned = legacy_wait(model_score='7') if drift == 'v1_plan' else source
+    stale.validation_payload = {'entry_selection': core_quantity_refresh.resolve_snapshot_entry_selection(planned)}
+    if drift == 'model_only_source':
+        source.next_day_open_action = 'buy'
+    elif drift == 'changed_v2_score':
+        source.confidence_score_10 = 8
+
+    service = CoreQuantityRefreshService(integration, accounts)
+    result = asyncio.run(service.prepare_initial(
+        [stale, peer], {1: source, 2: snapshot(2)}, now=accounts.now, dry_run=True,
+    ))
+
+    assert peer.submission_payload['core_quantity_sizing']['initial_policy']['target_quantity'] == 99
+    assert 'core_quantity_sizing' not in stale.submission_payload
+    assert result['prepared_count'] == result['failed_count'] == 1
+    assert result['items'][0]['reason_code'] == 'quantity_entry_selection_changed'
+
+
+@pytest.mark.parametrize('role,source_day,model_score', [
+    ('signal-decider', 4, 4.6),
+    ('signal-decider', 18, 7),
+    ('short-term-decider', 18, 7),
+])
+def test_wait_gets_funded_quantity_from_same_selection_score(monkeypatch, role, source_day, model_score):
+    from unittest.mock import AsyncMock
+    now = datetime(2026, 12, source_day + 3, 0, 0, tzinfo=timezone.utc)
     accounts = Accounts()
     accounts.now = now
     integration = Integration()
     monkeypatch.setattr(integration.client, 'get_runtime_status', AsyncMock(return_value=runtime_snapshot(now)))
     row = plan_row()
-    row.target_trade_date = date(2026, 12, 7)
-    row.source_market_date = date(2026, 12, 4)
+    row.target_trade_date = now.date()
+    row.source_market_date = date(2026, 12, source_day)
     row.symbol = '016090'
     row.estimated_reference_price = 1620
     source = snapshot()
     source.symbol = '016090'
-    source.market_date = date(2026, 12, 4)
+    row.decision_agent_name = source.agent_name = role
+    source.market_date = row.source_market_date
     source.decision_action = source.next_day_open_action = 'wait'
     source.entry_price_basis = 'trigger_limit'
-    source.confidence_score_10 = 4.6
+    source.confidence_score_10 = model_score
     source.expected_return_pct = None
     source.target_price = 1750
     source.stop_loss_price = 1576
     source.response_payload = {'trigger_price': 1610, 'chase_limit_price': 1620}
     source.request_payload = {'symbol_day_context': {'price_context': {
-        'trade_date': '2026-12-04', 'open_price': 1576, 'close_price': 1685,
+        'trade_date': source.market_date.isoformat(), 'open_price': 1576, 'close_price': 1685,
     }}}
     service = CoreQuantityRefreshService(integration, account_service=accounts)
+    row.validation_payload = {'entry_selection': service._candidate(row, source)['entry_selection']}
     result = asyncio.run(service.prepare_initial([row], {1: source}, now=now, dry_run=True))
     policy = row.submission_payload['core_quantity_sizing']['initial_policy']
     assert result['prepared_count'] == 1
     assert policy['target_quantity'] > 0
-    assert source.confidence_score_10 == 4.6
-    assert policy['sizing_inputs']['entry_selection']['entry_score_10'] == pytest.approx(7.024378913613376)
+    assert source.confidence_score_10 == model_score
+    selection = policy['sizing_inputs']['entry_selection']
+    assert selection['model_confidence_score_10'] == model_score
+    assert service.policy_matches_source(row, source)
+    if source_day == 4:
+        assert selection['entry_score_10'] == pytest.approx(7.024378913613376)
+    else:
+        assert selection['status'] == 'scored'
+        assert selection['pattern_matched'] is (role == 'signal-decider')
+        assert selection['entry_score_10'] >= 6
+
+
+@pytest.mark.parametrize('ambiguous', [False, True])
+def test_floor_change_after_failed_dispatch_requires_definitive_nonacceptance(monkeypatch, ambiguous):
+    service = CoreQuantityRefreshService(Integration(), Accounts())
+    row, source = plan_row(execution_status='submit_failed'), snapshot()
+    asyncio.run(service.prepare_initial([row], {1: source}, now=NOW, dry_run=True))
+    previous = copy.deepcopy(row.submission_payload['core_quantity_sizing'])
+    row.submission_payload['exec_dispatch'] = {'dispatch_status': 'failed', 'plan_id': 'old-attempt'}
+    if ambiguous:
+        row.submission_payload['dispatch_reconciliation'] = {'status': 'manual_review_required'}
+    monkeypatch.setattr(core_quantity_refresh.settings, 'signal_decider_next_open_min_confidence_score_10', 7)
+    result = asyncio.run(service.prepare_initial([row], {1: source}, now=NOW, dry_run=True))
+    updated = row.submission_payload['core_quantity_sizing']
+    assert result['prepared_count'] == (0 if ambiguous else 1)
+    if ambiguous:
+        assert updated == previous
+    else:
+        assert service.policy_matches_source(row, source)
+        assert updated['initial_policy']['target_quantity'] > 0
+        assert updated['retired_initial_policies']
+        assert row.submission_payload['exec_dispatch']['plan_id'] == 'old-attempt'

@@ -8,6 +8,9 @@ from typing import Any
 from app.market.symbol_codes import is_canonical_krx_short_code
 
 
+LEGACY_MIN_ENTRY_SCORE_10 = Decimal('6')
+
+
 def _decimal(value: Any) -> Decimal | None:
     if value is None or isinstance(value, bool):
         return None
@@ -61,6 +64,7 @@ def calculate_core_quantity_targets(
     risk_fraction: Decimal = Decimal('0.015'),
     max_symbol_fraction: Decimal = Decimal('0.30'),
     round_trip_cost_bps: Decimal = Decimal('50'),
+    min_entry_score_10: Decimal | float = LEGACY_MIN_ENTRY_SCORE_10,
     max_symbol_notional_krw: Any = None,
     max_total_buy_notional_krw: Any = None,
     available_portfolio_risk_krw: Any = None,
@@ -75,6 +79,8 @@ def calculate_core_quantity_targets(
     The default 1.5% trade-risk ceiling, 30% symbol ceiling and 50bps KRX cost
     match existing Exec guardrails. There is no minimum/fixed monetary allocation.
     The immutable chase limit is the worst entry used for cash and risk sizing.
+    An explicit entry score controls both eligibility and weight. Only legacy
+    candidates without an entry score field use model confidence.
     An optional total budget counts cumulative entry fills plus still-open BUY
     reservations, including entries that are now observation-only.
 
@@ -88,6 +94,7 @@ def calculate_core_quantity_targets(
     risk_fraction = _decimal(risk_fraction)
     max_symbol_fraction = _decimal(max_symbol_fraction)
     round_trip_cost_bps = _decimal(round_trip_cost_bps)
+    score_floor = _decimal(min_entry_score_10)
     absolute_symbol_cap = _decimal(max_symbol_notional_krw)
     total_buy_cap = _decimal(max_total_buy_notional_krw)
     portfolio_risk = _decimal(available_portfolio_risk_krw)
@@ -95,6 +102,7 @@ def calculate_core_quantity_targets(
         risk_fraction is None or not 0 < risk_fraction <= Decimal('0.015')
         or max_symbol_fraction is None or not 0 < max_symbol_fraction <= 1
         or round_trip_cost_bps is None or round_trip_cost_bps < 0
+        or score_floor is None or not 0 <= score_floor <= 10
         or max_symbol_notional_krw is not None and (absolute_symbol_cap is None or absolute_symbol_cap <= 0)
         or max_total_buy_notional_krw is not None and (total_buy_cap is None or total_buy_cap < 0)
         or available_portfolio_risk_krw is not None and (portfolio_risk is None or portfolio_risk < 0)
@@ -124,7 +132,7 @@ def calculate_core_quantity_targets(
             'trigger_price', 'chase_limit_price', 'target_price', 'stop_loss_price',
         )]
         trigger, entry, target, stop = prices
-        confidence = _decimal(row.get('confidence_score_10'))
+        entry_score = _decimal(row.get('entry_score_10', row.get('confidence_score_10')))
         if filled is None or pending is None or not row.get('core_plan_item_id') or counts[str(row.get('core_plan_item_id'))] != 1:
             total_commitment_known = False
             risk_commitment_known = False
@@ -160,9 +168,9 @@ def calculate_core_quantity_targets(
                 risk_commitment_known = False
         if any(value is None or value <= 0 for value in prices) or not stop < trigger <= entry < target:
             reasons.append('invalid_price_contract')
-        if confidence is None or not 0 <= confidence <= 10:
+        if entry_score is None or not 0 <= entry_score <= 10:
             reasons.append('invalid_confidence')
-        elif confidence < 6:
+        elif entry_score == 0 or entry_score < score_floor:
             reasons.append('observation_only_confidence')
         if row.get('entry_closed') is True:
             reasons.append('entry_family_closed')
@@ -194,7 +202,7 @@ def calculate_core_quantity_targets(
         if row.get('max_safe_notional_krw') is not None and (liquidity is None or liquidity < 0):
             warnings.append('invalid_liquidity_cap_ignored')
             liquidity = None
-        baseline_weight = confidence / 10 * net_return / (risk_distance / entry * 100)
+        baseline_weight = entry_score / 10 * net_return / (risk_distance / entry * 100)
         multiplier, expectancy = _expectancy_adjustment(row, round_trip_cost_bps)
         weight = baseline_weight * multiplier
         item.update(entry=entry, net_return=net_return, risk_distance=risk_distance,
@@ -229,6 +237,7 @@ def calculate_core_quantity_targets(
             'schema_version': 'core_quantity_sizing_v2' if portfolio_risk is not None else 'core_quantity_sizing_v1',
             'risk_fraction': str(risk_fraction), 'max_symbol_fraction': str(max_symbol_fraction),
             'round_trip_cost_bps': str(round_trip_cost_bps),
+            'min_entry_score_10': str(score_floor),
             'max_symbol_notional_krw': str(absolute_symbol_cap) if absolute_symbol_cap is not None else None,
             'max_total_buy_notional_krw': str(total_buy_cap) if total_buy_cap is not None else None,
             'warnings': item['warnings'], 'reasons': reasons,

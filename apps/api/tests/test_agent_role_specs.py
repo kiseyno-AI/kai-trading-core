@@ -262,3 +262,12 @@ def test_decider_plan_rule_refers_to_its_own_output(agent: str) -> None:
     assert "required pre-decision gates pass" in section
     assert "advisory buy-side answer" in section
     assert "keeping declared deferred checks pending" in section
+
+
+@pytest.mark.parametrize("agent", DECIDERS)
+def test_wait_confidence_is_conditional_on_executable_entry(agent: str) -> None:
+    section = _section(_read(agent), "Professional standard")
+    assert "confidence_score_10" in section
+    assert "conditional on an executable entry" in section
+    assert "trigger probability" in section
+    assert "0–100" in section
