@@ -1,4 +1,4 @@
-"""Server-owned entry selection for researched trigger-WAIT plans, not model confidence."""
+"""Keep WAIT authority on individual decisions and research scores in shadow."""
 from __future__ import annotations
 
 from datetime import date
@@ -9,10 +9,11 @@ from typing import Any
 
 from app.agent_context.entry_pattern_policy import build_entry_pattern_policy
 from app.core.numbers import finite_float
+from app.core.settings import settings
 from app.market.symbol_codes import is_canonical_krx_short_code
 
 
-ENTRY_SELECTION_POLICY_VERSION = 'entry_pattern_selection_20261206_v1'
+_LEGACY_VERSION = 'entry_pattern_selection_20261206_v1'
 ENTRY_SELECTION_EFFECTIVE_SOURCE_DATE = date(2026, 12, 4)
 # Frozen closed-trade cash contributions; open marks do not enter this utility.
 # 200 bp is the weakest result of the fixed 100/150/200-bp cost stress scenarios.
@@ -28,14 +29,64 @@ _ENTRY_EVIDENCE = {
         'absolute_negative_closed_cash': '2.35874517549864095',
     },
 }
-ENTRY_SELECTION_POLICY_FINGERPRINT = hashlib.sha256(json.dumps({
-    'version': ENTRY_SELECTION_POLICY_VERSION, 'evidence': _ENTRY_EVIDENCE,
+_LEGACY_FINGERPRINT = hashlib.sha256(json.dumps({
+    'version': _LEGACY_VERSION, 'evidence': _ENTRY_EVIDENCE,
     'source_cutoff': '2026-12-04', 'cost_bps': 200,
     'source_csv_sha256': '73618d0c1c9a3c43de3e537e71757d56511ab52ab8a6cf64d0e2a8df58cea043',
     'rules': {'short': 'signed_candle[-1,4] and trigger<=close',
               'signal': 'signed_candle>=5 and worst_entry_gross_rr>=2'},
     'wait_admission': 'pattern_required_no_model_score_fallback',
 }, sort_keys=True).encode()).hexdigest()
+
+
+ENTRY_SELECTION_POLICY_VERSION = 'entry_selection_20261218_v2'
+INDIVIDUAL_SELECTION_SOURCE_DATE = date(2026, 12, 18)
+_MAX_NET_REWARD_RISK = Decimal('3')
+ENTRY_SELECTION_POLICY_FINGERPRINT = hashlib.sha256(json.dumps({
+    'version': ENTRY_SELECTION_POLICY_VERSION, 'legacy': _LEGACY_FINGERPRINT,
+    'effective_date': INDIVIDUAL_SELECTION_SOURCE_DATE.isoformat(),
+    'score': 'model_confidence', 'shadow': '10*m*r/(m*r+10-m)', 'max_net_reward_risk': str(_MAX_NET_REWARD_RISK),
+    'reward': 'min(contract,reported_if_present)-configured_round_trip_cost',
+    'risk': 'worst_entry-stop+configured_round_trip_cost',
+    'pattern': 'diagnostic_only',
+}, sort_keys=True).encode()).hexdigest()
+
+
+def uses_individual_wait_score(selection: dict[str, Any]) -> bool:
+    return selection.get('applied') is True and selection.get('policy_version') == ENTRY_SELECTION_POLICY_VERSION
+
+
+def _score_individual_wait(
+    result: dict[str, Any], *, model: Decimal, entry: Decimal, target: Decimal,
+    stop: Decimal, expected_return_pct: Any,
+) -> dict[str, Any]:
+    """Rank conditional payoffs. Model conviction is a weight, not a measured probability."""
+    cost_bps = finite_float(settings.signal_decider_next_open_non_spread_round_trip_cost_bps)
+    if cost_bps is None or cost_bps < 0:
+        result['reason'] = 'invalid_entry_cost'
+        return result
+    cost = entry * Decimal(str(cost_bps)) / 10000
+    reward = target - entry
+    forecast = finite_float(expected_return_pct)
+    if expected_return_pct is not None:
+        if forecast is None:
+            result['reason'] = 'invalid_entry_return'
+            return result
+        reward = min(reward, entry * Decimal(str(forecast)) / 100)
+    if reward <= cost:
+        result['reason'] = 'nonpositive_entry_net_return'
+        return result
+    net_ratio = (reward - cost) / (entry - stop + cost)
+    # Bound the influence of an ambitious target or exceptionally tight stop.
+    weighted = model * min(net_ratio, _MAX_NET_REWARD_RISK)
+    shadow = Decimal(10) * weighted / (weighted + (10 - model))
+    result.update(status='scored', entry_score_10=float(model), shadow_score_10=float(shadow), evidence={
+        'shadow_basis': 'model_net_payoff',
+        'round_trip_cost_bps': cost_bps, 'reported_expected_return_pct': forecast,
+        'net_reward_risk': float(net_ratio), 'max_net_reward_risk': float(_MAX_NET_REWARD_RISK),
+        'calibrated_probability': False, 'pattern_weight': 0,
+    })
+    return result
 
 
 def resolve_snapshot_entry_selection(snapshot: Any) -> dict[str, Any]:
@@ -55,8 +106,8 @@ def resolve_snapshot_entry_selection(snapshot: Any) -> dict[str, Any]:
     model_score = finite_float(getattr(snapshot, 'confidence_score_10', None))
     result: dict[str, Any] = {
         'schema_version': 'entry_selection_v1',
-        'policy_version': ENTRY_SELECTION_POLICY_VERSION,
-        'policy_fingerprint': ENTRY_SELECTION_POLICY_FINGERPRINT,
+        'policy_version': _LEGACY_VERSION,
+        'policy_fingerprint': _LEGACY_FINGERPRINT,
         'applied': False, 'status': 'model_only',
         'model_confidence_score_10': model_score,
         'entry_score_10': model_score,
@@ -66,6 +117,7 @@ def resolve_snapshot_entry_selection(snapshot: Any) -> dict[str, Any]:
         return result
     if market_date < ENTRY_SELECTION_EFFECTIVE_SOURCE_DATE:
         return result
+    individual = market_date >= INDIVIDUAL_SELECTION_SOURCE_DATE
     action = str(getattr(snapshot, 'next_day_open_action', None)
                  or getattr(snapshot, 'decision_action', '') or '').strip().lower()
     if action != 'wait':
@@ -81,10 +133,13 @@ def resolve_snapshot_entry_selection(snapshot: Any) -> dict[str, Any]:
         result.update(status='identity_not_eligible', entry_score_10=None)
         return result
 
+    if individual:
+        result.update(policy_version=ENTRY_SELECTION_POLICY_VERSION,
+                      policy_fingerprint=ENTRY_SELECTION_POLICY_FINGERPRINT)
     result.update(applied=True, status='unavailable', entry_score_10=None,
-                  score_basis='stressed_closed_cash_profit_share', role=role,
+                  score_basis='model_confidence' if individual else 'stressed_closed_cash_profit_share', role=role,
                   source_market_date=market_date.isoformat())
-    if model_score is None or not 0 <= model_score <= 10:
+    if model_score is None or not 0 <= model_score <= 10 or (individual and model_score < 1):
         result['reason'] = 'invalid_model_score'
         return result
     request = _snapshot_request_payload(snapshot)
@@ -98,7 +153,9 @@ def resolve_snapshot_entry_selection(snapshot: Any) -> dict[str, Any]:
     result['source_price_facts'] = source['source_price_facts']
     result['pattern_id'] = _ENTRY_EVIDENCE[role]['pattern_id']
     levels = _trigger_entry_price_values(snapshot)
-    if any(v is None or not v.is_finite() or v <= 0 for v in levels.values()):
+    if any(v is None or finite_float(v) is None or v <= 0
+           or individual and (v != v.to_integral_value() or v > 2**63 - 1)
+           for v in levels.values()):
         result['reason'] = 'invalid_price_contract'
         return result
     trigger, chase, target, stop = (levels[k] for k in (
@@ -115,7 +172,16 @@ def resolve_snapshot_entry_selection(snapshot: Any) -> dict[str, Any]:
                                 'gross_reward_risk': float(reward_risk)}
     price_match = (trigger <= Decimal(str(source['source_price_facts']['close_price']))
                    if role == 'short-term-decider' else reward_risk >= 2)
-    if not source['source_condition']['matched'] or not price_match:
+    matched = bool(source['source_condition']['matched'] and price_match)
+    if individual:
+        result['pattern_matched'] = matched
+        result['source_condition_matched'] = source['source_condition']['matched']
+        result['price_condition_matched'] = price_match
+        return _score_individual_wait(
+            result, model=Decimal(str(model_score)), entry=worst_entry, target=target, stop=stop,
+            expected_return_pct=getattr(snapshot, 'expected_return_pct', None),
+        )
+    if not matched:
         result.update(status='not_matched', reason='entry_pattern_not_matched')
         return result
     evidence = _ENTRY_EVIDENCE[role]

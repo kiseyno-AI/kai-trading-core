@@ -124,7 +124,7 @@ from app.market_data_store import (
 from app.orders.account_scope import parse_kis_account_reference
 from app.orders.buy_authority_contract import OBSERVED_ONLY_MARKET_POLICY
 from app.orders.entry_pattern_entry_score import (
-    ENTRY_SELECTION_POLICY_FINGERPRINT, resolve_snapshot_entry_selection,
+    ENTRY_SELECTION_POLICY_FINGERPRINT, resolve_snapshot_entry_selection, uses_individual_wait_score,
 )
 from app.orders.execution_handoff_contract import (
     EXECUTION_HANDOFF_CONTRACT_VERSION,
@@ -8984,16 +8984,17 @@ class SignalDeciderNextOpenExecutionService:
 
         entry_selection = resolve_snapshot_entry_selection(snapshot)
         confidence_score = _to_decimal(entry_selection.get('entry_score_10'))
-        if entry_selection['applied'] and entry_selection['status'] != 'matched':
+        selection_ready = entry_selection['status'] in {'matched', 'scored'}
+        below_floor = (
+            confidence_score is None or min_confidence_threshold is None
+            or confidence_score < min_confidence_threshold
+        )
+        if entry_selection['applied'] and not selection_ready:
             blocking_reasons.append(_reason(
                 entry_selection.get('reason') or 'entry_pattern_unavailable',
-                'The trigger-WAIT plan does not satisfy the activated entry pattern selection policy.',
+                'The trigger-WAIT plan has no usable entry selection. See entry_selection.reason.',
             ))
-        if (
-            confidence_score is None
-            or min_confidence_threshold is None
-            or confidence_score < min_confidence_threshold
-        ):
+        elif below_floor:
             blocking_reasons.append(
                 _reason(
                     'confidence_below_threshold',
@@ -9455,7 +9456,7 @@ class SignalDeciderNextOpenExecutionService:
             uses_pattern_contract_economics = bool(
                 dispatches_to_exec and signal_trigger_levels is not None
                 and entry_selection.get('applied') is True
-                and entry_selection.get('status') == 'matched'
+                and selection_ready
             )
             performance_gate = evaluate_next_open_performance_gate(
                 request_payload=_snapshot_request_payload(snapshot),
@@ -9498,6 +9499,24 @@ class SignalDeciderNextOpenExecutionService:
                 if isinstance(reason, dict)
             ]
             if signal_trigger_entry and handoff_intent == 'intraday_watch_buy':
+                if uses_individual_wait_score(entry_selection):
+                    # Exec checks actual costs and net reward/risk at the ask. It cannot
+                    # reconstruct Core calibration, missing inputs or adjusted thresholds.
+                    deferred = []
+                    for block in performance_blocks:
+                        code = block.get('code')
+                        if code == 'performance_adjusted_confidence_below_threshold' and below_floor:
+                            continue  # Already explained above. Preserve the nested evidence.
+                        if (
+                            dispatches_to_exec and selection_ready
+                            and code in {'reward_risk_ratio_below_threshold',
+                                         'slippage_adjusted_reward_risk_ratio_below_threshold'}
+                            and settings.signal_decider_next_open_min_reward_risk_ratio <= 1.80
+                        ):
+                            deferred.append(block)
+                        else:
+                            blocking_reasons.append(block)
+                    performance_blocks = deferred
                 warnings.extend(
                     _reason(
                         f"{reason.get('code') or 'performance_gate'}_delegated_to_exec_watch",
@@ -11448,6 +11467,16 @@ class SignalDeciderNextOpenExecutionService:
         quantity_policy = quantity_policy if isinstance(quantity_policy, dict) else {}
         core_quantity = quantity_policy.get('target_quantity')
         core_sized = quantity_policy.get('type') == 'core_sized' and type(core_quantity) is int and core_quantity >= 0
+        dispatch = _json_object_payload(_json_object_payload(submission_payload).get('exec_dispatch'))
+        blocked_unsent = (
+            row.eligibility_status == ELIGIBILITY_BLOCKED and row.execution_status == EXECUTION_STATUS_PLANNED
+            and not row.submitted_at and not row.client_order_id
+            and dispatch.get('dispatch_status') not in {'accepted', 'pending_remote_ack'}
+        )
+        if blocked_unsent:
+            # Keep the original submission for audit without presenting it as current authority.
+            handoff_active = exec_monitoring_active = core_sized = False
+            approval_state = 'blocked'
         core_notional = None
         if core_sized:
             approval_state = f"core_quantity_{quantity_state.get('status') or 'prepared'}"

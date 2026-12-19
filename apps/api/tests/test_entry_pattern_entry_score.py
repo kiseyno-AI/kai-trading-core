@@ -149,3 +149,66 @@ def test_non_krx_buy_keeps_existing_model_score_path(role, basis):
     assert result['status'] == 'model_only'
     assert result['applied'] is False
     assert result['entry_score_10'] == 7.2
+
+
+def current_wait(**kwargs):
+    value = snapshot(**kwargs)
+    value.market_date = date(2026, 12, 18)
+    value.request_payload['symbol_day_context']['price_context']['trade_date'] = value.market_date.isoformat()
+    return value
+
+
+@pytest.mark.parametrize('role', ['short-term-decider', 'signal-decider'])
+@pytest.mark.parametrize('matched', [True, False])
+def test_both_roles_can_pass_and_fail_on_their_own_merits(role, matched):
+    short = role == 'short-term-decider'
+    prices = dict(open_price=1650 if short == matched else 1576, close_price=1685)
+    low, high = (resolve_snapshot_entry_selection(current_wait(role=role, model_score=m, **prices))
+                 for m in ('5', '7'))
+    assert low['status'] == high['status'] == 'scored'
+    assert low['pattern_matched'] is high['pattern_matched'] is matched
+    assert low['entry_score_10'] == 5 < 6 <= high['entry_score_10'] == 7
+    assert high['model_confidence_score_10'] == 7
+    assert high['price_contract']['worst_entry_price'] == (1620 if short else 1610)
+
+
+@pytest.mark.parametrize('role', ['short-term-decider', 'signal-decider'])
+def test_same_confidence_different_downside_and_forecast_affect_only_shadow_payoff(role):
+    plan = current_wait(role=role, model_score='5')
+    leading = resolve_snapshot_entry_selection(plan)
+    plan.stop_loss_price = plan.response_payload['stop_loss_price'] = 1500
+    wider = resolve_snapshot_entry_selection(plan)
+    plan.expected_return_pct = 2
+    capped = resolve_snapshot_entry_selection(plan)
+    assert leading['entry_score_10'] == wider['entry_score_10'] == capped['entry_score_10'] == 5
+    assert leading['shadow_score_10'] >= 6 > wider['shadow_score_10'] > capped['shadow_score_10']
+    assert plan.confidence_score_10 == 5
+    assert capped['evidence']['calibrated_probability'] is False
+
+
+@pytest.mark.parametrize('value', [False, 'bad', float('nan'), -1, 0, 0.5])
+def test_invalid_or_cost_consumed_return_never_becomes_price_only_approval(value):
+    plan = current_wait(model_score='9')
+    plan.expected_return_pct = value
+    result = resolve_snapshot_entry_selection(plan)
+    assert result['entry_score_10'] is None
+    assert result['status'] == 'unavailable'
+
+
+@pytest.mark.parametrize('score', ['0', '0.99', '10.1', 'NaN'])
+def test_current_wait_requires_contract_confidence(score):
+    assert resolve_snapshot_entry_selection(current_wait(model_score=score))['reason'] == 'invalid_model_score'
+
+
+@pytest.mark.parametrize('bad_price', [False, 1610.1, 10**100, None, 'inf'])
+def test_current_trigger_cannot_gain_authority_without_valid_krw_prices(bad_price):
+    value = current_wait(model_score='9')
+    value.response_payload['trigger_price'] = bad_price
+    assert resolve_snapshot_entry_selection(value)['reason'] == 'invalid_price_contract'
+
+
+@pytest.mark.parametrize('action', ['reject', 'avoid_chase'])
+def test_individual_score_never_upgrades_other_actions(action):
+    value = current_wait(model_score='9', action=action)
+    result = resolve_snapshot_entry_selection(value)
+    assert result['entry_score_10'] is None and 'shadow_score_10' not in result

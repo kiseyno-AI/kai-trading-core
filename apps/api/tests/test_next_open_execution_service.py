@@ -6967,36 +6967,85 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(by_agent['short-term-decider']['stop_loss_price'], 49000)
 
     async def test_pattern_entry_score_qualifies_low_model_score_wait_without_changing_its_prices(self) -> None:
-        from app.orders.core_quantity_refresh import CoreQuantityRefreshService
+        await self._check_watch_handoff(date(2026, 12, 4), 4.6, 1576, 7.024378913613376)
 
+    async def test_individual_wait_can_reach_exec_without_a_prior_pattern_match(self) -> None:
+        await self._check_watch_handoff(date(2026, 12, 18), 7.0, 1650, 7.0)
+
+    def test_shadow_score_above_floor_never_promotes_a_low_scoring_wait(self) -> None:
+        item, _, _ = self._prepare_watch(date(2026, 12, 18), 5.0, 1576)
+        self.assertGreater(item['entry_selection']['shadow_score_10'], 6)
+        self.assertTrue(item['entry_selection']['pattern_matched'])
+        self.assertEqual(item['entry_score_10'], 5)
+        self.assertFalse(item['handoff_active'])
+        self.assertEqual([r['code'] for r in item['validation']['blocking_reasons']], ['confidence_below_threshold'])
+
+    def test_static_calibration_veto_cannot_be_delegated_to_live_trigger(self) -> None:
+        from app.orders.next_open_execution import evaluate_next_open_performance_gate
+
+        def veto(**kwargs):
+            gate = evaluate_next_open_performance_gate(**kwargs)
+            gate['blocking_reasons'].extend([
+                {'code': 'performance_rule_candidate_blocked', 'message': 'Test veto'},
+                {'code': 'performance_adjusted_confidence_below_threshold', 'message': 'Adjusted floor'},
+                {'code': 'reward_risk_ratio_below_threshold', 'message': 'Check at the ask'},
+            ])
+            return gate
+
+        with patch('app.orders.next_open_execution.evaluate_next_open_performance_gate', side_effect=veto):
+            item, _, _ = self._prepare_watch(date(2026, 12, 18), 7.0, 1650)
+        self.assertEqual(item['eligibility_status'], 'blocked')
+        self.assertFalse(item['handoff_active'])
+        codes = {r['code'] for r in item['validation']['blocking_reasons']}
+        self.assertIn('performance_rule_candidate_blocked', codes)
+        self.assertIn('performance_adjusted_confidence_below_threshold', codes)
+        self.assertNotIn('reward_risk_ratio_below_threshold', codes)
+
+    def test_unavailable_score_does_not_report_a_low_score_or_qualify_on_model(self) -> None:
+        item, _, _ = self._prepare_watch(date(2026, 12, 18), 9.0, 0)
+        codes = {r['code'] for r in item['validation']['blocking_reasons']}
+        self.assertEqual(item['eligibility_status'], 'blocked')
+        self.assertIsNone(item['entry_score_10'])
+        self.assertIn(item['entry_selection']['reason'], codes)
+        self.assertNotIn('confidence_below_threshold', codes)
+        self.assertNotIn('performance_adjusted_confidence_below_threshold', codes)
+
+    def _prepare_watch(self, source, model, opening):
         settings.signal_decider_exec_integration_mode = 'dispatch'
-        self.market_date = date(2026, 12, 4)
-        self.target_trade_date = date(2026, 12, 7)
-        closed = json.loads(json.dumps(self._closed_market_pre_decider_context()).replace('2026-04-29', '2026-12-04'))
+        settings.signal_decider_next_open_non_spread_round_trip_cost_bps = 50.0
+        self.market_date = source
+        self.target_trade_date = source + timedelta(days=3)
+        closed = json.loads(json.dumps(self._closed_market_pre_decider_context()).replace('2026-04-29', source.isoformat()))
         snapshot_id = self._seed_snapshot(
             symbol='016090', next_day_open_action='wait', entry_price_basis='trigger_limit',
             trigger_price=1610, chase_limit_price=1620, target_price=1750, stop_loss_price=1576,
             expected_return_pct=None, trigger_conditions=[],
             pre_decider_enrichment_context=closed,
-            feedback_received_at=datetime(2026, 12, 4, 13, 0, tzinfo=timezone.utc),
+            feedback_received_at=datetime(2026, 12, source.day, 13, 0, tzinfo=timezone.utc),
         )
         with session_scope() as session:
             stored = session.get(SignalDeciderDecisionSnapshot, snapshot_id)
-            stored.confidence_score_10 = Decimal('4.6')
+            stored.confidence_score_10 = Decimal(str(model))
             request = copy.deepcopy(stored.request_payload)
             request['symbol_day_context']['price_context'] = {
-                'trade_date': '2026-12-04', 'open_price': 1576, 'close_price': 1685,
+                'trade_date': source.isoformat(), 'open_price': opening, 'close_price': 1685,
             }
             stored.request_payload = request
-        service = self._service(state='PREOPEN', server_time='2026-12-07T08:40:00+09:00')
+        service = self._service(state='PREOPEN', server_time=f'{self.target_trade_date}T08:40:00+09:00')
         with patch('app.orders.next_open_execution.load_daily_bars_for_symbol_range',
-                   return_value=[{'trade_date': '2026-12-04', 'close_price': 1685}]):
+                   return_value=[{'trade_date': source.isoformat(), 'close_price': 1685}]):
             result = service.refresh_plan_items(target_trade_date=self.target_trade_date, trigger='test')
         item = next(row for row in result['items'] if row['decision_snapshot_id'] == snapshot_id)
+        return item, snapshot_id, service
+
+    async def _check_watch_handoff(self, source, model, opening, expected_score) -> None:
+        from app.orders.core_quantity_refresh import CoreQuantityRefreshService
+
+        item, snapshot_id, service = self._prepare_watch(source, model, opening)
         self.assertNotIn('confidence_below_threshold', {r['code'] for r in item['validation']['blocking_reasons']})
         self.assertEqual(item['eligibility_status'], ELIGIBILITY_MONITOR_CANDIDATE)
-        self.assertEqual(item['entry_score_10'], pytest.approx(7.024378913613376))
-        self.assertEqual(item['model_confidence_score_10'], 4.6)
+        self.assertEqual(item['entry_score_10'], pytest.approx(expected_score))
+        self.assertEqual(item['model_confidence_score_10'], model)
         self.assertEqual(item['handoff_intent'], 'intraday_watch_buy')
         self.assertEqual(item['trigger_price'], 1610)
         self.assertEqual(item['chase_limit_price'], 1620)
@@ -7011,7 +7060,7 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(economics['gross_reward_risk_ratio'], '2.9545')
         self.assertIn(DELEGATED_GATE_LIVE_COST_CODE, {warning['code'] for warning in item['validation']['warnings']})
 
-        now = datetime(2026, 12, 6, 23, 40, tzinfo=timezone.utc)
+        now = datetime(2026, 12, source.day + 2, 23, 40, tzinfo=timezone.utc)
         runtime = {'core_quantity_account': {
             'as_of': now.isoformat(),
             'account_submission_uncertain': False,
@@ -7067,8 +7116,11 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(entry['quantity_policy']['target_quantity'], 0)
         risk = entry['risk_context']
         self.assertEqual(risk['trigger_direction'], 'at_or_below')
-        self.assertEqual(risk['confidence_score_10'], 4.6)
-        self.assertEqual(risk['entry_selection']['entry_score_10'], pytest.approx(7.024378913613376))
+        self.assertEqual(risk['confidence_score_10'], model)
+        self.assertEqual(risk['entry_selection']['entry_score_10'], pytest.approx(expected_score))
+        self.assertEqual(risk['entry_selection'], quantity_policy['sizing_inputs']['entry_selection'])
+        if source.day == 18:
+            self.assertIs(risk['entry_selection']['pattern_matched'], False)
         self.assertIsNone(risk['expected_return_pct'])
         self.assertEqual(risk['delegated_gate_codes'], [DELEGATED_GATE_LIVE_COST_CODE])
         self.assertTrue(risk['delegated_gate_confirmation_required'])
@@ -7076,7 +7128,7 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(risk['delegated_gates'][0]['recheck_source'], 'exec_trigger_time_quote_and_cost_model')
         with session_scope() as session:
             stored = session.get(SignalDeciderDecisionSnapshot, snapshot_id)
-            self.assertEqual(stored.confidence_score_10, Decimal('4.6'))
+            self.assertEqual(stored.confidence_score_10, Decimal(str(model)))
             self.assertIsNone(stored.expected_return_pct)
 
     def test_complete_signal_wait_is_delegated_as_direct_exec_watch(self) -> None:

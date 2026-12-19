@@ -798,6 +798,9 @@ def _canonical_rule_candidate_predicate_matches(
     return _predicate_matches(predicate, feature_values=feature_values)
 
 
+_ENTRY_SCORE_OMITTED = object()
+
+
 def evaluate_next_open_performance_gate(
     *,
     request_payload: dict[str, Any],
@@ -812,14 +815,14 @@ def evaluate_next_open_performance_gate(
     allow_pending_live_cost_confirmation: bool = False,
     server_non_spread_round_trip_cost_bps: Any = 0,
     defer_non_spread_round_trip_cost_to_exec: bool = False,
-    entry_score_10: Any = None,
+    entry_score_10: Any = _ENTRY_SCORE_OMITTED,
     allow_contract_derived_return: bool = False,
     base_min_confidence_score_10: Any,
     base_min_expected_return_pct: Any,
     base_min_reward_risk_ratio: Any = DEFAULT_MIN_REWARD_RISK_RATIO,
 ) -> dict[str, Any]:
     criteria = _criteria_from_request_payload(request_payload)
-    eligibility_score = confidence_score_10 if entry_score_10 is None else entry_score_10
+    eligibility_score = confidence_score_10 if entry_score_10 is _ENTRY_SCORE_OMITTED else entry_score_10
     base_min_confidence = _to_decimal(base_min_confidence_score_10) or Decimal('0')
     base_min_expected_return = _to_decimal(base_min_expected_return_pct) or Decimal('0')
     min_reward_risk = _to_decimal(base_min_reward_risk_ratio)

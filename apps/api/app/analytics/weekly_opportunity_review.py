@@ -75,6 +75,7 @@ def _plan_snapshot(rows: list[dict], watch: dict) -> dict | None:
         'eligibility': _code(plan.get('eligibility_status')),
         'execution': _code(plan.get('execution_status')),
         'blocking_codes': sorted(codes), 'entry_score_10': _score(selection.get('entry_score_10')),
+        'shadow_score_10': _score(selection.get('shadow_score_10')),
         'pattern': _code(selection.get('pattern_id')), 'selection': _code(selection.get('status')),
         'policy': _code(selection.get('policy_version')),
         'wait_reason': _code(plan.get('wait_reason')),
@@ -168,7 +169,7 @@ def _paper_result(row: dict | None, week_start: date) -> tuple[str, float | None
     return ('win' if net > 0 else 'loss' if net < 0 else 'flat'), round(float(100 * net / capital), 6)
 
 
-def _summary(cases: list[dict]) -> dict:
+def _summary(cases: list[dict], floor: float) -> dict:
     retrospective: defaultdict[str, Counter[str]] = defaultdict(Counter)
     events: Counter[str] = Counter()
     decisions: Counter[str] = Counter()
@@ -187,8 +188,13 @@ def _summary(cases: list[dict]) -> dict:
             outcome = case['paper'] if case['comparison'] else 'unresolved'
             for tag in tags:
                 retrospective[tag][outcome] += 1
+    scores = [c['plan']['entry_score_10'] for c in cases if (c['plan'] or {}).get('entry_score_10') is not None]
+    distinct = len(set(scores))
     return {
         'decisions': len(cases),
+        'entry_scores': {'scored': len(scores), 'distinct': distinct,
+                         'constant': len(scores) > 1 and distinct == 1,
+                         'at_or_above_floor': sum(score >= floor for score in scores)},
         **{key: dict(Counter(c[key] for c in cases)) for key in ('touch', 'actual', 'paper')},
         'plan_unknown': sum(c['plan'] is None for c in cases),
         'plan_known_by_ask': sum((c['plan'] or {}).get('known_by_ask') is True for c in cases),
@@ -234,9 +240,12 @@ def build_review(*, week_start: date, sessions: list[dict], execution: dict, pla
     _, ledger = _cohort(sessions, week_start)
     new = [c for c in cases if c['cohort'] == 'new']
     known = [c for c in new if c['plan'] and c['plan']['known_by_entry']]
-    entry_scores = {c['decision_snapshot_id']: c['plan']['entry_score_10'] for c in known}
-    trades = [dict(ledger[c['decision_snapshot_id']], entry_score_10=entry_scores.get(c['decision_snapshot_id']))
-              for c in new if c['decision_snapshot_id'] in ledger]
+    saved_scores = {c['decision_snapshot_id']: c['plan'] for c in known}
+    trades = [
+        dict(ledger[key], entry_score_10=saved_scores.get(key, {}).get('entry_score_10'),
+             shadow_score_10=saved_scores.get(key, {}).get('shadow_score_10'))
+        for c in new if (key := c['decision_snapshot_id']) in ledger
+    ]
     keys = {c['decision_snapshot_id'] for c in cases}
     return {
         'schema_version': 'weekly_opportunity_review_v1', 'week_start': week_start.isoformat(),
@@ -247,9 +256,9 @@ def build_review(*, week_start: date, sessions: list[dict], execution: dict, pla
                             if k in ('orders', 'fills', 'unattributed', 'unattributed_fills')},
         'unmatched_exec_decisions': {k: v for k, v in execution['by_decision'].items() if k not in keys},
         'unmatched_audit_groups': len(audits) - sum(len(c['exec_events']) for c in cases),
-        'roles': {role: _summary([c for c in new if c['decision_agent_name'] == role])
+        'roles': {role: _summary([c for c in new if c['decision_agent_name'] == role], baseline_min_score)
                   for role in sorted(DECIDER_ROLES)},
-        'carry': _summary([c for c in cases if c['cohort'] == 'carry']),
+        'carry': _summary([c for c in cases if c['cohort'] == 'carry'], baseline_min_score),
         'assumptions': {
             'simulated_starting_cash_krw': starting_cash_krw, 'score_floor': baseline_min_score,
             'starting_positions': 'empty', 'scope': 'verified_closed_new_cohort_only',
@@ -261,7 +270,7 @@ def build_review(*, week_start: date, sessions: list[dict], execution: dict, pla
         'score_sensitivity': {
             field: replay_week(trades, week_start=week_start, starting_cash_krw=starting_cash_krw,
                                baseline_min_score=baseline_min_score, score_field=field)
-            for field in ('confidence_score_10', 'entry_score_10')
+            for field in ('confidence_score_10', 'entry_score_10', 'shadow_score_10')
         },
         'plan_sensitivity': _plan_sensitivity(known, ledger, week_start=week_start, starting_cash_krw=starting_cash_krw),
         'end_of_day_diagnostic': _plan_sensitivity(new, ledger, week_start=week_start, starting_cash_krw=starting_cash_krw),

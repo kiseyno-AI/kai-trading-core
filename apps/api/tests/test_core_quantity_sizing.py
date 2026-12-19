@@ -134,6 +134,38 @@ def test_unusable_candidate_does_not_block_other_role_and_low_score_remains_obse
     assert result[1]['audit']['reasons'] == ['observation_only_confidence']
 
 
+def test_explicit_entry_scores_weight_cash_independently_of_model_confidence():
+    rows = calculate_core_quantity_targets(
+        [candidate(1, '005930', entry_score_10=10, confidence_score_10=1),
+         candidate(2, '000660', entry_score_10=5, confidence_score_10=10)],
+        account_equity_krw='100000', available_cash_krw='15000', min_entry_score_10=5,
+    )
+    assert [row['target_quantity'] for row in rows] == [100, 50]
+
+
+@pytest.mark.parametrize('score', [None, 0, False, -1, 11, 'NaN', 'Infinity', 'bad'])
+def test_unusable_entry_score_never_falls_back_to_model_confidence_or_gets_residuals(score):
+    blocked, valid = calculate_core_quantity_targets(
+        [candidate(1, '005930', entry_score_10=score, filled_quantity=2, pending_buy_quantity=1),
+         candidate(2, '000660', entry_score_10=5, confidence_score_10=0)],
+        account_equity_krw='100000', available_cash_krw='10000', available_portfolio_risk_krw='11',
+        min_entry_score_10=0,
+    )
+
+    assert blocked['target_quantity'] == 2
+    assert blocked['pending_buy_quantity_to_reduce'] == 1
+    assert valid['additional_buy_quantity'] == 1
+
+
+@pytest.mark.parametrize('minimum', [None, True, -1, 11, 'NaN', 'Infinity', 'bad'])
+def test_invalid_score_floor_rejects_sizing(minimum):
+    with pytest.raises(ValueError, match='Invalid Core quantity sizing limits'):
+        calculate_core_quantity_targets(
+            [candidate(1, '005930')], account_equity_krw='100000', available_cash_krw='10000',
+            min_entry_score_10=minimum,
+        )
+
+
 def test_supplied_return_cannot_inflate_geometry_and_inputs_are_not_mutated():
     source = candidate(1, '005930', expected_return_pct='999')
     before = dict(source)
