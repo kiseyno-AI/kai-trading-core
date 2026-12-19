@@ -19,9 +19,11 @@ from app.market.clock import KST, async_get_market_state
 from app.market.session import KRX_EXCHANGE_CALENDAR
 from app.market.symbol_codes import is_canonical_krx_short_code
 from app.orders.account_inquiry_service import trading_account_inquiry_service
-from app.orders.core_quantity_sizing import _decimal, _whole, calculate_core_quantity_targets
+from app.orders.core_quantity_sizing import (
+    LEGACY_MIN_ENTRY_SCORE_10, _decimal, _whole, calculate_core_quantity_targets,
+)
 from app.orders.core_portfolio_risk import entry_risk_per_share, portfolio_risk_headroom
-from app.orders.entry_pattern_entry_score import resolve_snapshot_entry_selection
+from app.orders.entry_pattern_entry_score import resolve_snapshot_entry_selection, uses_individual_wait_score
 from app.orders.entry_expectancy import estimate_entry_expectancy
 from app.orders.entry_expectancy_observations import holding_horizon_sessions, load_entry_expectancy_observations
 from app.orders.execution_handoff_contract import CoreQuantityPolicy, ExecutionQuantityRefreshPayload
@@ -30,7 +32,7 @@ from app.orders.stock_strength_evidence import (
     WAIT_SECONDS as STOCK_STRENGTH_WAIT_SECONDS,
 )
 from app.orders.next_open_execution import (
-    _execution_plan_row_authority_fingerprint, _trigger_entry_price_values,
+    EXECUTION_STATUS_SUBMIT_FAILED, _execution_plan_row_authority_fingerprint, _trigger_entry_price_values,
     _is_krx_next_open_snapshot, _snapshot_request_payload,
     _specific_snapshot_krx_market, _short_term_tactical_action,
 )
@@ -44,6 +46,14 @@ _EXPECTANCY_LOAD_TIMEOUT_SECONDS = 2
 
 def _allocation_version() -> str:
     return EXPECTANCY_ALLOCATION_VERSION if settings.core_quantity_expectancy_enabled else LEGACY_ALLOCATION_VERSION
+
+
+def _score_floor_matches(inputs: dict) -> bool:
+    minimum = _decimal(settings.signal_decider_next_open_min_confidence_score_10)
+    return (
+        minimum is not None and 0 <= minimum <= 10
+        and _decimal(inputs.get('min_entry_score_10', LEGACY_MIN_ENTRY_SCORE_10)) == minimum
+    )
 
 
 def _stock_relative_baseline(row: Any, snapshot: Any) -> dict | None:
@@ -89,6 +99,29 @@ def _state(row: Any) -> dict:
 
 def _object(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
+
+
+def _dispatch_locks_initial_policy(row: Any) -> bool:
+    submission = _object(row.submission_payload)
+    dispatch = _object(submission.get('exec_dispatch'))
+    if submission.get('dispatch_reconciliation'):
+        return True
+    # A failed response alone can still mean ambiguous acceptance. Core marks
+    # those rows pending or manual-review, never a clean submit_failed.
+    if not dispatch:
+        return False
+    return not (
+        dispatch.get('dispatch_status') in {'failed', 'not_configured'}
+        and getattr(row, 'execution_status', None) == EXECUTION_STATUS_SUBMIT_FAILED
+        and not dispatch.get('contract_proof') and not dispatch.get('readback')
+    )
+
+
+def _selection_matches_plan(row: Any, selection: dict) -> bool:
+    planned = _object(_object(row.validation_payload).get('entry_selection'))
+    return planned == selection or not (
+        uses_individual_wait_score(planned) or uses_individual_wait_score(selection)
+    )
 
 
 def _error_code(exc: Exception) -> str:
@@ -221,7 +254,7 @@ class CoreQuantityRefreshService:
         return {
             'core_plan_item_id': row.id, 'symbol': row.symbol, 'decision_agent_name': row.decision_agent_name,
             **values, 'price_contract_digest': digest,
-            'confidence_score_10': entry_selection.get('entry_score_10'),
+            'entry_score_10': entry_selection.get('entry_score_10'),
             'entry_selection': entry_selection,
             'holding_horizon_sessions': holding_horizon_sessions(snapshot),
             'entry_expectancy_eligible': original_wait,
@@ -303,11 +336,22 @@ class CoreQuantityRefreshService:
         initial = _object(state.get('initial_policy'))
         if initial.get('type') != 'core_sized' or snapshot is None:
             return False
-        return bool(
-            state.get('source_binding') == _authority(row)
-            and _object(initial.get('sizing_inputs')).get('price_contract_digest')
-            == CoreQuantityRefreshService._candidate(row, snapshot)['price_contract_digest']
-        )
+        inputs = _object(initial.get('sizing_inputs'))
+        candidate = CoreQuantityRefreshService._candidate(row, snapshot)
+        if (state.get('source_binding') != _authority(row)
+                or inputs.get('price_contract_digest') != candidate['price_contract_digest']):
+            return False
+        dispatch = _object((row.submission_payload or {}).get('exec_dispatch')).get('dispatch_status')
+        # Preserve the exact request while remote acceptance or a revision ACK is unresolved.
+        if dispatch == 'pending_remote_ack' or (dispatch == 'accepted' and state.get('pending_request')):
+            return True
+        selection = candidate['entry_selection']
+        if not _selection_matches_plan(row, selection):
+            return False
+        if ('entry_selection' in inputs or uses_individual_wait_score(selection)) and inputs.get('entry_selection') != selection:
+            return False
+        # Accepted plans retain their initial intake policy. Floor changes use a revision.
+        return dispatch == 'accepted' or _score_floor_matches(inputs)
 
     @staticmethod
     def _outside_overlap_quantity(row: Any, snapshot: Any, evidence: dict) -> int:
@@ -591,6 +635,7 @@ class CoreQuantityRefreshService:
             max_symbol_fraction=min(Decimal(str(settings.core_quantity_max_symbol_fraction)),
                                     operational_limits.get('max_symbol_fraction', Decimal(str(settings.core_quantity_max_symbol_fraction)))),
             round_trip_cost_bps=cost_bps,
+            min_entry_score_10=settings.signal_decider_next_open_min_confidence_score_10,
             max_symbol_notional_krw=operational_limits.get('max_symbol_budget_krw'),
             max_total_buy_notional_krw=remaining_total_cap,
             available_portfolio_risk_krw=portfolio_risk,
@@ -641,6 +686,9 @@ class CoreQuantityRefreshService:
             ).with_for_update()).scalar_one()
             if _authority(current) != _authority(row) or _state(current) != previous:
                 raise ValueError('quantity_source_authority_changed')
+            if (state.get('initial_policy') != previous.get('initial_policy')
+                    and _dispatch_locks_initial_policy(current)):
+                raise ValueError('quantity_source_binding_changed_after_dispatch')
             if not self.integration._row_is_dispatchable(current):
                 raise ValueError('quantity_source_not_dispatchable')
             current.submission_payload = {**(current.submission_payload or {}), 'core_quantity_sizing': state}
@@ -649,7 +697,7 @@ class CoreQuantityRefreshService:
     async def prepare_initial(self, rows: list, snapshots: dict, now: datetime | None = None, dry_run: bool = False) -> dict:
         started = monotonic()
         now = now or datetime.now(timezone.utc)
-        summary = {'prepared_count': 0, 'failed_count': 0, 'items': []}
+        summary: dict[str, Any] = {'prepared_count': 0, 'failed_count': 0, 'items': []}
         if not settings.core_quantity_sizing_enabled:
             return {**summary, 'status': 'disabled'}
         async with self._lock:
@@ -659,8 +707,8 @@ class CoreQuantityRefreshService:
                 if previous.get('initial_policy', {}).get('type') == 'core_sized':
                     if self.policy_matches_source(row, snapshots.get(row.decision_snapshot_id)):
                         continue
-                    dispatch = _object((row.submission_payload or {}).get('exec_dispatch'))
-                    if dispatch or previous.get('pending_request') or self.integration._accepted_execution_plan_id_for_rows([row]):
+                    if (_dispatch_locks_initial_policy(row) or previous.get('pending_request')
+                            or self.integration._accepted_execution_plan_id_for_rows([row])):
                         summary['failed_count'] += 1
                         summary['items'].append({'core_plan_item_id': row.id, 'status': 'blocked',
                                                  'reason_code': 'quantity_source_binding_changed_after_dispatch'})
@@ -671,6 +719,12 @@ class CoreQuantityRefreshService:
                     and not self.integration._accepted_execution_plan_id_for_rows([row])
                     and (row.submission_payload or {}).get('exec_dispatch', {}).get('dispatch_status') != 'pending_remote_ack'
                 ):
+                    selection = resolve_snapshot_entry_selection(snapshots[row.decision_snapshot_id])
+                    if not _selection_matches_plan(row, selection):
+                        summary['failed_count'] += 1
+                        summary['items'].append({'core_plan_item_id': row.id, 'status': 'blocked',
+                                                 'reason_code': 'quantity_entry_selection_changed'})
+                        continue
                     groups[row.account_reference].append(row)
             for account_rows in groups.values():
                 try:
@@ -854,6 +908,7 @@ class CoreQuantityRefreshService:
                     outdated_accounting = (
                         inputs.get('portfolio_accounting_version') != PORTFOLIO_ACCOUNTING_VERSION
                         or inputs.get('allocation_policy_version', LEGACY_ALLOCATION_VERSION) != _allocation_version()
+                        or not _score_floor_matches(inputs)
                         or settings.core_quantity_stock_strength_enabled
                         and inputs.get('stock_strength_evidence_version') != STOCK_STRENGTH_VERSION
                     )

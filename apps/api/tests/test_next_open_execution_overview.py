@@ -117,3 +117,33 @@ def test_overview_validates_queries_and_redacts_read_failures():
         response = client.get('/trading/orders/next-open-execution/overview')
     assert response.status_code == 500
     assert response.json() == {'detail': 'Next-open execution overview read failed'}
+
+
+@pytest.mark.parametrize('dispatch', [None, 'accepted', 'pending_remote_ack'])
+def test_blocked_replan_never_presents_an_unsent_prior_quantity_as_current(dispatch):
+    row = SignalDeciderExecutionPlanItem(
+        id=1, client_order_id='preallocated', planned_quantity=4, estimated_notional_krw=400,
+        source_market_date=date(2026, 12, 18), target_trade_date=date(2026, 12, 21),
+        decision_agent_name='signal-decider', eligibility_status='blocked', execution_status='planned',
+        traceability_payload={'handoff_active': True, 'exec_monitoring_active': True,
+                              'approval_state': 'pending_exec_agent'},
+        validation_payload={'blocking_reasons': [{'code': 'confidence_below_threshold'}]},
+        submission_payload={
+            'exec_dispatch': {'dispatch_status': dispatch},
+            'core_quantity_sizing': {'policy': {'type': 'core_sized', 'target_quantity': 4,
+                                                'sizing_inputs': {'sizing_price': '100'}}},
+        },
+    )
+    with (
+        patch('app.orders.next_open_execution.load_order_request', return_value=None),
+        patch('app.orders.next_open_execution.load_broker_order', return_value=None),
+    ):
+        item = SignalDeciderNextOpenExecutionService()._serialize_row(row)
+    if dispatch:
+        assert item['planned_quantity'] == '4'
+        assert item['handoff_active']
+    else:
+        assert item['approval_state'] == 'blocked'
+        assert not item['handoff_active'] and not item['exec_monitoring_active']
+        assert item['planned_quantity'] is None and 'quantity_basis' not in item
+    assert row.submission_payload['core_quantity_sizing']['policy']['target_quantity'] == 4

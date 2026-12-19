@@ -8,9 +8,12 @@ The response excludes internal traceability, validation, submission, account ide
 Each item includes its stored `eligibility_status` and `execution_status` without an additional query. Conditional-monitor candidates have `monitor_candidate` and `awaiting_trigger`; `entry_selection.status=matched` alone is insufficient because other checks can still block the row. Consumers must preserve the action/decider distinction, including short-term `watch_for_trigger`, and must not treat `reject` or `avoid_chase` as WAIT. The status fields describe persisted plans and grant no execution authority.
 
 Items separately expose `model_confidence_score_10`, `entry_score_10`, and the
-persisted `entry_selection` projection. Covered original trigger-WAITs sourced
-from 2026-12-04 use the required role pattern and its stressed closed-cash score;
-`not_matched` or `unavailable` has no entry score, even with high model confidence.
+persisted `entry_selection` projection. Valid trigger-WAITs from
+2026-12-18 use individual model confidence as the live entry score.
+`entry_selection.status=scored` includes diagnostic `pattern_matched` and
+`shadow_score_10`. Neither changes the live floor. Missing or invalid evidence
+gives `unavailable` and no score. Source dates 2026-12-04 through 2026-12-17
+retain historical pattern scores and the `not_matched` exclusion.
 `model_only` outside this policy retains the existing model-score path.
 The projection grants no order authority and does not refresh decisions.
 See [policy and in-sample limits](../../../../../docs/ENTRY_PATTERN_PLANNING.md).

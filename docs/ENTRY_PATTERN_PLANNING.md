@@ -6,9 +6,10 @@ to use the researched conditions in the 2026-12-07 purchase plans.
 
 The prompt context remains advisory price-planning guidance. Each independent
 decider assesses its source condition and independently supported prices. The
-separate deterministic postprocessor, `entry_pattern_selection_20261206_v1`,
-selects covered, complete original WAIT trigger plans using the frozen evidence
-below. It preserves the original model output, including its confidence score.
+selection policy depends on the KRX source date. From **2026-12-18** the
+decision's own confidence controls the score gate. Earlier snapshots retain
+their historical interpretation. The following patterns describe research
+hypotheses and cannot grant current buy authority.
 
 | Role | Signed source candle, `(close/open-1)*100` | Supported trigger-plan price condition |
 |---|---|---|
@@ -26,10 +27,55 @@ It reads no provider, database, account, or live quote. The schema carries the
 role, activation date, research cutoff, source facts, match status, and price
 condition. Both normal and compact prompts preserve the exact context.
 
-## Deterministic entry score
+## Current trigger-WAIT policy from 2026-12-18
+
+`entry_selection_20261218_v2` uses the individual `confidence_score_10` as
+`entry_score_10` for both KRX lanes. The score must be within 1–10. The
+configured floor (default 6) applies before rounding, both in planning and
+Core sizing. Source-date facts, coherent positive whole-won prices and
+positive upside after configured costs are required. An explicit invalid
+forecast cannot use a price fallback. Missing evidence yields `unavailable`
+and an explicit reason. A valid plan has `status=scored`, with separate
+`pattern_matched`, `source_condition_matched` and `price_condition_matched`
+flags. The historical flags have zero weight. Equal individual scores are
+possible. Neither a pattern nor an action supplies a preset score.
+
+Each decider assesses success given an executable trigger, separately from
+the likelihood of touching the trigger. Short-term decisions emphasize
+intraday follow-through and participation. Signal decisions consider the
+catalyst, daily trend and overnight risk. Unchanged quality, portfolio and
+market guards still apply. A signal calibration veto or adjusted threshold
+stays in Core. A price-dependent reward/risk shortfall can await a live
+quote only when covered by Exec's 1.80 full-cost floor. Quantity checks
+compare the persisted plan and the source before allocation. Pending
+acknowledgements retain their original payload.
+
+When changing the configured cost, refresh unsubmitted plans from their
+original snapshots before sizing. A stale selection excludes that plan
+from allocation. A floor change can regenerate a definitively failed
+initial dispatch. An accepted request or an unresolved acknowledgement
+cannot be replaced this way.
+
+### Offline comparison
+
+`entry_selection.shadow_score_10` never grants eligibility or sizing weight.
+Let `m` be model confidence and `W` the short-term chase cap or signal trigger.
+Deduct the configured planning cost from target upside, capped first by any
+reported forecast. Add that cost to the distance from W to the stop. Divide
+net reward by this risk and cap the result at 3 to limit extreme targets.
+The trial score is `10*m*r/(m*r + 10-m)` for this capped ratio r. Its threshold
+is a research comparison only. Neither score is a calibrated probability.
+The weekly review reports per-role score counts, distinct values and floor
+counts. It compares the saved shadow score only when the plan was known by
+the observed ask entry. Missing or late evidence gets no substituted score.
+No research result promotes itself into production.
+
+## Legacy selection for 2026-12-04 through 2026-12-17
+
+The historical policy ID is `entry_pattern_selection_20261206_v1`.
 
 The selection applies only to either supported decider's original WAIT from a
-source market date on or after **2026-12-04**, with a complete `trigger_limit`
+source market date in this interval, with a complete `trigger_limit`
 contract. A short-term `watch_for_trigger` is the WAIT-compatible tactical
 contract. Both lanes remain independent. Ordinary BUY/next-open decisions,
 REJECT, AVOID_CHASE, and dates outside this policy retain their existing path.
@@ -76,7 +122,7 @@ Complete WAIT four-price contracts do not require descriptive
 `trigger_conditions` prose. Original BUYs retain their existing nonempty-list
 validation.
 
-For a matched signal-WAIT on the new Exec path, an absent model
+For a scored signal WAIT or a legacy matched WAIT on the Exec path, an absent model
 `expected_return_pct` may use the original validated trigger contract's gross
 upside as the performance-gate return input. The conservative reference is the
 validated chase cap, independently of the pattern test's `W`. With trigger
@@ -93,7 +139,7 @@ order. Positive reported returns remain visible and capped by the validated
 economics. Explicit zero, negative or nonfinite reported returns remain
 blocking. Ordinary BUYs and pre-activation decisions keep their existing path.
 
-## Evidence and limits
+## Historical evidence and limits
 
 The evidence cutoff is **2026-12-04**, from the frozen primary WAIT-plan CSV
 with SHA-256
@@ -114,8 +160,9 @@ quantities. It does not establish performance for the new quantity allocation.
 | Pattern required | +4.3677% | -1.4148% |
 
 The pattern-required replay at 200 bp returned **+3.0070%**, with maximum
-drawdown **-1.5187%**. The negative union result is why selection must not
-fall back to raw confidence for unmatched covered WAITs.
+drawdown **-1.5187%**. The legacy policy therefore excluded unmatched plans. In that regime every
+matched short-term proposal failed at 6 and every matched signal proposal
+passed the base floor regardless of model confidence.
 
 A second replay used the actual `calculate_core_quantity_targets` function on
 a synthetic KRW 100 million shared account, whole shares, original holding
@@ -145,7 +192,8 @@ same separate entry-score/selection fields. Outside this WAIT policy,
 `applied=false`, `status=model_only`, and `score_basis=model_confidence` retain
 the existing model-score path. For a covered WAIT, an absent entry score must
 not be replaced by model confidence; `not_matched` and `unavailable` remain
-explicit selection failures.
+explicit selection failures. From 2026-12-18 a pattern miss is diagnostic
+and receives its own score when all required inputs are valid.
 
 The read projection does not rewrite immutable decision snapshots, their
 request/response payloads, or the model score. The selection policy version is

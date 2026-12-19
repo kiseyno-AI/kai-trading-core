@@ -50,7 +50,7 @@ class _Trip:
 
 def _validate_parameters(week_start: date, score_field: str) -> None:
     if (type(week_start) is not date or week_start.weekday() != 0
-            or score_field not in ('confidence_score_10', 'entry_score_10')):
+            or score_field not in ('confidence_score_10', 'entry_score_10', 'shadow_score_10')):
         raise ValueError('expected a supported score field and Monday week_start')
 
 

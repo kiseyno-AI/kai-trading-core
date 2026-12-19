@@ -128,3 +128,18 @@ def test_public_decision_read_preserves_model_score_outside_wait_selection(overr
     assert item['entry_selection']['applied'] is False
     assert item['entry_selection']['status'] == 'model_only'
     assert item['entry_selection']['score_basis'] == 'model_confidence'
+
+
+def test_current_decision_read_separates_authoritative_confidence_from_shadow_payoff():
+    snapshot = decision_snapshot(
+        market_date=date(2026, 12, 18), confidence_score_10=Decimal('4.6'),
+        request_payload={'symbol_day_context': {'price_context': {
+            'trade_date': '2026-12-18', 'open_price': 1576, 'close_price': 1685,
+        }}},
+    )
+    service = SignalDeciderLoopService(repository=StoredDecisionRepository(snapshot))
+    item = service.list_decisions(market_date='2026-12-18')['items'][0]
+    assert item['decision']['confidence_score_10'] == item['decision']['entry_score_10'] == 4.6
+    assert item['entry_selection']['pattern_matched'] is True
+    assert item['entry_selection']['shadow_score_10'] > 6
+    assert item['entry_selection']['score_basis'] == 'model_confidence'
