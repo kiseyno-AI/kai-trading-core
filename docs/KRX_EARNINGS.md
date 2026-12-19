@@ -1,0 +1,64 @@
+# DART earnings at a KRX research cutoff
+
+Use the sealed `filings.sqlite3` projection described in [the archive guide](KRX_RESEARCH_ARCHIVE.md).
+Run from `apps/api` with a private output directory. The command opens immutable
+SQLite inputs read-only. It has no broker, pipeline, agent, or order connection.
+
+```sh
+umask 077
+python -m app.krx_archive.earnings --archive "$ROOT" --as-of 2026-12-18
+python -m app.krx_archive.earnings --archive "$ROOT" --as-of 2026-12-18 --rows
+```
+
+The first command counts facts and usable comparisons. The second streams one
+JSON object per retained fact. Use `earnings_as_of` with the **original decision
+day** for each historical screen. Filtering a later export by date would lose
+superseded versions. Keep the source backup and its manifest with each result.
+
+## Availability and revisions
+
+- The as-of date is the start of the Seoul calendar day. Each amount becomes
+  eligible only after its receipt day and all known capture and update days.
+  A long fiscal history can have a short usable observation history.
+- The output contains the latest eligible receipt for each symbol, corporation,
+  fiscal year, period month, report code, statement scope and metric. A late
+  capture of an earlier receipt cannot supersede a newer receipt.
+- Revenue, operating income and net income compare annual amounts for annual
+  reports and year-to-date amounts for interim reports. Use the prior-year
+  comparator from the same statement. Missing values stay null. Absolute
+  changes preserve losses and turnarounds. Percentage changes require a
+  positive denominator. Currency conflicts and missing actuals are excluded.
+- Same-day receipts with conflicting amounts are excluded. Where they agree,
+  `same_day_multiple` flags ambiguous timing and the displayed receipt is
+  representative. No amendment delta or surprise is inferred for such a
+  current receipt. An amendment comparison also requires an unambiguous
+  previous receipt, visible by the start of the amendment day in the same
+  currency. `prior_receipt_no` identifies that baseline.
+- A missing eligible observation does not establish that a company never
+  filed. The archive does not certify complete publication history or
+  intraday release times. These outputs cannot establish announcement returns.
+
+## Optional licensed consensus
+
+Use the existing `consensus.csv` import in the archive guide. Select a single
+source explicitly. The metric field must encode the eight-digit DART corporate
+code, statement scope, report code and metric key, for example
+`00126380:CFS:11011:operating_income`. Provide the exact fiscal period end,
+amounts in unscaled statement currency, and an offset-aware known time for
+each revision. Interim estimates must be cumulative. Keep generic EPS, targets
+and standalone-quarter estimates separate.
+
+```sh
+python -m app.krx_archive.earnings --archive "$ROOT" --as-of 2026-12-18 \
+  --source "$LICENSED_SERIES" --supplements "$SUPPLEMENTS/supplements.sqlite3" --rows
+```
+
+The last known revision through period end in Seoul is frozen to reduce leakage
+from later preliminary results. A blank revision withdraws an estimate.
+`estimate_change` uses the immediately preceding eligible revision in the same
+unit. Only the first unamended eligible receipt can produce a surprise. The
+amount is actual less estimate, and the percentage divides by a positive
+estimate and multiplies by 100. Decimal forecast fields serialize as strings.
+Without matched estimates both remain null. Zero matches in the summary
+measure coverage only. Source licensing, release times and period semantics
+must be checked before import.
