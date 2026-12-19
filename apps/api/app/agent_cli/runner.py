@@ -38,6 +38,14 @@ class AgentError(RuntimeError):
     """Only fixed, non-sensitive codes reach the operator log."""
 
 
+class InvalidOutput(AgentError):
+    """Distinguish a rejected answer from a broken CLI without storing its content."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__('codex_invalid_output')
+        self.reason = reason
+
+
 def _turn_usage(stdout: bytes) -> dict:
     """Accept only informational CLI events and exactly one terminal completion."""
     usage = None
@@ -46,36 +54,36 @@ def _turn_usage(stdout: bytes) -> dict:
         event = strict_json(line)
         kind = event.get('type')
         if usage is not None:
-            raise AgentError('codex_invalid_output')
+            raise InvalidOutput('event_stream')
         if kind in ('error', 'turn.failed'):
             raise AgentError('codex_turn_failed')
         if kind in ('thread.started', 'turn.started'):
             if kind in starts or 'turn.started' in starts:
-                raise AgentError('codex_invalid_output')
+                raise InvalidOutput('event_stream')
             starts.add(kind)
         elif kind in ('item.started', 'item.updated', 'item.completed'):
             item = event.get('item')
             if not isinstance(item, dict) or not isinstance(item.get('type'), str):
-                raise AgentError('codex_invalid_output')
+                raise InvalidOutput('event_stream')
             if item['type'] not in ('reasoning', 'agent_message'):
                 raise AgentError('codex_unexpected_item')
         elif kind == 'turn.completed':
             data = event.get('usage', {})
             if not isinstance(data, dict):
-                raise AgentError('codex_invalid_output')
+                raise InvalidOutput('event_stream')
             usage = {k: data[k] for k in ('input_tokens', 'cached_input_tokens', 'output_tokens') if k in data}
             if any(type(n) is not int or n < 0 for n in usage.values()):
-                raise AgentError('codex_invalid_output')
+                raise InvalidOutput('event_stream')
         else:
-            raise AgentError('codex_invalid_output')
+            raise InvalidOutput('event_stream')
     if usage is None:
-        raise AgentError('codex_invalid_output')
+        raise InvalidOutput('event_stream')
     return usage
 
 
 def output_schema(role: str) -> dict | None:
-    """Constrain the nested technical reply. Keep unsupported levels and scenarios empty."""
-    if role != 'technical-summarizer':
+    """Constrain symbol replies only. Market summaries have a different envelope."""
+    if role not in ('technical-summarizer', 'eod-summarizer'):
         return None
 
     def obj(**fields):
@@ -86,14 +94,22 @@ def output_schema(role: str) -> dict | None:
 
     text = {'type': 'string'}
     number = {'type': 'number'}
-    scenario = obj(name=text, probability_pct=number, target=text, invalidation=text, supporting_facts=array(text))
-    view = obj(trend_state=text, direction={'type': 'string', 'enum': ['up', 'down', 'neutral']},
-               horizon_sessions={'type': ['integer', 'null']}, bull_case=text, bear_case=text,
-               invalidation=text, key_levels=obj(support=array(number), resistance=array(number), basis=text),
-               reward_risk=text, extension={'type': ['string', 'null'], 'enum': ['none', 'mild', 'high', None]},
-               scenarios=array(scenario))
+    if role == 'eod-summarizer':
+        view = obj(data_grade={'type': 'string', 'enum': ['A', 'B', 'C', 'D']},
+                   blocking_gaps=array(text), confidence_gaps=array(text),
+                   not_applicable=array(text), relevance_note=text)
+        details = obj(evidence=text, evidence_ledger=array(text), market_context=text,
+                      smallest_checks=array(text), house_view=view)
+    else:
+        scenario = obj(name=text, probability_pct=number, target=text, invalidation=text, supporting_facts=array(text))
+        view = obj(trend_state=text, direction={'type': 'string', 'enum': ['up', 'down', 'neutral']},
+                   horizon_sessions={'type': ['integer', 'null']}, bull_case=text, bear_case=text,
+                   invalidation=text, key_levels=obj(support=array(number), resistance=array(number), basis=text),
+                   reward_risk=text, extension={'type': ['string', 'null'], 'enum': ['none', 'mild', 'high', None]},
+                   scenarios=array(scenario))
+        details = obj(evidence=text, house_view=view)
     feedback = obj(role={'type': 'string', 'enum': [role]}, symbol=text, market_date=text, summary=text,
-                   confidence=number, risk_flags=array(text), details=obj(evidence=text, house_view=view),
+                   confidence=number, risk_flags=array(text), details=details,
                    improvement_notes=array(text))
     return obj(items=array(obj(symbol=text, feedback=feedback)))
 
@@ -176,12 +192,22 @@ def _execute(prompt: str, binary: str, timeout: int, effort: str, schema: dict |
             raise AgentError('codex_process_failed')
         try:
             usage = _turn_usage(stdout)
-            if answer.is_symlink() or not answer.is_file() or answer.stat().st_size > 256_000:
-                raise AgentError('codex_invalid_output')
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            raise InvalidOutput('event_stream') from None
+        try:
+            if answer.is_symlink() or not answer.is_file():
+                raise InvalidOutput('answer_missing')
+            if answer.stat().st_size > 256_000:
+                raise InvalidOutput('answer_oversize')
             raw = answer.read_bytes()
+        except OSError:
+            raise InvalidOutput('answer_io') from None
+        if not raw.strip():
+            raise InvalidOutput('answer_empty')
+        try:
             output = strict_json(raw)
-        except (OSError, ValueError, TypeError, AttributeError, RecursionError):
-            raise AgentError('codex_invalid_output') from None
+        except (ValueError, TypeError, RecursionError):
+            raise InvalidOutput('answer_json') from None
 
         observation = None
         if expected_model is not None:

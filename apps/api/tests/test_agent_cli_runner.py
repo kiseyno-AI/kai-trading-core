@@ -132,10 +132,27 @@ def test_reject_oversized_answer_even_if_valid_json(fake_cli):
         fake_cli(_DONE, answer='{"text":"' + 'x' * 256_000 + '"}')
 
 
-def test_technical_schema_is_given_to_codex_outside_prompt_and_removed_after_turn(tmp_path, monkeypatch):
+@pytest.mark.parametrize(('events', 'answer', 'reason'), [
+    (_DONE, 'private malformed content', 'answer_json'),
+    (_DONE, '{"x":0,"x":1}', 'answer_json'),
+    (_DONE, '', 'answer_empty'),
+    (_DONE, None, 'answer_missing'),
+    ('private event', '{}', 'event_stream'),
+    (_DONE + '\n' + _DONE, '{}', 'event_stream'),
+])
+def test_output_failure_preserves_only_the_diagnostic_category(fake_cli, events, answer, reason):
+    with pytest.raises(AgentError, match='^codex_invalid_output$') as err:
+        fake_cli(events, answer=answer)
+    assert err.value.reason == reason
+
+
+@pytest.mark.parametrize(('role', 'field'), [
+    ('technical-summarizer', 'scenarios'), ('eod-summarizer', 'data_grade'),
+])
+def test_symbol_schema_is_given_to_codex_outside_prompt_and_removed_after_turn(tmp_path, monkeypatch, role, field):
     from app.agent_cli.runner import output_schema
 
-    schema = output_schema('technical-summarizer')
+    schema = output_schema(role)
     assert schema and output_schema('signal-decider') is None
     monkeypatch.setenv('CODEX_HOME', str(tmp_path))
     (tmp_path / 'auth.json').write_text('fixture')
@@ -154,7 +171,7 @@ def check(field):
     if field.get('type') == 'array':
         check(field['items'])
 check(schema)
-assert 'scenarios' in json.dumps(schema) and 'private' not in json.dumps(schema)
+assert {field!r} in json.dumps(schema) and 'private' not in json.dumps(schema)
 assert sys.stdin.read() == 'private'
 Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(json.dumps(dict(file=str(schema_path))))
 print('{{"type":"turn.completed"}}')

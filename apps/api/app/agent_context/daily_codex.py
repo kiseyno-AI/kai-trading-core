@@ -29,7 +29,7 @@ def dispatch_market_summary(*, role: str, market_date: date, payload: dict) -> d
         body = build_market_prompt(role, market_date, payload)
         instructions, options = profile(role)
         prompt = instructions + '\n\n' + body
-        # The technical profile's batch schema requires a symbol and cannot apply here.
+        # Batch schemas require a symbol and cannot apply here.
         budget = min(float(settings.openclaw_agent_batch_timeout_seconds or 300), 300)
         timeout = min(options['timeout_seconds'], max(1, int(budget) - 5))
         args = {'timeout': timeout, 'effort': options['reasoning_effort']}
@@ -159,6 +159,12 @@ class DailyCodex:
             code = (str(exc) if isinstance(exc, runner.AgentError) else
                     'codex_storage_failed' if isinstance(exc, OSError) else 'codex_invalid_contract')
             retry = code in {'codex_invalid_output', 'codex_invalid_contract', 'codex_timeout', 'codex_turn_failed'}
+            if isinstance(exc, runner.InvalidOutput):
+                diagnostics['output_failure'] = exc.reason
+                # A completed EOD turn with malformed JSON is local to this symbol.
+                # Leave it to the parent's bounded retry cycle, even after adjacent bad answers.
+                if self.role == 'eod-summarizer' and exc.reason in {'answer_json', 'answer_empty', 'answer_oversize'}:
+                    raise AgentDispatchRetryableError(code, details={**diagnostics, 'retryable': True}) from None
             with self._lock:
                 self._failures += 1
                 if not retry or self._failures >= 3:
