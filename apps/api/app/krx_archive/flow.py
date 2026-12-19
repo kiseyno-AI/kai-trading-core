@@ -28,7 +28,7 @@ _TEXT = {
     'balances': 'as_of_date', 'valuations': 'valuation_availability_status',
 }
 _GROUPS = {
-    '개인', '외국인', '기관합계', '연기금등', '연기금', '금융투자', '보험', '투신', '은행', '기타금융',
+    '개인', '외국인', '기관합계', '연기금 등', '연기금등', '연기금', '금융투자', '보험', '투신', '은행', '기타금융',
     '사모', '사모펀드', '기타법인', '기타외국인', '전체', '외국인합계',
 }
 _SOURCES = {'pykrx', 'kis_open_api', 'pykrx_derived', 'daily_price_bars_reconstructed'}
@@ -128,6 +128,8 @@ def import_flow(
         try:
             category, source = row['category'], row['source']
             market, key = row['market'], row['scope_key']
+            if category is None or row['market_date'] is None or row['payload'] is None:
+                raise ValueError('missing source identity or payload')
             if source not in _SOURCES or market not in ('KOSPI', 'KOSDAQ', 'KONEX'):
                 raise ValueError('unsupported provider or market')
             symbol = None
@@ -137,7 +139,7 @@ def import_flow(
             else:
                 if row['scope_type'] != 'symbol' or not re.fullmatch('[0-9A-Z]{6}', key or ''):
                     raise ValueError('wrong symbol scope')
-                if row.get('symbol_id') and instruments.get(row['symbol_id']) != key:
+                if (instrument := row.get('symbol_id')) and instruments.get(instrument) != key:
                     raise ValueError('inconsistent symbol')
                 symbol = key
             day = date.fromisoformat(row['market_date'])
