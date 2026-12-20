@@ -60,3 +60,6 @@ These are close-time research targets. In any replay defer fills until at
 least the next session and charge costs on both legs and liquidation.
 Choose rules only with completed validation periods. Never use the best
 test-period return as an estimate for future performance.
+
+See [defensive limits and partial re-entry](KRX_TREND_REENTRY.md) for a
+schedule-aware test of recoveries after a defensive allocation.
