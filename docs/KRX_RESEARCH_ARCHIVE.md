@@ -387,3 +387,8 @@ outside this budget.
 ## Isolated qualitative research
 
 [Point-in-time news capture and paper replay](KRX_TEXT_PAPER.md) run under a separate timer with private local storage. No daily stage or live decider consumes the outputs.
+
+## Reversal forecasts
+
+[Market turning points](KRX_TURNING_POINTS.md) separates pre-peak and
+pre-trough forecasts using a private daily panel and a fixed evaluation split.
