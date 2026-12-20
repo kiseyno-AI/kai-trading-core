@@ -75,7 +75,7 @@ def replay(tmp_path, monkeypatch):
                        'index': [90.] * 200, 'returns': [0.] * 19, 'history': [[2025, .1, -.1]]}).encode()
     (tmp_path / 'seed.json').write_bytes(seed)
     monkeypatch.setattr(job, 'idle_snapshot', lambda _: {'active': False})
-    monkeypatch.setattr(job, 'stock_closes', lambda d: stocks(60 + d.day))
+    monkeypatch.setattr(job, 'stock_closes', lambda d: (stocks(60 + d.day), {}))
     monkeypatch.setattr(job, 'public_prices', lambda d: (80., 100, 110, .01))
 
     def tick(iso):
@@ -107,7 +107,7 @@ def test_late_data_cannot_buy_retroactively_and_missing_input_does_not_advance(r
     job, tick, read = replay
     tick('2026-12-21T23:00')
     with monkeypatch.context() as patch:
-        patch.setattr(job, 'stock_closes', lambda _: {})
+        patch.setattr(job, 'stock_closes', lambda _: ({}, {}))
         assert tick('2026-12-22T02:00') != 'updated'
         assert read()['last'] == '2026-12-18'
     tick('2026-12-22T03:30')
@@ -183,3 +183,56 @@ def test_crash_during_publication_rebuilds_report_without_another_fill(replay, m
     assert len(before['records']) == 1
     tick('2026-12-22T02:00')
     assert before == read()
+
+
+def test_single_bad_cap_can_be_excluded_but_more_than_one_percent_per_board_blocks():
+    from app.krx_archive.forward_prices import validated_closes
+
+    rows = [('KOSPI', f'{i:06d}', '100', '3', '5', '500') for i in range(99)]
+    missing = ('KOSPI', '000099', '100', '3', '5', '501')
+    valid, exclusions = validated_closes([*rows, missing])
+    assert len(valid) == 99 and exclusions == {'KOSPI': 1}
+    with pytest.raises(ValueError):
+        validated_closes([*rows[:-1], missing])
+    with pytest.raises(ValueError):
+        validated_closes([*rows, rows[0]])
+
+
+def test_falling_change_is_signed_and_checked_against_direction():
+    from datetime import date
+
+    from app.krx_archive.forward_prices import parse_prices
+
+    day = date(2026, 12, 18)
+    index = 'Date,Close,High,Low\n2026-12-18,790.88,795,782\n'
+    row = {'localTradedAt': '2026-12-18', 'openPrice': '92,885', 'highPrice': '95,185',
+           'lowPrice': '91,265', 'closePrice': '91,800.0', 'accumulatedTradingVolume': 2074145,
+           'compareToPreviousClosePrice': '-1,000', 'compareToPreviousPrice': {'code': '5'}}
+    assert parse_prices(day, index, [row], [row])[-1] == pytest.approx(-1000 / 92800)
+    with pytest.raises(ValueError):
+        parse_prices(day, index, [row], [{**row, 'compareToPreviousClosePrice': '1,000'}])
+
+
+def test_unexpected_seed_fields_cannot_inject_a_plan(tmp_path):
+    import hashlib
+
+    from app.krx_archive.forward_job import _load
+
+    raw = b'{"version": 1, "timely":true}'
+    (tmp_path / 'seed.json').write_bytes(raw)
+    with pytest.raises(ValueError, match='seed'):
+        _load(tmp_path / 'ledger.json', hashlib.sha256(raw).hexdigest())
+
+
+def test_timer_does_no_work_out_of_hours_even_on_weekends(replay, monkeypatch, tmp_path):
+    import sys
+
+    job, tick, _read = replay
+    tick('2026-12-20T16:00')
+    monkeypatch.setattr(sys, 'argv', ['forward', '--root', str(tmp_path), '--archive', str(tmp_path),
+                                     '--live', str(tmp_path), '--seed-sha', 'test'])
+    monkeypatch.setattr(job, 'run', lambda **kwargs: pytest.fail('outside the timer window'))
+    job.main()
+    with pytest.raises(SystemExit, match='initial weekend'):
+        monkeypatch.setattr(sys, 'argv', [*sys.argv, '--prime'])
+        job.main()

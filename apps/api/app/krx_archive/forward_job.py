@@ -34,7 +34,10 @@ def _load(path, seed_sha):
     raw = path.with_name('seed.json').read_bytes()
     if hashlib.sha256(raw).hexdigest() != seed_sha:
         raise ValueError('wrong seed')
-    return dict(**json.loads(raw), version=1, seed=seed_sha, accounts=accounts(), records=[])
+    seed = json.loads(raw)
+    if not isinstance(seed, dict) or set(seed) != {'last', 'stocks', 'index', 'returns', 'history'}:
+        raise ValueError('invalid seed fields')
+    return {**seed, 'version': 1, 'seed': seed_sha, 'accounts': accounts(), 'records': []}
 
 
 def _reserve(path, stamp):
@@ -47,7 +50,7 @@ def _reserve(path, stamp):
     return True
 
 
-def _advance(book, day, stocks, quotes, source):
+def _advance(book, day, stocks, quotes, source, excluded):
     index, opening, close, change = quotes
     above, lead = participation(book['stocks'] + [stocks])
     prices = book['index'] + [index]
@@ -69,7 +72,7 @@ def _advance(book, day, stocks, quotes, source):
         records.append({
             'day': day.isoformat(), 'open': opening, 'close': close, 'source': source,
             'signal_day': book['last'], 'planned_at': book['captured'], 'timely': timely,
-            'inputs': book['signals'],
+            'inputs': book['signals'], 'excluded': book['excluded'],
             'accounts': {name: {'nav': a['nav'], 'return_pct': 100 * (a['nav'] - 1),
                                 'mdd_pct': 100 * a['mdd'], 'weight': a['weight']}
                          for name, a in book['accounts'].items()},
@@ -80,7 +83,7 @@ def _advance(book, day, stocks, quotes, source):
     book.update(last=day.isoformat(), next=following.isoformat(), captured=captured.isoformat(),
                 timely=captured < datetime.combine(following, time(8), KST),
                 index=prices[1:], stocks=book['stocks'][1:] + [stocks], returns=changes[1:],
-                signals=signals, source=source)
+                signals=signals, source=source, excluded=excluded)
 
 
 def _publish(root, book):
@@ -88,7 +91,7 @@ def _publish(root, book):
     latest = rows[-1]['accounts'] if rows else {}
     write_checkpoint(root / 'comparison.json', {
         'as_of': book['last'], 'next': book['next'], 'timely': book['timely'],
-        'signals': book['signals'], 'accounts': latest, 'daily': rows,
+        'signals': book['signals'], 'excluded': book['excluded'], 'accounts': latest, 'daily': rows,
     })
     lines = ['# KODEX 200 독립 가상계좌', '',
              f"종가 기준일 {book['last']} · 평가 {len(rows)}거래일 · 다음 시가 {book['next']}",
@@ -129,7 +132,7 @@ def run(root: Path, live: Path, archive: Path, seed_sha: str) -> str:
         if not _reserve(root / 'attempts.json', stamp):
             return 'backoff'
         try:
-            stocks = stock_closes(day)
+            stocks, excluded = stock_closes(day)
             for board in ('KOSDAQ-', 'KOSPI-'):
                 if sum(k.startswith(board) for k in stocks) < .9 * sum(
                     k.startswith(board) for k in book['stocks'][-1]
@@ -139,7 +142,7 @@ def run(root: Path, live: Path, archive: Path, seed_sha: str) -> str:
             source = 'fsc' if quotes is not None else 'fdr_naver'
             if quotes is None:
                 quotes = public_prices(day)
-            _advance(book, day, stocks, quotes, source)
+            _advance(book, day, stocks, quotes, source, excluded)
         except (OSError, HTTPError, SQLAlchemyError, ValueError, TypeError, KeyError, ArithmeticError) as exc:
             # Keep provider responses, SQL and credentials out of the journal.
             return 'waiting_' + type(exc).__name__
@@ -153,15 +156,21 @@ def main():
     for name in ('root', 'live', 'archive'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--seed-sha', required=True)
+    parser.add_argument('--prime', action='store_true', help='Prepare an empty ledger on a weekend')
     args = parser.parse_args()
-    os.umask(0o077)
+    prime = vars(args).pop('prime')
     stamp = now()
-    if stamp.weekday() < 5 and 7 <= stamp.hour < 22:
+    if prime and (stamp.weekday() < 5 or (args.root / 'ledger.json').exists()):
+        raise SystemExit('initial weekend setup only')
+    if not prime and not (2 <= stamp.hour < 7 or stamp.hour >= 22):
         return
     if not (args.root / 'seed.json').is_file():
         raise SystemExit('missing research volume or seed')
+    os.umask(0o077)
     result = run(**vars(args))
-    write_checkpoint(args.root / 'status.json', {'at': now().isoformat(), 'result': result})
+    status = args.root / 'status.json'
+    if result not in ('busy', 'backoff') or not status.exists():
+        write_checkpoint(status, {'at': now().isoformat(), 'result': result})
     print(stamp.isoformat(), result)
 
 

@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import math
+from collections import Counter
 from datetime import date
 
 import httpx
@@ -19,7 +20,10 @@ def _one(rows):
 
 
 def _quote(values):
-    op, high, low, close, change, volume = (int(str(v).replace(',', '')) for v in values)
+    numbers = [float(str(v).replace(',', '')) for v in values]
+    if not all(math.isfinite(v) for v in numbers):
+        raise ValueError('invalid quote number')
+    op, high, low, close, change, volume = numbers
     if not (0 < low <= min(op, close) <= max(op, close) <= high and volume > 0 and close > change):
         raise ValueError('invalid ETF quote')
     return op, close, change / (close - change)
@@ -28,10 +32,16 @@ def _quote(values):
 def parse_prices(day, index, fund, sector):
     def quote(rows):
         row = _one([r for r in rows if r['localTradedAt'] == day.isoformat()])
-        return _quote(row[k] for k in (
+        values = _quote(row[k] for k in (
             'openPrice', 'highPrice', 'lowPrice', 'closePrice',
             'compareToPreviousClosePrice', 'accumulatedTradingVolume',
         ))
+        direction = row.get('compareToPreviousPrice', {}).get('code')
+        if direction is not None and direction not in (
+            ('1', '2') if values[2] > 0 else ('4', '5') if values[2] < 0 else ('3',)
+        ):
+            raise ValueError('conflicting quote direction')
+        return values
 
     source = csv.DictReader(io.StringIO(index.lstrip('\ufeff')))
     row = _one([r for r in source if r['Date'] == day.isoformat()])
@@ -102,14 +112,32 @@ def stock_closes(day: date):
             WHERE market_date=%s AND category='valuation_snapshot' AND source='pykrx'
               AND scope_type='symbol' AND market IN ('KOSPI','KOSDAQ')
         """, (day,)).all()
+    return validated_closes(rows)
+
+
+def validated_closes(rows):
     prices: dict[str, int] = {}
+    totals: Counter[str] = Counter()
+    excluded: Counter[str] = Counter()
+    seen = set()
     for market, code, close, volume, shares, cap in rows:
-        if int(volume) == 0:
-            continue
-        price = int(close)
         key = f'{market}-{code}'
-        if (price <= 0 or int(volume) < 0 or int(shares) <= 0 or price * int(shares) != int(cap)
-                or key in prices or len(code) != 6):
-            raise ValueError('invalid valuation snapshot')
-        prices[key] = price
-    return prices
+        if key in seen:
+            raise ValueError('duplicate valuation')
+        seen.add(key)
+        if volume in ('0', 0):
+            continue
+        totals[market] += 1
+        try:
+            price = int(close)
+            valid = (price > 0 and int(volume) > 0 and int(shares) > 0
+                     and price * int(shares) == int(cap) and len(code) == 6)
+        except (ValueError, TypeError):
+            valid = False
+        if valid:
+            prices[key] = price
+        else:
+            excluded[market] += 1
+    if any(n * 100 > totals[market] for market, n in excluded.items()):
+        raise ValueError('excessive invalid valuations')
+    return prices, dict(excluded)
