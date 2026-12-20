@@ -29,26 +29,27 @@ def _quote(values):
     return op, close, change / (close - change)
 
 
-def parse_prices(day, index, fund, sector):
-    def quote(rows):
-        row = _one([r for r in rows if r['localTradedAt'] == day.isoformat()])
-        values = _quote(row[k] for k in (
-            'openPrice', 'highPrice', 'lowPrice', 'closePrice',
-            'compareToPreviousClosePrice', 'accumulatedTradingVolume',
-        ))
-        direction = row.get('compareToPreviousPrice')
-        codes = ('1', '2') if values[2] > 0 else ('4', '5') if values[2] < 0 else ('3',)
-        if not isinstance(direction, dict) or direction.get('code') not in codes:
-            raise ValueError('conflicting quote direction')
-        return values
+def _public_quote(day, rows):
+    row = _one([r for r in rows if r['localTradedAt'] == day.isoformat()])
+    values = _quote(row[k] for k in (
+        'openPrice', 'highPrice', 'lowPrice', 'closePrice',
+        'compareToPreviousClosePrice', 'accumulatedTradingVolume',
+    ))
+    direction = row.get('compareToPreviousPrice')
+    codes = ('1', '2') if values[2] > 0 else ('4', '5') if values[2] < 0 else ('3',)
+    if not isinstance(direction, dict) or direction.get('code') not in codes:
+        raise ValueError('conflicting quote direction')
+    return values
 
+
+def parse_prices(day, index, fund, sector):
     source = csv.DictReader(io.StringIO(index.lstrip('\ufeff')))
     row = _one([r for r in source if r['Date'] == day.isoformat()])
     close = float(row['Close'])
     if not (math.isfinite(close) and 0 < float(row['Low']) <= close <= float(row['High'])):
         raise ValueError('invalid KOSPI 200 price')
-    op, mark, _ = quote(fund)
-    return close, op, mark, quote(sector)[2]
+    op, mark, _ = _public_quote(day, fund)
+    return close, op, mark, _public_quote(day, sector)[2]
 
 
 def archived_prices(directory, day):
@@ -76,22 +77,31 @@ def archived_prices(directory, day):
     return price, op, mark, quote(find('091160'))[2]
 
 
-def public_prices(day: date):
-    def read(url):
-        with client.stream('GET', url) as response:
-            response.raise_for_status()
-            data = bytearray()
-            for chunk in response.iter_bytes():
-                if len(data) + len(chunk) > 512_000:
-                    raise ValueError('oversize public quote')
-                data.extend(chunk)
-            return data.decode('utf-8-sig')
+def _read(client, url):
+    with client.stream('GET', url) as response:
+        response.raise_for_status()
+        data = bytearray()
+        for chunk in response.iter_bytes():
+            if len(data) + len(chunk) > 512_000:
+                raise ValueError('oversize public quote')
+            data.extend(chunk)
+        return data.decode('utf-8-sig')
 
+
+def _fund(client, code):
+    return json.loads(_read(client, f'https://m.stock.naver.com/api/stock/{code}/price?pageSize=60&page=1'))
+
+
+def cd_prices(day: date):
     with httpx.Client(timeout=8, trust_env=False, follow_redirects=False) as client:
-        index = read('https://raw.githubusercontent.com/FinanceData/fdr_krx_data_cache/master/'
-                     f'data/index/year_ks200/{day.year}.csv')
-        quotes = [json.loads(read(f'https://m.stock.naver.com/api/stock/{code}/price?pageSize=60&page=1'))
-                  for code in ('069500', '091160')]
+        return _public_quote(day, _fund(client, '357870'))[:2]
+
+
+def public_prices(day: date):
+    with httpx.Client(timeout=8, trust_env=False, follow_redirects=False) as client:
+        index = _read(client, 'https://raw.githubusercontent.com/FinanceData/fdr_krx_data_cache/master/'
+                              f'data/index/year_ks200/{day.year}.csv')
+        quotes = [_fund(client, code) for code in ('069500', '091160')]
     return parse_prices(day, index, *quotes)
 
 

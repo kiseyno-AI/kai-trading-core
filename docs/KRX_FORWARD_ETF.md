@@ -28,3 +28,25 @@ The first timely plan starts all accounts on the same following open. The plan m
 - regime5 uses the latest close trend. It cuts 100% to 75% for bottom-quartile 20-session semiconductor excess over the index. It raises 50% to 75% for top-quartile KOSDAQ minus KOSPI positive-return shares over 20 sessions. Thresholds use completed prior years.
 
 ledger.json under a stable file lock stores all accounts and the next plan in a single atomic checkpoint. Preserve the directory for restarts. latest.md and comparison.json are rebuildable views with close-marked cumulative return and maximum peak-to-trough loss since inception. Missing first valuations are blank. Weight refers to the due sleeve. Keep this forward cohort separate from historical backtests. Stop the external timer to suspend it.
+
+## Independent monthly A/B/C portfolios
+
+Run a second low-priority LaunchAgent every 30 minutes from 22:00 through 06:59 Seoul time. It consumes the previous command's atomic ledger read-only. No change to the seven accounts, Core scheduler, database, decision agents or broker is needed. Stop this timer alone to suspend A/B/C.
+
+```sh
+python -m app.krx_archive.balance_job --root "$BALANCE_DIRECTORY" \
+  --upstream "$PRIVATE_PAPER_DIRECTORY" --live "$ABSOLUTE_PIPELINE_STATUS_FILE" \
+  --seed-sha "$BALANCE_SEED_SHA256"
+```
+
+Use a new owner-only directory and a separately pinned seed.json. Its as_of date must match the latest timely upstream session at first launch. source_seed pins the upstream seed hash. market is a contiguous XKRX date map ending on as_of, with values [KOSPI 200 close, breadth target, regime target]. Include 200 sessions through the last session before the launch month, plus the current partial month. Start before 08:00 KST on the first intended trading day. Mid-month starts use the preceding month-end signal and begin at unit NAV with no earlier returns.
+
+At each month end freeze the next opening targets before 08:00 on the next session. If the plan is late, keep existing positions for that month and flag the skipped rebalance. Monthly targets are stored even if a CD quote is unavailable. Daily close valuations continue between monthly rebalances. Equity is KODEX 200 (069500), the remaining balance is TIGER CD (357870). Each portfolio has separate fractional holdings, cash, peak and cumulative maximum drawdown.
+
+- Average the last 20 daily breadth targets and the last five regime targets. Add these averages and subtract one, floored at zero. Below the 200-session KOSPI 200 average set the result to zero.
+- Multiply by the smaller of 30% and the risk parameter divided by annual volatility. A uses 8%, B 6%, C 4%. Use the greater sample standard deviation of the last 20 and 60 index returns, annualized by the square root of 252 and floored at 10%.
+- Apply the same buy and sell multipliers as the seven-account study only to changed units of each ETF. Mark at the close without a hypothetical final liquidation. Actual distributions, interest, taxes and orders are outside this forward comparison. Historical studies using adjusted prices and a terminal sale may differ.
+
+The job checks Core inactivity before reading research inputs, consumes one pending session per attempt, and reuses the existing ETF open and close. One bounded credential-free Naver request for 357870 is allowed per attempt. The job has its own four-attempt daily budget and 30-minute cooldown. Missing or invalid prices leave the last valuation intact. Inspect status.json and the timer log for repeated failures. An unexpected run failure records the exception type and exits unsuccessfully. All three valuations commit together. Quotes older than the provider window need manual data review. Never reset the directory or backdate a decision to clear a gap.
+
+Read latest.md and comparison.json in the new directory. Empty metrics mean the first close is pending. The latter includes all daily account results, monthly skips and execution-day quotes in equity/CD order. The ledger is the restart checkpoint and holds the frozen signals. Keep seeds, private reports and runtime files outside Git.
