@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from datetime import UTC, date, datetime, timedelta
+import json
 import re
 import sqlite3
 from zoneinfo import ZoneInfo
@@ -57,7 +58,7 @@ _DDL = (
     """CREATE TABLE IF NOT EXISTS filing_snapshots (
         snapshot_id INTEGER PRIMARY KEY, receipt_no TEXT NOT NULL REFERENCES filing_events(receipt_no),
         business_year INTEGER, report_code TEXT, fs_div TEXT, period_end_month INTEGER,
-        currency TEXT, captured_at TEXT, available_from TEXT
+        currency TEXT, captured_at TEXT, available_from TEXT, response_scope TEXT
     )""",
     'CREATE INDEX IF NOT EXISTS snapshot_receipt ON filing_snapshots(receipt_no)',
     """CREATE TABLE IF NOT EXISTS filing_highlights (
@@ -71,7 +72,7 @@ _DDL = (
               s.business_year, s.report_code, s.fs_div, s.period_end_month,
               s.currency AS statement_currency, s.captured_at, h.*
        FROM filing_events e JOIN filing_snapshots s USING (receipt_no)
-       JOIN filing_highlights h USING (snapshot_id)""",
+       JOIN filing_highlights h USING (snapshot_id) WHERE s.response_scope IS NOT NULL""",
 )
 
 
@@ -140,6 +141,42 @@ def _events(rows: Iterable[_Row]):
         )
 
 
+def require_verified_schema(db: sqlite3.Connection) -> None:
+    if not any(c[1] == 'response_scope' for c in db.execute('PRAGMA table_info(filing_snapshots)')):
+        raise ValueError('unverified filing archive, rebuild from the sealed dump in a new directory')
+
+
+def _response_scope(row: _Row) -> str | None:
+    # A later amendment can match the period and issuer but have a different receipt.
+    if row.get('source_status') != '000':
+        return None
+    try:
+        payload = json.loads(row.get('response_payload') or '')
+    except (ValueError, RecursionError):
+        return None
+    expected = (row.get('rcept_no'), row.get('corp_code'), row.get('report_code'), row.get('business_year'))
+    if not isinstance(payload, dict) or not all(expected):
+        return None
+
+    def matches(statement: object) -> bool:
+        if not isinstance(statement, dict) or statement.get('status') != '000':
+            return False
+        items = statement.get('list')
+        return isinstance(items, list) and bool(items) and all(
+            isinstance(item, dict)
+            and (item.get('rcept_no'), item.get('corp_code'), item.get('reprt_code'), item.get('bsns_year')) == expected
+            for item in items
+        )
+
+    if set(payload) == {'fnlttSinglAcntAll', 'fnlttSinglAcnt', 'fnlttSinglIndx'}:
+        # The separate ratio endpoint lacks receipt numbers.
+        if matches(payload['fnlttSinglAcntAll']) and matches(payload['fnlttSinglAcnt']):
+            return 'bundle'
+    elif set(payload) <= {'status', 'message', 'list'} and matches(payload):
+        return 'statement'
+    return None
+
+
 def _snapshots(db: sqlite3.Connection, rows: Iterable[_Row]):
     for row in rows:
         key = _number(row.get('id'))
@@ -156,26 +193,34 @@ def _snapshots(db: sqlite3.Connection, rows: Iterable[_Row]):
         year, month = _number(row.get('business_year')), _number(row.get('period_end_month'))
         captured = _timestamp(row.get('captured_at'))
         available = _known_from(_after(event[0], captured), row)
+        scope = _response_scope(row)
         if (
-            row.get('source_status') != '000' or report not in _REPORTS or fs not in ('CFS', 'OFS')
+            not scope or report not in _REPORTS or fs not in ('CFS', 'OFS')
             or not year or not 1900 <= year <= int(receipt[:4])
         ):
             available = None
         yield (
             key, receipt, year, report if report in _REPORTS else None, fs if fs in ('CFS', 'OFS') else None,
             month if month and 1 <= month <= 12 else None, _currency(row.get('currency')),
-            captured.isoformat() if captured else None, available,
+            captured.isoformat() if captured else None, available, scope,
         )
 
 
 def _highlights(db: sqlite3.Connection, rows: Iterable[_Row]):
-    availability = dict(db.execute('SELECT snapshot_id, available_from FROM filing_snapshots'))
+    availability = {
+        key: (day, scope) for key, day, scope in db.execute(
+            'SELECT snapshot_id, available_from, response_scope FROM filing_snapshots'
+        )
+    }
     for row in rows:
         snapshot = _number(row.get('snapshot_id'))
         metric = row.get('metric_key')
         if snapshot not in availability or (metric not in _ACCOUNTS and metric not in _RATIOS):
             continue
-        available = _known_from(availability[snapshot], row)
+        day, scope = availability[snapshot]
+        if scope == 'bundle' and row.get('source_api') not in ('fnlttSinglAcntAll', 'fnlttSinglAcnt'):
+            day = None
+        available = _known_from(day, row)
         ratio = row.get('ratio_value')
         if metric not in _RATIOS or not re.fullmatch(r'-?[0-9]{1,14}(?:\.[0-9]{1,4})?', ratio or ''):
             ratio = None
@@ -189,12 +234,13 @@ def import_filings(db: sqlite3.Connection, rows: Callable[[str], Iterable[_Row]]
     """Load receipt versions without inferring corporate actions or owning the transaction."""
     for ddl in _DDL:
         db.execute(ddl)
+    require_verified_schema(db)
     db.executemany(
         'INSERT INTO filing_events VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING',
         _events(rows('dart_disclosure_events')),
     )
     db.executemany(
-        'INSERT INTO filing_snapshots VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING',
+        'INSERT INTO filing_snapshots VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING',
         _snapshots(db, rows('dart_fundamentals_snapshots')),
     )
     db.executemany(
@@ -211,11 +257,15 @@ def import_filings(db: sqlite3.Connection, rows: Callable[[str], Iterable[_Row]]
     counts['eligible_highlights'] = db.execute(
         'SELECT count(*) FROM filing_highlights WHERE available_from IS NOT NULL'
     ).fetchone()[0]
+    counts['unverified_responses'] = db.execute(
+        'SELECT count(*) FROM filing_snapshots WHERE response_scope IS NULL'
+    ).fetchone()[0]
     return counts
 
 
 def filing_metrics_as_of(db: sqlite3.Connection, symbol: str, market_date: date) -> sqlite3.Cursor:
     """Return all then-eligible receipt versions, including separately filed amendments."""
+    require_verified_schema(db)
     return db.execute("""
         SELECT * FROM filing_metrics WHERE symbol = ? AND available_from <= ?
         ORDER BY available_from, receipt_no, snapshot_id, metric_key
