@@ -15,7 +15,7 @@ def _flow(path, days):
         for day in days:
             for i in range(24):
                 code = f'{i:06}'
-                key = (day, 'KOSPI', code, code, 'pykrx', day + 'T17:00:00+09:00', day)
+                key = (day, 'KOSPI', code, code, 'pykrx', day + 'T20:10:00+09:00', day)
                 for group, net in [('외국인', i), ('기관합계', -i)]:
                     db.execute('INSERT INTO flow_investors VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                                (*key, group, 100, 100 + net, net, 1000, 1000 + net, net))
@@ -149,3 +149,47 @@ def test_missing_raw_quotes_cannot_contribute_an_apparent_session(tmp_path):
         db.commit()
     r = evidence_replay.evaluate(tmp_path, tmp_path, tmp_path, raw=tmp_path, start=date.fromisoformat(days[60]))
     assert r['status'] == 'insufficient_history' and r['skipped'] == {'no_raw_observations': 1}
+
+
+def test_final_investors_and_shorts_have_different_seoul_release_floors(tmp_path):
+    path = tmp_path / 'flow.sqlite3'
+    _flow(path, ['2026-12-18'])
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("UPDATE flow_investors SET captured_at='2026-12-18T10:59:59Z' WHERE symbol='000000'")
+        db.execute("UPDATE flow_shorts SET captured_at='2026-12-18T11:09:59Z' WHERE symbol='000001'")
+        db.execute("UPDATE flow_investors SET captured_at='2026-12-18T11:00:00Z' WHERE symbol='000002'")
+        db.execute("UPDATE flow_shorts SET captured_at='bad' WHERE symbol='000003'")
+        db.execute("UPDATE flow_shorts SET captured_at='2026-12-19T01:10:00+09:00' WHERE symbol='000004'")
+        db.execute("UPDATE flow_shorts SET captured_at='2026-12-17T21:00:00+09:00' WHERE symbol='000005'")
+        db.commit()
+    rows = evidence_replay.flow_as_of(path, date(2026, 12, 18), date(2026, 12, 21))
+    assert set(rows) == {f'{i:06}' for i in range(24)} - {'000000', '000001', '000003', '000005'}
+
+
+def test_cost_comparison_requires_forecast_above_cost_and_keeps_unfilled_slots_in_cash(tmp_path, monkeypatch):
+    days = _panel(tmp_path, 87)
+    _flow(tmp_path / 'flow.sqlite3', days[60:])
+    (tmp_path / 'filings.sqlite3').touch()
+    monkeypatch.setattr(evidence_replay, 'income_as_of',
+                        lambda root, entry: {f'{i:06}': i / 24 for i in range(24)})
+    m = evidence_replay.models
+    cost = m.round_trip_multiplier(15)
+    threshold = 1 / cost - 1
+    forecast = np.full((24, 1), threshold)
+    forecast[:2] += .005
+    monkeypatch.setattr(m, '_predict', lambda training, x: forecast)
+    result = evidence_replay.evaluate(tmp_path, tmp_path, tmp_path, start=date.fromisoformat(days[60]),
+                                      horizon=1, compare_costs=True)
+    period = result['periods'][0]
+    assert period['baskets']['price']['entry_count'] == 15
+    limited = period['cost_baskets']['price']
+    assert limited['symbols'] == ['000000', '000001']
+    assert limited['entry_count'] == 2
+    assert limited['net'] == pytest.approx(2 * (cost - 1) / 15)
+    assert period['cost_baskets']['liquidity']['entry_count'] == 2
+    assert result['cost_comparison']['price']['entries'] == 4
+    assert result['cost_comparison']['price']['net']['total_return'] == pytest.approx((1 + limited['net'])**2 - 1)
+    forecast[:] = threshold
+    result = evidence_replay.evaluate(tmp_path, tmp_path, tmp_path, start=date.fromisoformat(days[60]),
+                                      horizon=1, compare_costs=True)
+    assert all(b['entry_count'] == 0 and b['net'] == 0 for b in result['periods'][0]['cost_baskets'].values())

@@ -6,11 +6,12 @@ import argparse
 import json
 import os
 from collections import Counter
+from datetime import date
 from itertools import groupby
 from pathlib import Path
 
 from .history import read_archive
-from .times import source_time
+from .times import final_flow_available, source_time
 
 
 def _known_before(stamp: str, entry: str) -> bool:
@@ -72,18 +73,19 @@ def validate(archive: Path) -> dict:
             FROM flow_investors WHERE symbol IS NOT NULL AND source='pykrx' AND investor='외국인'
             ORDER BY market_date,captured_at
         """)
-        totals = {key: Counter() for key in ('price', 'flow', 'blend')}
-        skipped = Counter()
-        monthly = {}
+        totals: dict[str, Counter] = {key: Counter() for key in ('price', 'flow', 'blend')}
+        skipped: Counter[str] = Counter()
+        monthly: dict[str, dict] = {}
         eligible = 0
         for day, rows in groupby(signals, key=lambda r: r[0]):
             if day not in sessions:
                 skipped['no_session_pair'] += sum(1 for _ in rows)
                 continue
             entry, exit_day = sessions[day]
+            signal_day, entry_day = date.fromisoformat(day), date.fromisoformat(entry)
             panel = {}
             for _, symbol, net, available, seen in rows:
-                if not available or available > entry or not _known_before(seen, entry):
+                if not available or available > entry or not final_flow_available(seen, signal_day, entry_day):
                     skipped['not_available'] += 1
                     continue
                 bar = bars.execute(

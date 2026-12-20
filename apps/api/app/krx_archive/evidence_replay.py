@@ -15,7 +15,7 @@ import numpy as np
 from . import replay_models as models
 from .earnings import earnings_as_of
 from .history import read_archive
-from .times import source_time
+from .times import final_flow_available
 
 
 def flow_as_of(path: Path, signal: date, entry: date, *, boards=None) -> dict[str, np.ndarray]:
@@ -34,7 +34,7 @@ def flow_as_of(path: Path, signal: date, entry: date, *, boards=None) -> dict[st
                     WHERE market_date=? AND source='pykrx' AND symbol=scope_key
                       AND market IN ('KOSPI','KOSDAQ') AND available_date<=?
             """, (signal.isoformat(), entry.isoformat())):
-                if source_time(stamp).date() < entry:
+                if final_flow_available(stamp, signal, entry, shorts=table == 'shorts'):
                     target[code].append((market, a, b))
     result = {}
     for code, records in shorts.items():
@@ -122,8 +122,40 @@ def _archive_state(path: Path):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
+def _cost_baskets(codes, entered, y, scores, friction):
+    result = {}
+    for name, score in scores.items():
+        if name == 'liquidity':
+            continue
+        keep = np.isfinite(score) & (score > 1 / friction - 1)
+        result[name] = models.paper_basket(codes[keep], entered[keep], y[keep], score[keep], 15, friction)
+    # Match the combined forecast's proposed slots before checking the open.
+    size = len(result['price_flow_income']['symbols'])
+    liquid = np.argsort(-scores['liquidity'], kind='stable')[:size]
+    result['liquidity'] = models.paper_basket(
+        codes[liquid], entered[liquid], y[liquid], scores['liquidity'][liquid], 15, friction,
+    )
+    return result
+
+
+def _cost_summary(periods):
+    summary = {}
+    if periods:
+        for name in periods[0]['cost_baskets']:
+            lots = [p['cost_baskets'][name] for p in periods]
+            summary[name] = dict(
+                proposed=sum(len(b['symbols']) for b in lots),
+                entries=sum(b['entry_count'] for b in lots),
+                unresolved=sum(b['unresolved'] for b in lots),
+                active_periods=sum(b['entry_count'] > 0 for b in lots),
+                net=models._summarize([b['net'] for b in lots]),
+                recovered=models._summarize([b['net_if_recovered'] for b in lots]),
+            )
+    return summary
+
+
 def evaluate(replay: Path, flow: Path, earnings: Path, *, start: date, slippage_bps=15.,
-             raw: Path | None = None, horizon: int = 5) -> dict:
+             raw: Path | None = None, horizon: int = 5, compare_costs: bool = False) -> dict:
     """Expanding walk-forward comparison. Freeze the same complete cases for all variants."""
     if horizon not in (1, 5):
         raise ValueError('expected one or five sessions')
@@ -185,10 +217,13 @@ def evaluate(replay: Path, flow: Path, earnings: Path, *, start: date, slippage_
                 scores[name] = models._predict(train, x[:, :width])[:, 0]
             baskets = {name: models.paper_basket(codes, entered, y, score, 15, friction)
                        for name, score in scores.items()}
-            periods.append(dict(signal=str(dates[t]), entry=str(dates[t + 1]), exit=str(dates[t + horizon]),
-                                last_training_exit=last_exit, training_periods=len(history),
-                                eligible=len(codes), price_eligible=len(prices), resolved=int(known.sum()),
-                                baskets=baskets))
+            period = dict(signal=str(dates[t]), entry=str(dates[t + 1]), exit=str(dates[t + horizon]),
+                          last_training_exit=last_exit, training_periods=len(history),
+                          eligible=len(codes), price_eligible=len(prices), resolved=int(known.sum()),
+                          baskets=baskets)
+            if compare_costs:
+                period['cost_baskets'] = _cost_baskets(codes, entered, y, scores, friction)
+            periods.append(period)
         if known.sum() >= 15:
             history.append((x[known], y[known]))
             last_exit = str(dates[t + horizon])
@@ -205,9 +240,13 @@ def evaluate(replay: Path, flow: Path, earnings: Path, *, start: date, slippage_
                                     **models._summarize([b['net'] for b in lots]),
                                     unresolved=sum(b['unresolved'] for b in lots),
                                     recovered=models._summarize([b['net_if_recovered'] for b in lots]))
-    return dict(status='research_only' if periods else 'insufficient_history',
-                horizon=horizon, price_source='raw_archive' if raw else 'replay', start=str(start), slippage_bps=slippage_bps, input_sha256=hashes,
-                training_periods=len(history), skipped=dict(skipped), periods=periods, comparison=comparison)
+    result = dict(status='research_only' if periods else 'insufficient_history',
+                  horizon=horizon, price_source='raw_archive' if raw else 'replay', start=str(start),
+                  slippage_bps=slippage_bps, input_sha256=hashes,
+                  training_periods=len(history), skipped=dict(skipped), periods=periods, comparison=comparison)
+    if compare_costs:
+        result.update(break_even_return=1 / friction - 1, cost_comparison=_cost_summary(periods))
+    return result
 
 
 def main():
@@ -218,6 +257,8 @@ def main():
     parser.add_argument('--raw', type=Path, help='standalone historical_prices.sqlite3 directory')
     parser.add_argument('--start', required=True, type=date.fromisoformat)
     parser.add_argument('--slippage-bps', type=float, default=15.)
+    parser.add_argument('--compare-costs', action='store_true',
+                        help='Also compare forecasts above round-trip break-even with cash in unused slots.')
     print(json.dumps(evaluate(**vars(parser.parse_args())), allow_nan=False))
 
 
