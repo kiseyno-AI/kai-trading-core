@@ -1,6 +1,6 @@
+import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
-import sqlite3
 
 import pytest
 from sqlalchemy.exc import ProgrammingError

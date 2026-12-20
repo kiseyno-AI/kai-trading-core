@@ -33,8 +33,8 @@ def test_revised_macro_series_is_not_backdated():
     from app.krx_archive.text_panel import asof_series
     dates = [date(2026, 1, 5), date(2026, 1, 6), date(2026, 1, 7)]
     rows = [
-        dict(day='2025-12-29', available_day='2026-01-06', series='GPRD', value='20'),
-        dict(day='2025-12-30', available_day='2026-01-07', series='GPRD', value='2000'),
+        {'day': '2025-12-29', 'available_day': '2026-01-06', 'series': 'GPRD', 'value': '20'},
+        {'day': '2025-12-30', 'available_day': '2026-01-07', 'series': 'GPRD', 'value': '2000'},
     ]
     v = asof_series(rows, dates, ('GPRD',))
     assert v[dates[0]]['GPRD'] is None

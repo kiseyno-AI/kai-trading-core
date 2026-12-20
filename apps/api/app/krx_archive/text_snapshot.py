@@ -9,12 +9,12 @@ observed_at is the database snapshot start. Prospective eligibility is delayed
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
-from datetime import datetime, timedelta
 import json
 import os
-from pathlib import Path
 import sqlite3
+from contextlib import closing
+from datetime import datetime, timedelta
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 
@@ -234,7 +234,7 @@ def main() -> int:
 
         with isolated_engine.connect() as source:
             result = snapshot(args.output, source)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - keep credentials and provider data out of scheduler logs
         print(json.dumps({'status': 'failed', 'error': type(exc).__name__}))
         return 1
     print(json.dumps({'status': 'completed', 'added': result}))

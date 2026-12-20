@@ -56,9 +56,9 @@ def test_execution_uncertainty_is_a_risk_label_only():
 def test_stock_and_index_use_the_same_horizon_and_information_cutoff():
     from app.krx_archive.text_paper import forecast_windows
     n = 215
-    data = dict(t=np.arange(201, 211), symbol=np.zeros(10, int), offsets=np.arange(11),
-                x=np.ones((10, 8)), ic=np.full(n, 100.), io=np.full(n, 100.),
-                opened=np.full((n, 1), 100.), closed=np.full((n, 1), 110.))
+    data = {'t': np.arange(201, 211), 'symbol': np.zeros(10, int), 'offsets': np.arange(11),
+                'x': np.ones((10, 8)), 'ic': np.full(n, 100.), 'io': np.full(n, 100.),
+                'opened': np.full((n, 1), 100.), 'closed': np.full((n, 1), 110.)}
     forecasts = list(forecast_windows(data, 2, minimum=2))
     assert forecasts[0][0] == 205
     assert forecasts[0][1][0] == pytest.approx(.1)
@@ -72,11 +72,11 @@ def test_paper_benchmark_offsets_and_missing_market_day():
 
     n = 216
     days = np.arange('2025-01-01', '2025-08-05', dtype='datetime64[D]').astype(str)
-    data = dict(t=np.arange(201, 214), symbol=np.zeros(13, int), offsets=np.arange(14),
-                x=np.ones((13, 8)), ic=np.full(n, 100.), io=np.full(n, 100.),
-                opened=np.full((n, 1), 100.), closed=np.full((n, 1), 110.),
-                ko=np.full(n, 100.), kc=np.full(n, 100.), horizon=2, days=days)
-    args = dict(first=days[206], last=days[215], minimum=2, slippages=(15,))
+    data = {'t': np.arange(201, 214), 'symbol': np.zeros(13, int), 'offsets': np.arange(14),
+                'x': np.ones((13, 8)), 'ic': np.full(n, 100.), 'io': np.full(n, 100.),
+                'opened': np.full((n, 1), 100.), 'closed': np.full((n, 1), 110.),
+                'ko': np.full(n, 100.), 'kc': np.full(n, 100.), 'horizon': 2, 'days': days}
+    args = {'first': days[206], 'last': days[215], 'minimum': 2, 'slippages': (15,)}
     results, predictions = simulate(data, **args)
     assert len(predictions) == 9
     holds = [r for r in results if r['policy'] == 'hold']
@@ -108,3 +108,36 @@ def test_untradable_entries_are_not_counted_as_safe_observations():
     x = np.ones((2, 1))
     model.observe(0, x, np.array([.02, np.nan]), np.array([1., np.nan]))
     assert model.predict(2, x)[1][0] == pytest.approx(1.)
+
+
+def test_nonfinite_forecasts_fail_at_selection():
+    from app.krx_archive.text_paper import choose
+    with pytest.raises(ValueError, match='forecast'):
+        choose('hedged', np.array([.1]), np.array([np.nan]), 1., .995, .01)
+
+
+def test_a_day_with_only_failed_exits_still_contributes_to_tail_risk():
+    model = RollingModel(1, minimum=1)
+    x = np.ones((1, 1))
+    model.observe(0, x, np.array([np.nan]), np.array([1.]))
+    assert model.predict(2, x) is None
+    model.observe(2, x, np.array([.1]), np.array([0.]))
+    excess, downside = model.predict(4, x)
+    assert excess[0] == pytest.approx(.1)
+    assert downside[0] == pytest.approx(.5)
+    assert model.predict(757, x)[1][0] == pytest.approx(0.)
+
+
+def test_all_failed_exits_do_not_remove_index_or_tail_labels():
+    from app.krx_archive.text_paper import forecast_windows
+    n = 210
+    data = {'t': np.arange(201, 205), 'symbol': np.zeros(4, int), 'offsets': np.arange(5),
+            'x': np.ones((4, 8)), 'ic': np.full(n, 100.), 'io': np.full(n, 100.),
+            'opened': np.full((n, 1), 100.), 'closed': np.full((n, 1), 100.)}
+    data['closed'][203, 0] = np.nan
+    data['ic'][203] = 120.
+    t, excess, risk, market = list(forecast_windows(data, 1, minimum=1))[-1]
+    assert t == 204
+    assert excess[0] == pytest.approx(0.)
+    assert risk[0] == pytest.approx(.5)
+    assert market == pytest.approx(.1)

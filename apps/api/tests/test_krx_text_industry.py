@@ -41,8 +41,8 @@ def test_sector_uses_business_activity_and_does_not_infer_from_price_or_query_al
 
 
 def article(url, title, stamp, **updates):
-    return dict(url_hash=url, title=title, topic_key='global_oil',
-                published_at=stamp, first_seen_at=stamp) | updates
+    return {'url_hash': url, 'title': title, 'topic_key': 'global_oil',
+                'published_at': stamp, 'first_seen_at': stamp} | updates
 
 
 def test_day_ends_before_0800_seoul_and_excludes_stale_or_unverifiable_news():

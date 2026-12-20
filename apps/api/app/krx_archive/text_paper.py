@@ -14,10 +14,10 @@ class RollingModel:
             raise ValueError('invalid training window')
         self.horizon = horizon
         self.minimum = minimum
-        self.pending = deque()
-        self.confirmed = deque()
+        self.pending: deque[tuple[int, list]] = deque()
+        self.confirmed: deque[tuple[int, list]] = deque()
         self.last = -1
-        self.totals = [[0., 0.], [0., 0.]]
+        self.totals = [[0., 0., 0], [0., 0., 0]]
 
     def observe(self, t: int, x, excess, downside):
         if t <= self.last or not np.isfinite(x).all() or np.isinf(downside).any():
@@ -28,29 +28,32 @@ class RollingModel:
         for y in (np.clip(excess, -.4, .4), downside):
             ok = np.isfinite(y)
             if not ok.any():
-                return
+                stats.append((0., 0., 0))
+                continue
             a = x[ok]
-            stats.append((a.T @ a / len(a), a.T @ y[ok] / len(a)))
+            stats.append((a.T @ a / len(a), a.T @ y[ok] / len(a), 1))
         self.pending.append((t, stats))
+
+    def _accumulate(self, stats, sign):
+        for total, (gram, rhs, count) in zip(self.totals, stats, strict=True):
+            total[0] = total[0] + sign * gram
+            total[1] = total[1] + sign * rhs
+            total[2] += sign * count
 
     def predict(self, t: int, x):
         if t <= self.last:
             raise ValueError('predict before observing this session')
         while self.pending and self.pending[0][0] + self.horizon < t:
             self.confirmed.append(self.pending.popleft())
-            for total, (gram, rhs) in zip(self.totals, self.confirmed[-1][1]):
-                total[0] = total[0] + gram
-                total[1] = total[1] + rhs
+            self._accumulate(self.confirmed[-1][1], 1)
         while self.confirmed and self.confirmed[0][0] < t - 756:
-            for total, (gram, rhs) in zip(self.totals, self.confirmed.popleft()[1]):
-                total[0] -= gram
-                total[1] -= rhs
-        if len(self.confirmed) < self.minimum:
-            return None
-        ridge = np.eye(x.shape[1]) * (.01 * len(self.confirmed))
-        ridge[0, 0] = 0.
+            self._accumulate(self.confirmed.popleft()[1], -1)
         fits = []
-        for gram, rhs in self.totals:
+        for gram, rhs, count in self.totals:
+            if count < self.minimum:
+                return None
+            ridge = np.eye(x.shape[1]) * (.01 * count)
+            ridge[0, 0] = 0.
             fits.append(x @ np.linalg.solve(gram + ridge, rhs))
         return fits[0], np.clip(fits[1], 0., 1.)
 
@@ -85,6 +88,9 @@ def settle(cash, units, exposure, etf_open, etf_marks, entries, marks, weights,
 def choose(strategy, forecast, risk, exposure, friction, index_forecast):
     if strategy not in {'cash', 'hybrid', 'hedged', 'trend'}:
         raise ValueError('unknown paper policy')
+    if (forecast.shape != risk.shape or not np.isfinite(forecast).all()
+            or not np.isfinite(index_forecast) or not np.isfinite(risk).all()):
+        raise ValueError('invalid forecast')
     valid = (1 + index_forecast + forecast) * friction > 1 + index_forecast
     ids = np.argsort(-forecast, kind='stable')
     ids = ids[valid[ids]][:15] if strategy != 'trend' else ids[:0]
@@ -131,6 +137,5 @@ def forecast_windows(data, horizon, *, minimum=252):
         marks = data['closed'][t + 1:end + 1, j]
         sample = outcomes(data['closed'][t, j], data['opened'][t + 1, j], marks)
         index = data['ic'][end] / data['io'][t + 1] - 1
-        if np.isfinite(sample.returns).any():
-            model.observe(t, x, sample.returns - index, np.where(sample.entered, sample.tail, np.nan))
-            market.observe(t, index_x, np.array([np.clip(index, -.3, .3)]), np.zeros(1))
+        model.observe(t, x, sample.returns - index, np.where(sample.entered, sample.tail, np.nan))
+        market.observe(t, index_x, np.array([np.clip(index, -.3, .3)]), np.zeros(1))

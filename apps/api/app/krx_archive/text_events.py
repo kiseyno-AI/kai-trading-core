@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from html import unescape
 
 
@@ -20,7 +20,7 @@ def available_at(
         raise ValueError('missing time zone')
     if len(stamps) != 4:
         return None
-    return max(stamps, key=lambda stamp: stamp.astimezone(timezone.utc))
+    return max(stamps, key=lambda stamp: stamp.astimezone(UTC))
 
 
 def normalize_title(title: str) -> str:

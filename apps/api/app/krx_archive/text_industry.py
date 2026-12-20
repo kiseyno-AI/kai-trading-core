@@ -117,7 +117,7 @@ def _stamp(value: object) -> datetime:
     if isinstance(value, datetime):
         value = value.isoformat()
     if not isinstance(value, str):
-        raise ValueError('timestamp required')
+        raise TypeError('timestamp required')
     return source_time(value)
 
 
@@ -135,7 +135,7 @@ def _observations(
                 if column in row:
                     stamp = max(stamp, _stamp(row[column]))
             day = (stamp + _WINDOW_ROLLOVER).date()
-        except (ValueError, OverflowError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if start <= day <= end and stamp - published <= _MAX_LAG:
             text = normalize_title(title)

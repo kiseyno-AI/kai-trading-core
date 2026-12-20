@@ -3,9 +3,9 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
-from typing import Iterable
 from zoneinfo import ZoneInfo
 
 from .text_events import classify_event, normalize_title
@@ -39,8 +39,8 @@ def daily_events(rows: Iterable[Observation], sessions: list[date]) -> dict[date
     if sessions != sorted(set(sessions)):
         raise ValueError('sessions must be strictly increasing')
     cutoffs = [datetime.combine(d, time(8), KST) for d in sessions]
-    result = {d: {} for d in sessions}
-    seen = defaultdict(dict)
+    result: dict[date, dict[str, Evidence]] = {d: {} for d in sessions}
+    seen: defaultdict[str, dict[str, datetime]] = defaultdict(dict)
     for row in sorted(rows, key=lambda r: r.known):
         if not row.symbol or not row.identity or not row.title or row.known.utcoffset() is None:
             raise ValueError('incomplete observation')
@@ -69,11 +69,11 @@ def daily_events(rows: Iterable[Observation], sessions: list[date]) -> dict[date
 def stock_features(events: dict[date, dict[str, Evidence]]) -> dict[date, dict[str, list[float]]]:
     """Retain the strongest contribution on each axis over five sessions."""
     result = {}
-    trailing = []
+    trailing: list[dict[str, Evidence]] = []
     for day in sorted(events):
         trailing.insert(0, events[day])
         del trailing[5:]
-        current = {}
+        current: dict[str, list[float]] = {}
         for age, cohort in enumerate(trailing):
             for symbol, evidence in cohort.items():
                 vector = evidence.vector()
@@ -100,13 +100,13 @@ def asof_series(rows: Iterable[dict], dates: list[date], names: tuple[str, ...])
                 raise ValueError('invalid historical series')
             updates.append((released, measured, row['series'], value))
     updates.sort(reverse=True)
-    history = {k: {} for k in names}
+    history: dict[str, dict[date, float]] = {k: {} for k in names}
     out = {}
     for day in sorted(dates):
         while updates and updates[-1][0] <= day:
             _, measured, k, value = updates.pop()
             history[k][measured] = value
-        result = {}
+        result: dict[str, float | None] = {}
         for k, series in history.items():
             newest = sorted(series)[-7:]
             if not newest or day - newest[-1] > timedelta(days=21):

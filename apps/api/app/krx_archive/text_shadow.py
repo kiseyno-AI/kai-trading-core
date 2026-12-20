@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
-from datetime import date, datetime, time, timedelta
 import json
 import os
-from pathlib import Path
+import re
 import sqlite3
+import unicodedata
+from contextlib import closing
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
 
 from app.internal.exact_repair_manifest import checkpoint_file_lock, write_checkpoint
 
@@ -20,6 +22,16 @@ from .text_industry import industry_features
 from .text_panel import KST, Observation, daily_events
 
 
+def mentions(name, title):
+    short = normalize_title(name)
+    if len(short) < 2:
+        return False
+    if len(short) == 2:
+        words = unicodedata.normalize('NFKC', title).casefold()
+        return bool(re.search(r'(?<![가-힣a-z0-9])' + re.escape(short) + r'(?![가-힣a-z0-9])', words))
+    return short in normalize_title(title)
+
+
 def research_packet(day, at, stock, market, gpr, names):
     if at.utcoffset() is None:
         raise ValueError('missing cutoff zone')
@@ -29,8 +41,7 @@ def research_packet(day, at, stock, market, gpr, names):
         raise ValueError('not a trading day')
     observations = []
     for row in stock:
-        name = normalize_title(names.get(row['symbol'], ''))
-        if len(name) < 2 or name not in normalize_title(row['title']):
+        if not mentions(names.get(row['symbol'], ''), row['title']):
             continue
         known = datetime.fromisoformat(row['available_at'])
         published = datetime.fromisoformat(row['published_at'])
@@ -42,7 +53,7 @@ def research_packet(day, at, stock, market, gpr, names):
         by_code = {}
         for d in sessions[-window:]:
             for code, event in events[d].items():
-                evidence = by_code.setdefault(code, dict(events=[], last_day=None))
+                evidence = by_code.setdefault(code, {'events': [], 'last_day': None})
                 evidence['events'] = sorted(set(evidence['events']) | event.kinds)
                 evidence['last_day'] = d.isoformat()
         roles[role] = by_code
@@ -55,9 +66,9 @@ def research_packet(day, at, stock, market, gpr, names):
             release = {**last, 'observed_at': gpr['observed_at']}
     # Validation has not established any transferable predictive coefficient.
     # The output contract contains observations only and has no promotion toggle.
-    return dict(mode='paper_only', session=day.isoformat(), cutoff=cutoff.isoformat(),
-                roles=roles, market=context, gpr=release, signals=[],
-                validation='insufficient_forward_evidence')
+    return {'mode': 'paper_only', 'session': day.isoformat(), 'cutoff': cutoff.isoformat(),
+                'roles': roles, 'market': context, 'gpr': release, 'signals': [],
+                'validation': 'insufficient_forward_evidence'}
 
 
 def export_packet(root, session, now):
@@ -68,6 +79,7 @@ def export_packet(root, session, now):
     if names['day'] >= session.isoformat():
         raise ValueError('future name map')
     cutoff = min(datetime.combine(session, time(8), KST), now.astimezone(KST))
+    # Match the archive's fixed KST offset and microsecond width for SQL text comparisons.
     stamp = cutoff.isoformat(timespec='microseconds')
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
         db.row_factory = sqlite3.Row
@@ -98,11 +110,12 @@ def run(root: Path, live: Path, *, online=False):
             and root.stat().st_uid == os.getuid() and not root.stat().st_mode & 0o077):
         raise ValueError('private research directory required')
     # One independent pre-market capture. Skip entirely during daily work.
-    if not time(3) <= now.time() < time(6):
-        return 'outside_window'
     stamp = now.date().isoformat()
     receipt = root / f'{stamp}.capture.json'
     output = root / f'{stamp}.paper.json'
+    # A capture just before 06:00 can still publish from disk, never resume DB work.
+    if not time(3) <= now.time() < time(6, 30) or (now.hour >= 6 and not receipt.is_file()):
+        return 'outside_window'
     with checkpoint_file_lock(output) as acquired:
         if not acquired or output.exists():
             return 'unchanged'
@@ -110,6 +123,7 @@ def run(root: Path, live: Path, *, online=False):
             return 'busy'
         if not receipt.exists():
             from app.db import isolated_engine
+
             from .text_snapshot import snapshot
 
             with isolated_engine.connect() as source:
@@ -119,9 +133,9 @@ def run(root: Path, live: Path, *, online=False):
                 try:
                     refresh_gpr(root / 'gpr', online=True)
                     provider = 'checked'
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - keep credentials and provider data out of scheduler logs
                     provider = type(exc).__name__
-            write_checkpoint(receipt, dict(added=counts, provider=provider, finished=access.now().isoformat()))
+            write_checkpoint(receipt, {'added': counts, 'provider': provider, 'finished': access.now().isoformat()})
             return 'captured'
         completed = datetime.fromisoformat(json.loads(receipt.read_text())['finished'])
         if now - completed < timedelta(seconds=90):
@@ -141,10 +155,10 @@ def main():
     args = parser.parse_args()
     try:
         status = run(args.root, args.live, online=args.online_gpr)
-    except Exception as exc:
-        print(json.dumps(dict(error=type(exc).__name__)))
+    except Exception as exc:  # noqa: BLE001 - keep credentials and provider data out of scheduler logs
+        print(json.dumps({'error': type(exc).__name__}))
         return 1
-    print(json.dumps(dict(status=status)))
+    print(json.dumps({'status': status}))
     return 0
 
 

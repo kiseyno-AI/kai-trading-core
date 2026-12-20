@@ -91,8 +91,8 @@ def refresh_gpr(root: Path, *, source: bytes | None = None, online: bool = False
             os.fsync(claim.fileno())
         source = _download()
     observed = access.now()
-    snapshot = dict(source_url=URL, observed_at=observed.isoformat(),
-                    sha256=hashlib.sha256(source).hexdigest(), rows=_rows(source, observed))
+    snapshot = {'source_url': URL, 'observed_at': observed.isoformat(),
+                    'sha256': hashlib.sha256(source).hexdigest(), 'rows': _rows(source, observed)}
     with TemporaryDirectory(dir=root) as temp:
         stage = Path(temp) / 'snapshot'
         stage.write_text(json.dumps(snapshot, allow_nan=False), encoding='utf-8')

@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -6,7 +6,7 @@ from app.krx_archive.text_events import available_at, classify_event, normalize_
 
 
 def test_first_availability_includes_the_last_observation_in_any_time_zone():
-    publication = datetime(2026, 12, 6, 21, tzinfo=timezone.utc)
+    publication = datetime(2026, 12, 6, 21, tzinfo=UTC)
     association = datetime(2026, 12, 7, 8, tzinfo=timezone(timedelta(hours=9)))
     stamps = (publication, publication + timedelta(minutes=10), association, publication + timedelta(hours=1))
     assert available_at(*stamps) == association

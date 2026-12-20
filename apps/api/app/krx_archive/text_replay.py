@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import csv
-from datetime import date
+import itertools
 import json
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +17,7 @@ def _stocks(root, name):
     by_date = {}
     with (root / f'{name}.csv').open(encoding='utf-8', newline='') as f:
         rows = csv.reader(f)
-        if next(rows) != 'day symbol n risk direction contract financing pledge'.split():
+        if next(rows) != ['day', 'symbol', 'n', 'risk', 'direction', 'contract', 'financing', 'pledge']:
             raise ValueError('invalid event features')
         for day, code, *values in rows:
             by_date.setdefault(day, {})[code] = tuple(map(float, values))
@@ -100,7 +101,7 @@ def simulate(data, *, first, last, minimum, slippages=(15, 35, 65)):
     h = data['horizon']
     days = data['days']
     indices = {t: data['symbol'][a:b] for t, a, b in
-               zip(data['t'], data['offsets'], data['offsets'][1:])}
+               zip(data['t'], data['offsets'][:-1], data['offsets'][1:], strict=True)}
     predictions = {t: pred for t, *pred in forecast_windows(data, h, minimum=minimum)
                    if days[t + 1] >= first and t + h < len(days) and days[t + h] <= last}
     dates = np.array(list(predictions))
@@ -131,10 +132,10 @@ def simulate(data, *, first, last, minimum, slippages=(15, 35, 65)):
                         nav = np.r_[1., np.concatenate(paths)]
                     if len(nav) != end - start + 2 or not np.isfinite(nav).all() or min(nav) < -1e-9:
                         raise ValueError('invalid paper portfolio')
-                    rows.append(dict(policy=policy, phase=phase, bps=slip, recovery=recover,
-                                     first=str(days[start]), last=str(days[end]), fills=fills, lost=lost,
-                                     net=100 * (nav[-1] - 1),
-                                     mdd=100 * (np.min(nav / np.maximum.accumulate(nav)) - 1)))
+                    rows.append({'policy': policy, 'phase': phase, 'bps': slip, 'recovery': recover,
+                                     'first': str(days[start]), 'last': str(days[end]), 'fills': fills, 'lost': lost,
+                                     'net': 100 * (nav[-1] - 1),
+                                     'mdd': 100 * (np.min(nav / np.maximum.accumulate(nav)) - 1)})
     return rows, predictions
 
 
@@ -155,7 +156,7 @@ def load_panel(bundle, horizon):
             or not np.isfinite(d['x']).all() or not (d['x'][:, 0] == 1).all()
             or len(d['sector']) != len(j) or min(d['sector']) < 0 or max(d['sector']) >= len(d['names'])):
         raise ValueError('invalid paper panel')
-    for a, b in zip(idx, idx[1:]):
+    for a, b in itertools.pairwise(idx):
         if len(np.unique(j[a:b])) != b - a:
             raise ValueError('duplicate symbol in daily panel')
     for key in ('opened', 'closed'):

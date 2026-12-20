@@ -1,4 +1,5 @@
 from datetime import date, datetime, timedelta
+
 from app.krx_archive.text_panel import KST
 from app.krx_archive.text_shadow import research_packet
 
@@ -8,8 +9,8 @@ def test_research_observations_cannot_create_scores_or_buy_authority():
     at = datetime(2026, 12, 21, 8, tzinfo=KST)
     def row(delta, code='000001'):
         stamp = (at + timedelta(seconds=delta)).isoformat()
-        return dict(symbol=code, title='가상산업 담보권 실행', published_at=stamp, available_at=stamp,
-                    url_hash=code, id=int(code))
+        return {'symbol': code, 'title': '가상산업 담보권 실행', 'published_at': stamp, 'available_at': stamp,
+                    'url_hash': code, 'id': int(code)}
     p = research_packet(day, at, [row(-1), row(0, '000002'), row(1, '000003')], [], None,
                         dict.fromkeys(('000001', '000002', '000003'), '가상산업'))
     assert p['mode'] == 'paper_only'
@@ -34,6 +35,7 @@ def test_no_live_or_off_hours_reads(tmp_path, monkeypatch):
 
 def test_pending_capture_then_single_atomic_paper_export(tmp_path, monkeypatch):
     import json
+
     from app.krx_archive import text_shadow as shadow
     path = tmp_path.resolve()
     path.chmod(0o700)
@@ -53,13 +55,14 @@ def test_pending_capture_then_single_atomic_paper_export(tmp_path, monkeypatch):
 def test_stale_global_or_future_publication_has_no_value():
     for day in ['2026-10-01', '2026-12-22']:
         stamp = datetime(2026, 12, 21, 5, tzinfo=KST)
-        gpr = {'rows': [dict(day=day)], 'observed_at': (stamp - timedelta(days=1)).isoformat()}
+        gpr = {'rows': [{'day': day}], 'observed_at': (stamp - timedelta(days=1)).isoformat()}
         assert research_packet(stamp.date(), stamp, [], [], gpr, {})['gpr'] is None
 
 
 def test_only_revision_available_at_cutoff_in_export(tmp_path):
     import json
     import sqlite3
+
     from app.krx_archive.text_shadow import export_packet
     from app.krx_archive.text_snapshot import _SCHEMA
     path = tmp_path / 'capture'
@@ -83,3 +86,28 @@ def test_only_revision_available_at_cutoff_in_export(tmp_path):
     assert visible(61)
     assert visible(120)
     assert not visible(121)
+
+
+def test_finish_pending_export_only_after_capture_window(tmp_path, monkeypatch):
+    import json
+
+    from app.krx_archive import text_shadow as shadow
+
+    path = tmp_path.resolve()
+    path.chmod(0o700)
+    now = datetime(2026, 12, 21, 6, 15, tzinfo=KST)
+    monkeypatch.setattr(shadow.access, 'now', lambda: now)
+    monkeypatch.setattr(shadow, 'idle_snapshot', lambda p: {'active': False})
+    monkeypatch.setattr(shadow, 'export_packet', lambda *a: {'mode': 'paper_only'})
+    assert shadow.run(path, path / 'live') == 'outside_window'
+    receipt = {'finished': (now - timedelta(minutes=16)).isoformat()}
+    (path / '2026-12-21.capture.json').write_text(json.dumps(receipt))
+    assert shadow.run(path, path / 'live') == 'published'
+
+
+def test_short_company_name_is_not_a_substring_of_another_company():
+    from app.krx_archive.text_shadow import mentions
+
+    assert not mentions('한국', '한국산업 주식담보 실행')
+    assert mentions('엔켐', '[속보] 엔켐, 채무불이행')
+    assert mentions('삼성전자', '삼성전자와 계약 체결')
