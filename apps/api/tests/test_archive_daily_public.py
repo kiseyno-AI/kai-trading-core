@@ -102,3 +102,19 @@ def test_dart_stops_before_paging_an_oversized_list(tmp_path):
     with pytest.raises(ValueError, match='page budget'):
         daily_public.collect_dart(tmp_path, DAY, oversized)
     assert not (tmp_path / 'clock.json').exists()
+
+
+def test_empty_ownership_section_preserves_general_clocks_only_on_explicit_zero(tmp_path):
+    empty = """<h4>5%ㆍ임원보고 &nbsp;<span id="txtCB">0</span>건</h4>
+        <table class="tbList"><tr><th>시간</th><th>공시대상회사</th><th>보고서명</th>
+        <th>제출인</th><th>접수일자</th><th>비고</th></tr>
+        <tr><td class="no_data end" colspan="6">검색된 자료가 없습니다.</td></tr>
+        <input type="hidden" name="totalCnt" id="totalCnt" value="0"></table>"""
+    def get(url):
+        return empty.encode() if 'pageGrouping=O' in url else _page(url)
+    assert daily_public.collect_dart(tmp_path, DAY, get)['clocks'] == 101
+    info = json.loads((tmp_path / 'clock.json').read_text())['pages'][-1]
+    assert info['total'] == info['rows'] == 0
+    empty = empty.replace('value="0"', 'value="4"')
+    with pytest.raises(ValueError):
+        daily_public.collect_dart(tmp_path, DAY, get)

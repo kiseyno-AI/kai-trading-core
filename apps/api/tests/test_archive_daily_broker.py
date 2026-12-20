@@ -120,7 +120,7 @@ def test_refusal_stops_without_followup(tmp_path, market, response):
     httpx.Response(200, json={'rt_cd': '0', 'output': [{'stck_bsop_date': '20251212', 'mbcr_name': 'stub-cache'}]}),
     httpx.Response(200, headers={'tr_cont': 'F'}, json={'rt_cd': '0', 'output': []}),
     httpx.Response(200, json={'rt_cd': '0', 'output': [{'stck_bsop_date': '20251211', 'mbcr_name': 'A'}]}),
-    httpx.Response(200, json={'rt_cd': '0', 'output': [{'stck_bsop_date': '20251212', 'mbcr_name': 'A'}] * 100}),
+    httpx.Response(200, json={'rt_cd': '0', 'output': [{'stck_bsop_date': '20251212', 'mbcr_name': 'A'}] * 101}),
     httpx.Response(200, json={'rt_cd': '0'}),
 ])
 def test_incomplete_or_wrong_date_opinions_rejected(tmp_path, market, response):
@@ -176,3 +176,25 @@ def test_kis_period_labels_without_financial_rows_do_not_establish_forecasts(tmp
     market.send.return_value = httpx.Response(200, json=empty)
     with pytest.raises(ValueError):
         daily_broker.collect_estimate(tmp_path, DAY, '462870', market.guard)
+
+
+def test_opinion_window_splits_at_observed_silent_cap_without_counting_truncated_rows(tmp_path, market):
+    def response(day, count):
+        rows = [{'stck_bsop_date': day, 'mbcr_name': str(i)} for i in range(count)]
+        return httpx.Response(200, json={'rt_cd': '0', 'output': rows})
+    market.send.side_effect = [response('20251218', 100), response('20251212', 99), response('20251218', 9)]
+    assert daily_broker.collect_opinions(tmp_path, DAY, '005930', market.guard) == {'opinions': 108}
+    assert market.guard.call_count == 3
+    parts = json.loads((tmp_path / 'invest-opinion.json').read_text())['parts']
+    assert [(part['request']['FID_INPUT_DATE_1'], part['request']['FID_INPUT_DATE_2']) for part in parts] == [
+        ('20251212', '20251215'), ('20251216', '20251218'),
+    ]
+
+
+def test_single_day_still_at_cap_is_not_published(tmp_path, market):
+    rows = [{'stck_bsop_date': '20251212', 'mbcr_name': str(i)} for i in range(100)]
+    market.send.return_value = httpx.Response(200, json={'rt_cd': '0', 'output': rows})
+    with pytest.raises(ValueError, match='truncated'):
+        daily_broker.collect_opinions(tmp_path, DAY, '005930', market.guard)
+    assert market.guard.call_count == 4
+    assert not list(tmp_path.iterdir())

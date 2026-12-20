@@ -56,7 +56,7 @@ def collect_dart(directory: Path, day: date, get: Callable[[str], bytes]) -> dic
                 'pageGrouping': group, 'sort': '', 'series': '', 'mdayCnt': 0,
             })
             url = f'https://dart.fss.or.kr/dsac001/search.ax?{query}'
-            page, rows, reports = read_clock_page(get(url), seen)
+            page, rows, reports = read_clock_page(get(url), seen, requested_day=day)
             if (page['day'], page['section'], page['page']) != (day.isoformat(), section, index):
                 raise ValueError('unexpected DART session, section or page')
             if total is None:

@@ -212,3 +212,17 @@ def test_fresh_reviewed_annual_panel_only_with_observation_time(session, monkeyp
     assert daily.main(args) == 0
     assert f',110,KRW,{now.isoformat()},sample-median:a+b' in output.read_text()
     daily.collect_dart.assert_called_once()
+
+
+@pytest.mark.parametrize('raw', ['bad json', '{"spac_receipts": ["../wrong"]}', '{"spac_receipts":null}'])
+def test_invalid_cached_clock_does_not_suppress_other_sources(session, monkeypatch, raw):
+    live, root, _ = session
+    clock = root / '2026-12-18/dart'
+    clock.mkdir(parents=True)
+    (clock / 'receipt.json').write_text('{"pages": 1}')
+    (clock / 'clock.json').write_text(raw)
+    monkeypatch.setattr(daily, 'collect_kind', Mock(return_value={}))
+    monkeypatch.setattr(daily, 'collect_industry', Mock(return_value={}))
+    assert daily.main(['--live', str(live), '--archive', str(root)]) == 1
+    assert 'documents-index' in json.loads((clock.parent / 'status.json').read_bytes())['failures']
+    daily.collect_industry.assert_called_once()

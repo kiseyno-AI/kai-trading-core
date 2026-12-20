@@ -68,13 +68,21 @@ class _DisclosureList(HTMLParser):
             self.in_table = False
 
 
-def _read_page(raw: bytes, spac_links: set[str] | None = None):
+def _read_page(raw: bytes, spac_links: set[str] | None = None, requested_day: date | None = None):
     markup = raw.decode('utf-8')
     parser = _DisclosureList()
     parser.feed(markup)
     parser.close()
     if not parser.closed or not parser.rows or parser.rows[0] != _COLUMNS:
         raise ValueError('unexpected disclosure table')
+    # The official empty response has no date or footer. Only the requesting collector
+    # can bind it to a day. Never infer that date for arbitrary archived HTML.
+    if requested_day and parser.rows[1:] == [['검색된 자료가 없습니다.']]:
+        empty = re.findall(r'<h4>\s*(전체|5%ㆍ임원보고)\s*(?:&nbsp;)?<span[^>]*>0</span>건\s*</h4>', markup)
+        totals = re.findall(r'<input[^>]*name="totalCnt"[^>]*value="([^"]*)"', markup)
+        if len(empty) == 1 and totals == ['0'] and 'class="pageInfo"' not in markup:
+            return empty[0], requested_day, 0, 1, []
+        raise ValueError('unconfirmed empty disclosure section')
     titles = re.findall(r'<h4>\s*(전체|5%ㆍ임원보고)\s*(?:&nbsp;)?<span[^>]*>([0-9,]+)</span>건\s*'
                         r'\(([0-9]{4})년 ([0-9]{1,2})월 ([0-9]{1,2})일\)\s*</h4>', markup)
     if len(titles) != 1:
@@ -107,13 +115,15 @@ def _previous_session_prefix(receipt: str, day: date, hm: str) -> bool:
             and trading_days(prior, day) == [prior, day])
 
 
-def read_clock_page(raw: bytes, seen: set[str]) -> tuple[dict, list[dict], list[str]]:
+def read_clock_page(
+    raw: bytes, seen: set[str], *, requested_day: date | None = None,
+) -> tuple[dict, list[dict], list[str]]:
     """Validate one list against the batch's receipt IDs, retaining no submitter names."""
     if len(raw) > 2 * 1024**2:
         raise ValueError('invalid disclosure page')
     spac_links: set[str] = set()
     spac_receipts = []
-    section, day, total, index, rows = _read_page(raw, spac_links)
+    section, day, total, index, rows = _read_page(raw, spac_links, requested_day)
     source = {'section': section, 'day': day.isoformat(), 'total': total, 'page': index, 'rows': len(rows),
               'sha256': sha256(raw).hexdigest()}
     clocks: list[dict] = []

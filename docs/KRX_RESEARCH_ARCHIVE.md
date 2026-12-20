@@ -298,6 +298,9 @@ REST limiter and cannot call account, order or agent endpoints.
 - With KIS enabled, capture 60 days of merger schedules and seven days of
   [broker opinions](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/invest_opinion/invest_opinion.py)
   separately from the latest [estimate matrices](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/estimate_perform/estimate_perform.py).
+  An observed 100-row opinion response without a continuation header
+  covered only part of a requested year. Bisect such windows and retain
+  only disjoint validated parts. Reject a saturated single day.
   Deduplicate overlapping windows before analysis. Columns without verified
   units have no inferred meaning. Keep explicitly empty matrices empty.
   None of these feeds establishes historical broker consensus.
@@ -319,6 +322,9 @@ The daily ceilings for this job are 6 KIND exports, 90 DART list requests,
 Requests are spaced by at least 10 seconds (3 seconds for KIS). Daily budgets
 persist across restarts. Only one archive and one launcher may use this budget.
 These are local safeguards. Provider-wide usage can include other clients.
+The ceilings take precedence over retries. The KIND budget allows at most
+two complete three-export batches in one day. A 64-page DART run leaves
+at most 26 further pages. Never increase calls just to exhaust retry attempts.
 
 Read `YYYY-MM-DD/status.json` and individual `receipt.json` files. Complete
 observations publish by atomic directory rename. Source failures are isolated

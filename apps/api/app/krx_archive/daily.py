@@ -93,8 +93,10 @@ def run(live: Path, root: Path, jobs) -> dict:
         completed = 0
         deferred = False
         denied = old.get('paused', {})
+        scheduled = set()
         entries = jobs(folder, day) if callable(jobs) else jobs.items()
         for name, collect in entries:
+            scheduled.add(name)
             group = name.split('-')[0]
             prior = failures.get(name, {})
             now = access.now()
@@ -123,6 +125,8 @@ def run(live: Path, root: Path, jobs) -> dict:
                 continue
             failures.pop(name, None)
             completed += 1
+        if not deferred:
+            failures = {name: issue for name, issue in failures.items() if name in scheduled}
         status = 'deferred' if deferred else 'partial' if failures else 'completed'
         summary = {'status': status, 'session': day.isoformat(), 'completed': completed, 'failures': failures,
                    'paused': denied}
@@ -208,6 +212,10 @@ def _panel(directory, day, *, source):
     return {'session': day.isoformat(), 'source_sha256': sha256(data).hexdigest(), 'medians': len(rows)}
 
 
+def _invalid_index(_directory, _day):
+    raise ValueError('invalid cached disclosure index')
+
+
 def collectors(folder, day, *, live, symbols):
     requests = Requests(live, folder.parent, day)
     source = folder.parent / 'incoming' / f'{day}.csv'
@@ -217,9 +225,17 @@ def collectors(folder, day, *, live, symbols):
     yield 'dart', partial(collect_dart, get=requests.get)
     clock = folder / 'dart' / 'clock.json'
     if clock.exists():
-        for number in json.loads(clock.read_bytes())['spac_receipts']:
-            if not isinstance(number, str) or not re.fullmatch('[0-9]{14}', number):
-                raise ValueError('invalid disclosure identifier')
+        try:
+            numbers = json.loads(clock.read_bytes())['spac_receipts']
+            if not isinstance(numbers, list):
+                raise TypeError('invalid receipt list')
+        except (OSError, ValueError, TypeError, KeyError):
+            numbers = []
+            yield 'documents-index', _invalid_index
+        valid = {n for n in numbers if isinstance(n, str) and re.fullmatch('[0-9]{14}', n)}
+        if len(valid) != len(numbers):
+            yield 'documents-index', _invalid_index
+        for number in sorted(valid):
             yield f'documents-{number}', partial(requests.distribution, number=number)
     # One observed vintage per ISO week, including holiday-shortened weeks.
     monday = day - timedelta(days=day.weekday())

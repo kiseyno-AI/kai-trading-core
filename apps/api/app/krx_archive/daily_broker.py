@@ -13,6 +13,9 @@ from app.market.symbol_codes import KRX_SHORT_CODE_PATTERN
 
 from .access import now
 
+# A long invest-opinion window returned 100 rows covering only the final
+# months, with no continuation header. Treat this as an observed boundary.
+_PAGE_LIMIT = 100
 _HOST = 'https://openapi.koreainvestment.com:9443'
 _APIS = {
     'merger-split': ('ksdinfo', 'HHKDB669104C0'),
@@ -84,7 +87,7 @@ def _fields(row: object, keys: str) -> dict:
 
 
 def _rows(raw: object, keys: str, date_field: str, start: date, end: date) -> list[dict]:
-    if not isinstance(raw, list) or len(raw) >= 100:
+    if not isinstance(raw, list) or len(raw) >= _PAGE_LIMIT:
         raise ValueError('missing or possibly truncated KIS rows')
     rows = [_fields(row, keys) for row in raw]
     for row in rows:
@@ -145,16 +148,30 @@ def collect_opinions(directory: Path, day: date, symbol: str, guard: Callable[[]
     """Capture seven calendar days of dated opinions by broker."""
     if not KRX_SHORT_CODE_PATTERN.fullmatch(symbol):
         raise ValueError('invalid equity code')
-    start = day - timedelta(days=6)
-    body, opinion = _get('invest-opinion', {
-        'FID_COND_MRKT_DIV_CODE': 'J', 'FID_COND_SCR_DIV_CODE': '16633', 'FID_INPUT_ISCD': symbol,
-        'FID_INPUT_DATE_1': start.strftime('%Y%m%d'), 'FID_INPUT_DATE_2': day.strftime('%Y%m%d'),
-    }, guard)
-    rows = _rows(body.get('output'), 'stck_bsop_date mbcr_name invt_opnn invt_opnn_cls_code '
-                 'rgbf_invt_opnn rgbf_invt_opnn_cls_code hts_goal_prc stck_prdy_clpr', 'stck_bsop_date', start, day)
+    parts: list[dict] = []
+    rows: list[dict] = []
+
+    def collect(start: date, end: date) -> None:
+        body, opinion = _get('invest-opinion', {
+            'FID_COND_MRKT_DIV_CODE': 'J', 'FID_COND_SCR_DIV_CODE': '16633', 'FID_INPUT_ISCD': symbol,
+            'FID_INPUT_DATE_1': start.strftime('%Y%m%d'), 'FID_INPUT_DATE_2': end.strftime('%Y%m%d'),
+        }, guard)
+        raw = body.get('output')
+        if isinstance(raw, list) and len(raw) == _PAGE_LIMIT and start < end:
+            midpoint = start + timedelta(days=(end - start).days // 2)
+            collect(start, midpoint)
+            collect(midpoint + timedelta(days=1), end)
+            return
+        rows.extend(_rows(raw, 'stck_bsop_date mbcr_name invt_opnn invt_opnn_cls_code '
+                          'rgbf_invt_opnn rgbf_invt_opnn_cls_code hts_goal_prc stck_prdy_clpr',
+                          'stck_bsop_date', start, end))
+        parts.append(opinion)
+
+    collect(day - timedelta(days=6), day)
     if any(not row.get('mbcr_name', '').strip() for row in rows):
         raise ValueError('missing KIS broker identity')
-    _save(directory, 'invest-opinion', dict(opinion, opinions=rows))
+    meta = parts[0] if len(parts) == 1 else {'known_at': parts[-1]['known_at'], 'parts': parts}
+    _save(directory, 'invest-opinion', dict(meta, opinions=rows))
     return {'opinions': len(rows)}
 
 
