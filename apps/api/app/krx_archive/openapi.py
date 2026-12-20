@@ -123,20 +123,20 @@ def _publish(target: Path, data: bytes) -> None:
         os.link(tmp.name, target)  # No overwrite, even on an unexpected concurrent publication.
 
 
-def _idle(path: Path) -> bool:
+def idle_snapshot(path: Path) -> dict | None:
     """Read only the last atomic Core snapshot. Treat stale or ambiguous state as busy."""
     try:
         if not path.is_absolute() or path.is_symlink() or not path.is_file():
-            return False
+            return None
         with path.open('rb') as handle:
             raw = handle.read(2**20 + 1)
         if len(raw) > 2**20:
-            return False
+            return None
         state = json.loads(raw)
         stamp = datetime.fromisoformat(state['generated_at'])
         runs, collections = state['runs'], state['collections']
         terminal = {'completed', 'partial', 'failed', 'blocked', 'skipped', 'cancelled', 'interrupted'}
-        return (
+        valid = (
             state['schema_version'] == 'daily_pipeline_live_v1'
             and stamp.utcoffset() is not None
             and timedelta() <= access.now() - stamp <= timedelta(hours=72)
@@ -149,8 +149,9 @@ def _idle(path: Path) -> bool:
                     and all(stage['status'] in terminal for stage in item['stages'].values())
                     for item in collections)
         )
-    except (OSError, KeyError, ValueError, TypeError):
-        return False
+        return state if valid else None
+    except (OSError, AttributeError, KeyError, ValueError, TypeError):
+        return None
 
 
 def _capture(args: argparse.Namespace) -> str:
@@ -177,7 +178,7 @@ def _capture(args: argparse.Namespace) -> str:
     with checkpoint_file_lock(budget) as acquired:
         if not acquired or path.exists():
             raise _Refused('busy or already filled')
-        if args.when_idle and not _idle(args.when_idle):
+        if args.when_idle and idle_snapshot(args.when_idle) is None:
             return 'deferred'
         state = _reserve(budget, access.now(), market, auth_fixed=args.auth_fixed)
         path.parent.parent.mkdir(mode=0o700, exist_ok=True)
@@ -250,7 +251,7 @@ def _advance(args: argparse.Namespace) -> str:
         status = _status()
         if status['blocks']:
             return 'deferred ' + ', '.join(status['blocks'])
-        if not _idle(args.when_idle):
+        if idle_snapshot(args.when_idle) is None:
             return 'deferred no recent idle snapshot'
         allowed = status['approved_markets']
     jobs = _requests(args.plan)

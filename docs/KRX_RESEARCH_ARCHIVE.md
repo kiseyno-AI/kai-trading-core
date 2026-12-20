@@ -260,3 +260,70 @@ from order decisions and from forecasts made before the data was available.
 - [Korean exports and EU imports from Korea](KRX_SECTOR_TRADE.md)
 - [Post-session quote and trade coverage](KRX_TAPE_AUDIT.md)
 - [Matched price, order flow and earnings comparisons](KRX_EVIDENCE_REPLAY.md)
+
+## Post-close research collection
+
+Run the optional collector as a separate low-priority user job from a pinned
+checkout of `apps/api`. Poll every 15 minutes with one private archive on the
+research volume. Restrict directory permissions to the operator. Keep the
+credential file owner-only. To disable, unload the job. No API restart or
+database rollback is needed.
+
+```sh
+umask 077
+python -m app.krx_archive.daily --live "$CORE_VAR/pipeline-live/current.json" \
+  --archive "$PRIVATE_DAILY" --credentials "$CORE_ENV" --symbols "$REVIEWED_CODES"
+```
+
+The public jobs can also run without the last two arguments. The environment
+file is filtered to OpenDART and KIS market access settings. Use one reviewed
+KRX short code per line, up to 80 codes. A valid broker token must already be
+cached. The collector never issues or refreshes tokens. It uses the shared
+REST limiter and cannot call account, order or agent endpoints.
+
+- Both scheduled and explicit Core runs publish the same live progress file.
+  Require idle terminal work, a fresh snapshot (72 hours), and a completed
+  next-open plan in a completed or partial run. Select the newest plan date,
+  ignoring unrelated repair order. Weekdays from 06:30 until 21:00 Seoul
+  time are excluded. Check again before requests. The market date groups
+  observations. Availability follows actual collection time. Live work
+  never reads or waits for this archive.
+- Each session captures [KIND](KRX_ACTIONS.md) listings, removals and issuance
+  changes over 30 days, [DART](KRX_DISCLOSURE_CLOCK.md) public display times
+  and [OpenDART documents](https://opendart.fss.or.kr/guide/detail.do?apiGrpCd=DS001&apiId=2019003)
+  for detected SPAC periodic reports. Only retain validated receipt IDs,
+  times and table facts. Verify identity across reports and reconcile conflicts
+  before recognizing an amount. Planned dates, estimates and a start date do
+  not prove payment to a shareholder.
+- With KIS enabled, capture 60 days of merger schedules and seven days of
+  [broker opinions](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/invest_opinion/invest_opinion.py)
+  separately from the latest [estimate matrices](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/estimate_perform/estimate_perform.py).
+  Deduplicate overlapping windows before analysis. Columns without verified
+  units have no inferred meaning. Keep explicitly empty matrices empty.
+  None of these feeds establishes historical broker consensus.
+- When an authorized, reviewed [annual report panel](KRX_ANALYST_EVIDENCE.md)
+  arrives as `incoming/YYYY-MM-DD.csv` under the archive, a subsequent poll
+  for that session computes eligible medians. Deliver a complete snapshot
+  by atomic rename. No carry-forward, automated PDF search, subscription
+  purchase or assumed licensing. A missing input yields no panel.
+- Once per ISO week collect current vintages from e-나라지표, OECD and
+  Eurostat. Less frequent annual releases are checked every fourth ISO week.
+  The newest industrial activity and HD Hyundai Heavy Industries reports
+  are retained as PDFs pending layout and unit review. Inspect rejected
+  periods and missing cells before any use. Existing tape, KRX history queue,
+  operational DART financials and daily investor flows remain independent.
+
+The collector locks its archive and reserves requests before transport.
+The daily ceilings for this job are 6 KIND exports, 90 DART list requests,
+60 OpenDART documents, 20 industry requests and 170 KIS market requests.
+Requests are spaced by at least 10 seconds (3 seconds for KIS). Daily budgets
+persist across restarts. Only one archive and one launcher may use this budget.
+These are local safeguards. Provider-wide usage can include other clients.
+
+Read `YYYY-MM-DD/status.json` and individual `receipt.json` files. Complete
+observations publish by atomic directory rename. Source failures are isolated
+and retry after 30 minutes for up to three attempts in that session. Provider
+refusal pauses its group for six hours. A later poll can reuse verified files
+from partial industry observations. A missing or changed snapshot, active
+pipeline, unavailable disk or exhausted budget can leave gaps. Do not use
+historical replay, trigger a daily rerun, or forward-fill zeros to hide them.

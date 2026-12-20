@@ -1529,3 +1529,10 @@ and waits one second between attempts. The queue can fill and dropped counts
 can rise rapidly. Shutdown allows two seconds to drain. A timeout warning
 reports the queue length, excluding the batch already held by the writer.
 Files use SQLite schema version 1.
+
+### Optional post-close research job
+
+Use the [post-close collector](docs/KRX_RESEARCH_ARCHIVE.md#post-close-research-collection)
+under a separate OS schedule. It consumes the terminal live-progress snapshot
+and writes to private research storage. A partial research receipt needs
+source-level inspection and cannot change daily completion, plans or orders.
