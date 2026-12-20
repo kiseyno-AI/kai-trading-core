@@ -50,3 +50,5 @@ liquidity and liquidation independently. Use the next session or later.
 Never use the duration of a completed bond holding as a signal. Evaluate
 all exits and fixed forward windows, including prolonged declines. Treat
 overlapping holding periods from shifted schedules as dependent observations.
+
+See [session timing and persistent downside](KRX_SESSION_EDGE.md) for offline follow-up measurements.
