@@ -226,6 +226,8 @@ def test_fsc_replay_uses_reported_value_and_exchange_base_with_release_lag(tmp_p
     assert p['liquid_sectors']['net'] == pytest.approx(round_trip_multiplier(0) - 1)
     t = days.tolist().index(p['as_of'])
     assert p['sector_features_through'] == days[t - 1]
+    assert p['last_sector_training_exit'] == days[t - 21]
+    assert p['last_sector_training_exit'] < p['as_of']
     # A print from decision day has not been released. It must not change the basket.
     lines[t * len(codes) + 1] = lines[t * len(codes) + 1].replace('10000,55000,790000000,10000,0,0',
                                                               '14000,55000,790000000,14000,4000,40')
@@ -256,3 +258,17 @@ def test_invalid_fsc_never_falls_back_to_legacy(tmp_path, invalid):
         (tmp_path / 'sector-fsc.csv').write_text('altered')
     with pytest.raises(ValueError, match='ambiguous|non-session|invalid FSC|digest'):
         replay(tmp_path)
+
+
+def test_exchange_chain_restarts_at_first_print_after_gap(tmp_path):
+    from app.krx_archive.replay_models import _fsc_prices
+    _sample(tmp_path, 200)
+
+    _seal_fsc(tmp_path, [
+        f'{day},069500,KR7069500007,{px},{px},{px},{px},100,1000000,{px},0,0.00\n'
+        for day, px in [('20140102', 10000), ('20140103', 9000), ('20140107', 8500)]
+    ])
+    days, opened, close, *_ = _fsc_prices(tmp_path / 'sector-fsc.csv', np.array(['069500']))
+    assert days[2] == date(2014, 1, 6)
+    for series in (opened, close):
+        np.testing.assert_allclose(series[:, 0], [10000, 10000, np.nan, 8500])

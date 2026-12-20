@@ -361,6 +361,9 @@ or missed session can leave a gap. Never use a later snapshot to fill it.
   with the published percent to half a hundredth of a percentage point.
   The [sector replay](KRX_MODEL_REPLAY.md#etf-basis-and-timing) uses this
   base for returns. Never infer intraday capacity from full-day totals.
+  Reuse historical snapshots with all required original fields. If one of
+  trPrc, vs or fltRt is missing, recover the original observation separately
+  or leave a gap. Do not rerun Core or agents for missing research inputs.
   Keep the series separate from adjusted prices and broker volumes. The
   usual session exclusions still apply during research replay.
 

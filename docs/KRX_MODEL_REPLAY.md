@@ -8,7 +8,8 @@ Use `sector-fsc.csv` for new FSC snapshots or `sector.npz` for legacy runs. See 
 [archive format](KRX_RESEARCH_ARCHIVE.md). Each legacy sector column follows the
 symbol order in its CSV. Its date-major arrays are open, close, validity and
 daily turnover proxy under keys `o`, `mark`, `ok` and `dv`, with session dates
-in `d`. Exclude the broad-market funds 069500, 102110 and 229200 from sector selection.
+in `d`. FSC excludes the broad-market funds 069500, 102110 and 229200.
+Legacy runs retain the original exclusions of 069500 and 229200.
 
 ```sh
 umask 077
@@ -37,7 +38,9 @@ basDt,srtnCd,isinCd,mkp,hipr,lopr,clpr,trqu,trPrc,nav,vs,fltRt
 
 Include SHA-256 entries for all four inputs. Every symbol needs a stable ISIN
 and at least one valid quote. Exclude rejected rows. Missing sessions remain
-gaps. Use the raw close for the price floor and actual full-day KRW value
+gaps. Restart each chain at the next raw quote. A gap during a holding
+period prevents a resolved label, and eligibility requires a new continuous
+window. Use the raw close for the price floor and actual full-day KRW value
 (`trPrc`) for historical liquidity. Full-day volume can include after-hours
 blocks. It gives no assurance of size available at the open.
 
@@ -50,7 +53,8 @@ is `legacy_panel`. Compare only calendar-matched eligible windows.
 
 For an evening decision on T, sector features end on the prior session.
 Report this date as `sector_features_through`. A sector outcome ending on T
-also waits until the T+1 release before training. T and subsequent prices
+also waits until the T+1 release before training. Check
+`last_sector_training_exit` against the feature cutoff. T and subsequent prices
 can be used for retrospective entry and exit checks. The lag models ordinary
 publication, without proof of historical availability, delayed releases or
 vintage revisions. Keep these replays offline.

@@ -107,7 +107,7 @@ def _usable(name: str, row: dict) -> bool:
 
 
 def validate_and_enrich_etf(row: dict) -> bool:
-    """Validate the exchange print, including ex-date reference and whole-day value."""
+    """Validate a full-day print and add base_price_krw and premium_pct in place on success."""
     if (
         not all(isinstance(row.get(k), str) for k in _FIELDS['etf'].split())
         or not re.fullmatch(r'KR7[A-Z0-9]{6}[0-9]{3}', row['isinCd'])

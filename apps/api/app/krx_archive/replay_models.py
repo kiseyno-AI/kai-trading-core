@@ -19,6 +19,8 @@ from app.market.symbol_codes import is_canonical_krx_short_code
 from .daily_fsc import validate_and_enrich_etf
 from .sessions import trading_days
 
+_QUARANTINED_SESSION = date(2026, 7, 23)
+
 
 @dataclass
 class Panel:
@@ -69,16 +71,17 @@ def _fsc_prices(path: Path, funds: np.ndarray):
     for (day, code), values in records.items():
         if day not in ix:
             raise ValueError('non-session FSC quote')
-        if day != date(2026, 7, 23):
+        if day != _QUARANTINED_SESSION:
             prices[ix[day], by_code[code]] = values
     opened, close, base, value = prices.transpose(2, 0, 1)
     # Forward chain. Today's adjusted close / yesterday's adjusted close
     # equals today's raw close / exchange base, including ex-distribution days.
-    factor = np.ones_like(close)
-    np.divide(close[:-1], base[1:], out=factor[1:],
-              where=np.isfinite(close[:-1]) & np.isfinite(base[1:]))
+    scale = np.ones_like(close)
     with np.errstate(over='raise', under='raise'):
-        scale = np.cumprod(factor, axis=0)
+        for i in range(1, len(days)):
+            # Leave scale at one on either side of a hole. No assumed reset across it.
+            continuous = np.isfinite(close[i - 1]) & np.isfinite(base[i])
+            np.divide(close[i - 1] * scale[i - 1], base[i], out=scale[i], where=continuous)
     return days, opened * scale, close * scale, np.isfinite(close), value, close
 
 
@@ -117,8 +120,8 @@ def _load(root: Path):
     ok = ((o > 0) & (c > 0) & (low > 0) & (v > 0) & np.isfinite(v) & np.isfinite(h)
           & (h >= np.maximum(o, c) * .999) & (low <= np.minimum(o, c) * 1.001) & (h >= low))
     # Preserve elapsed sessions, including the quarantined day, without using the bad observations.
-    if date(2026, 7, 23) in dates:
-        bad = dates.index(date(2026, 7, 23))
+    if _QUARANTINED_SESSION in dates:
+        bad = dates.index(_QUARANTINED_SESSION)
         ok[bad] = False
         o[bad] = np.nan
     c[~ok] = np.nan
@@ -135,13 +138,14 @@ def _load(root: Path):
             or dates[0] > days[0] or dates[-1] < days[-1] or ok.dtype != bool
             or any(a.shape != (len(days), len(funds)) for a in (o, c, ok, dv))):
         raise ValueError('invalid sector axes')
-    industries = ~np.isin(funds, ['069500', '102110', '229200'])
+    benchmarks = ['069500', '102110', '229200'] if fsc else ['069500', '229200']
+    industries = ~np.isin(funds, benchmarks)
     if set(funds[industries]) & set(stocks.codes):
         raise ValueError('stock and sector samples overlap')
     valid = (ok & (c > 0) & (o > 0) & (dv > 0)
              & np.isfinite(dv) & np.isfinite(c) & np.isfinite(o))
-    if date(2026, 7, 23) in days:
-        bad = days.index(date(2026, 7, 23))
+    if _QUARANTINED_SESSION in days:
+        bad = days.index(_QUARANTINED_SESSION)
         valid[bad] = False
         o[bad] = np.nan
     sectors = Panel(funds[industries], o[:, industries],
@@ -359,8 +363,7 @@ def replay(root: Path, *, start=date(2018, 1, 1), slippage_bps=15., latest_risk=
     friction = round_trip_multiplier(slippage_bps)
     dates, stocks, sectors, offset, hashes, excluded = _load(root)
     stock_history: list[tuple[np.ndarray, np.ndarray]] = []
-    sector_history: list[tuple[np.ndarray, np.ndarray]] = []
-    last_fund_exit = -1
+    sector_history: list[tuple[int, np.ndarray, np.ndarray]] = []
     market_history: list[tuple[np.ndarray, np.ndarray]] = []
     last_exit = None
     periods = []
@@ -382,9 +385,9 @@ def replay(root: Path, *, start=date(2018, 1, 1), slippage_bps=15., latest_risk=
             sector_leg = liquid_fund = baseline = matched = combined = None
             recovered = recovered_reference = sector_validation = None
             # The previous basket may have exited today, before its FSC print is available.
-            known = sector_history[:-1] if last_fund_exit > t - sectors.release_lag else sector_history
+            known = [(end, x, y) for end, x, y in sector_history if end <= t - sectors.release_lag][-_HISTORY:]
             if fund is not None and len(known) >= _MIN_FIT:
-                excess = _predict(known[-_HISTORY:], fund.features)[:, 0]
+                excess = _predict([(x, y) for _, x, y in known], fund.features)[:, 0]
                 sector_leg = _basket(fund, excess, 3, friction)
                 liquid_fund = _basket(fund, fund.features[:, -1], 3, friction)
                 if fund.training.sum() >= 3:
@@ -406,6 +409,7 @@ def replay(root: Path, *, start=date(2018, 1, 1), slippage_bps=15., latest_risk=
                 gap |= not np.isfinite(sectors.close[j + 1:j + _STEP + 1]).any(axis=1).all()
             periods.append(dict(
                 market_data_gap=gap,
+                last_sector_training_exit=str(dates[known[-1][0]]) if sector_leg is not None else None,
                 sector_features_through=str(dates[t - sectors.release_lag]) if fund is not None else None,
                 as_of=str(dates[t]), enter=str(dates[t + 1]), exit=str(dates[t + _STEP]),
                 last_training_exit=str(last_exit), stocks=stock_leg, sectors=sector_leg,
@@ -428,8 +432,7 @@ def replay(root: Path, *, start=date(2018, 1, 1), slippage_bps=15., latest_risk=
             last_exit = dates[t + _STEP]
         if fund is not None and fund.training.sum() >= 3:
             y = fund.outcomes[fund.training, 2:3]
-            last_fund_exit = t + _STEP
-            sector_history.append((fund.features[fund.training], y - y.mean()))
+            sector_history.append((t + _STEP, fund.features[fund.training], y - y.mean()))
     comparison = _compare(periods)
     result = dict(status='research_only' if comparison['matched_periods'] else 'insufficient_history',
                 start=str(start), slippage_bps=slippage_bps, input_sha256=hashes,

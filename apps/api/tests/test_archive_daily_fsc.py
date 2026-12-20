@@ -236,3 +236,11 @@ def test_invalid_exchange_evidence_is_quarantined_independently(tmp_path, key_fi
                          fetch=Mock(return_value=envelope([ETF, bad])))
     assert (result['rows'], result['review']) == (1, 1)
     assert json.loads((tmp_path / 'review.json').read_bytes()) == [bad]
+
+
+def test_verified_flat_quote_uses_own_close_as_reference(tmp_path, key_file):
+    row = dict(ETF, vs='0', fltRt='0.00')
+    collect_fsc(tmp_path, MONDAY, name='etf', credentials=key_file,
+                fetch=Mock(return_value=envelope([row])))
+    actual, = json.loads((tmp_path / 'rows.json').read_bytes())
+    assert actual['base_price_krw'] == 10500
