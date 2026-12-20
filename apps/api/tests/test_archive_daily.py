@@ -226,3 +226,28 @@ def test_invalid_cached_clock_does_not_suppress_other_sources(session, monkeypat
     assert daily.main(['--live', str(live), '--archive', str(root)]) == 1
     assert 'documents-index' in json.loads((clock.parent / 'status.json').read_bytes())['failures']
     daily.collect_industry.assert_called_once()
+
+
+def test_optional_delayed_fsc_snapshot_is_additive_and_does_not_replay_saved_providers(session, monkeypatch):
+    live, root, _ = session
+    old = Mock(return_value={'ok': True})
+    for job in ('collect_kind', 'collect_dart', 'collect_industry'):
+        monkeypatch.setattr(daily, job, old)
+    args = ['--live', str(live), '--archive', str(root)]
+    assert daily.main(args) == 0 and old.call_count == 3
+    credentials = root / 'fsc.env'
+    credentials.write_text('FSC_SERVICE_KEY=mock-portal-key')
+    credentials.chmod(0o600)
+    args.extend(['--fsc-credentials', str(credentials)])
+    fetch = Mock(return_value=json.dumps({'response': {
+        'header': {'resultCode': '00'}, 'body': {'items': '', 'totalCount': 0, 'pageNo': 1, 'numOfRows': 10000}
+    }}).encode())
+    monkeypatch.setattr(daily.Requests, '_fetch', fetch)
+    assert daily.main(args) == 1
+    assert daily.main(args) == 1
+    assert old.call_count == 3 and fetch.call_count == 6
+    assert all(c.args[0] == 'fsc' and c.args[2]['basDt'] == '20261217' for c in fetch.call_args_list)
+    status = json.loads((root / '2026-12-18/status.json').read_bytes())
+    assert status['completed'] == 6
+    assert set(status['failures']) == {'fsc-basic', 'fsc-stat', 'fsc-etf'}
+    assert not any(b'mock-portal-key' in p.read_bytes() for p in root.rglob('*.json'))

@@ -25,6 +25,8 @@ from . import access
 from .analyst_evidence import annual_panel
 from .daily_broker import collect_estimate, collect_mergers, collect_opinions
 from .daily_distributions import distribution_rows
+from .daily_fsc import OPERATIONS as FSC_OPERATIONS
+from .daily_fsc import collect_fsc
 from .daily_industry import collect_industry
 from .daily_public import collect_dart, collect_kind
 from .openapi import idle_snapshot
@@ -136,7 +138,7 @@ def run(live: Path, root: Path, jobs) -> dict:
 
 
 # Local ceilings, including unsuccessful attempts. The broker additionally uses Core's shared limiter.
-LIMITS = {'kind': 6, 'dart': 90, 'documents': 60, 'industry': 20, 'kis': 170}
+LIMITS = {'kind': 6, 'dart': 90, 'documents': 60, 'industry': 20, 'kis': 170, 'fsc': 24}
 PUBLIC = {
     'kind.krx.co.kr': 'kind', 'dart.fss.or.kr': 'dart',
     'ec.europa.eu': 'industry', 'sdmx.oecd.org': 'industry', 'www.index.go.kr': 'industry',
@@ -216,7 +218,7 @@ def _invalid_index(_directory, _day):
     raise ValueError('invalid cached disclosure index')
 
 
-def collectors(folder, day, *, live, symbols):
+def collectors(folder, day, *, live, symbols, fsc_credentials=None):
     requests = Requests(live, folder.parent, day)
     source = folder.parent / 'incoming' / f'{day}.csv'
     if source.exists():
@@ -250,6 +252,11 @@ def collectors(folder, day, *, live, symbols):
             yield f'kis-opinion-{symbol}', partial(collect_opinions, symbol=symbol, guard=guard)
             yield f'kis-estimate-{symbol}', partial(collect_estimate, symbol=symbol, guard=guard)
 
+    if fsc_credentials:
+        for name in FSC_OPERATIONS:
+            yield f'fsc-{name}', partial(collect_fsc, name=name, credentials=fsc_credentials,
+                                        fetch=partial(requests._fetch, 'fsc'))
+
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -257,6 +264,7 @@ def main(argv=None) -> int:
     parser.add_argument('--archive', type=Path, required=True)
     parser.add_argument('--credentials', type=Path)
     parser.add_argument('--symbols', type=Path)
+    parser.add_argument('--fsc-credentials', type=Path)
     args = parser.parse_args(argv)
     if _session(args.live) is None:
         return 0
@@ -276,7 +284,7 @@ def main(argv=None) -> int:
                    'KIS_SHARED_REST_REAL_INTERVAL_SECONDS'}
         os.environ.update({k: v for k, v in dotenv_values(path, interpolate=False).items()
                            if k in allowed and v})
-    jobs = partial(collectors, live=args.live, symbols=symbols)
+    jobs = partial(collectors, live=args.live, symbols=symbols, fsc_credentials=args.fsc_credentials)
     result = run(args.live, args.archive, jobs)
     print(json.dumps(result, sort_keys=True))
     return int(result['status'] == 'partial')
