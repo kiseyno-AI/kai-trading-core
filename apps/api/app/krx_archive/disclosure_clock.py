@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import json
+import re
 from collections import Counter
 from collections.abc import Iterable
 from datetime import date
 from hashlib import sha256
 from html.parser import HTMLParser
-import json
 from pathlib import Path
-import re
 
 from .history import read_archive
 from .sessions import FIRST_DAY, trading_days, xkrx
@@ -26,6 +26,8 @@ class _DisclosureList(HTMLParser):
         self.in_table = False
         self.closed = False
         self.link = ''
+        self.spac_issuer = False
+        self.spac_links: set[str] = set()
 
     def handle_starttag(self, tag, attrs):
         if tag == 'table' and dict(attrs).get('class') == 'tbList':
@@ -53,13 +55,20 @@ class _DisclosureList(HTMLParser):
         if tag in ('th', 'td'):
             if not self.rows:
                 raise ValueError('unscoped disclosure cell')
+            if len(self.rows[-1]) == 1:
+                issuer = ''.join(self.cell.split())
+                self.spac_issuer = bool(re.search(r'(?:기업인수목적|스팩)(?:[0-9]+호)?(?:주식회사)?$', issuer))
+            elif len(self.rows[-1]) == 2 and self.spac_issuer:
+                title = ''.join(self.cell.split())
+                if re.fullmatch(r'(?:\[[^]]*정정\])?(?:사업|반기|분기)보고서(?:\([0-9]{4}\.[0-9]{2}\))?', title):
+                    self.spac_links.add(self.link)
             self.rows[-1].append(self.link or self.cell.strip())
         elif tag == 'table':
             self.closed = True
             self.in_table = False
 
 
-def _read_page(raw: bytes):
+def _read_page(raw: bytes, spac_links: set[str] | None = None):
     markup = raw.decode('utf-8')
     parser = _DisclosureList()
     parser.feed(markup)
@@ -82,6 +91,8 @@ def _read_page(raw: bytes):
     if (total != footer[0][2] or pages != (count + 99) // 100 or not 1 <= index <= pages
             or len(parser.rows) - 1 != expected):
         raise ValueError('inconsistent disclosure page size')
+    if spac_links is not None:
+        spac_links.update(parser.spac_links)
     return section, date(int(year), int(month), int(day)), count, index, parser.rows[1:]
 
 
@@ -96,55 +107,72 @@ def _previous_session_prefix(receipt: str, day: date, hm: str) -> bool:
             and trading_days(prior, day) == [prior, day])
 
 
+def read_clock_page(raw: bytes, seen: set[str]) -> tuple[dict, list[dict], list[str]]:
+    """Validate one list against the batch's receipt IDs, retaining no submitter names."""
+    if len(raw) > 2 * 1024**2:
+        raise ValueError('invalid disclosure page')
+    spac_links: set[str] = set()
+    spac_receipts = []
+    section, day, total, index, rows = _read_page(raw, spac_links)
+    source = {'section': section, 'day': day.isoformat(), 'total': total, 'page': index, 'rows': len(rows),
+              'sha256': sha256(raw).hexdigest()}
+    clocks: list[dict] = []
+    for hm, company, report, _, received, _ in rows:
+        corp = re.match(r"javascript:openCorpInfoNew\('([0-9]{8})',", company)
+        number = re.fullmatch(r'/dsaf001/main\.do\?rcpNo=([0-9]{14})', report)
+        if not corp or not number:
+            raise ValueError('invalid disclosure identifiers')
+        if not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', hm):
+            raise ValueError('invalid disclosure time')
+        receipt = number[1]
+        if receipt in seen:
+            raise ValueError('duplicate receipt')
+        seen.add(receipt)
+        previous = not receipt.startswith(day.strftime('%Y%m%d'))
+        if (received != day.strftime('%Y.%m.%d')
+                or (previous and not _previous_session_prefix(receipt, day, hm))):
+            continue
+        clocks.append({'receipt_no': receipt, 'corp_code': corp[1], 'displayed_minute_kst': f'{day}T{hm}+09:00'})
+        if previous:
+            clocks[-1]['previous_session_prefix'] = True
+        if report in spac_links:
+            spac_receipts.append(receipt)
+    return source, clocks, spac_receipts
+
+
 def audit_clocks(archive: Path, pages: Iterable[Path]) -> dict:
     """Match times to sealed filing identities without updating any financial data."""
     matches = []
     skipped: Counter[str] = Counter()
     sources = []
-    seen = set()
+    seen: set[str] = set()
     page_keys = set()
-    sizes: dict[tuple[str, date], int] = {}
+    sizes: dict[tuple[str, str], int] = {}
     with read_archive(archive / 'filings.sqlite3') as db:
         for page in pages:
             if page.is_symlink() or not page.is_file() or page.stat().st_size > 2 * 1024**2:
                 raise ValueError('invalid disclosure page')
             raw = page.read_bytes()
-            section, day, total, index, rows = _read_page(raw)
+            source, clocks, _ = read_clock_page(raw, seen)
+            section, day, index = source['section'], source['day'], source['page']
             if (section, day, index) in page_keys:
                 raise ValueError('duplicate disclosure page')
             page_keys.add((section, day, index))
-            if sizes.setdefault((section, day), total) != total:
+            if sizes.setdefault((section, day), source['total']) != source['total']:
                 raise ValueError('disclosure count changed within batch')
-            sources.append(dict(section=section, day=day.isoformat(), total=total, page=index, rows=len(rows),
-                                sha256=sha256(raw).hexdigest()))
-            for hm, company, report, _, received, _ in rows:
-                corp = re.match(r"javascript:openCorpInfoNew\('([0-9]{8})',", company)
-                number = re.fullmatch(r'/dsaf001/main\.do\?rcpNo=([0-9]{14})', report)
-                if not corp or not number:
-                    raise ValueError('invalid disclosure identifiers')
-                if not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', hm):
-                    raise ValueError('invalid disclosure time')
-                receipt = number[1]
-                if receipt in seen:
-                    raise ValueError('duplicate receipt')
-                seen.add(receipt)
-                previous = not receipt.startswith(day.strftime('%Y%m%d'))
-                if (received != day.strftime('%Y.%m.%d')
-                        or (previous and not _previous_session_prefix(receipt, day, hm))):
-                    skipped['date_conflict'] += 1
-                    continue
+            sources.append(source)
+            if len(clocks) < source['rows']:
+                skipped['date_conflict'] += source['rows'] - len(clocks)
+            for clock in clocks:
                 event = db.execute(
                     'SELECT symbol FROM filing_events WHERE receipt_no=? AND corp_code=? AND receipt_date=?',
-                    (receipt, corp[1], day.isoformat()),
+                    (clock['receipt_no'], clock['corp_code'], day),
                 ).fetchone()
                 if not event or not event[0]:
                     skipped['unmatched'] += 1
                     continue
-                matches.append(dict(receipt_no=receipt, corp_code=corp[1], symbol=event[0],
-                                    displayed_minute_kst=f'{day}T{hm}+09:00'))
-                if previous:
-                    matches[-1]['previous_session_prefix'] = True
-    return dict(matches=matches, skipped=dict(skipped), pages=sources)
+                matches.append(dict(clock, symbol=event[0]))
+    return {'matches': matches, 'skipped': dict(skipped), 'pages': sources}
 
 
 if __name__ == '__main__':
