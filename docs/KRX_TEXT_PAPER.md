@@ -81,3 +81,5 @@ For exploratory timing, etf_paths takes a periods-by-strategies weight matrix,
 one ETF open per period and periods-by-days closing marks. Freeze weights before
 each open. Never treat staggered paths as independent trials or select the best
 of many in-sample signals for trading. No scheduled command consumes the trials.
+
+See [the independent daily KODEX 200 comparison](KRX_FORWARD_ETF.md) for the forward-only accounts.
