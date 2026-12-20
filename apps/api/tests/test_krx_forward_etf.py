@@ -1,0 +1,247 @@
+import pytest
+
+from app.krx_archive.forward_etf import accounts, mark
+
+
+def test_separate_cash_and_staggered_open_fills_marked_from_initial_capital():
+    book = accounts()
+    signals = {'trend': .5, 'breadth': .25, 'regime': .75}
+    mark(book, 0, signals, 100., 120.)
+    full = book['hold']['nav']
+    assert full == pytest.approx(120 / (100 * 1.0015 * 1.00003505814))
+    for name, fraction in [('hold5', .2), ('hold20', .05), ('trend5', .1),
+                           ('trend20', .025), ('regime5', .15), ('breadth20', .0125)]:
+        assert book[name]['nav'] == pytest.approx(1. + fraction * (full - 1.))
+    mark(book, 1, None, 95., 90.)
+    assert book['hold']['mdd'] == pytest.approx(-.25)
+    assert book['hold']['nav'] == pytest.approx(full * .75)
+    assert book['hold5']['nav'] == pytest.approx(.8 + full * .75 * .2)
+
+
+def test_weight_uses_lagged_index_for_controls_and_full_close_for_regime():
+    from app.krx_archive.forward_etf import targets
+    sample = {'lead': [0., .04, .08], 'semis': [-.08, -.04, 0.]}
+    bull = targets([100.] * 200 + [110.], .30, .1, -.07, sample)
+    assert (bull['trend'], bull['breadth'], bull['regime']) == (1., .75, .75)
+    bear = targets([100.] * 200 + [90.], .40, .07, 0., sample)
+    assert (bear['trend'], bear['regime']) == (1., .75)
+    weak = targets([100.] * 199 + [95., 90.], .61, 0., 0., sample)
+    assert (weak['trend'], weak['breadth'], weak['regime']) == (.5, .75, .5)
+
+
+def test_stock_counts_exclude_nontrading_series_jumps_and_incomplete_windows():
+    from app.krx_archive.forward_etf import participation
+
+    rows = [{'KOSPI-1': 100 + i, 'KOSPI-2': 100, 'KOSDAQ-3': 200 - i,
+             'KOSDAQ-4': 200 if i < 50 else 400 + i} for i in range(61)]
+    assert participation(rows, minimum=1) == (.5, -1.)
+    with pytest.raises(ValueError, match='incomplete board'):
+        participation(rows, minimum=2)
+    del rows[50]['KOSDAQ-3']
+    with pytest.raises(ValueError):
+        participation(rows, minimum=1)
+
+
+def test_reject_stale_or_conflicting_sessions_and_use_official_change():
+    from datetime import date
+
+    from app.krx_archive.forward_prices import parse_prices
+
+    day = date(2026, 12, 18)
+    index = 'Date,Open,Close,High,Low\n2026-12-18,100,101,102,99\n'
+    quotes = [{'localTradedAt': '2026-12-18', 'openPrice': '10,020', 'highPrice': '10,100',
+               'lowPrice': '9,990', 'closePrice': '10,050', 'compareToPreviousClosePrice': '50',
+               'accumulatedTradingVolume': 180, 'compareToPreviousPrice': {'code': '2'}}]
+    assert parse_prices(day, index, quotes, quotes) == pytest.approx((101., 10020, 10050, .005))
+    for bad in ([], quotes * 2, [{**quotes[0], 'localTradedAt': '2026-12-17'}],
+                [{**quotes[0], 'closePrice': '0'}]):
+        with pytest.raises(ValueError):
+            parse_prices(day, index, quotes, bad)
+    with pytest.raises(ValueError):
+        parse_prices(day, index.replace('12-18', '12-17'), quotes, quotes)
+
+
+@pytest.fixture()
+def replay(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from datetime import datetime
+
+    from app.krx_archive import forward_job as job
+    from app.krx_archive.access import KST
+
+    def stocks(n):
+        return {f'{board}-{i:06d}': 1000 + n for i in range(360) for board in ('KOSPI', 'KOSDAQ')}
+
+    seed = json.dumps({'last': '2026-12-17', 'stocks': [stocks(i) for i in range(60)],
+                       'index': [90.] * 200, 'returns': [0.] * 19, 'history': [[2025, .1, -.1]]}).encode()
+    (tmp_path / 'seed.json').write_bytes(seed)
+    monkeypatch.setattr(job, 'idle_snapshot', lambda _: {'active': False})
+    monkeypatch.setattr(job, 'stock_closes', lambda d: (stocks(60 + d.day), {}))
+    monkeypatch.setattr(job, 'public_prices', lambda d: (80., 100, 110, .01))
+
+    def tick(iso):
+        monkeypatch.setattr(job, 'now', lambda: datetime.fromisoformat(iso).replace(tzinfo=KST))
+        return job.run(tmp_path, tmp_path, tmp_path, hashlib.sha256(seed).hexdigest())
+
+    return job, tick, lambda: json.loads((tmp_path / 'ledger.json').read_text())
+
+
+def test_friday_plan_persists_until_monday_and_duplicate_run_cannot_trade_twice(replay, tmp_path):
+    _job, tick, read = replay
+    tick('2026-12-18T23:00')
+    assert read()['records'] == []
+    assert read()['next'] == '2026-12-21'
+    tick('2026-12-20T03:00')
+    tick('2026-12-21T06:30')
+    assert read()['records'] == []
+    tick('2026-12-21T23:00')
+    ledger = read()
+    assert ledger['records'][0]['accounts']['trend20']['weight'] == 1.
+    assert ledger['signals']['trend'] == .5
+    (tmp_path / 'comparison.json').unlink()
+    tick('2026-12-22T03:00')
+    assert ledger == read()
+    assert (tmp_path / 'comparison.json').exists()
+
+
+def test_late_data_cannot_buy_retroactively_and_missing_input_does_not_advance(replay, monkeypatch):
+    job, tick, read = replay
+    tick('2026-12-21T23:00')
+    with monkeypatch.context() as patch:
+        patch.setattr(job, 'stock_closes', lambda _: ({}, {}))
+        assert tick('2026-12-22T02:00') != 'updated'
+        assert read()['last'] == '2026-12-18'
+    tick('2026-12-22T03:30')
+    assert read()['records'] == []
+    assert read()['next'] == '2026-12-22'
+    tick('2026-12-22T22:30')
+    assert read()['records'][0]['day'] == '2026-12-22'
+    tick('2026-12-24T23:00')
+    tick('2026-12-25T02:00')
+    assert read()['records'][-1]['accounts']['trend5']['weight'] is None
+    assert read()['next'] == '2026-12-28'
+
+
+def test_busy_offline_or_budget_exhausted_never_writes_a_fake_close(replay, monkeypatch, tmp_path):
+    job, tick, _read = replay
+    calls = []
+
+    def unready(day):
+        calls.append(day)
+        raise ValueError('no quote')
+
+    monkeypatch.setattr(job, 'public_prices', unready)
+    with monkeypatch.context() as patch:
+        patch.setattr(job, 'idle_snapshot', lambda _: None)
+        tick('2026-12-19T02:00')
+        assert not calls
+    for t in ('02:00', '02:15', '03:00', '04:00', '05:00', '06:00'):
+        tick('2026-12-19T' + t)
+    assert len(calls) == 4
+    assert not (tmp_path / 'ledger.json').exists()
+
+
+def test_catch_up_prefers_dated_local_receipt_and_never_replaces_missing_data_with_zero(replay, tmp_path, monkeypatch):
+    import json
+
+    job, tick, read = replay
+    folder = tmp_path / '2026-12-21' / 'fsc-etf'
+    folder.mkdir(parents=True)
+    row = {'basDt': '20261218', 'mkp': '100', 'hipr': '110', 'lopr': '95', 'clpr': '101',
+           'trqu': '20', 'vs': '-2', 'bssIdxClpr': '89', 'bssIdxIdxNm': '코스피 200'}
+    (folder / 'rows.json').write_text(json.dumps([{**row, 'srtnCd': k} for k in ('069500', '091160')]))
+    monkeypatch.setattr(job, 'public_prices', lambda _: pytest.fail('unexpected HTTP'))
+    receipt = folder / 'receipt.json'
+    receipt.write_text(json.dumps({'source_day': '2026-12-17'}))
+    assert tick('2026-12-18T22:00') == 'waiting_ValueError'
+    receipt.write_text(json.dumps({'source_day': '2026-12-18'}))
+    assert tick('2026-12-18T23:00') == 'updated'
+    assert read()['source'] == 'fsc'
+    assert read()['returns'][-1] == pytest.approx(-2 / 103)
+
+
+def test_hold_sleeve_skipped_on_a_late_day_only_enters_once():
+    book = accounts()
+    signals = {'trend': .5, 'breadth': .25, 'regime': .75}
+    for i in range(42):
+        mark(book, i, None if i == 1 else signals, 100 + i, 100 + i)
+    for period in (5, 20):
+        acct = book[f'hold{period}']
+        assert acct['weight'] is None
+        assert acct['sleeves'][1][1] == pytest.approx(1 / period / (101 + period) / 1.0015 / 1.00003505814)
+
+
+def test_crash_during_publication_rebuilds_report_without_another_fill(replay, monkeypatch):
+    job, tick, read = replay
+    tick('2026-12-18T23:00')
+    with monkeypatch.context() as patch:
+        def fail(*args):
+            raise OSError('disk full')
+        patch.setattr(job, '_publish', fail)
+        with pytest.raises(OSError):
+            tick('2026-12-21T23:00')
+    before = read()
+    assert len(before['records']) == 1
+    tick('2026-12-22T02:00')
+    assert before == read()
+
+
+def test_single_bad_cap_can_be_excluded_but_more_than_one_percent_per_board_blocks():
+    from app.krx_archive.forward_prices import validated_closes
+
+    rows = [('KOSPI', f'{i:06d}', '100', '3', '5', '500') for i in range(99)]
+    missing = ('KOSPI', '000099', '100', '3', '5', '501')
+    valid, exclusions = validated_closes([*rows, missing])
+    assert len(valid) == 99 and exclusions == {'KOSPI': 1}
+    with pytest.raises(ValueError):
+        validated_closes([*rows[:-1], missing])
+    with pytest.raises(ValueError):
+        validated_closes([*rows, rows[0]])
+
+
+def test_falling_change_is_signed_and_checked_against_direction():
+    from datetime import date
+
+    from app.krx_archive.forward_prices import parse_prices
+
+    day = date(2026, 12, 18)
+    index = 'Date,Close,High,Low\n2026-12-18,790.88,795,782\n'
+    row = {'localTradedAt': '2026-12-18', 'openPrice': '92,885', 'highPrice': '95,185',
+           'lowPrice': '91,265', 'closePrice': '91,800.0', 'accumulatedTradingVolume': 2074145,
+           'compareToPreviousClosePrice': '-1,000', 'compareToPreviousPrice': {'code': '5'}}
+    assert parse_prices(day, index, [row], [row])[-1] == pytest.approx(-1000 / 92800)
+    with pytest.raises(ValueError):
+        parse_prices(day, index, [row], [{**row, 'compareToPreviousClosePrice': '1,000'}])
+
+    for meta in (None, {}, [], {'code': None}, '5'):
+        with pytest.raises(ValueError, match='direction'):
+            parse_prices(day, index, [row], [{**row, 'compareToPreviousPrice': meta}])
+    del row['compareToPreviousPrice']
+    with pytest.raises(ValueError, match='direction'):
+        parse_prices(day, index, [row], [row])
+
+
+def test_unexpected_seed_fields_cannot_inject_a_plan(tmp_path):
+    import hashlib
+
+    from app.krx_archive.forward_job import _load
+
+    raw = b'{"version": 1, "timely":true}'
+    (tmp_path / 'seed.json').write_bytes(raw)
+    with pytest.raises(ValueError, match='seed'):
+        _load(tmp_path / 'ledger.json', hashlib.sha256(raw).hexdigest())
+
+
+def test_timer_does_no_work_out_of_hours_even_on_weekends(replay, monkeypatch, tmp_path):
+    import sys
+
+    job, tick, _read = replay
+    tick('2026-12-20T16:00')
+    monkeypatch.setattr(sys, 'argv', ['forward', '--root', str(tmp_path), '--archive', str(tmp_path),
+                                     '--live', str(tmp_path), '--seed-sha', 'test'])
+    monkeypatch.setattr(job, 'run', lambda **kwargs: pytest.fail('outside the timer window'))
+    job.main()
+    with pytest.raises(SystemExit, match='initial weekend'):
+        monkeypatch.setattr(sys, 'argv', [*sys.argv, '--prime'])
+        job.main()
