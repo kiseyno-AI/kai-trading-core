@@ -12,7 +12,7 @@ from email.utils import parsedate_to_datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Iterable, Mapping
-from urllib.parse import parse_qsl, quote, quote_plus, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 import httpx
@@ -208,7 +208,8 @@ def _upstream_secret_values(
             if _is_sensitive_key(str(key)):
                 items = value if isinstance(value, (list, tuple)) else (value,)
                 values.extend(str(item) for item in items if item is not None)
-    return tuple(values)
+    # HTTPX exposes a decoded path even if a caller supplied an escaped credential.
+    return (*values, *(unquote(v) for v in values if v and '%' in v))
 
 
 def redact_url(url: str, *, secret_values: Iterable[str] | None = None) -> str:
@@ -407,6 +408,9 @@ async def request_with_audit(
         request_headers['X-Request-ID'] = get_request_id() or ''
 
     request = client.build_request(method, url, headers=request_headers, params=params, json=json_body)
+    if not settings.upstream_http_logging_enabled:
+        return await client.send(request)
+
     secrets = _upstream_secret_values(
         str(request.url),
         headers=request.headers,
@@ -425,15 +429,22 @@ async def request_with_audit(
         raise
     finally:
         duration_ms = (time.perf_counter() - started_at) * 1000
-        sanitized_url = redact_url(str(request.url), secret_values=secrets)
+        # Redaction may invalidate the port. Never parse the masked URL.
+        path = _redact_secret_values(request.url.path, secrets)
+        audit_url = str(request.url)
+        if path != request.url.path:
+            # Mixed escapes can hide a secret from a literal search of the URL.
+            parts = urlsplit(audit_url)
+            audit_url = parts._replace(path=quote(path, safe='/[]')).geturl()
+            secrets += (parts.path,)
         payload = {
             'event': 'upstream_request',
             'request_id': get_request_id(),
             'service': service,
             'method': request.method,
-            'url': sanitized_url,
+            'url': redact_url(audit_url, secret_values=secrets),
             'target_host': request.url.host,
-            'path': httpx.URL(sanitized_url).path,
+            'path': path,
             'request_headers': sanitize_headers(request.headers),
             'request_content_length': _request_content_length(request),
             'request_content_type': request.headers.get('content-type'),
@@ -445,8 +456,7 @@ async def request_with_audit(
             'error_message': _redact_secret_values(exception_message(error), secrets) if error else None,
         }
         if (
-            settings.upstream_http_logging_enabled
-            and service == 'kis'
+            service == 'kis'
             and response is not None
             and response.status_code >= 400
             and len(response.content) <= _MAX_KIS_ERROR_BODY_BYTES
