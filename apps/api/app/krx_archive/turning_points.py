@@ -302,15 +302,20 @@ def forecast(panel, *, features=FEATURES, percent=5, horizon=20, lead=5, limit=3
     return signals.reset_index(drop=True), pd.concat(selections, ignore_index=True)
 
 
-def _logistic(x, labels, train_end, stop):
-    train = x[25 : train_end - 20]
-    y = labels[25 : train_end - 20]
+def _logistic(x, labels, train_end, stop, *, start=25, horizon=20, members=None):
+    """Fit only on mature labels and optionally on one historical regime."""
+    idx = np.arange(start, train_end - horizon)
+    if members is not None:
+        idx = idx[members[idx]]
+    if not len(idx):
+        raise ValueError("no mature training history")
+    train, y = x[idx], labels[idx]
     scale = train.std(axis=0)
     z = np.clip(
         (x[:stop] - train.mean(axis=0)) / np.where(scale > 0, scale, 1.0), -3, 3
     )
     design = np.column_stack((np.ones(stop), z))
-    known = design[25 : train_end - 20]
+    known = design[idx]
     penalty = np.diag([0.0] + [0.01] * x.shape[1])
     results = []
     for response in y.T:
@@ -324,6 +329,9 @@ def _logistic(x, labels, train_end, stop):
             score = known.T @ (prob - response) / len(known) + penalty @ beta
             fisher = (known.T * (prob * (1 - prob))) @ known / len(known) + penalty
             step = np.linalg.solve(fisher, score)
+            # Bound the log-odds move for rare, nearly separable early events.
+            # Otherwise the first Newton step can saturate the entire sample.
+            step /= max(1.0, np.abs(known @ step).max() / 2.0)
             beta -= step
             if np.linalg.norm(step) < 1e-10:
                 break
@@ -333,16 +341,8 @@ def _logistic(x, labels, train_end, stop):
     return np.column_stack(results)
 
 
-def parallel_forecast(panel):
-    """Forecast both pivots daily, even when the prior reversal is unconfirmed."""
-    frame = _panel(panel)
-    years = frame.date.dt.year.to_numpy()
-    if years[-1] < FREEZE or "k_thrust5" not in frame:
-        raise ValueError("need breadth history and a post-2022 session")
-    _, events = turns(frame.ic)
-    labels = np.zeros((len(frame), 2))
-    for pivot, confirmation, side in events:
-        labels[max(0, pivot - 5, confirmation - 20) : pivot, int(side < 0)] = 1
+def parallel_features(frame):
+    """Close-dated features for both independent directions."""
     r = np.log(frame.ic).diff()
     sigma = r.rolling(20).std()
     floor = frame.ic.rolling(20).min()
@@ -360,6 +360,20 @@ def parallel_forecast(panel):
         )
     if not np.isfinite(x[25:]).all():
         raise ValueError("need complete non-degenerate price and breadth histories")
+    return x
+
+
+def parallel_forecast(panel):
+    """Forecast both pivots daily, even when the prior reversal is unconfirmed."""
+    frame = _panel(panel)
+    years = frame.date.dt.year.to_numpy()
+    if years[-1] < FREEZE or "k_thrust5" not in frame:
+        raise ValueError("need breadth history and a post-2022 session")
+    _, events = turns(frame.ic)
+    labels = np.zeros((len(frame), 2))
+    for pivot, confirmation, side in events:
+        labels[max(0, pivot - 5, confirmation - 20) : pivot, int(side < 0)] = 1
+    x = parallel_features(frame)
     cuts = [int(years.searchsorted(year)) for year in range(2016, FREEZE + 1)]
     past = [_logistic(x, labels, a, b) for a, b in pairwise(cuts)]
     thresholds = np.quantile(np.vstack(past), 0.85, axis=0)
