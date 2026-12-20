@@ -69,3 +69,9 @@ def test_cli_round_trip_respects_actual_capture_and_decimal_medians(tmp_path, ca
         assert not list(as_of(db, 'consensus', datetime.fromisoformat('2026-12-19T23:59:59Z')))
         estimate, = as_of(db, 'consensus', CUTOFF)
         assert str(estimate['value']) == '102.5'
+
+
+def test_publisher_conflicts_in_stale_rows_are_still_invalid():
+    stale = fact('b', 5, day='2026-01-10').replace('b.example/', 'a.example/')
+    with pytest.raises(ValueError, match='publisher'):
+        list(annual_panel(StringIO(HEADER + stale + fact('a', 1)), CUTOFF))

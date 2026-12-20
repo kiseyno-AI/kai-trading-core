@@ -62,7 +62,7 @@ def test_revision_change_zero_denominator_and_missing_month_stay_unknown(tmp_pat
                                  ('2024', 9, 'H6'), ('202202', 10, 'H6'), ('202402', 12, 'H6')]:
         _save(tmp_path, period, usd, classificationCode=edition)
     convert(tmp_path, tmp_path, _CAPTURE)
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError, match='fresh output directory'):
         convert(tmp_path, tmp_path, _CAPTURE)
     with closing(sqlite3.connect(':memory:')) as db:
         import_supplements(db, tmp_path)

@@ -136,3 +136,16 @@ def test_daily_forecast_is_frozen_before_its_return_and_gaps_stay_unfilled(tmp_p
         assert lot['symbols'] == first['baskets'][name]['symbols']
         assert lot['entry_count'] == 14 and lot['unresolved'] == 1
         assert lot['net'] < -.06
+
+
+def test_missing_raw_quotes_cannot_contribute_an_apparent_session(tmp_path):
+    days = _panel(tmp_path, 80)
+    _flow(tmp_path / 'flow.sqlite3', [])
+    (tmp_path / 'filings.sqlite3').touch()
+    with closing(sqlite3.connect(tmp_path / 'historical_prices.sqlite3')) as db:
+        db.execute('CREATE TABLE prices(day,series,market,symbol,open,close,volume,usable)')
+        db.executemany("INSERT INTO prices VALUES (?, 'stock', ?, ?, 12, ?, ?, 1)", [
+            (days[60], 'KOSPI', '000000', 12, None), (days[60], 'KOSDAQ', '000001', None, 48)])
+        db.commit()
+    r = evidence_replay.evaluate(tmp_path, tmp_path, tmp_path, raw=tmp_path, start=date.fromisoformat(days[60]))
+    assert r['status'] == 'insufficient_history' and r['skipped'] == {'no_raw_observations': 1}

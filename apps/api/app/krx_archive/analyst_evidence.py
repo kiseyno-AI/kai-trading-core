@@ -42,14 +42,14 @@ def annual_panel(stream: TextIO, as_of: datetime):
         issued, seen = date.fromisoformat(published), source_time(observed)
         if issued > seen.date():
             raise ValueError('cannot observe a future report')
-        if seen > cutoff or date.fromisoformat(period) < cutoff.date() or (cutoff.date() - issued).days > 90:
-            continue
         # Inputs are reviewed first-party reports. Never increase coverage
         # by assigning several broker names to the same publisher.
         if owners.setdefault(url.hostname, broker) != broker:
             raise ValueError('publisher assigned to multiple brokers')
         if dates.setdefault(url._replace(fragment='').geturl(), issued) != issued:
             raise ValueError('document assigned multiple issue dates')
+        if seen > cutoff or date.fromisoformat(period) < cutoff.date() or (cutoff.date() - issued).days > 90:
+            continue
         reports = panels[symbol, corp, period, metric].setdefault(broker, {})
         value = Decimal(amount)
         if reports.setdefault(issued, value) != value:

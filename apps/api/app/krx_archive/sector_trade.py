@@ -143,7 +143,10 @@ def convert(raw: Path, inputs: Path, captured: datetime) -> dict:
         if not count:
             raise ValueError('no trade observations')
         f.flush()
-        os.link(f.name, inputs / 'industry.csv')
+        try:
+            os.link(f.name, inputs / 'industry.csv')
+        except FileExistsError as exc:
+            raise FileExistsError('industry.csv already exists, use a fresh output directory') from exc
     return {'rows': count, 'captured_at': captured.isoformat(), 'sha256': digests}
 
 

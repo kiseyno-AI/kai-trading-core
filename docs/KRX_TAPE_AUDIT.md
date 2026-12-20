@@ -36,7 +36,8 @@ read file can still have zero usable observations.
   use Core's confirmed-trade view. REST samples never supply book or bar data.
 - `fresh_books` counts continuous-session quotes received within three seconds
   of the exchange timestamp with a positive spread and positive two-sided
-  size. `joint_symbols` counts distinct symbols with a print and such a book
+  size. Locked, crossed and one-sided books remain in raw counts only, even
+  when the timestamp is recent. `joint_symbols` counts distinct symbols with a print and such a book
   somewhere in the session. The records need not be simultaneous.
 - `gapped_minutes` counts nonzero intra-minute volume discrepancies.
   `cross_minute_breaks` compares the next observed minute's opening cumulative

@@ -86,6 +86,7 @@ def raw_panel(path: Path, dates: list[date], boards: dict[str, str]) -> models.P
         for day, market, symbol, op, mark, volume in db.execute("""
                 SELECT day,market,symbol,open,close,volume FROM prices
                 WHERE day BETWEEN ? AND ? AND series='stock' AND usable=1
+                  AND open>0 AND close>0 AND volume>0
         """, (str(dates[0]), str(dates[-1]))):
             if day not in calendar:
                 raise ValueError('unexpected stock session')
@@ -143,16 +144,20 @@ def evaluate(replay: Path, flow: Path, earnings: Path, *, start: date, slippage_
         boards = {r['symbol']: r['market'] for r in csv.DictReader(stream) if r['stock'] == 'True'}
     if any(boards[c] not in ('KOSPI', 'KOSDAQ') for c in panel.codes):
         raise ValueError('comparison requires market-qualified stocks')
+    skipped: Counter[str] = Counter()
+    first = dates.index(start)
     if raw is not None:
-        dates = dates[dates.index(start) - 60:]
+        dates = dates[first - 60:]
+        first = 60
         panel = raw_panel(sources[-1], dates, {c: boards[c] for c in panel.codes})
         observed_dates = np.flatnonzero(np.isfinite(panel.close).any(axis=1))
+        if not len(observed_dates):
+            skipped['no_raw_observations'] += 1
         dates = dates[:observed_dates[-1] + 1] if len(observed_dates) else []
     history: list[tuple[np.ndarray, np.ndarray]] = []
     periods: list[dict] = []
-    skipped: Counter[str] = Counter()
     last_exit = None
-    for t in range(60 if raw else dates.index(start), len(dates) - horizon, horizon):
+    for t in range(first, len(dates) - horizon, horizon):
         signal = models._features(panel, t)
         if signal is None:
             skipped['price_history'] += 1
