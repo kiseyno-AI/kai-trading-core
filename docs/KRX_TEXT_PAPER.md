@@ -70,7 +70,8 @@ contract. Potential ownership loss is new shares divided by the enlarged total.
 Keep proposed issuance, convertible or warrant capacity and exercised rights
 separate. These are exposures, not confirmed listing dates. A veto uses the
 largest of the three decayed percentages at 10%, or headline risk of 0.50.
-The broad sensitivity uses 5% or 0.25. The original weights of rejected stocks
+The broad sensitivity uses 5% or 0.25. Freeze cutoffs before comparing returns.
+Contract values and sales ratios only enter the fitted model. The original weights of rejected stocks
 stay in cash. Zero contribution cannot establish that no event occurred.
 
 International changes interact with centered sector ETF membership by session.

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from datetime import date
+from itertools import pairwise
 from math import isfinite
 
 import numpy as np
@@ -72,7 +73,7 @@ def company_inputs(data, contracts, equity):
 
 
 def veto_mask(raw, risk, *, broad=False):
-    """Label adverse candidates without changing the quantitative forecasts."""
+    """Only headline risk and dilution can veto. Contract amounts and sales ratios inform forecasts."""
     if (raw.shape != (len(risk), 5) or risk.ndim != 1 or not np.isfinite(raw).all()
             or not np.isfinite(risk).all() or (raw < 0).any() or (risk < 0).any() or (risk > 1).any()):
         raise ValueError('invalid adverse event panel')
@@ -83,13 +84,16 @@ def trial_inputs(data, mixed, raw):
     """Split text_replay.mixed_features into isolated trial inputs and a filter score."""
     # Two six-column company event vectors, two industry changes, seven global changes.
     n, base = data['x'].shape
-    if (mixed.shape != (n, base + 21) or raw.shape != (n, 5)
+    offsets = np.asarray(data['offsets'])
+    if (offsets.ndim != 1 or offsets.dtype.kind not in 'iu' or len(offsets) < 2
+            or offsets[0] != 0 or offsets[-1] != n or (offsets[1:] <= offsets[:-1]).any()
+            or len(data['sector']) != n or mixed.shape != (n, base + 21) or raw.shape != (n, 5)
             or not np.isfinite(raw).all() or (raw < 0).any()):
         raise ValueError('unexpected trial features')
     risk = np.maximum(mixed[:, base + 1], mixed[:, base + 7])
     shocks = mixed[:, -7:-4]
     sectors = np.empty((n, 3 * len(data['names'])))
-    for a, b in zip(data['offsets'][:-1], data['offsets'][1:], strict=True):
+    for a, b in pairwise(offsets):
         if not (shocks[a:b] == shocks[a]).all():
             raise ValueError('inconsistent international shock within a session')
         sectors[a:b] = sector_shocks(data['sector'][a:b], shocks[a], len(data['names']))

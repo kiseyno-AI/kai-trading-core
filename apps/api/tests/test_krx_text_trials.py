@@ -128,3 +128,32 @@ def test_mixed_etf_cash_path_matches_the_single_account_engine():
                                    np.empty((2, 0)), np.array([]), 1.002, .997, final=i == 3)
         expected.extend(path)
     np.testing.assert_allclose(paths[:, 0], expected)
+
+
+def test_vintage_replay_contract_and_announcement_columns_remain_aligned(tmp_path):
+    from app.krx_archive.text_replay import mixed_features
+    from app.krx_archive.text_trials import trial_inputs
+
+    header = 'day,symbol,n,risk,direction,contract,financing,pledge\n'
+    (tmp_path / 'filing.csv').write_text(header + '2026-01-22,000001,1,.6,-1,0,1,0\n')
+    (tmp_path / 'public.csv').write_text(header + '2026-01-22,000002,1,.5,-1,0,0,1\n')
+    (tmp_path / 'extended.json').write_text('{}')
+    (tmp_path / 'global').mkdir()
+    (tmp_path / 'global' / 'all_vintage.csv').write_text(
+        'day,series,value,available_day\n2026-01-02,GPRD_THREAT,100,2026-01-02\n'
+        '2026-01-21,GPRD_THREAT,300,2026-01-22\n2026-01-22,GPRD_ACT,800,2026-01-23\n'
+    )
+    data = {
+        'days': np.arange('2026-01-01', '2026-01-23', dtype='datetime64[D]').astype(str),
+        'codes': ['KOSPI-000001', 'KOSDAQ-000002'], 't': [20], 'offsets': [0, 2],
+        'symbol': [0, 1], 'sector': np.array([0, 1]), 'names': np.array(['A', 'B']),
+        'x': np.ones((2, 8)),
+    }
+    inputs = mixed_features(tmp_path, data, 'vintage')
+    raw = np.zeros((2, 5))
+    sectors, _, risk = trial_inputs(data, inputs, raw)
+    assert risk.tolist() == [.6, .5]
+    np.testing.assert_allclose(sectors[0], [0., .25, 0., 0., -.25, 0.])
+    for offsets in ([0, 2, 2], [0, 1]):
+        with pytest.raises(ValueError):
+            trial_inputs({**data, 'offsets': offsets}, inputs, raw)
