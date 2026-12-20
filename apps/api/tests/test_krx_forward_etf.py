@@ -35,6 +35,8 @@ def test_stock_counts_exclude_nontrading_series_jumps_and_incomplete_windows():
     rows = [{'KOSPI-1': 100 + i, 'KOSPI-2': 100, 'KOSDAQ-3': 200 - i,
              'KOSDAQ-4': 200 if i < 50 else 400 + i} for i in range(61)]
     assert participation(rows, minimum=1) == (.5, -1.)
+    with pytest.raises(ValueError, match='incomplete board'):
+        participation(rows, minimum=2)
     del rows[50]['KOSDAQ-3']
     with pytest.raises(ValueError):
         participation(rows, minimum=1)
@@ -49,7 +51,7 @@ def test_reject_stale_or_conflicting_sessions_and_use_official_change():
     index = 'Date,Open,Close,High,Low\n2026-12-18,100,101,102,99\n'
     quotes = [{'localTradedAt': '2026-12-18', 'openPrice': '10,020', 'highPrice': '10,100',
                'lowPrice': '9,990', 'closePrice': '10,050', 'compareToPreviousClosePrice': '50',
-               'accumulatedTradingVolume': 180}]
+               'accumulatedTradingVolume': 180, 'compareToPreviousPrice': {'code': '2'}}]
     assert parse_prices(day, index, quotes, quotes) == pytest.approx((101., 10020, 10050, .005))
     for bad in ([], quotes * 2, [{**quotes[0], 'localTradedAt': '2026-12-17'}],
                 [{**quotes[0], 'closePrice': '0'}]):
@@ -211,6 +213,13 @@ def test_falling_change_is_signed_and_checked_against_direction():
     assert parse_prices(day, index, [row], [row])[-1] == pytest.approx(-1000 / 92800)
     with pytest.raises(ValueError):
         parse_prices(day, index, [row], [{**row, 'compareToPreviousClosePrice': '1,000'}])
+
+    for meta in (None, {}, [], {'code': None}, '5'):
+        with pytest.raises(ValueError, match='direction'):
+            parse_prices(day, index, [row], [{**row, 'compareToPreviousPrice': meta}])
+    del row['compareToPreviousPrice']
+    with pytest.raises(ValueError, match='direction'):
+        parse_prices(day, index, [row], [row])
 
 
 def test_unexpected_seed_fields_cannot_inject_a_plan(tmp_path):

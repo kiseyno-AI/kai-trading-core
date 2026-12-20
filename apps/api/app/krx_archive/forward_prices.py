@@ -36,10 +36,9 @@ def parse_prices(day, index, fund, sector):
             'openPrice', 'highPrice', 'lowPrice', 'closePrice',
             'compareToPreviousClosePrice', 'accumulatedTradingVolume',
         ))
-        direction = row.get('compareToPreviousPrice', {}).get('code')
-        if direction is not None and direction not in (
-            ('1', '2') if values[2] > 0 else ('4', '5') if values[2] < 0 else ('3',)
-        ):
+        direction = row.get('compareToPreviousPrice')
+        codes = ('1', '2') if values[2] > 0 else ('4', '5') if values[2] < 0 else ('3',)
+        if not isinstance(direction, dict) or direction.get('code') not in codes:
             raise ValueError('conflicting quote direction')
         return values
 
