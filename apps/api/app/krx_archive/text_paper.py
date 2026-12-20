@@ -85,7 +85,7 @@ def settle(cash, units, exposure, etf_open, etf_marks, entries, marks, weights,
     return path, cash, target
 
 
-def choose(strategy, forecast, risk, exposure, friction, index_forecast):
+def choose(strategy, forecast, risk, exposure, friction, index_forecast, *, blocked=None):
     if strategy not in {'cash', 'hybrid', 'hedged', 'trend'}:
         raise ValueError('unknown paper policy')
     if (forecast.shape != risk.shape or not np.isfinite(forecast).all()
@@ -101,6 +101,13 @@ def choose(strategy, forecast, risk, exposure, friction, index_forecast):
         haircut = weights * np.maximum(risk[ids] - risk.mean(), 0.)
         weights -= haircut
         exposure -= haircut.sum()
+    if blocked is not None:
+        if blocked.shape != forecast.shape or blocked.dtype != np.bool_:
+            raise ValueError('invalid veto mask')
+        # Freeze the original allocation. A veto neither promotes rank 16 nor buys more ETF.
+        veto = blocked[ids]
+        exposure = max(0., exposure - weights[veto].sum())
+        ids, weights = ids[~veto], weights[~veto]
     return ids, weights, exposure
 
 

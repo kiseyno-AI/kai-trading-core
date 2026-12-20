@@ -14,7 +14,7 @@ from .text_paper import choose, forecast_windows, outcomes, settle
 
 
 def _stocks(root, name):
-    by_date = {}
+    by_date: dict[str, dict[str, tuple[float, ...]]] = {}
     with (root / f'{name}.csv').open(encoding='utf-8', newline='') as f:
         rows = csv.reader(f)
         if next(rows) != ['day', 'symbol', 'n', 'risk', 'direction', 'contract', 'financing', 'pledge']:
@@ -75,13 +75,13 @@ def mixed_features(root, data, variant):
     return np.column_stack((data['x'], np.concatenate(extra)))
 
 
-def _period(data, t, j, forecast, policy, slippage, recover, state, final):
+def _period(data, t, j, forecast, policy, slippage, recover, state, final, *, blocked=None):
     alpha, risk, index_forecast = forecast
     buy = (1 + slippage / 10000) * 1.00003505814
     sell = (1 - slippage / 10000) * .99796654028
     history = data['ic'][t - 200:t]
     size = .50 + .25 * sum(history[-1] >= history[-n:].mean() for n in (60, 200))
-    ids, w, total = choose(policy, alpha, risk, size, sell / buy, index_forecast)
+    ids, w, total = choose(policy, alpha, risk, size, sell / buy, index_forecast, blocked=blocked)
     symbols = j[ids]
     entry = data['opened'][t + 1, symbols]
     stop = t + data['horizon'] + 1
@@ -91,17 +91,23 @@ def _period(data, t, j, forecast, policy, slippage, recover, state, final):
     replacement = entry * buy / sell if recover else 0.
     marks = np.where(check.valid, marks, replacement)
     keep = check.entered
-    path, cash, units = settle(*state, max(0., total), data['ko'][t + 1], data['kc'][t + 1:stop],
+    path, cash, units = settle(state[0], state[1], max(0., total), data['ko'][t + 1], data['kc'][t + 1:stop],
                                entry[keep], marks[:, keep], w[keep], buy, sell, final=final)
     return path, (cash, units), int(keep.sum()), int((keep & ~check.valid[-1]).sum())
 
 
-def simulate(data, *, first, last, minimum, slippages=(15, 35, 65)):
+def simulate(data, *, first, last, minimum, slippages=(15, 35, 65), blocked=None):
     """Produce comparable staggered schedules without selecting a best start date."""
     h = data['horizon']
     days = data['days']
     indices = {t: data['symbol'][a:b] for t, a, b in
                zip(data['t'], data['offsets'][:-1], data['offsets'][1:], strict=True)}
+    masks = {}
+    if blocked is not None:
+        if blocked.shape != data['symbol'].shape or blocked.dtype != np.bool_:
+            raise ValueError('expected one veto flag per candidate')
+        masks = {t: blocked[a:b] for t, a, b in
+                 zip(data['t'], data['offsets'][:-1], data['offsets'][1:], strict=True)}
     predictions = {t: pred for t, *pred in forecast_windows(data, h, minimum=minimum)
                    if days[t + 1] >= first and t + h < len(days) and days[t + h] <= last}
     dates = np.array(list(predictions))
@@ -125,7 +131,8 @@ def simulate(data, *, first, last, minimum, slippages=(15, 35, 65)):
                         paths = []
                         for t in times:
                             path, state, count, failed = _period(
-                                data, t, indices[t], predictions[t], policy, slip, recover, state, t == times[-1])
+                                data, t, indices[t], predictions[t], policy, slip, recover, state, t == times[-1],
+                                blocked=masks.get(t))
                             fills += count
                             lost += failed
                             paths.append(path)
