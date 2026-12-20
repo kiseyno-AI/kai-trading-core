@@ -65,6 +65,7 @@ def batch(monkeypatch, tmp_path):
     from datetime import datetime
 
     from app.krx_archive import balance_job as job
+    from app.krx_archive import forward_etf, forward_job
     from app.krx_archive.access import KST
     from app.krx_archive.sessions import xkrx
 
@@ -79,16 +80,20 @@ def batch(monkeypatch, tmp_path):
     upstream_book = {'seed': 'pinned', 'version': 1, 'last': days[-1], 'next': '2026-12-29',
                      'index': [100.] * 200, 'signals': {'breadth': .8, 'regime': .9},
                      'records': [], 'timely': True}
+    upstream_book['signals']['trend'] = .5
+    upstream_book.update(accounts=forward_etf.accounts(), stocks=[], returns=[0.] * 19,
+                         captured='2026-12-28T21:00', history=[[2025, .1, .2]], excluded={})
+    monkeypatch.setattr(forward_job, 'participation', lambda rows: (.7, .1))
+
     def tick(iso):
         (upstream / 'ledger.json').write_text(json.dumps(upstream_book))
         monkeypatch.setattr(job, 'now', lambda: datetime.fromisoformat(iso).replace(tzinfo=KST))
         return job.run(root, upstream, tmp_path, hashlib.sha256(raw).hexdigest())
 
     def append(day, index):
-        upstream_book['records'].append({'day': day, 'signal_day': upstream_book['last'],
-                                         'inputs': upstream_book['signals'], 'open': 100., 'close': 110.})
-        upstream_book.update(last=day, next=str(xkrx().next_session(day).date()),
-                             index=upstream_book['index'][1:] + [index])
+        at_close = datetime.fromisoformat(day + 'T21:00').replace(tzinfo=KST)
+        monkeypatch.setattr(forward_job, 'now', lambda: at_close)
+        forward_job._advance(upstream_book, at_close.date(), {}, (index, 100., 110., 0.), 'test', {})
 
     monkeypatch.setattr(job, 'idle_snapshot', lambda _: {'active': False})
     monkeypatch.setattr(job, 'cd_prices', lambda d: (100., 100.))
@@ -187,3 +192,35 @@ def test_do_not_start_from_an_outdated_seed(batch):
     append('2026-12-29', 105.)
     with pytest.raises(ValueError, match='stale cohort'):
         tick('2026-12-29T23:00')
+
+
+def test_invalid_last_account_cannot_partially_settle_the_others():
+    from copy import deepcopy
+
+    from app.krx_archive.balance import accounts, settle_day
+
+    book = accounts()
+    book['C']['cash'] = -1.
+    before = deepcopy(book)
+    with pytest.raises(ValueError, match='portfolio'):
+        settle_day(book, dict.fromkeys('ABC', .1), (100., 100.), (100., 100.))
+    assert book == before
+
+
+def test_failed_timer_clears_stale_success_without_exposing_data(batch, monkeypatch, tmp_path):
+    import json
+    import sys
+
+    job, tick, _, read = batch
+    tick('2026-12-28T22:00')
+    original = read()
+    root = tmp_path / 'balance'
+    status = root / 'status.json'
+    status.write_text('{"result":"current"}')
+    monkeypatch.setattr(sys, 'argv', ['balance', '--root', str(root), '--upstream', str(tmp_path / 'source'),
+                                     '--live', str(tmp_path), '--seed-sha', 'wrong'])
+    monkeypatch.setattr(job.os, 'umask', lambda _: None)
+    with pytest.raises(ValueError, match='seed'):
+        job.main()
+    assert json.loads(status.read_bytes())['result'] == 'error:ValueError'
+    assert read() == original

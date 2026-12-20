@@ -37,8 +37,8 @@ def settle_day(book, weights, opening, closing):
     if weights is not None and (weights.keys() != RISK.keys() or not all(0 <= x <= .3 for x in weights.values())):
         raise ValueError('invalid weights')
     results = {}
-    for name in RISK:
-        a = book[name]
+    pending = {name: book[name].copy() for name in RISK}
+    for name, a in pending.items():
         if weights is not None:
             w = weights[name]
             stock, cd = a['equity'] * opening[0], a['cd'] * opening[1]
@@ -57,4 +57,5 @@ def settle_day(book, weights, opening, closing):
         a['mdd_pct'] = min(a['mdd_pct'], (nav / a['peak'] - 1) * 100)
         results[name] = {'nav': nav, 'return_pct': (nav - 1) * 100, 'stock_pct': stock_value / nav * 100,
                          'mdd_pct': a['mdd_pct']}
+    book.update(pending)
     return results

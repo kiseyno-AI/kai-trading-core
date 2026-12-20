@@ -158,7 +158,13 @@ def main():
     if not (args.root / 'seed.json').is_file():
         raise SystemExit('missing research volume or seed')
     os.umask(0o077)
-    result = run(**vars(args))
+    if args.root.resolve() == args.upstream.resolve():
+        raise SystemExit('separate research directories required')
+    try:
+        result = run(**vars(args))
+    except Exception as exc:
+        write_checkpoint(args.root / 'status.json', {'at': now().isoformat(), 'result': 'error:' + type(exc).__name__})
+        raise
     if result not in ('backoff', 'busy'):
         write_checkpoint(args.root / 'status.json', {'at': now().isoformat(), 'result': result})
     print(stamp.isoformat(), result)
