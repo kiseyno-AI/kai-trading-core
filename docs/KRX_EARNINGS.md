@@ -80,3 +80,21 @@ estimate and multiplies by 100. Decimal forecast fields serialize as strings.
 Without matched estimates both remain null. Zero matches in the summary
 measure coverage only. Source licensing, release times and period semantics
 must be checked before import.
+
+### Income statement totals
+
+When building new highlights the DART matcher considers IS and CIS rows for
+income statement facts. A cash-flow adjustment or equity movement cannot
+supply a missing profit figure. Parent-only and noncontrolling interest
+allocations cannot stand in for consolidated profit. Prefer an explicit
+sales total to interest income. For an ambiguous sales label, require
+agreement with operating expenses plus operating profit or cost of sales
+plus gross profit on the same statement, currency and amount basis.
+A segment row cannot establish company sales. An interest proxy in a
+financial issuer's statement is still possible if no total is reported.
+
+Legacy highlights retain their original account selections even after
+rebuilding from an older dump. Check the statement rows and their attached
+receipts before accepting such observations. Any corrections must retain
+the original observation cutoff and recompute dependent margins on a
+consistent basis. Keep the source dump unchanged.
