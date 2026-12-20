@@ -76,3 +76,5 @@ respective series origins and continue across year boundaries.
 Use these scores for offline diagnostics. Evaluation of extreme dates and
 the payoff from next-open transactions are separate questions. There is
 no live allocation policy here.
+
+For additional turnover, path and ETF inputs, see the [reversal study](KRX_REVERSAL_STUDY.md).
