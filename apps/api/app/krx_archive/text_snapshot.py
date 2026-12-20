@@ -3,6 +3,8 @@
 Use available_at before selecting the newest version per (kind, id, symbol).
 Unknown publication times produce NULL eligibility. Unclassified titles remain
 available for independent classification. Source times are historical estimates.
+observed_at is the database snapshot start. Prospective eligibility is delayed
+90 seconds, with an overrun check before commit, to cover both feeds.
 """
 from __future__ import annotations
 
@@ -21,7 +23,9 @@ from sqlalchemy.engine import Connection
 
 from app.internal.exact_repair_manifest import checkpoint_file_lock
 
-from .access import KST
+from . import access
+
+_RELEASE_LAG = timedelta(seconds=90)
 
 
 _STOCK = """
@@ -117,10 +121,10 @@ def _stamp(value):
         return value
     if value.utcoffset() is None:
         raise ValueError('missing time zone')
-    return value.astimezone(KST).isoformat(timespec='microseconds')
+    return value.astimezone(access.KST).isoformat(timespec='microseconds')
 
 
-def _capture(db, source, observed):
+def _capture(db, source, observed, release):
     db.execute('CREATE TABLE IF NOT EXISTS checkpoint (observed_at TEXT, cursors TEXT)')
     previous = db.execute('SELECT * FROM checkpoint').fetchone()
     params = {'stock_page': 0, 'market_page': 0}
@@ -149,7 +153,7 @@ def _capture(db, source, observed):
                     if last and values == last[:-3]:
                         continue
                     known = values[-1]
-                    available = max(known, observed) if known else None
+                    available = max(known, release) if known else None
                     db.execute('INSERT INTO news VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                                (*values, observed, available, last[-1] + 1 if last else 1))
         counts[kind] = db.total_changes - before
@@ -163,7 +167,7 @@ def _capture(db, source, observed):
 
 def snapshot(output: Path, source: Connection) -> dict:
     """Atomically publish both feeds, using one bounded read-only source snapshot."""
-    if not output.is_absolute() or output.is_symlink():
+    if not output.is_absolute() or output.resolve() != output:
         raise ValueError('expected private archive directory')
     output.mkdir(mode=0o700, exist_ok=True)
     if output.stat().st_uid != os.getuid() or output.stat().st_mode & 0o077:
@@ -198,6 +202,8 @@ def _write(path: Path, source: Connection) -> dict:
             raise ValueError('unexpected archive schema')
         db.execute(_SCHEMA)
         db.execute(_CURRENT)
+        db.execute('CREATE INDEX IF NOT EXISTS news_available ON news(kind, available_at)')
+        db.execute('CREATE INDEX IF NOT EXISTS news_published ON news(kind, published_at)')
         with source.begin():
             source.exec_driver_sql('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
             source.exec_driver_sql("SET LOCAL statement_timeout='15s'")
@@ -206,8 +212,17 @@ def _write(path: Path, source: Connection) -> dict:
             source.exec_driver_sql("SET LOCAL timezone='Asia/Seoul'")
             if source.exec_driver_sql('SHOW transaction_read_only').scalar_one() != 'on':
                 raise ValueError('source is writable')
-            observed = _stamp(source.exec_driver_sql('SELECT transaction_timestamp()').scalar_one())
-            return _capture(db, source, observed)
+            observed = source.exec_driver_sql('SELECT transaction_timestamp()').scalar_one()
+            # All new rows get a conservative bound in one pass. Abort the batch
+            # if either clock reaches the bound before both feeds are ready.
+            start = access.now()
+            deadline = monotonic() + _RELEASE_LAG.total_seconds()
+            release = max(start, observed) + _RELEASE_LAG
+            counts = _capture(db, source, _stamp(observed), _stamp(release))
+        finished = access.now()
+        if not start <= finished < release or monotonic() >= deadline:
+            raise TimeoutError('archive availability bound exceeded')
+        return counts
 
 
 def main() -> int:

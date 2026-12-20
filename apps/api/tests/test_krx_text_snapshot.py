@@ -1,11 +1,12 @@
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 import sqlite3
 
 import pytest
 from sqlalchemy.exc import ProgrammingError
 
 from app.db import isolated_engine
+from app.krx_archive import access
 from app.krx_archive.text_snapshot import snapshot
 
 
@@ -41,6 +42,7 @@ def source():
 
 
 def test_initial_snapshot_respects_article_and_link_time(source, tmp_path):
+    tmp_path = tmp_path.resolve()
     snapshot(tmp_path, source)
     assert not source.in_transaction()
     path = tmp_path / 'news.sqlite3'
@@ -54,10 +56,13 @@ def test_initial_snapshot_respects_article_and_link_time(source, tmp_path):
         assert stock['symbol'] == '000001'
         assert stock['classified_at'] is None
         assert datetime.fromisoformat(stock['source_available_at']) == datetime.fromisoformat('2024-01-03T00:00Z')
-        assert stock['observed_at'] == stock['available_at']
+        assert datetime.fromisoformat(stock['available_at']) >= (
+            datetime.fromisoformat(stock['observed_at']) + timedelta(seconds=90)
+        )
 
 
 def test_repeat_append_correction_and_return_to_original(source, tmp_path):
+    tmp_path = tmp_path.resolve()
     assert snapshot(tmp_path, source) == {'stock': 1, 'market': 1}
     assert snapshot(tmp_path, source) == {'stock': 0, 'market': 0}
     for title in ('revised', 'tariff'):
@@ -72,6 +77,7 @@ def test_repeat_append_correction_and_return_to_original(source, tmp_path):
 
 
 def test_late_links_and_classifications_preserve_earlier_evidence(source, tmp_path):
+    tmp_path = tmp_path.resolve()
     with source.begin():
         source.exec_driver_sql("""INSERT INTO external_news_items
             SELECT i, 'u', 'p', 't', now(), '2024-01-01 00:00Z' FROM generate_series(2,5000) i""")
@@ -92,6 +98,7 @@ def test_late_links_and_classifications_preserve_earlier_evidence(source, tmp_pa
 
 
 def test_topic_failure_rolls_back_stock_and_checkpoints_together(source, tmp_path):
+    tmp_path = tmp_path.resolve()
     snapshot(tmp_path, source)
     with source.begin():
         source.exec_driver_sql("UPDATE external_news_items SET title='modified'")
@@ -107,6 +114,7 @@ def test_topic_failure_rolls_back_stock_and_checkpoints_together(source, tmp_pat
 
 
 def test_snapshot_uses_a_read_only_source(source, tmp_path):
+    tmp_path = tmp_path.resolve()
     # Prove the transaction is read-only at the point of the actual article query.
     with source.begin():
         source.exec_driver_sql('ALTER TABLE external_news_items RENAME TO articles')
@@ -119,6 +127,7 @@ def test_snapshot_uses_a_read_only_source(source, tmp_path):
 
 
 def test_reject_unrelated_private_database_and_symlink_output(source, tmp_path):
+    tmp_path = tmp_path.resolve()
     path = tmp_path / 'news.sqlite3'
     unrelated = tmp_path / 'unrelated.sqlite3'
     unrelated.touch(mode=0o600)
@@ -136,6 +145,7 @@ def test_reject_unrelated_private_database_and_symlink_output(source, tmp_path):
 
 
 def test_rolling_audit_finds_out_of_band_revisions_without_replaying_published_at(source, tmp_path):
+    tmp_path = tmp_path.resolve()
     with source.begin():
         source.exec_driver_sql("""INSERT INTO market_news_items
             SELECT i,repeat('a',64),'test','line_auto','INT','old','2025-01-01 00:00Z','2025-01-02 00:00Z'
@@ -152,8 +162,51 @@ def test_rolling_audit_finds_out_of_band_revisions_without_replaying_published_a
 
 
 def test_initial_failure_leaves_no_published_archive(source, tmp_path):
+    tmp_path = tmp_path.resolve()
     with source.begin():
         source.exec_driver_sql('ALTER TABLE market_news_items RENAME COLUMN title TO missing')
     with pytest.raises(ProgrammingError):
+        snapshot(tmp_path, source)
+    assert not (tmp_path / 'news.sqlite3').exists()
+
+
+def test_reject_parent_alias_before_creating_output(source, tmp_path):
+    tmp_path = tmp_path.resolve()
+    direct = tmp_path / 'root'
+    direct.mkdir(mode=0o700)
+    alias = tmp_path / 'linked'
+    alias.symlink_to(direct, target_is_directory=True)
+    with pytest.raises(ValueError):
+        snapshot(alias / 'new', source)
+    assert not (direct / 'new').exists()
+
+
+def test_collection_finishing_after_cutoff_belongs_to_next_window(source, tmp_path, monkeypatch):
+    tmp_path = tmp_path.resolve()
+    snapshot(tmp_path, source)
+    with source.begin():
+        source.exec_driver_sql("UPDATE external_news_items SET title='revision'")
+    cutoff = datetime.fromisoformat('2099-01-01T08:00:00+09:00')
+    finished = datetime.fromisoformat('2099-01-01T08:00:02+09:00')
+    clock = iter((cutoff - timedelta(seconds=2), finished))
+    monkeypatch.setattr(access, 'now', lambda: next(clock))
+    snapshot(tmp_path, source)
+    with closing(sqlite3.connect(tmp_path / 'news.sqlite3')) as db:
+        assert db.execute(
+            "SELECT title FROM news WHERE kind='stock' AND available_at < ? ORDER BY version DESC",
+            (cutoff.isoformat(),),
+        ).fetchall() == [('original',)]
+        known, available = db.execute(
+            "SELECT observed_at, available_at FROM news_current WHERE kind='stock'"
+        ).fetchone()
+        assert datetime.fromisoformat(known) < cutoff < finished <= datetime.fromisoformat(available)
+
+
+def test_overrun_aborts_snapshot_before_it_can_be_backdated(source, tmp_path, monkeypatch):
+    tmp_path = tmp_path.resolve()
+    started = datetime.fromisoformat('2099-01-01T07:59:59+09:00')
+    clock = iter((started, started + timedelta(seconds=90)))
+    monkeypatch.setattr(access, 'now', lambda: next(clock))
+    with pytest.raises(TimeoutError):
         snapshot(tmp_path, source)
     assert not (tmp_path / 'news.sqlite3').exists()
