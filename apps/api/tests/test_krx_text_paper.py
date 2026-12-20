@@ -92,3 +92,19 @@ def test_paper_data_disallows_a_truncated_or_out_of_order_snapshot():
     from app.krx_archive.text_replay import load_panel
     with pytest.raises(ValueError):
         load_panel({'days': np.array(['2026-01-02', '2025-12-30'])}, 20)
+
+
+def test_enabling_an_empty_feed_does_not_create_an_alpha_feature():
+    from app.krx_archive.text_replay import shock_vector
+    assert shock_vector({}, {}, {}) == shock_vector(
+        {'GPRD_ACT': 50.}, {'GPRD_ACT': 50.},
+        {'market_risk': .8, 'market_risk_7d': 0., 'market_relief_7d': 0.})
+    assert shock_vector({'GPRD_ACT': 50.}, {}, {}) == shock_vector({}, {}, {})
+    assert shock_vector({'GPRD_ACT': 100.}, {'GPRD_ACT': 50.}, {})[0] == .25
+
+
+def test_untradable_entries_are_not_counted_as_safe_observations():
+    model = RollingModel(1, minimum=1)
+    x = np.ones((2, 1))
+    model.observe(0, x, np.array([.02, np.nan]), np.array([1., np.nan]))
+    assert model.predict(2, x)[1][0] == pytest.approx(1.)

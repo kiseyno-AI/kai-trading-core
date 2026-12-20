@@ -23,6 +23,22 @@ def _stocks(root, name):
     return by_date
 
 
+_GLOBAL = ('GPRD_ACT', 'GPRD_THREAT', 'TPUD')
+
+
+def shock_vector(values, lagged, theme):
+    """A coverage change alone must not become a predictor of market direction."""
+    residuals = []
+    for key in _GLOBAL:
+        now, past = values.get(key), lagged.get(key)
+        residuals.append(0. if now is None or past is None else np.clip((now - past) / 200., -4., 4.))
+    for horizon in (7, 30):
+        for label in ('market_risk', 'market_relief'):
+            change = theme.get(f'{label}_{horizon}d')
+            residuals.append(0. if change is None else change)
+    return residuals
+
+
 def mixed_features(root, data, variant):
     """Reconstructed releases and locally timestamped news run in separate trials."""
     if variant not in ('observed', 'vintage', 'revised'):
@@ -31,12 +47,11 @@ def mixed_features(root, data, variant):
     filings = _stocks(root, 'confirmed' if live else 'filing')
     news = _stocks(root, 'observed' if live else 'public')
     market = json.loads((root / ('market.json' if live else 'extended.json')).read_text())
-    names = ('GPRD_ACT', 'GPRD_THREAT', 'TPUD')
     series = {}
     if not live:
         path = 'all_vintage.csv' if variant == 'vintage' else 'all_series.csv'
         with (root / 'global' / path).open(encoding='utf-8', newline='') as f:
-            series = asof_series(csv.DictReader(f), list(map(date.fromisoformat, data['days'])), names)
+            series = asof_series(csv.DictReader(f), list(map(date.fromisoformat, data['days'])), _GLOBAL)
     symbols = [s.split('-')[-1] for s in data['codes']]
     extra = []
     for i, t in enumerate(data['t']):
@@ -47,18 +62,13 @@ def mixed_features(root, data, variant):
         for source in (filings, news):
             section = source.get(day, {})
             parts.append(np.array([section.get(c, (0.,) * 6) for c in codes]))
-        values = series.get(date.fromisoformat(day), {})
-        global_values = []
-        for k in names:
-            v = values.get(k)
-            global_values.extend([float(v is not None), 0. if v is None else min(4., v / 200.)])
+        window = [series.get(date.fromisoformat(v), {}) for v in data['days'][t - 19:t + 2]]
+        reference = {k: window[0][k] for k in _GLOBAL if all(row.get(k) is not None for row in window)}
         theme = market.get(day, {})
-        for k in ('market_risk', 'market_relief', 'market_risk_7d', 'market_risk_30d'):
-            value = theme.get(k)
-            global_values.extend([float(value is not None), 0. if value is None else value])
+        global_values = shock_vector(window[-1], reference, theme)
         groups = data['names'][data['sector'][a:b]]
         for key in ('pressure_', 'opportunity_'):
-            parts.append(np.array([theme.get(key + g) or 0. for g in groups]))
+            parts.append(np.array([theme.get(key + g + '_7d') or 0. for g in groups]))
         parts.append(np.broadcast_to(global_values, (b - a, len(global_values))))
         extra.append(np.column_stack(parts))
     return np.column_stack((data['x'], np.concatenate(extra)))

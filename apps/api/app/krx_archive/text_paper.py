@@ -20,7 +20,7 @@ class RollingModel:
         self.totals = [[0., 0.], [0., 0.]]
 
     def observe(self, t: int, x, excess, downside):
-        if t <= self.last or not np.isfinite(x).all() or not np.isfinite(downside).all():
+        if t <= self.last or not np.isfinite(x).all() or np.isinf(downside).any():
             raise ValueError('invalid training session')
         self.last = t
         # An unavailable exit is a tail event. Do not give it a made-up return.
@@ -132,5 +132,5 @@ def forecast_windows(data, horizon, *, minimum=252):
         sample = outcomes(data['closed'][t, j], data['opened'][t + 1, j], marks)
         index = data['ic'][end] / data['io'][t + 1] - 1
         if np.isfinite(sample.returns).any():
-            model.observe(t, x, sample.returns - index, np.where(sample.entered, sample.tail, 0.))
+            model.observe(t, x, sample.returns - index, np.where(sample.entered, sample.tail, np.nan))
             market.observe(t, index_x, np.array([np.clip(index, -.3, .3)]), np.zeros(1))
