@@ -30,3 +30,53 @@ Supply dated event CSVs with day,symbol,n,risk,direction,contract,financing,pled
 Repeat with --variant base for the matched quantitative control. Earnings after the signal cutoff cannot enter fitting. Two rolling regressions estimate excess return and a 10% downside event over the holding horizon. A broken exit is an adverse outcome and missing return. A missing entry contributes to neither target. The rolling normal equations are reconstructed from scratch per run. Compare against direct fits when extending the historical range to detect accumulated roundoff. Annualized claims and live trading decisions cannot follow from these overlapping windows.
 
 Results compare initial ETF holding, changing ETF allocation, individual stocks with cash, ETF substitution for unused slots and a mixed portfolio with above-average downside estimates reducing stock allocation. Only ETF changes trade in the mixed account. Costs are stress assumptions shared with the replay archive. Uncertain exits have a loss and recovery scenario. Dividends, cash yield and order book depth are excluded. Verify source changes, fee sensitivity, entry cohorts, missingness and dependence on single events before any future experiment.
+
+## Sector, contract and dilution trials
+
+Use the unchanged vintage bundle above and two private CSV extracts. The contracts
+file contains date, symbol, amount_krw and sales_pct. Use original disclosures,
+excluding cancellations and amended amounts, and check percentages against the
+reported sales denominator. The equity file contains date, symbol, kind and
+dilution_pct. Supply a positive percentage of additional common shares relative
+to the **prior** outstanding common share count. Supported kinds are paid_plan,
+cb_potential, bw_potential, cb_claim and bw_claim. Preserve six-character symbols,
+use KST publication dates, and exclude ambiguous issuer or share classes. When
+receipt is later, use the later date. Reconstructed dates are research estimates.
+
+From a loaded panel with its training start already applied, run the comparison
+in an isolated process. Keep dates, allocation, cost and horizon identical.
+
+```python
+import csv
+import numpy as np
+from app.krx_archive.text_replay import mixed_features, simulate
+from app.krx_archive.text_trials import company_inputs, trial_inputs, veto_mask
+
+with contracts.open() as sales, equity.open() as shares:
+    raw = company_inputs(data, csv.DictReader(sales), csv.DictReader(shares))
+mixed = mixed_features(root, data, 'vintage')
+sectors, numeric, risk = trial_inputs(data, mixed, raw)
+common = dict(first='2023-01-03', last='2026-12-17', minimum=252)
+control, _ = simulate(data, **common)
+filtered, _ = simulate(data, blocked=veto_mask(raw, risk), **common)
+for features in (sectors, numeric, np.column_stack((sectors, numeric))):
+    inputs = dict(data, x=np.column_stack((data['x'], features)))
+    result, _ = simulate(inputs, **common)
+```
+
+Each release takes effect the next session and decays by 25% per session for
+five sessions. Maxima are independent per axis and never imply a single combined
+contract. Potential ownership loss is new shares divided by the enlarged total.
+Keep proposed issuance, convertible or warrant capacity and exercised rights
+separate. These are exposures, not confirmed listing dates. A veto uses the
+largest of the three decayed percentages at 10%, or headline risk of 0.50.
+The broad sensitivity uses 5% or 0.25. The original weights of rejected stocks
+stay in cash. Zero contribution cannot establish that no event occurred.
+
+International changes interact with centered sector ETF membership by session.
+These are rolling co-movement groups, not legal industry classifications. The
+model fits distinct loadings on geopolitical acts, threats and trade uncertainty.
+For exploratory timing, etf_paths takes a periods-by-strategies weight matrix,
+one ETF open per period and periods-by-days closing marks. Freeze weights before
+each open. Never treat staggered paths as independent trials or select the best
+of many in-sample signals for trading. No scheduled command consumes the trials.
