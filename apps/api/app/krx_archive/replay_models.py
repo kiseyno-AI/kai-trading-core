@@ -178,15 +178,19 @@ def _predict(history, features):
 
 
 def _basket(sample, score, size, friction):
+    return paper_basket(sample.codes, sample.entered, sample.outcomes[:, 2], score, size, friction)
+
+
+def paper_basket(codes, entry_mask, returns, score, size, friction):
     chosen = np.argsort(-score, kind='stable')[:size]
-    entered = sample.entered[chosen]
-    outcomes = sample.outcomes[chosen, 2]
+    entered = entry_mask[chosen]
+    outcomes = returns[chosen]
     # Fixed equal cash slots. Stress a missing/locked exit at full loss, with
     # a separate zero-return sensitivity. A missed entry never gets replaced.
     settled = np.isfinite(outcomes)
     net = ((1 + outcomes[settled]) * friction - 1).sum()
     unresolved = int((entered & ~settled).sum())
-    return dict(symbols=sample.codes[chosen].tolist(), entry_count=int(entered.sum()),
+    return dict(symbols=codes[chosen].tolist(), entry_count=int(entered.sum()),
                 unresolved=unresolved, net=float((net - unresolved) / size),
                 net_if_recovered=float(net / size))
 
@@ -289,14 +293,18 @@ def _latest(stocks, dates, history, last_exit):
     return evidence
 
 
-def replay(root: Path, *, start=date(2018, 1, 1), slippage_bps=15., latest_risk=False) -> dict:
+def round_trip_multiplier(slippage_bps: float) -> float:
     if not 0 <= slippage_bps < 10000:
         raise ValueError('invalid slippage')
-    dates, stocks, sectors, offset, hashes, excluded = _load(root)
     # Replay assumptions fixed by the original audit. Apply the same cost
     # stress to ETFs without inferring a product-specific tax rate.
     slip = slippage_bps / 10000
-    friction = (1 - slip) * .99796654028 / ((1 + slip) * 1.00003505814)
+    return (1 - slip) * .99796654028 / ((1 + slip) * 1.00003505814)
+
+
+def replay(root: Path, *, start=date(2018, 1, 1), slippage_bps=15., latest_risk=False) -> dict:
+    friction = round_trip_multiplier(slippage_bps)
+    dates, stocks, sectors, offset, hashes, excluded = _load(root)
     stock_history: list[tuple[np.ndarray, np.ndarray]] = []
     sector_history: list[tuple[np.ndarray, np.ndarray]] = []
     market_history: list[tuple[np.ndarray, np.ndarray]] = []

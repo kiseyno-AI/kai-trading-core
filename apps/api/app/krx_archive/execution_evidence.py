@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from bisect import bisect_left
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -21,7 +22,7 @@ from .sessions import xkrx
 from .times import source_time
 
 
-_MAX_AGE = timedelta(seconds=3)
+MAX_BOOK_AGE = timedelta(seconds=3)
 _ACK = {'submit_acknowledged', 'submit_acknowledged_degraded'}
 
 
@@ -143,7 +144,7 @@ def _order(order, event, fills):
     broker = datetime.strptime(row['ord_dt'] + row['ord_tmd'], '%Y%m%d%H%M%S').replace(tzinfo=submit.tzinfo)
     day = submit.date().isoformat()
     if not (xkrx().is_session(day) and xkrx().session_open(day) <= submit.replace(microsecond=0)
-            <= broker < xkrx().session_close(day) - timedelta(minutes=10) and broker <= submit + _MAX_AGE):
+            <= broker < xkrx().session_close(day) - timedelta(minutes=10) and broker <= submit + MAX_BOOK_AGE):
         raise ValueError('unsupported session or clock')
 
     amount = _verified_amount(order, row, fills, quantity, limit)
@@ -168,37 +169,57 @@ def _order(order, event, fills):
                   limit, amount, evidence)
 
 
-def _tape_books(path, orders):
-    """One scan per date. Keep only the latest observable book per submission."""
-    if any(sidecar.exists() or sidecar.is_symlink() for sidecar in (
-        path.with_name(path.name + suffix) for suffix in ('-wal', '-shm', '-journal')
-    )):
-        raise ValueError('expected a closed tape')
+def _sealed_stat(path: Path):
+    for suffix in ('-wal', '-shm', '-journal'):
+        sidecar = path.with_name(path.name + suffix)
+        if sidecar.is_symlink() or sidecar.exists():
+            raise ValueError('expected a closed tape')
     if not path.exists():
-        return {}
-    targets = defaultdict(list)
-    submit_time = attrgetter('submit')
-    for order in sorted(orders, key=submit_time):
-        targets[order.symbol].append(order)
-    opened = xkrx().session_open(orders[0].submit.date().isoformat())
-    latest = {}
+        return None
+    stat = path.lstat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+@contextmanager
+def read_closed_tape(path: Path):
+    """Read schema v1 without writing sidecars. A missing day allows Exec-only matching."""
+    before = _sealed_stat(path)
+    if before is None:
+        yield None
+        return
     with read_archive(path) as db:
         if db.execute('PRAGMA user_version').fetchone() != (1,):
             raise ValueError('unsupported tape version')
+        yield db
+    if _sealed_stat(path) != before:
+        raise ValueError('tape changed during analysis')
+
+
+def _tape_books(path, orders):
+    """One scan per date. Keep only the latest observable book per submission."""
+    with read_closed_tape(path) as db:
+        if db is None:
+            return {}
+        targets = defaultdict(list)
+        submit_time = attrgetter('submit')
+        for order in sorted(orders, key=submit_time):
+            targets[order.symbol].append(order)
+        opened = xkrx().session_open(orders[0].submit.date().isoformat())
+        latest = {}
         for symbol, quoted, received, *book in db.execute("""
                 SELECT symbol, observed_at, received_at, bid, ask, bid_size, ask_size
                 FROM observations WHERE source='H0STASP0'"""):
             if symbol not in targets:
                 continue
             seen, at = source_time(received), source_time(quoted)
-            if not at <= seen <= at + _MAX_AGE:
+            if not at <= seen <= at + MAX_BOOK_AGE:
                 continue
             group = targets[symbol]
             for i in range(bisect_left(group, seen, key=submit_time), len(group)):
                 order = group[i]
-                if order.submit > at + _MAX_AGE:
+                if order.submit > at + MAX_BOOK_AGE:
                     break
-                if not opened <= at <= order.broker <= at + _MAX_AGE:
+                if not opened <= at <= order.broker <= at + MAX_BOOK_AGE:
                     continue
                 previous = latest.get(order.key)
                 if not previous or previous[0] < (at, seen):
@@ -216,8 +237,8 @@ def _book(order, books):
         at = source_time(evidence['orderbook_at'])
         seen = source_time(evidence['received_at'])
         opened = xkrx().session_open(order.submit.date().isoformat())
-        if (opened <= at <= seen <= order.submit <= at + _MAX_AGE
-                and at <= order.broker <= at + _MAX_AGE):
+        if (opened <= at <= seen <= order.submit <= at + MAX_BOOK_AGE
+                and at <= order.broker <= at + MAX_BOOK_AGE):
             return 'exec_ack', [evidence[k] for k in ('bid', 'ask', 'bid_size', 'ask_size')]
     raise ValueError('no fresh pre-submit book')
 

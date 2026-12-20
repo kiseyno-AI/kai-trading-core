@@ -245,3 +245,13 @@ Additional sources have separate snapshots and availability rules.
 - [Industrial and trade data by publication](KRX_INDUSTRY.md)
 - [Pre-submit quotes and outcome validation](KRX_EXECUTION_EVIDENCE.md)
 - [Forecasts and paper baskets](KRX_MODEL_REPLAY.md)
+
+The following checks run on private offline files. Keep their outputs separate
+from order decisions and from forecasts made before the data was available.
+
+- [Share changes and prior-session checks](KRX_ACTION_COVERAGE.md)
+- [Displayed disclosure minutes](KRX_DISCLOSURE_CLOCK.md)
+- [Multi-broker forecast samples](KRX_ANALYST_EVIDENCE.md)
+- [Korean exports and EU imports from Korea](KRX_SECTOR_TRADE.md)
+- [Post-session quote and trade coverage](KRX_TAPE_AUDIT.md)
+- [Matched price, order flow and earnings comparisons](KRX_EVIDENCE_REPLAY.md)
