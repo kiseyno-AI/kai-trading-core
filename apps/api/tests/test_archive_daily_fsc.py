@@ -189,3 +189,23 @@ def test_first_session_after_korean_holiday_uses_prior_open_day(tmp_path, key_fi
         fetch=Mock(return_value=envelope([row])),
     )
     assert result['source_day'] == '2026-12-24'
+
+
+def test_service_specific_error_does_not_pause_other_services(tmp_path, key_file):
+    raw = b'{"response":{"header":{"resultCode":"10"}}}'
+    with pytest.raises(ValueError):
+        collect_fsc(tmp_path, MONDAY, name='rights', credentials=key_file, fetch=lambda *_: raw)
+
+
+def test_empty_list_requests_recheck_but_quarantined_observations_do_not(tmp_path, key_file):
+    result = collect_fsc(tmp_path, MONDAY, name='rights', credentials=key_file, fetch=Mock(return_value=envelope([])))
+    assert result['confirm_empty'] is True
+
+
+def test_linked_credentials_are_refused(tmp_path, key_file):
+    link = tmp_path / 'link'
+    link.symlink_to(key_file)
+    fetch = Mock()
+    with pytest.raises(RuntimeError):
+        collect_fsc(tmp_path, MONDAY, name='stat', credentials=link, fetch=fetch)
+    fetch.assert_not_called()

@@ -361,10 +361,17 @@ or missed session can leave a gap. Never use a later snapshot to fill it.
 
 Each operation publishes its own fsc-* directory. rows.json contains observations
 that pass structural checks. review.json retains suspect records such as
-negative share balances and ETFs without a valid trade. A valid empty event
-list can complete, while empty ETF and master snapshots cannot. Check
+negative share balances and ETFs without a valid trade. An initial empty event
+list is retained under *-first-empty and recorded as pending. A later poll
+at least 30 minutes after that observation rechecks only the pending or
+failed operations. An independently confirmed empty event list completes
+the operation. Empty ETF and master snapshots cannot complete. Check
 totalCount and page identity before publication. The collector requests up
 to 10,000 rows per page with a four-page ceiling per operation and a shared
 24-request local daily cap for all six operations, including retries.
-The public-source minimum interval is ten seconds. Portal refusal pauses this
-group. Service-wide usage by other applications is outside this budget.
+The public-source minimum interval is ten seconds. The daily cap takes
+precedence even if retries remain. Six four-page operations would consume
+the entire allowance, while the initial six-operation sample needed seven
+requests. Credential and quota refusal pause this group. An operation-specific
+JSON error leaves other operations eligible. Usage by other clients is
+outside this budget.

@@ -248,6 +248,28 @@ def test_optional_delayed_fsc_snapshot_is_additive_and_does_not_replay_saved_pro
     assert old.call_count == 3 and fetch.call_count == 6
     assert all(c.args[0] == 'fsc' and c.args[2]['basDt'] == '20261217' for c in fetch.call_args_list)
     status = json.loads((root / '2026-12-18/status.json').read_bytes())
-    assert status['completed'] == 6
+    assert status['completed'] == 3
+    assert set(status['pending']) == {'fsc-issues', 'fsc-rights', 'fsc-release'}
     assert set(status['failures']) == {'fsc-basic', 'fsc-stat', 'fsc-etf'}
     assert not any(b'mock-portal-key' in p.read_bytes() for p in root.rglob('*.json'))
+
+
+@pytest.mark.parametrize('second_count', [0, 1])
+def test_empty_schedule_rechecks_once_without_delaying_other_feeds(session, monkeypatch, second_count):
+    live, root, now = session
+    path = root / '2026-12-18/fsc-rights/receipt.json'
+    fetch = Mock(side_effect=[{'rows': 0, 'confirm_empty': True},
+                              {'rows': second_count, 'confirm_empty': not second_count}])
+    ready = Mock(return_value={'ok': True})
+    jobs = {'fsc-rights': fetch, 'fsc-basic': ready}
+    for minutes in (0, 15):
+        monkeypatch.setattr(daily.access, 'now', lambda minutes=minutes: now + timedelta(minutes=minutes))
+        result = daily.run(live, root, jobs)
+        assert result['status'] == 'waiting' and result['failures'] == {}
+        assert not path.exists()
+    assert fetch.call_count == 1 and ready.call_count == 1
+    monkeypatch.setattr(daily.access, 'now', lambda: now + timedelta(minutes=31))
+    for _ in range(2):
+        assert daily.run(live, root, jobs)['status'] == 'completed'
+    assert json.loads(path.read_bytes())['rows'] == second_count
+    assert fetch.call_count == 2 and ready.call_count == 1

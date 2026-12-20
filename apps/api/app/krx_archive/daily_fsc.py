@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import stat
 from collections.abc import Callable
 from datetime import date
 from decimal import Decimal
@@ -36,15 +37,17 @@ _MAX_PAGES = 4
 
 
 def _credential(path: Path) -> str:
-    if (
-        not path.is_absolute()
-        or path.is_symlink()
-        or not path.is_file()
-        or path.stat().st_uid != os.getuid()
-        or path.stat().st_mode & 0o077
-    ):
-        raise RuntimeError('expected private FSC credentials')
-    key = dotenv_values(path, interpolate=False).get('FSC_SERVICE_KEY')
+    if not path.is_absolute():
+        raise RuntimeError('expected absolute FSC credentials path')
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding='utf-8') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise RuntimeError('expected private FSC credentials')
+            key = dotenv_values(stream=stream, interpolate=False).get('FSC_SERVICE_KEY')
+    except OSError as exc:
+        raise RuntimeError('FSC access unavailable') from exc
     if not key or not key.strip():
         raise RuntimeError('FSC access unavailable')
     return key.strip()
@@ -67,8 +70,10 @@ def _page(raw: bytes, params: dict) -> tuple[list, int, int]:
         code = response['header']['resultCode']
     except (TypeError, KeyError) as exc:
         raise ValueError('invalid FSC envelope') from exc
+    if str(code) in {'22', '23', '30', '31', '32'}:
+        raise RuntimeError('FSC access or quota unavailable')
     if str(code) not in ('00', '0'):
-        raise RuntimeError('FSC refused request')
+        raise ValueError('FSC operation unavailable')
     body = response.get('body', {})
     if not isinstance(body, dict) or 'totalCount' not in body:
         raise ValueError('invalid FSC body')
@@ -165,6 +170,7 @@ def collect_fsc(directory: Path, day: date, *, name: str, credentials: Path, fet
     return {
         'source_day': source_day.isoformat(),
         'operation': OPERATIONS[name],
+        'confirm_empty': not accepted and not review,
         'rows': len(accepted),
         'review': len(review),
         'pages': hashes,

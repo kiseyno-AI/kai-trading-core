@@ -8,7 +8,7 @@ import json
 import logging
 import os
 import re
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
@@ -68,11 +68,20 @@ def _publish(folder, name, collect, day, attempt):
     receipt = target / 'receipt.json'
     if target.exists():
         return json.loads(receipt.read_bytes())
+    first_empty = folder / f'{name}-first-empty'
+    if first_empty.exists():
+        prior = json.loads((first_empty / 'receipt.json').read_bytes())
+        if access.now() < datetime.fromisoformat(prior['observed_at']) + timedelta(minutes=30):
+            return {'pending': True}
     with TemporaryDirectory(dir=folder) as temp:
         staging = Path(temp) / 'data'
         staging.mkdir(mode=0o700)
         result = collect(staging, day)
+        pending = result.pop('confirm_empty', False) and not first_empty.exists()
         record = dict(result, session=day.isoformat(), observed_at=access.now().isoformat())
+        if pending:
+            record['pending'] = True
+            target = first_empty
         write_checkpoint(staging / 'receipt.json', record)
         if result.get('incomplete'):
             target = folder / f'{name}-partial-{attempt}'
@@ -94,6 +103,7 @@ def run(live: Path, root: Path, jobs) -> dict:
         failures = old.get('failures', {})
         completed = 0
         deferred = False
+        pending = []
         denied = old.get('paused', {})
         scheduled = set()
         entries = jobs(folder, day) if callable(jobs) else jobs.items()
@@ -126,12 +136,19 @@ def run(live: Path, root: Path, jobs) -> dict:
                 write_checkpoint(journal, {'status': 'partial', 'failures': failures, 'paused': denied})
                 continue
             failures.pop(name, None)
-            completed += 1
+            if result.get('pending'):
+                pending.append(name)
+            else:
+                completed += 1
         if not deferred:
             failures = {name: issue for name, issue in failures.items() if name in scheduled}
         status = 'deferred' if deferred else 'partial' if failures else 'completed'
         summary = {'status': status, 'session': day.isoformat(), 'completed': completed, 'failures': failures,
                    'paused': denied}
+        if pending:
+            summary['pending'] = pending
+            if status == 'completed':
+                summary['status'] = 'waiting'
         if summary != old:
             write_checkpoint(journal, summary)
         return summary
