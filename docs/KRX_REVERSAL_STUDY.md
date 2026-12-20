@@ -68,3 +68,5 @@ the 85th percentile of prior out-of-fold scores. Fit the path distributions
 once at the cutoff. Use non-overlapping start schedules for horizon checks and
 keep unobserved endings out of the score. Dates from one move share outcomes.
 No probabilities from different horizons are mutually exclusive.
+
+See [trend detection and paper equity targets](KRX_TREND_ROTATION.md) for the post-turn study.
