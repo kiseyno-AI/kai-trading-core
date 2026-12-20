@@ -29,7 +29,7 @@ def snapshots(root, *, mismatch=False):
                 ))
             flow.execute('INSERT INTO flow_investors VALUES(?,?,?,?,?,?,?)', (
                 code, '2026-11-02', 'pykrx', '외국인', 100 if i >= 5 else 5 - i,
-                '2026-11-04' if i == 6 else '2026-11-03', '2026-11-02 16:15:00+09',
+                '2026-11-04' if i == 6 else '2026-11-03', '2026-11-02 20:00:00+09',
             ))
         db.commit()
         flow.commit()
@@ -82,3 +82,12 @@ def test_missing_publication_or_late_capture_can_leave_no_common_sample(tmp_path
     assert report['sessions'] == 0 and report['models']['blend']['up_share'] is None
     assert report['excluded']['not_available'] == 4
     assert report['excluded']['thin_sessions'] == 1
+
+
+def test_preliminary_investor_totals_do_not_enter_the_directional_comparison(tmp_path, capsys):
+    snapshots(tmp_path)
+    with closing(sqlite3.connect(tmp_path / 'flow.sqlite3')) as db:
+        db.execute("UPDATE flow_investors SET captured_at='2026-11-02 19:59:59+09'")
+        db.commit()
+    main(['--archive', str(tmp_path)])
+    assert json.loads(capsys.readouterr().out)['eligible'] == 0

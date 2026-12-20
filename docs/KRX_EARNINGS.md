@@ -4,6 +4,24 @@ Use the sealed `filings.sqlite3` projection described in [the archive guide](KRX
 Run from `apps/api` with a private output directory. The command opens immutable
 SQLite inputs read-only. It has no broker, pipeline, agent, or order connection.
 
+### Verify the statement version
+
+Rebuild older projections into a **new** directory with the same numeric
+dump. The raw responses remain in the backup. The importer checks every
+[OpenDART statement row](https://opendart.fss.or.kr/guide/detail.do?apiGrpCd=DS003&apiId=2019020)
+against the expected receipt number, issuer, fiscal year and report code.
+It requires a successful nonempty response. A match on the reporting
+period alone could attach a revision to the original filing. For legacy
+bundles both statement responses must match. Only highlights attributed to
+those two APIs qualify. Ratios derived from a verified statement can still
+qualify. Ratios attributed to the separate index endpoint or lacking an
+attribution in a bundle have no verified receipt and stay out of the replay.
+The backup's COPY fields and OpenDART identifiers are text. Numeric JSON
+years or decimal strings do not satisfy the four-digit string contract.
+An unverified snapshot remains in coverage counts with no availability date.
+`unverified_responses` includes unsuccessful responses and identity failures.
+The earnings CLI refuses old archives missing the response scope.
+
 ```sh
 umask 077
 python -m app.krx_archive.earnings --archive "$ROOT" --as-of 2026-12-18

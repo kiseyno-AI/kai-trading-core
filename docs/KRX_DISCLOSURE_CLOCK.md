@@ -29,7 +29,13 @@ page lengths abort the batch. The supported lists use 100 rows per full page.
 
 - A match requires the receipt identifier and corporation identifier in the
   list links, a dated archive event for that pair and an archived symbol.
-  The list day, displayed receipt day and receipt prefix must agree. Ambiguous
+  The list day, displayed receipt day and archive date must agree. We accept
+  a previous-session number only at exactly 07:30, and label the exception
+  `previous_session_prefix`. This conservative check uses adjacent sessions
+  in the offline calendar and addresses the [DART evening mailbox](https://kind.krx.co.kr/external/dst/reference/11499/%28%EA%B3%B5%EC%A7%80%2925%EB%85%84%EC%BD%94%EC%8A%A4%EB%8B%A5%EC%8B%9C%EC%9E%A5%EA%B3%B5%EC%8B%9C%EC%83%81%EC%9E%A5%EA%B4%80%EB%A6%AC%ED%95%B4%EC%84%A4%EC%84%9C.pdf#page=20).
+  A date outside the offline calendar cannot qualify for the exception and
+  increments `date_conflict`. Check the calendar range when that count rises.
+  The audit never infers an earlier public release from a receipt prefix. Ambiguous
   dates are counted separately from unmatched events.
 - Each match contains the receipt number, corporation code, symbol and the
   DART list minute in Seoul time. For example, `2026-12-18T15:29+09:00`

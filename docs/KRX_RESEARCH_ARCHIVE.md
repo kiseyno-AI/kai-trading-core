@@ -57,7 +57,12 @@ immutable files. Retain separate storage headroom for the full job.
   publication time count from the next day. Snapshot and highlight capture or
   update times can delay them further. A notice does not establish an action's
   effective date. Periodic reports alone do not cover all events.
-- Validation uses two sealed files from the same backup. Compare the top fifth by
+  Rebuild pre-verification filing databases in a new private directory from the
+  same sealed dump. The [earnings reader](KRX_EARNINGS.md) requires response
+  identity evidence, even for old files with a matching backup fingerprint.
+- Validation uses two sealed files from the same backup. Exclude preliminary
+  investor totals using the [full-day release floors](KRX_EVIDENCE_REPLAY.md).
+  Compare the top fifth by
   price, foreign net volume share and equal-weight ranks using the same eligible
   panel. Score the direction between the following two archived opens. Missing or
   potentially locked opens remain unresolved. Report monthly counts. Fewer than

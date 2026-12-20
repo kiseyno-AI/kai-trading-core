@@ -1,4 +1,5 @@
 from datetime import date
+import json
 import sqlite3
 
 from app.krx_archive.filings import filing_metrics_as_of, import_filings
@@ -15,7 +16,10 @@ def snapshot(key='11', event='1', receipt='20260402000001', captured='2026-04-02
     return dict(
         id=key, disclosure_event_id=event, rcept_no=receipt, corp_code='12345678', stock_code='0012A0',
         business_year='2025', report_code='11011', fs_div='CFS', currency='KRW', period_end_month='12',
-        source_status='000', response_payload='DO-NOT-COPY', captured_at=captured,
+        source_status='000', captured_at=captured,
+        response_payload=json.dumps(dict(status='000', message='DO-NOT-COPY', list=[
+            dict(rcept_no=receipt, corp_code='12345678', bsns_year='2025', reprt_code='11011'),
+        ])),
     )
 
 
@@ -103,6 +107,23 @@ def test_orphans_bad_receipts_or_ambiguous_sources_cannot_enter_as_of_read():
     assert not list(filing_metrics_as_of(db, '0012A0', date(2030, 1, 1)))
 
 
+def test_unverified_and_mixed_source_versions_are_retained_only_for_counts():
+    db = sqlite3.connect(':memory:')
+    item = json.loads(snapshot()['response_payload'])['list'][0]
+    payloads = [None, '', 'invalid', 'null', '[]', '{"status":"000","list":[]}',
+                json.dumps(dict(status='013', list=[item])),
+                json.dumps(dict(status='000', list=[None]))]
+    for field in item:
+        payloads.append(json.dumps(dict(status='000', list=[item, {**item, field: '9'}])))
+    for year in (2025, 2025.0, '2025.0', ' 2025'):
+        payloads.append(json.dumps(dict(status='000', list=[{**item, 'bsns_year': year}])))
+    payloads.append(json.dumps(dict(status='000', list=[{**item, 'rcept_no': '20260402000002'}])))
+    records = [dict(snapshot(str(i)), response_payload=p) for i, p in enumerate(payloads, 1)]
+    counts = import_filings(db, source([disclosure()], records, [highlight(r['id']) for r in records]))
+    assert counts['filing_highlights'] == counts['unverified_responses'] == len(records)
+    assert not list(filing_metrics_as_of(db, '0012A0', date(2030, 1, 1)))
+
+
 def test_amounts_are_exact_and_late_corrections_never_backdate_missing_facts():
     db = sqlite3.connect(':memory:')
     rows = source([disclosure()], [snapshot()], [
@@ -133,3 +154,23 @@ def test_invalid_period_and_later_created_records_do_not_leak():
     import_filings(db, rows)
     assert not list(filing_metrics_as_of(db, '0012A0', date(2026, 4, 6)))
     assert len(list(filing_metrics_as_of(db, '0012A0', date(2026, 4, 7)))) == 1
+
+
+def test_bundled_statements_must_agree_and_unversioned_ratios_cannot_be_dated():
+    db = sqlite3.connect(':memory:')
+    payload = json.loads(snapshot()['response_payload'])
+    bundle = dict(fnlttSinglAcntAll=payload, fnlttSinglAcnt=payload, fnlttSinglIndx={})
+    mismatch = json.loads(snapshot('12', receipt='20260402000002')['response_payload'])
+    sources = [bundle, {**bundle, 'fnlttSinglAcnt': mismatch}, {**bundle, **payload}]
+    accounts = [dict(snapshot(str(i)), response_payload=json.dumps(p)) for i, p in enumerate(sources, 1)]
+    values = [dict(highlight(r['id']), source_api='fnlttSinglAcntAll') for r in accounts]
+    values.append(dict(highlight('1'), metric_key='operating_margin', ratio_value='0.25'))
+    values.append(dict(highlight('1'), metric_key='net_margin', ratio_value='0.1', source_api='fnlttSinglAcntAll'))
+    values.append(dict(highlight('1'), metric_key='revenue', source_api='fnlttSinglIndx'))
+    values.append(dict(highlight('1'), metric_key='gross_margin', ratio_value='0.2', source_api='fnlttSinglIndx'))
+    counts = import_filings(db, source([disclosure()], accounts, values))
+    assert counts['eligible_highlights'] == 2 and counts['unverified_responses'] == 2
+    db.row_factory = sqlite3.Row
+    assert {(r['snapshot_id'], r['metric_key']) for r in filing_metrics_as_of(db, '0012A0', date(2026, 4, 5))} == {
+        (1, 'operating_income'), (1, 'net_margin'),
+    }

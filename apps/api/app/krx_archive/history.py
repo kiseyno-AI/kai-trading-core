@@ -197,7 +197,7 @@ def _input_hash(root, stage):
 
 
 def _import_dump(args, parser):
-    from .filings import import_filings
+    from .filings import import_filings, require_verified_schema
     from .flow import import_flow
     from .risk import import_risk
     from .membership import import_membership
@@ -223,7 +223,11 @@ def _import_dump(args, parser):
             raise ValueError('no supported rows')
         return result
 
-    return build(args.archive, args.stage, importer, lambda table: dump_rows(dump, table), snapshot)
+    path = build(args.archive, args.stage, importer, lambda table: dump_rows(dump, table), snapshot)
+    if args.stage == 'filings':
+        with read_archive(path) as db:
+            require_verified_schema(db)
+    return path
 
 
 def main(argv=None):

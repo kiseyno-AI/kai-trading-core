@@ -1,5 +1,6 @@
 from contextlib import closing
 from datetime import date
+import json
 import sqlite3
 
 from app.krx_archive.earnings import earnings_as_of
@@ -19,6 +20,9 @@ def filings(root, *versions):
             id=str(i), disclosure_event_id=str(i), rcept_no=receipt, corp_code='00126380', stock_code='005930',
             business_year='2025', period_end_month=version.get('month', '12'), source_status='000',
             report_code=version.get('code', '11011'), fs_div=version.get('fs', 'CFS'), currency='KRW',
+            response_payload=json.dumps(dict(status='000', list=[
+                dict(rcept_no=receipt, corp_code='00126380', bsns_year='2025', reprt_code=version.get('code', '11011')),
+            ])),
             captured_at=version.get('seen', received) + 'T09:00:00+09:00',
         ))
         highlights.append(dict(
@@ -120,3 +124,12 @@ def test_do_not_compare_to_a_late_recapture_of_the_original_or_a_same_day_tie(tm
     assert len(rows) == 2
     assert all(r['amendment_change'] is None for r in rows)
     assert sum(r['same_day_multiple'] for r in rows) == 1
+
+
+def test_legacy_snapshot_archive_requires_rebuilding_from_the_sealed_dump(tmp_path):
+    import pytest
+
+    with closing(sqlite3.connect(tmp_path / 'filings.sqlite3')) as db:
+        db.execute('CREATE TABLE filing_snapshots (snapshot_id INTEGER)')
+    with pytest.raises(ValueError, match='rebuild'):
+        list(earnings_as_of(tmp_path, date(2026, 3, 6)))

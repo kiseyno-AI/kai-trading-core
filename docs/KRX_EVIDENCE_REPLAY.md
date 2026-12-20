@@ -11,6 +11,15 @@ python -m app.krx_archive.evidence_replay --start 2026-05-08 --horizon 1 \
   --raw "$PRICES" --slippage-bps 15 > "$PRIVATE/new-result.json"
 ```
 
+Add `--compare-costs` to keep the original results and report a second
+cash-aware comparison. A forecast must strictly exceed `1 / round_trip_multiplier - 1`.
+Unused slots remain cash. The denominator stays at 15 even when a stock
+cannot be bought. The liquidity control matches the combined model's
+proposed slot count before checking opens, with independent fills.
+An all-cash period has zero return and zero entries. No evaluation periods
+produce an empty comparison and an insufficient-history status. Changing
+slippage changes both the selection threshold and simulated fees.
+
 Use fresh output paths. The [sealed replay](KRX_MODEL_REPLAY.md) must also
 include KOSPI or KOSDAQ in the universe CSV market column for each stock.
 The flow and earnings directories contain closed `flow.sqlite3` and
@@ -28,8 +37,15 @@ separately. Input digests in each result identify the observations used.
    60 prior sessions. Use the existing liquidity and price history checks.
    Require same-market PyKRX foreign and institutional net shares and
    short volume for that exact day. Divide all three by total share volume.
-   Missing, duplicate and delayed values are excluded. The cutoff is 00:00
-   Seoul time on the entry date, including the stored availability date.
+   Missing, duplicate and delayed values are excluded. Apply separate KST
+   floors for [investor flows](https://data.krx.co.kr/contents/MDC/MDI/outerLoader/index.cmd?screenId=MDCSTAT023)
+   at 20:00 and [short sales](https://data.krx.co.kr/contents/MDC/STAT/srt/MDCSTAT301.jsp)
+   at 20:10 on the signal date. These scheduled publication times cannot
+   certify individual rows. Earlier captures and invalid clocks are excluded,
+   including historical observations with uncertain timestamps. Foreign
+   investors and other foreigners are separate categories. Capture must
+   precede midnight at the start of the entry date and the stored availability
+   date must be no later than entry.
 2. Use [known consolidated operating income](KRX_EARNINGS.md) in KRW for
    the latest comparable period ending within 200 days. Scale the year-on-year
    amount change by the sum of absolute current and prior values. Exclude a

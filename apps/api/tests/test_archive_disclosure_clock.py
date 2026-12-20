@@ -7,10 +7,10 @@ from app.krx_archive.disclosure_clock import audit_clocks
 from app.krx_archive.filings import import_filings
 
 
-def archive(root):
+def archive(root, receipt='20261218000001', day='2026-12-18'):
     tables = {
         'dart_disclosure_events': [dict(
-            id='1', rcept_no='20261218000001', receipt_date='2026-12-18',
+            id='1', rcept_no=receipt, receipt_date=day,
             corp_code='00126380', stock_code='005930', report_nm='분기보고서',
         )],
         'dart_fundamentals_snapshots': [],
@@ -53,6 +53,28 @@ def test_officer_reports_need_their_own_list(tmp_path):
     result = audit_clocks(archive(tmp_path), [listing])
     assert result['pages'][0]['section'] == '5%ㆍ임원보고'
     assert len(result['matches']) == 1
+
+
+@pytest.mark.parametrize(('prefix', 'day', 'hm', 'matched'), [
+    ('20261217', '2026-12-18', '07:30', True),
+    ('20261218', '2026-12-21', '07:30', True),
+    ('20261217', '2026-12-18', '07:31', False),
+    ('20261216', '2026-12-18', '07:30', False),
+    ('20261219', '2026-12-21', '07:30', False),
+    ('20261221', '2026-12-18', '07:30', False),
+    ('20260231', '2026-12-18', '07:30', False),
+])
+def test_mailbox_requires_previous_session_and_verified_publication_minute(tmp_path, prefix, day, hm, matched):
+    listing = page(tmp_path)
+    receipt = prefix + '000001'
+    listing.write_text(listing.read_text().replace('20261218000001', receipt).replace('15:29', hm)
+                       .replace('18일', day[-2:] + '일').replace('2026.12.18', day.replace('-', '.')))
+    result = audit_clocks(archive(tmp_path, receipt, day), [listing])
+    if matched:
+        assert result['matches'][0]['displayed_minute_kst'] == f'{day}T07:30+09:00'
+        assert result['matches'][0]['previous_session_prefix'] is True
+    else:
+        assert result['skipped'] == {'date_conflict': 1}
 
 
 @pytest.mark.parametrize(('old', 'new', 'reason'), [

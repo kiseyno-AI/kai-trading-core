@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import sqlite3
 
+from .filings import require_verified_schema
 from .history import read_archive
 from .times import source_time
 
@@ -59,6 +60,7 @@ def earnings_as_of(archive: Path, day: date, *, source: str | None = None, suppl
     """Read one version per issuer, accounting scope, period and income metric."""
     estimates = _estimates(supplements or archive / 'supplements.sqlite3', day, source) if source else {}
     with read_archive(archive / 'filings.sqlite3') as db:
+        require_verified_schema(db)
         db.row_factory = sqlite3.Row
         rows = db.execute("""
             SELECT symbol, corp_code, business_year, period_end_month, report_code, fs_div,

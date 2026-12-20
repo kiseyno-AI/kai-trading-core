@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 
 from .history import read_archive
+from .sessions import FIRST_DAY, trading_days, xkrx
 
 _COLUMNS = ['시간', '공시대상회사', '보고서명', '제출인', '접수일자', '비고']
 
@@ -84,6 +85,17 @@ def _read_page(raw: bytes):
     return section, date(int(year), int(month), int(day)), count, index, parser.rows[1:]
 
 
+def _previous_session_prefix(receipt: str, day: date, hm: str) -> bool:
+    if hm != '07:30':
+        return False
+    try:
+        prior = date.fromisoformat(receipt[:8])
+    except ValueError:
+        return False
+    return (FIRST_DAY <= prior < day <= xkrx().last_session.date()
+            and trading_days(prior, day) == [prior, day])
+
+
 def audit_clocks(archive: Path, pages: Iterable[Path]) -> dict:
     """Match times to sealed filing identities without updating any financial data."""
     matches = []
@@ -116,7 +128,9 @@ def audit_clocks(archive: Path, pages: Iterable[Path]) -> dict:
                 if receipt in seen:
                     raise ValueError('duplicate receipt')
                 seen.add(receipt)
-                if received != day.strftime('%Y.%m.%d') or not receipt.startswith(day.strftime('%Y%m%d')):
+                previous = not receipt.startswith(day.strftime('%Y%m%d'))
+                if (received != day.strftime('%Y.%m.%d')
+                        or (previous and not _previous_session_prefix(receipt, day, hm))):
                     skipped['date_conflict'] += 1
                     continue
                 event = db.execute(
@@ -128,6 +142,8 @@ def audit_clocks(archive: Path, pages: Iterable[Path]) -> dict:
                     continue
                 matches.append(dict(receipt_no=receipt, corp_code=corp[1], symbol=event[0],
                                     displayed_minute_kst=f'{day}T{hm}+09:00'))
+                if previous:
+                    matches[-1]['previous_session_prefix'] = True
     return dict(matches=matches, skipped=dict(skipped), pages=sources)
 
 
