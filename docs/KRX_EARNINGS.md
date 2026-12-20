@@ -92,6 +92,17 @@ agreement with operating expenses plus operating profit or cost of sales
 plus gross profit on the same statement, currency and amount basis.
 A segment row cannot establish company sales. An interest proxy in a
 financial issuer's statement is still possible if no total is reported.
+An absent or unknown statement type leaves income facts missing. Without
+total profit, dependent metrics such as ROA and the Piotroski cash flow
+comparison lack that input. A recognized sales account can still supply
+comparative figures when current sales are absent. Short generic labels
+need either a recognized account ID or independent confirmation.
+
+Some statements use a positive magnitude for an operating loss. Others
+keep the loss label when profit turns positive. Normalize a positive
+amount to a loss only when a matching revenue and expense pair or gross
+profit less selling and administrative expenses proves the exact negative
+amount. Check each period separately and keep the original rows intact.
 
 Legacy highlights retain their original account selections even after
 rebuilding from an older dump. Check the statement rows and their attached

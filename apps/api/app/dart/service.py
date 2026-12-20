@@ -739,25 +739,55 @@ _GROSS_PROFIT_IDS = {'ifrsfullgrossprofit', 'ifrsgrossprofit'}
 _SALES_LABELS = {'영업수익', '매출액', '매출', '수익매출액', '영업수익매출액', '수익', 'revenue'}
 
 
+def _statement_amounts(row: dict[str, Any], items: list[dict[str, Any]], field: str) -> dict[str, int]:
+    """Use only unambiguous company totals from the same statement, currency and period."""
+    by_name: dict[str, set[int]] = {}
+    for other in items:
+        if (other is row or other.get('statement_type') != row.get('statement_type')
+                or any(other.get(k) != row.get(k) for k in ('receipt_number', 'business_year', 'report_code'))
+                or other.get('currency') != row['currency'] or other.get(field) is None
+                or _normalize_match_text(other.get('account_detail')) not in {'', 'none'}):
+            continue
+        by_name.setdefault(_normalize_match_text(other.get('account_name')), set()).add(other[field])
+    return {name: next(iter(values)) for name, values in by_name.items() if len(values) == 1}
+
+
 def _confirmed_sales(row: dict[str, Any], items: list[dict[str, Any]]) -> bool:
     """An ambiguous sales label needs independent totals on the same statement and basis."""
     field = 'current_cumulative_amount' if row.get('current_cumulative_amount') is not None else 'current_amount'
     amount = row.get(field)
     if not row.get('currency') or amount is None or amount <= 0:
         return False
-    by_name: dict[str, set[int]] = {}
-    for other in items:
-        if (other is row or other.get('statement_type') != row.get('statement_type')
-                or other.get('currency') != row['currency'] or other.get(field) is None
-                or _normalize_match_text(other.get('account_detail')) not in {'', 'none'}):
-            continue
-        by_name.setdefault(_normalize_match_text(other.get('account_name')), set()).add(other[field])
+    totals = _statement_amounts(row, items, field)
     for left, right in [('영업비용', '영업이익'), ('영업비용', '영업이익손실'), ('영업비용', '영업손익'),
-                        ('매출원가', '매출총이익')]:
-        a, b = by_name.get(left, set()), by_name.get(right, set())
-        if len(a) == len(b) == 1 and sum(a) + sum(b) == amount:
+                        ('영업비용', '영업손실'), ('매출원가', '매출총이익')]:
+        if left not in totals or right not in totals:
+            continue
+        if totals[left] + totals[right] == amount:
+            return True
+        if right == '영업손실' and totals[right] > 0 and totals[left] - totals[right] == amount:
             return True
     return False
+
+
+def _signed_operating_loss(row: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, Any]:
+    """A positive loss label can also represent a profit. Require independent sign evidence."""
+    if not row.get('currency') or _normalize_match_text(row.get('account_detail')) not in {'', 'none'}:
+        return row
+    signed = row.copy()
+    for field in ('current_amount', 'current_cumulative_amount', 'prior_amount',
+                  'prior_cumulative_amount', 'pre_prior_amount'):
+        value = row.get(field)
+        if value is None or value <= 0:
+            continue
+        totals = _statement_amounts(row, items, field)
+        differences = {totals[a] - totals[b] for a, b in (
+            ('영업수익', '영업비용'), ('매출액', '영업비용'), ('매출', '영업비용'),
+            ('매출총이익', '판매비와관리비'),
+        ) if a in totals and b in totals}
+        if differences == {-value}:
+            signed[field] = -value
+    return signed
 
 
 def _income_candidates(items: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
@@ -765,13 +795,14 @@ def _income_candidates(items: list[dict[str, Any]], key: str) -> list[dict[str, 
     if key == 'net_income':
         return [row for row in items if _normalize_match_text(row.get('account_id')) not in {
             'ifrsfullprofitlossattributabletoownersofparent', 'ifrsprofitlossattributabletoownersofparent',
-            'ifrsfullprofitlossattributabletononcontrollinginterests',
+            'ifrsfullprofitlossattributabletononcontrollinginterests', 'ifrsprofitlossattributabletononcontrollinginterests',
         }]
     if key == 'gross_profit':
         return [row for row in items if _normalize_match_text(row.get('account_name')) not in _SALES_LABELS]
     if key != 'revenue':
         return items
     primary: list[dict[str, Any]] = []
+    comparative: list[dict[str, Any]] = []
     candidates: list[dict[str, Any]] = []
     for row in items:
         account = _normalize_match_text(row.get('account_id'))
@@ -780,15 +811,19 @@ def _income_candidates(items: list[dict[str, Any]], key: str) -> list[dict[str, 
             continue
         if _normalize_match_text(row.get('account_detail')) not in {'', 'none'}:
             continue
-        if row.get('current_amount') is None and row.get('current_cumulative_amount') is None:
+        current = row.get('current_amount') is not None or row.get('current_cumulative_amount') is not None
+        if not current and all(row.get(k) is None for k in ('prior_amount', 'prior_cumulative_amount', 'pre_prior_amount')):
             continue
-        if (account in {'ifrsfullrevenue', 'ifrsrevenue', 'ifrsfullgrossrevenue'}
+        if (account in {'ifrsfullrevenue', 'ifrsrevenue', 'ifrsfullgrossrevenue',
+                        'ifrsfullrevenuefromcontractswithcustomers'}
                 or (account in {'', '표준계정코드미사용'} and label in {'매출액', '영업수익', 'revenue'})
                 or (label in _SALES_LABELS and _confirmed_sales(row, items))):
-            primary.append(row)
-        elif account not in _GROSS_PROFIT_IDS and label not in {'수익', '매출'}:
+            (primary if current else comparative).append(row)
+        # Short labels alone do not establish a total. Preserve ID-based financial facts.
+        elif account not in _GROSS_PROFIT_IDS and (label not in {'수익', '매출'} or account in {
+                'ifrsfullrevenuefrominterest', 'ifrsfullinterestrevenueexpense', 'ifrsfullinsurancerevenue'}):
             candidates.append(row)
-    return primary or candidates
+    return primary or comparative or candidates
 
 
 def _collect_fact_matches(items: list[dict[str, Any]]) -> dict[str, dict[str, Any] | None]:
@@ -804,6 +839,9 @@ def _collect_fact_matches(items: list[dict[str, Any]]) -> dict[str, dict[str, An
             account_name_contains=matcher.get('account_name_contains'),
             account_name_excludes=matcher.get('account_name_excludes'),
         )
+    operating = matches['operating_income']
+    if operating and _normalize_match_text(operating.get('account_name')) == '영업손실':
+        matches['operating_income'] = _signed_operating_loss(operating, income)
     return matches
 
 
