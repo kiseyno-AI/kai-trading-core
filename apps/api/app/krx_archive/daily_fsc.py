@@ -30,7 +30,7 @@ _FIELDS = {
     'release': 'isinCd stckIssuCmpyNm rsrnDt rsrnStckCnt afrsRsqtCnt',
     'basic': 'isinCd stckIssuCmpyNm itmsShrtnCd lstgDt lstgAbolDt issuStckCnt',
     'stat': 'crno stckIssuCmpyNm onskTisuCnt pfstTisuCnt',
-    'etf': 'isinCd srtnCd clpr nav mkp hipr lopr trqu',
+    'etf': 'isinCd srtnCd clpr nav mkp hipr lopr trqu trPrc vs fltRt',
 }
 _PAGE_SIZE = 10000
 _MAX_PAGES = 4
@@ -103,18 +103,32 @@ def _usable(name: str, row: dict) -> bool:
                 date.fromisoformat(row[key])
             except ValueError:
                 return False
-    if name != 'etf':
-        return True
+    return name != 'etf' or validate_and_enrich_etf(row)
+
+
+def validate_and_enrich_etf(row: dict) -> bool:
+    """Validate a full-day print and add base_price_krw and premium_pct in place on success."""
     if (
-        not re.fullmatch('[0-9]{4}[A-Z0-9]{2}', row['srtnCd'])
+        not all(isinstance(row.get(k), str) for k in _FIELDS['etf'].split())
+        or not re.fullmatch(r'KR7[A-Z0-9]{6}[0-9]{3}', row['isinCd'])
+        or row['isinCd'][3:9] != row['srtnCd']
+        or not re.fullmatch(r'-?[0-9]{1,12}', row['vs'])
+        or not re.fullmatch(r'-?(?:[0-9]{1,6}(?:\.[0-9]{1,2})?|\.[0-9]{1,2})', row['fltRt'])
+        or not re.fullmatch('[0-9]{4}[A-Z0-9]{2}', row['srtnCd'])
         or not re.fullmatch(r'[0-9]{1,12}(?:\.[0-9]{1,8})?', row['nav'])
-        or not all(re.fullmatch('[0-9]{1,19}', row[k]) for k in ('clpr', 'mkp', 'lopr', 'hipr', 'trqu'))
+        or not all(re.fullmatch('[0-9]{1,19}', row[k]) for k in ('clpr', 'mkp', 'lopr', 'hipr', 'trqu', 'trPrc'))
     ):
         return False
     close, opening, low, high, volume = (int(row[k]) for k in ('clpr', 'mkp', 'lopr', 'hipr', 'trqu'))
     nav = Decimal(row['nav'])
     if not (nav > 0 and volume > 0 and 0 < low <= min(opening, close) <= max(opening, close) <= high):
         return False
+    change = int(row['vs'])
+    base = close - change
+    if (base <= 0 or int(row['trPrc']) <= 0
+            or abs(Decimal(row['fltRt']) * base - change * 100) > Decimal('0.005') * base):
+        return False
+    row['base_price_krw'] = base
     row['premium_pct'] = f'{(close - nav) * 100 / nav:.6f}'
     return True
 

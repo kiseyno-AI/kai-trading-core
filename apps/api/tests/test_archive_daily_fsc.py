@@ -69,6 +69,9 @@ ETF = {
     'lopr': '10200',
     'hipr': '10600',
     'trqu': '22',
+    'trPrc': '226500',
+    'vs': '500',
+    'fltRt': '5',
 }
 SECOND = dict(BASIC, isinCd='KR7000660001', itmsShrtnCd='000660')
 
@@ -209,3 +212,35 @@ def test_linked_credentials_are_refused(tmp_path, key_file):
     with pytest.raises(RuntimeError):
         collect_fsc(tmp_path, MONDAY, name='stat', credentials=link, fetch=fetch)
     fetch.assert_not_called()
+
+
+def test_etf_preserves_exchange_basis_and_full_day_value(tmp_path, key_file):
+    # KODEX 200 on 2025-04-29. The preceding close was 34,200, not this day's base.
+    row = dict(ETF, srtnCd='069500', isinCd='KR7069500007', basDt='20250429', mkp='33870', nav='34046.06',
+               hipr='34185', lopr='33755', clpr='34005', vs='230', fltRt='.68',
+               trqu='7061405', trPrc='240278893081')
+    collect_fsc(tmp_path, date(2025, 4, 30), name='etf', credentials=key_file,
+                fetch=Mock(return_value=envelope([row])))
+    actual, = json.loads((tmp_path / 'rows.json').read_bytes())
+    assert actual['base_price_krw'] == 33775
+    assert actual['trPrc'] == '240278893081'
+
+
+@pytest.mark.parametrize('change', [
+    {'trPrc': '0'}, {'trPrc': '-1'}, {'vs': '10500'}, {'vs': '0'}, {'fltRt': '5.01'},
+    {'fltRt': 'NaN'}, {'srtnCd': '229200'},
+])
+def test_invalid_exchange_evidence_is_quarantined_independently(tmp_path, key_file, change):
+    bad = dict(ETF, srtnCd='069500', isinCd='KR7069500007') | change
+    result = collect_fsc(tmp_path, MONDAY, name='etf', credentials=key_file,
+                         fetch=Mock(return_value=envelope([ETF, bad])))
+    assert (result['rows'], result['review']) == (1, 1)
+    assert json.loads((tmp_path / 'review.json').read_bytes()) == [bad]
+
+
+def test_verified_flat_quote_uses_own_close_as_reference(tmp_path, key_file):
+    row = dict(ETF, vs='0', fltRt='0.00')
+    collect_fsc(tmp_path, MONDAY, name='etf', credentials=key_file,
+                fetch=Mock(return_value=envelope([row])))
+    actual, = json.loads((tmp_path / 'rows.json').read_bytes())
+    assert actual['base_price_krw'] == 10500

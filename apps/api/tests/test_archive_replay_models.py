@@ -191,3 +191,84 @@ def test_legacy_test_symbols_never_enter_research_baskets(tmp_path):
     assert result['excluded_stock_codes'] == 1
     assert all('AB1234' not in p['stocks']['symbols'] for p in result['periods'])
     assert '0001A0' in result['latest_risk']['symbols']
+
+
+def _seal_fsc(root, lines):
+    path = root / 'sector-fsc.csv'
+    path.write_text('basDt,srtnCd,isinCd,mkp,hipr,lopr,clpr,trqu,trPrc,nav,vs,fltRt\n' + ''.join(lines))
+    files = ('raw-local.npz', 'universe.csv', 'sector.csv', path.name)
+    (root / 'SHA256.inputs').write_text(''.join(
+        f'{hashlib.sha256((root / name).read_bytes()).hexdigest()} {name}\n' for name in files
+    ))
+
+
+def test_fsc_replay_uses_reported_value_and_exchange_base_with_release_lag(tmp_path):
+    from app.krx_archive.replay_models import replay, round_trip_multiplier
+
+    days = _sample(tmp_path)
+    codes = ['102110', '100001', '100002', '100003', '100004']
+    (tmp_path / 'sector.csv').write_text('symbol\n' + ''.join(f'{s}\n' for s in codes))
+    (tmp_path / 'sector.npz').unlink()
+    lines = []
+    for i, day in enumerate(days):
+        # A 10% ex-date reset with flat exchange returns. Raw C*V would drop below
+        # the 500m cutoff and would give different liquidity winners.
+        px = 10000 if i < 636 else 9000
+        for j, code in enumerate(codes):
+            value = 800000000 - 10000000 * j
+            lines.append(f'{day.replace("-", "")},{code},KR7{code}001,{px},15000,8000,'
+                         f'{px},55000,{value},{px},0,0\n')
+    _seal_fsc(tmp_path, lines)
+    report = replay(tmp_path, start=date(2014, 1, 2), slippage_bps=0)
+    assert report['sector_basis'] == 'fsc_reference_change'
+    p = next(p for p in report['periods'] if p['enter'] < days[636] < p['exit'])
+    assert p['liquid_sectors']['symbols'] == codes[1:4]
+    assert p['liquid_sectors']['net'] == pytest.approx(round_trip_multiplier(0) - 1)
+    t = days.tolist().index(p['as_of'])
+    assert p['sector_features_through'] == days[t - 1]
+    assert p['last_sector_training_exit'] == days[t - 21]
+    assert p['last_sector_training_exit'] < p['as_of']
+    # A print from decision day has not been released. It must not change the basket.
+    lines[t * len(codes) + 1] = lines[t * len(codes) + 1].replace('10000,55000,790000000,10000,0,0',
+                                                              '14000,55000,790000000,14000,4000,40')
+    _seal_fsc(tmp_path, lines)
+    later = replay(tmp_path, start=date(2014, 1, 2), slippage_bps=0)
+    same = next(q for q in later['periods'] if q['as_of'] == p['as_of'])
+    assert same['liquid_sectors']['symbols'] == p['liquid_sectors']['symbols']
+
+
+@pytest.mark.parametrize('invalid', ['duplicate', 'identity', 'weekend', 'value', 'both', 'digest'])
+def test_invalid_fsc_never_falls_back_to_legacy(tmp_path, invalid):
+    from app.krx_archive.replay_models import replay
+
+    _sample(tmp_path, 200)
+    (tmp_path / 'sector.csv').write_text('symbol\n069500\n')
+    line = '20140102,069500,KR7069500007,9000,10000,9000,10000,30,275000,9999,0,0\n'
+    extra = {
+        'duplicate': line,
+        'identity': line.replace('0102,', '0103,').replace('0007,', '0008,'),
+        'weekend': line.replace('0102,', '0104,'),
+        'value': line.replace('0102,', '0103,').replace('275000', '0'),
+    }
+    _seal_fsc(tmp_path, [line, extra.get(invalid, '')])
+    if invalid == 'both':
+        with (tmp_path / 'SHA256.inputs').open('a') as stream:
+            stream.write('conflicting sector.npz\n')
+    if invalid == 'digest':
+        (tmp_path / 'sector-fsc.csv').write_text('altered')
+    with pytest.raises(ValueError, match='ambiguous|non-session|invalid FSC|digest'):
+        replay(tmp_path)
+
+
+def test_exchange_chain_restarts_at_first_print_after_gap(tmp_path):
+    from app.krx_archive.replay_models import _fsc_prices
+    _sample(tmp_path, 200)
+
+    _seal_fsc(tmp_path, [
+        f'{day},069500,KR7069500007,{px},{px},{px},{px},100,1000000,{px},0,0.00\n'
+        for day, px in [('20140102', 10000), ('20140103', 9000), ('20140107', 8500)]
+    ])
+    days, opened, close, *_ = _fsc_prices(tmp_path / 'sector-fsc.csv', np.array(['069500']))
+    assert days[2] == date(2014, 1, 6)
+    for series in (opened, close):
+        np.testing.assert_allclose(series[:, 0], [10000, 10000, np.nan, 8500])
