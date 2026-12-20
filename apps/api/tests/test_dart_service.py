@@ -597,5 +597,140 @@ class DartServiceTests(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class StatementTotalTests(unittest.TestCase):
+    def test_missing_statement_identity_is_not_proof_of_income(self):
+        for sj in (None, '', '  ', 'UNKNOWN'):
+            rows = [dict(sj_div=sj, account_id=key, thstrm_amount='45')
+                    for key in ('ifrs-full_Revenue', 'ifrs-full_ProfitLoss')]
+            facts = build_fundamentals_dataset({'list': rows})['highlights']
+            assert facts['revenue'] is None and facts['net_income'] is None
+
+    def test_customer_contracts_keep_their_identity_under_short_labels(self):
+        for label in ('매출', '수익'):
+            row = dict(sj_div=' is ', account_id='ifrs-full_RevenueFromContractsWithCustomers',
+                       account_nm=label, thstrm_amount='130')
+            assert build_fundamentals_dataset({'list': [row]})['highlights']['revenue']['current_amount'] == 130
+
+    def test_comparative_only_total_keeps_prior_values_without_imputing_sales(self):
+        prior = dict(sj_div='IS', account_id='ifrs-full_Revenue', account_nm='매출액',
+                     frmtrm_amount='120', frmtrm_add_amount='210')
+        current = dict(prior, thstrm_amount='90', account_nm='Sales')
+        highlights = build_fundamentals_dataset({'list': [prior]})['highlights']
+        facts = build_fundamental_context_from_highlights(highlights)['normalized_facts']
+        sales = facts['income_statement']['revenue']
+        assert sales['current_value'] is None and sales['prior_value'] == 210 and sales['prior_amount'] == 120
+        for rows in ([prior, current], [current, prior]):
+            assert build_fundamentals_dataset({'list': rows})['highlights']['revenue']['current_amount'] == 90
+
+    def test_loss_sign_is_checked_against_same_period_expenses(self):
+        for loss, sales in (('-20', '80'), ('20', '80'), ('20', '120')):
+            rows = [dict(sj_div='IS', account_nm=name, currency='KRW', thstrm_amount=value)
+                    for name, value in (('매출', sales), ('영업비용', '100'), ('영업손실', loss))]
+            highlights = build_fundamentals_dataset({'list': rows})['highlights']
+            assert highlights['revenue']['current_amount'] == int(sales)
+            assert highlights['operating_income']['current_amount'] == int(sales) - 100
+            assert highlights['ratios']['operating_margin'] == ('-0.2500' if sales == '80' else '0.1667')
+        conflict = dict(rows[1], thstrm_amount='101')
+        assert build_fundamentals_dataset({'list': [*rows, conflict]})['highlights']['revenue'] is None
+
+    def test_loss_magnitude_can_differ_from_the_sign_of_the_cumulative_result(self):
+        rows = [dict(sj_div='IS', account_nm=name, currency='KRW', thstrm_amount=current, thstrm_add_amount=ytd)
+                for name, current, ytd in (('매출총이익', '80', '220'), ('판매비와관리비', '100', '200'),
+                                           ('영업손실', '20', '20'))]
+        dataset = build_fundamentals_dataset({'list': rows})
+        result = dataset['highlights']['operating_income']
+        assert result['current_amount'] == -20 and result['current_cumulative_amount'] == 20
+        assert dataset['items'][2]['current_amount'] == 20
+        for different in (dict(rows[0], currency='USD'), dict(rows[0], rcept_no='other'),
+                          dict(rows[0], account_detail='member')):
+            unverified = build_fundamentals_dataset({'list': [different, *rows[1:]]})['highlights']
+            assert unverified['operating_income']['current_amount'] == 20
+
+    def test_revenue_and_margins_use_statement_total_ahead_of_interest_in_either_order(self):
+        for component_id, total_id, label in (
+            ('ifrs-full_RevenueFromInterest', 'ifrs-full_Revenue', '매출액'),
+            ('-표준계정코드 미사용-', '-표준계정코드 미사용-', '영업수익'),
+            ('ifrs-full_RevenueFromInterest', 'ifrs-full_Revenue', 'I. 영업수익'),
+        ):
+            interest = dict(sj_div='CIS', account_id=component_id, account_nm='이자수익', thstrm_amount='5',
+                            thstrm_add_amount='10', ord='1')
+            total = dict(sj_div='CIS', account_id=total_id, account_nm=label, thstrm_amount='100',
+                         thstrm_add_amount='200', frmtrm_add_amount='120', ord='2')
+            profit = dict(sj_div='CIS', account_id='dart_OperatingIncomeLoss', account_nm='영업이익',
+                          thstrm_add_amount='20')
+            for items in ([interest, total, profit], [total, interest, profit]):
+                highlights = build_fundamentals_dataset({'list': items})['highlights']
+                assert highlights['revenue']['current_cumulative_amount'] == 200
+                assert highlights['revenue']['prior_cumulative_amount'] == 120
+                assert highlights['ratios']['operating_margin'] == '0.1000'
+
+
+    def test_cash_flow_and_equity_movements_do_not_stand_in_for_an_income_statement(self):
+        highlights = build_fundamentals_dataset({'list': [
+            dict(sj_div='CF', account_id='ifrs-full_AdjustmentsForInterestIncome', account_nm='이자수익',
+                 thstrm_amount='100'),
+            dict(sj_div='SCE', account_id='ifrs-full_ProfitLoss', account_nm='당기순이익', thstrm_amount='50'),
+        ]})['highlights']
+        assert highlights['revenue'] is None
+        assert highlights['net_income'] is None
+        assert highlights['ratios']['net_margin'] is None
+
+
+    def test_financial_fallback_is_preserved_when_no_primary_revenue_is_reported(self):
+        interest = dict(sj_div='IS', account_id='ifrs-full_RevenueFromInterest', account_nm='이자수익',
+                        thstrm_amount='100')
+        segment = dict(sj_div='IS', account_id='ifrs-full_Revenue', account_nm='매출액', thstrm_amount='40',
+                       account_detail='[구성요소] A')
+        highlights = build_fundamentals_dataset({'list': [interest, segment]})['highlights']
+        assert highlights['revenue']['current_amount'] == 100
+
+
+    def test_parent_share_must_not_be_used_for_total_net_income(self):
+        parent = dict(sj_div='IS', account_id='ifrs-full_ProfitLossAttributableToOwnersOfParent',
+                      account_nm='당기순이익', thstrm_amount='50')
+        total = dict(sj_div='IS', account_id='ifrs-full_ProfitLoss', account_nm='연결당기순이익',
+                     thstrm_amount='60')
+        assert build_fundamentals_dataset({'list': [parent]})['highlights']['net_income'] is None
+        for rows in ([parent, total], [total, parent]):
+            assert build_fundamentals_dataset({'list': rows})['highlights']['net_income']['current_amount'] == 60
+
+
+    def test_zero_sales_are_retained_and_conflicting_account_labels_do_not_create_sales(self):
+        interest = dict(sj_div='CIS', account_id='ifrs-full_RevenueFromInterest', account_nm='이자수익',
+                        thstrm_amount='10')
+        revenue = dict(sj_div='CIS', account_id='ifrs-full_Revenue', account_nm='매출액', thstrm_amount='0')
+        assert build_fundamentals_dataset({'list': [interest, revenue]})['highlights']['revenue']['current_amount'] == 0
+        for row in (dict(revenue, account_nm='영업이익'), dict(revenue, account_id='ifrs-full_GrossProfit', account_nm='영업수익')):
+            assert build_fundamentals_dataset({'list': [row]})['highlights']['revenue'] is None
+
+
+    def test_mislabeled_operating_revenue_requires_same_basis_statement_identity(self):
+        sales = dict(account_id='ifrs-full_GrossProfit', account_nm='영업수익', sj_div='CIS',
+                     thstrm_amount='120', currency='KRW')
+        expense = dict(account_nm='영업비용', sj_div='CIS', thstrm_amount='108', currency='KRW')
+        income = dict(account_nm='영업이익', sj_div='CIS', thstrm_amount='12', currency='KRW')
+        for other in (dict(expense, sj_div='IS'), dict(expense, currency='USD'),
+                      dict(expense, thstrm_amount='107'), dict(expense, account_detail='segment'),
+                      dict(expense, thstrm_amount=None, thstrm_add_amount='108')):
+            assert build_fundamentals_dataset({'list': [sales, other, income]})['highlights']['revenue'] is None
+        highlights = build_fundamentals_dataset({'list': [sales, expense, income]})['highlights']
+        assert highlights['revenue']['current_amount'] == 120
+        assert highlights['gross_profit'] is None
+        assert highlights['ratios']['operating_margin'] == '0.1000'
+
+
+    def test_generic_income_label_requires_validation_against_cost_and_gross_profit(self):
+        rows = [dict(sj_div='IS', account_nm=label, currency='KRW', thstrm_amount=value)
+                for label, value in (('수익', '90'), ('매출총이익', '30'), ('매출원가', '60'))]
+        assert build_fundamentals_dataset({'list': rows})['highlights']['revenue']['current_amount'] == 90
+        assert build_fundamentals_dataset({'list': rows[:2]})['highlights']['revenue'] is None
+
+
+    def test_component_sales_cannot_become_the_company_total_on_their_own(self):
+        segment = dict(sj_div='IS', account_id='ifrs-full_Revenue', account_nm='매출액', thstrm_amount='40',
+                       account_detail='[구성요소] A')
+        assert build_fundamentals_dataset({'list': [segment]})['highlights']['revenue'] is None
+
+
 if __name__ == '__main__':
     unittest.main()
