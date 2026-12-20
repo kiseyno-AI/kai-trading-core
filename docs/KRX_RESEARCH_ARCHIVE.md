@@ -356,6 +356,11 @@ or missed session can leave a gap. Never use a later snapshot to fill it.
   These two datasets require attribution and limit use to noncommercial purposes.
 - [FSC/KRX products](https://www.data.go.kr/data/15094806/openapi.do) supplies
   ETF prices and NAV. Premium in percent is 100 times (close / NAV - 1).
+  Preserve full-day volume (`trqu`) and turnover (`trPrc`). Require positive
+  value and check that `vs` divided by `base_price_krw = clpr - vs` agrees
+  with the published percent to half a hundredth of a percentage point.
+  The [sector replay](KRX_MODEL_REPLAY.md#etf-basis-and-timing) uses this
+  base for returns. Never infer intraday capacity from full-day totals.
   Keep the series separate from adjusted prices and broker volumes. The
   usual session exclusions still apply during research replay.
 

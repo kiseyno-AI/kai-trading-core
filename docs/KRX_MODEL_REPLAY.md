@@ -3,11 +3,12 @@
 Run from `apps/api` with a trusted, sealed replay and private output outside
 the checkout. No database, model service, agent, network or trading integrations
 are used. The archive must contain `SHA256.inputs`, `universe.csv`,
-`raw-local.npz`, `sector.csv` and `sector.npz`. See the
-[archive format](KRX_RESEARCH_ARCHIVE.md). Each sector column follows the
+`raw-local.npz`, `sector.csv` and exactly one sector entry in the manifest.
+Use `sector-fsc.csv` for new FSC snapshots or `sector.npz` for legacy runs. See the
+[archive format](KRX_RESEARCH_ARCHIVE.md). Each legacy sector column follows the
 symbol order in its CSV. Its date-major arrays are open, close, validity and
 daily turnover proxy under keys `o`, `mark`, `ok` and `dv`, with session dates
-in `d`. Two broad-market ETFs are excluded from sector selection.
+in `d`. Exclude the broad-market funds 069500, 102110 and 229200 from sector selection.
 
 ```sh
 umask 077
@@ -20,6 +21,39 @@ optional `latest_risk` object contains only eligible stocks at the latest
 verified session, with training counts and last matured label. Its 20-session
 scores are uncalibrated. A missing score means no evidence. There is no route
 from this file to a decider, a plan or an order.
+
+## ETF basis and timing
+
+Build a new sealed input directory. Keep the stock files byte-identical for
+comparisons. List one canonical symbol per row in the `symbol` column of
+`sector.csv`. From the [FSC snapshots](KRX_RESEARCH_ARCHIVE.md#optional-financial-services-commission-data)
+export the following original string fields to UTF-8 `sector-fsc.csv` for
+those symbols. Keep source hashes and observation times alongside the export.
+Use a single vintage per series. Do not patch adjusted chart holes with raw rows.
+
+```csv
+basDt,srtnCd,isinCd,mkp,hipr,lopr,clpr,trqu,trPrc,nav,vs,fltRt
+```
+
+Include SHA-256 entries for all four inputs. Every symbol needs a stable ISIN
+and at least one valid quote. Exclude rejected rows. Missing sessions remain
+gaps. Use the raw close for the price floor and actual full-day KRW value
+(`trPrc`) for historical liquidity. Full-day volume can include after-hours
+blocks. It gives no assurance of size available at the open.
+
+With `sector_basis=fsc_reference_change`, chain raw opens and closes by
+multiplying by the cumulative ratio of prior close to current exchange base
+(`clpr - vs`). This reproduces the exchange change through reference resets.
+A reset does not establish cash payment. The basket measures reference-adjusted
+performance and cannot estimate after-tax cash returns. The legacy basis label
+is `legacy_panel`. Compare only calendar-matched eligible windows.
+
+For an evening decision on T, sector features end on the prior session.
+Report this date as `sector_features_through`. A sector outcome ending on T
+also waits until the T+1 release before training. T and subsequent prices
+can be used for retrospective entry and exit checks. The lag models ordinary
+publication, without proof of historical availability, delayed releases or
+vintage revisions. Keep these replays offline.
 
 ## Training and comparison
 
