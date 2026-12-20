@@ -1,0 +1,32 @@
+# Isolated text evidence and paper trading
+
+These commands run in an independent checkout under apps/api. No service imports the research commands. They have no path into live prompts, order generation, broker requests, daily stages, completion status or recovery. Do not send raw titles, credentials or market data to Git. Do not mix an experimental vintage with observations collected by the running archive.
+
+## Capture and preview
+
+Create an absolute owner-only private directory on the research volume. Place an as-of symbol dictionary in names.json with a day (YYYY-MM-DD, strictly before the target session) and a symbols mapping from code to official name. Refresh it after corporate name or listing changes. Unmatched titles are omitted. Supply Core database settings through the existing environment. A read-only account is preferred. The source uses one bounded read-only transaction. No migrations are needed.
+
+    python -m app.krx_archive.text_shadow --root "$PRIVATE" --live "$LIVE"
+
+Use an independent low-priority OS timer at 15-minute intervals during 03:00–06:00 KST. The program checks the time and terminal Core live snapshot before doing work. The first successful invocation captures new versions, the next publishes a paper packet after a conservative release interval. Only one successful capture is needed per date. Holidays have no packet. Removing that timer stops all work. An unavailable SSD, busy pipeline or missing snapshot cannot delay trading. The command writes capture/news.sqlite3, a dated capture receipt, and a dated paper.json. Only the standalone snapshot command can be used for initial manual bootstrap.
+
+    python -m app.krx_archive.text_snapshot --output "$PRIVATE/capture"
+
+The local archive stores the first version observed and later changes. A late link or later classification can never move local availability earlier. Select available_at strictly before the decision cutoff and only then select the last eligible version. Historical source times alone are insufficient proof. The incremental query revisits arrivals and audits a rotating page of IDs. Edits between observations cannot be recovered. Current Core ingestion frequency and its HTTP use are unchanged.
+
+The optional --online-gpr flag permits one attempt per ISO week after Tuesday 18:00 KST to collect the [Caldara and Iacoviello daily geopolitical risk series](https://www.matteoiacoviello.com/gpr.htm), which updates weekly. The job preserves vintages in the private gpr directory. Use the latest snapshot observed before the cutoff. Omit stale data. No broker or exchange credentials are used. A provider error is recorded separately.
+
+Short-term context spans one session and signal context spans five. A title must mention the mapped company. News counts, event categories and changes against complete 7- and 30-day histories are observations. Hypothetical industry exposure comes from the most correlated sector ETF and does not establish company revenue exposure. Missing coverage is distinct from zero events. The packet contains no model scores, prices or trading authority. Signals stay empty because forward evidence is insufficient. There is no production opt-in switch.
+
+## Reproduce research
+
+Use a private, reviewed bundle. research.npz must contain ordered exchange dates (days), board-qualified codes, raw time-by-security opened and closed arrays, price-index io/ic and ETF ko/kc, integer signal positions t, packed offsets into symbol and sector positions, sector ETF names, and the numeric design x. Its first eight columns contain an intercept and lagged market data. No pickle inputs are accepted. Each signal uses data available through its close, and the next morning's eligible text. Validate corporate actions, symbol histories, input digests, source times and release assumptions before packing.
+
+Supply dated event CSVs with day,symbol,n,risk,direction,contract,financing,pledge using text_panel.daily_events and stock_features. The observed variant reads confirmed.csv, observed.csv and market.json. The vintage and revised variants read filing.csv, public.csv, extended.json and global/all_vintage.csv or global/all_series.csv (day,series,value,available_day). Generate the JSON date mappings with text_industry.industry_features. For estimated two-day release lags preserve calendar days in the industry window, including weekends. Use the next eligible session for stock placement. Keep provider revisions and locally timestamped data separate. For [DartLab](https://huggingface.co/datasets/eddmpython/dartlab-data), credit eddmpython, CC BY 4.0, and record filtering and transformations in the private source manifest.
+
+    python -m app.krx_archive.text_replay "$BUNDLE" --variant vintage --horizon 20 --train-from 2020-01-01 --first 2023-01-03 --last 2026-12-17
+    python -m app.krx_archive.text_replay "$BUNDLE" --variant observed --horizon 5 --train-from 2026-09-11 --first 2026-11-02 --last 2026-12-17
+
+Repeat with --variant base for the matched quantitative control. Earnings after the signal cutoff cannot enter fitting. Two rolling regressions estimate excess return and a 10% downside event over the holding horizon. A broken exit is an adverse outcome and missing return. A missing entry contributes to neither target. Annualized claims and live trading decisions cannot follow from these overlapping windows.
+
+Results compare initial ETF holding, changing ETF allocation, individual stocks with cash, ETF substitution for unused slots and a mixed portfolio with above-average downside estimates reducing stock allocation. Only ETF changes trade in the mixed account. Costs are stress assumptions shared with the replay archive. Uncertain exits have a loss and recovery scenario. Dividends, cash yield and order book depth are excluded. Verify source changes, fee sensitivity, entry cohorts, missingness and dependence on single events before any future experiment.
