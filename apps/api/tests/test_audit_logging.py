@@ -112,6 +112,42 @@ class AuditLoggingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event['request_headers']['x-request-id'], 'req-upstream-1')
         self.assertEqual(event['status_code'], 200)
 
+    async def test_kis_product_code_matching_port_preserves_post_response(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                settings.upstream_http_logging_enabled = enabled
+                response = httpx.Response(200, json={'ok': True})
+                send = AsyncMock(return_value=response)
+                async with httpx.AsyncClient(transport=httpx.MockTransport(send)) as client:
+                    actual = await audit_logging.request_with_audit(
+                        client, 'kis', 'POST', 'http://127.0.0.1:61010/hashkey',
+                        json_body={'ACNT_PRDT_CD': '01'},
+                    )
+                self.assertIs(actual, response)
+                send.assert_awaited_once()
+                self.assertEqual(send.await_args.args[0].url.port, 61010)
+
+        event, = self._read_log_lines('upstream-http.log')
+        self.assertEqual(event['path'], '/hashkey')
+        self.assertNotIn('61010', event['url'])
+
+    async def test_kis_masked_port_preserves_transport_error_and_encoded_secret(self):
+        failure = httpx.ReadTimeout('deadline exceeded')
+        send = AsyncMock(side_effect=failure)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(send)) as client:
+            with self.assertRaises(httpx.ReadTimeout) as raised:
+                await audit_logging.request_with_audit(
+                    client, 'kis', 'GET', 'http://127.0.0.1:61010/api/private%2fkey/data',
+                    params={'ACNT_PRDT_CD': '01'}, secret_values=['private%2Fkey'],
+                )
+
+        self.assertIs(raised.exception, failure)
+        send.assert_awaited_once()
+        event, = self._read_log_lines('upstream-http.log')
+        self.assertEqual(event['error_type'], 'ReadTimeout')
+        self.assertEqual(event['path'], '/api/[REDACTED]/data')
+        self.assertNotIn('private', json.dumps(event))
+
     async def test_kis_http_error_logs_provider_code_without_response_body(self):
         body = {'rt_cd': '1', 'msg_cd': 'EGW00201', 'msg1': 'private response text'}
         transport = httpx.MockTransport(lambda _: httpx.Response(500, json=body))
@@ -208,7 +244,7 @@ class AuditLoggingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('test-key', json.dumps(event))
 
     async def test_upstream_logging_redacts_url_encoded_path_credentials(self):
-        for encoded in ('private%2Fkey', 'private%2fkey'):
+        for encoded in ('private%2Fkey', 'private%2fkey', 'pri%76ate%2Fkey'):
             with self.subTest(encoded=encoded):
                 transport = httpx.MockTransport(
                     lambda request: httpx.Response(200, json={}, request=request)
@@ -223,6 +259,7 @@ class AuditLoggingTests(unittest.IsolatedAsyncioTestCase):
                 event = self._read_log_lines('upstream-http.log')[-1]
                 self.assertNotIn(encoded, json.dumps(event))
                 self.assertNotIn('private/key', json.dumps(event))
+                self.assertIn('/api/[REDACTED]/data', event['url'])
                 self.assertEqual(event['path'], '/api/[REDACTED]/data')
                 self.assertIn('symbol=005930', event['url'])
 
