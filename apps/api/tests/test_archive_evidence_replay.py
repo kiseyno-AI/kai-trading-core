@@ -187,9 +187,23 @@ def test_cost_comparison_requires_forecast_above_cost_and_keeps_unfilled_slots_i
     assert limited['entry_count'] == 2
     assert limited['net'] == pytest.approx(2 * (cost - 1) / 15)
     assert period['cost_baskets']['liquidity']['entry_count'] == 2
+    assert (1 + result['break_even_return']) * cost == pytest.approx(1.)
     assert result['cost_comparison']['price']['entries'] == 4
     assert result['cost_comparison']['price']['net']['total_return'] == pytest.approx((1 + limited['net'])**2 - 1)
     forecast[:] = threshold
     result = evidence_replay.evaluate(tmp_path, tmp_path, tmp_path, start=date.fromisoformat(days[60]),
                                       horizon=1, compare_costs=True)
     assert all(b['entry_count'] == 0 and b['net'] == 0 for b in result['periods'][0]['cost_baskets'].values())
+    for row in result['cost_comparison'].values():
+        assert row['proposed'] == row['entries'] == row['active_periods'] == 0
+        assert row['net']['total_return'] == 0
+
+
+def test_cost_comparison_without_periods_is_not_a_zero_return(tmp_path):
+    days = _panel(tmp_path, 68)
+    _flow(tmp_path / 'flow.sqlite3', [])
+    (tmp_path / 'filings.sqlite3').touch()
+    result = evidence_replay.evaluate(tmp_path, tmp_path, tmp_path, start=date.fromisoformat(days[60]),
+                                      horizon=1, compare_costs=True)
+    assert result['status'] == 'insufficient_history'
+    assert result['cost_comparison'] == {}

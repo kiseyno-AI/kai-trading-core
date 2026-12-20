@@ -123,6 +123,9 @@ def _archive_state(path: Path):
 
 
 def _cost_baskets(codes, entered, y, scores, friction):
+    """Predictions are simple gross returns. Friction multiplies the final wealth ratio."""
+    if not {'price_flow_income', 'liquidity'} <= scores.keys():
+        raise ValueError('the cost control requires combined and liquidity rankings')
     result = {}
     for name, score in scores.items():
         if name == 'liquidity':

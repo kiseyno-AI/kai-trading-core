@@ -3,6 +3,8 @@ from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
 
 _KST = timezone(timedelta(hours=9))
+_INVESTOR_RELEASE = time(20)
+_SHORT_SALE_RELEASE = time(20, 10)
 
 
 @lru_cache(maxsize=8192)
@@ -19,5 +21,5 @@ def final_flow_available(stamp: str, session: date, entry: date, *, shorts: bool
         captured = source_time(stamp)
     except (TypeError, ValueError, OverflowError):
         return False
-    floor = datetime.combine(session, time(20, 10) if shorts else time(20), tzinfo=_KST)
+    floor = datetime.combine(session, _SHORT_SALE_RELEASE if shorts else _INVESTOR_RELEASE, tzinfo=_KST)
     return floor <= captured and captured.date() < entry

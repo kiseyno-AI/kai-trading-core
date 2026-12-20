@@ -115,6 +115,8 @@ def test_unverified_and_mixed_source_versions_are_retained_only_for_counts():
                 json.dumps(dict(status='000', list=[None]))]
     for field in item:
         payloads.append(json.dumps(dict(status='000', list=[item, {**item, field: '9'}])))
+    for year in (2025, 2025.0, '2025.0', ' 2025'):
+        payloads.append(json.dumps(dict(status='000', list=[{**item, 'bsns_year': year}])))
     payloads.append(json.dumps(dict(status='000', list=[{**item, 'rcept_no': '20260402000002'}])))
     records = [dict(snapshot(str(i)), response_payload=p) for i, p in enumerate(payloads, 1)]
     counts = import_filings(db, source([disclosure()], records, [highlight(r['id']) for r in records]))
@@ -165,6 +167,7 @@ def test_bundled_statements_must_agree_and_unversioned_ratios_cannot_be_dated():
     values.append(dict(highlight('1'), metric_key='operating_margin', ratio_value='0.25'))
     values.append(dict(highlight('1'), metric_key='net_margin', ratio_value='0.1', source_api='fnlttSinglAcntAll'))
     values.append(dict(highlight('1'), metric_key='revenue', source_api='fnlttSinglIndx'))
+    values.append(dict(highlight('1'), metric_key='gross_margin', ratio_value='0.2', source_api='fnlttSinglIndx'))
     counts = import_filings(db, source([disclosure()], accounts, values))
     assert counts['eligible_highlights'] == 2 and counts['unverified_responses'] == 2
     db.row_factory = sqlite3.Row

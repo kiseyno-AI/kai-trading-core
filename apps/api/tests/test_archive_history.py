@@ -1,4 +1,3 @@
-from pathlib import Path
 import sqlite3
 import pytest
 from app.krx_archive.history import build, parse_copy, import_bars
@@ -63,3 +62,18 @@ def test_offline_index_snapshot_ignores_stock_files(tmp_path):
     assert digest == _input_hash(tmp_path, 'index_closes')
     index.write_text('3')
     assert digest != _input_hash(tmp_path, 'index_closes')
+
+
+def test_unchanged_backup_fingerprint_does_not_vouch_for_old_statement_identity(tmp_path):
+    from contextlib import closing
+    from app.krx_archive.history import main
+
+    source = tmp_path / 'backup.dump'
+    source.write_bytes(b'PGDMP')
+    fingerprint = f'{source.name}/{source.stat().st_size}/{source.stat().st_mtime_ns}'
+    with closing(sqlite3.connect(tmp_path / 'filings.sqlite3')) as db:
+        db.execute('CREATE TABLE archive_metadata(snapshot TEXT)')
+        db.execute('INSERT INTO archive_metadata VALUES(?)', (fingerprint,))
+        db.commit()
+    with pytest.raises(ValueError, match='rebuild'):
+        main(['filings', '--archive', str(tmp_path), '--dump', str(source)])
