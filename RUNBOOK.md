@@ -1536,3 +1536,9 @@ Use the [post-close collector](docs/KRX_RESEARCH_ARCHIVE.md#post-close-research-
 under a separate OS schedule. It consumes the terminal live-progress snapshot
 and writes to private research storage. A partial research receipt needs
 source-level inspection and cannot change daily completion, plans or orders.
+
+For delayed [FSC research snapshots](docs/KRX_RESEARCH_ARCHIVE.md#optional-financial-services-commission-data),
+add the separate private key file with `--fsc-credentials`. Store the decoded
+portal key. HTTPX encodes the query parameter once. Check source_day,
+observed_at and review counts under each fsc-* directory. Remove the option
+to stop these reads without changing Core, broker or KRX access.

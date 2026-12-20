@@ -8,7 +8,7 @@ import json
 import logging
 import os
 import re
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
@@ -25,6 +25,8 @@ from . import access
 from .analyst_evidence import annual_panel
 from .daily_broker import collect_estimate, collect_mergers, collect_opinions
 from .daily_distributions import distribution_rows
+from .daily_fsc import OPERATIONS as FSC_OPERATIONS
+from .daily_fsc import collect_fsc
 from .daily_industry import collect_industry
 from .daily_public import collect_dart, collect_kind
 from .openapi import idle_snapshot
@@ -66,11 +68,20 @@ def _publish(folder, name, collect, day, attempt):
     receipt = target / 'receipt.json'
     if target.exists():
         return json.loads(receipt.read_bytes())
+    first_empty = folder / f'{name}-first-empty'
+    if first_empty.exists():
+        prior = json.loads((first_empty / 'receipt.json').read_bytes())
+        if access.now() < datetime.fromisoformat(prior['observed_at']) + timedelta(minutes=30):
+            return {'pending': True}
     with TemporaryDirectory(dir=folder) as temp:
         staging = Path(temp) / 'data'
         staging.mkdir(mode=0o700)
         result = collect(staging, day)
+        pending = result.pop('confirm_empty', False) and not first_empty.exists()
         record = dict(result, session=day.isoformat(), observed_at=access.now().isoformat())
+        if pending:
+            record['pending'] = True
+            target = first_empty
         write_checkpoint(staging / 'receipt.json', record)
         if result.get('incomplete'):
             target = folder / f'{name}-partial-{attempt}'
@@ -92,6 +103,7 @@ def run(live: Path, root: Path, jobs) -> dict:
         failures = old.get('failures', {})
         completed = 0
         deferred = False
+        pending = []
         denied = old.get('paused', {})
         scheduled = set()
         entries = jobs(folder, day) if callable(jobs) else jobs.items()
@@ -124,19 +136,26 @@ def run(live: Path, root: Path, jobs) -> dict:
                 write_checkpoint(journal, {'status': 'partial', 'failures': failures, 'paused': denied})
                 continue
             failures.pop(name, None)
-            completed += 1
+            if result.get('pending'):
+                pending.append(name)
+            else:
+                completed += 1
         if not deferred:
             failures = {name: issue for name, issue in failures.items() if name in scheduled}
         status = 'deferred' if deferred else 'partial' if failures else 'completed'
         summary = {'status': status, 'session': day.isoformat(), 'completed': completed, 'failures': failures,
                    'paused': denied}
+        if pending:
+            summary['pending'] = pending
+            if status == 'completed':
+                summary['status'] = 'waiting'
         if summary != old:
             write_checkpoint(journal, summary)
         return summary
 
 
 # Local ceilings, including unsuccessful attempts. The broker additionally uses Core's shared limiter.
-LIMITS = {'kind': 6, 'dart': 90, 'documents': 60, 'industry': 20, 'kis': 170}
+LIMITS = {'kind': 6, 'dart': 90, 'documents': 60, 'industry': 20, 'kis': 170, 'fsc': 24}
 PUBLIC = {
     'kind.krx.co.kr': 'kind', 'dart.fss.or.kr': 'dart',
     'ec.europa.eu': 'industry', 'sdmx.oecd.org': 'industry', 'www.index.go.kr': 'industry',
@@ -216,7 +235,7 @@ def _invalid_index(_directory, _day):
     raise ValueError('invalid cached disclosure index')
 
 
-def collectors(folder, day, *, live, symbols):
+def collectors(folder, day, *, live, symbols, fsc_credentials=None):
     requests = Requests(live, folder.parent, day)
     source = folder.parent / 'incoming' / f'{day}.csv'
     if source.exists():
@@ -250,6 +269,11 @@ def collectors(folder, day, *, live, symbols):
             yield f'kis-opinion-{symbol}', partial(collect_opinions, symbol=symbol, guard=guard)
             yield f'kis-estimate-{symbol}', partial(collect_estimate, symbol=symbol, guard=guard)
 
+    if fsc_credentials:
+        for name in FSC_OPERATIONS:
+            yield f'fsc-{name}', partial(collect_fsc, name=name, credentials=fsc_credentials,
+                                        fetch=partial(requests._fetch, 'fsc'))
+
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -257,6 +281,7 @@ def main(argv=None) -> int:
     parser.add_argument('--archive', type=Path, required=True)
     parser.add_argument('--credentials', type=Path)
     parser.add_argument('--symbols', type=Path)
+    parser.add_argument('--fsc-credentials', type=Path)
     args = parser.parse_args(argv)
     if _session(args.live) is None:
         return 0
@@ -276,7 +301,7 @@ def main(argv=None) -> int:
                    'KIS_SHARED_REST_REAL_INTERVAL_SECONDS'}
         os.environ.update({k: v for k, v in dotenv_values(path, interpolate=False).items()
                            if k in allowed and v})
-    jobs = partial(collectors, live=args.live, symbols=symbols)
+    jobs = partial(collectors, live=args.live, symbols=symbols, fsc_credentials=args.fsc_credentials)
     result = run(args.live, args.archive, jobs)
     print(json.dumps(result, sort_keys=True))
     return int(result['status'] == 'partial')

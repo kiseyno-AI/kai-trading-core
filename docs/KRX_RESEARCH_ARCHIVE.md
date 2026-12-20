@@ -333,3 +333,45 @@ refusal pauses its group for six hours. A later poll can reuse verified files
 from partial industry observations. A missing or changed snapshot, active
 pipeline, unavailable disk or exhausted budget can leave gaps. Do not use
 historical replay, trigger a daily rerun, or forward-fill zeros to hide them.
+
+### Optional Financial Services Commission data
+
+Append `--fsc-credentials "$PRIVATE_FSC_ENV"` to the same post-close command.
+Use an absolute, operator-owned file outside Git, mode 0600, with a single
+`FSC_SERVICE_KEY` entry containing the decoded data.go.kr key. Omission disables
+these requests. Keep the key out of arguments, logs and receipts.
+
+After each eligible plan session, query the preceding KRX session by explicit
+`basDt`. The [FSC FAQ](https://www.fsc.go.kr/in060501) explains publication
+on the next business afternoon. A Monday plan normally captures Friday data.
+The receipt records the plan session, source_day, actual observed_at, operation
+and response SHA-256 values separately. Never backdate availability. A delayed
+or missed session can leave a gap. Never use a later snapshot to fill it.
+
+- [FSC/KSD rights](https://www.data.go.kr/data/15059609/openapi.do) identifies
+  schedules. Keep event dates separate from the source day. No proof of payment.
+- [FSC/KSD issues](https://www.data.go.kr/data/15043423/openapi.do) supplies
+  issue events, lockup returns, security basics and issuer totals. Verify ISIN,
+  listing interval and identity before joining. Short codes can be reused.
+  These two datasets require attribution and limit use to noncommercial purposes.
+- [FSC/KRX products](https://www.data.go.kr/data/15094806/openapi.do) supplies
+  ETF prices and NAV. Premium in percent is 100 times (close / NAV - 1).
+  Keep the series separate from adjusted prices and broker volumes. The
+  usual session exclusions still apply during research replay.
+
+Each operation publishes its own fsc-* directory. rows.json contains observations
+that pass structural checks. review.json retains suspect records such as
+negative share balances and ETFs without a valid trade. An initial empty event
+list is retained under *-first-empty and recorded as pending. A later poll
+at least 30 minutes after that observation rechecks only the pending or
+failed operations. An independently confirmed empty event list completes
+the operation. Empty ETF and master snapshots cannot complete. Check
+totalCount and page identity before publication. The collector requests up
+to 10,000 rows per page with a four-page ceiling per operation and a shared
+24-request local daily cap for all six operations, including retries.
+The public-source minimum interval is ten seconds. The daily cap takes
+precedence even if retries remain. Six four-page operations would consume
+the entire allowance, while the initial six-operation sample needed seven
+requests. Credential and quota refusal pause this group. An operation-specific
+JSON error leaves other operations eligible. Usage by other clients is
+outside this budget.
