@@ -383,3 +383,7 @@ the entire allowance, while the initial six-operation sample needed seven
 requests. Credential and quota refusal pause this group. An operation-specific
 JSON error leaves other operations eligible. Usage by other clients is
 outside this budget.
+
+## Isolated qualitative research
+
+[Point-in-time news capture and paper replay](KRX_TEXT_PAPER.md) run under a separate timer with private local storage. No daily stage or live decider consumes the outputs.
