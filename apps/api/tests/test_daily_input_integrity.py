@@ -314,11 +314,14 @@ def test_inconsistent_original_turnover_cannot_be_explained_by_a_later_write():
     data, _, cutoff = _later_refresh()
     summary = data['summaries'][0]
     other = deepcopy(summary['context_payload'])
-    other['price_context'].update(turnover=3010, captured_at='2026-12-14T20:30:00+09:00')
     summary['context_payload'] = other
-    result = inspect_inputs(DAY, **data, cutoff=cutoff)
-    assert len(result['findings']['conflicting_price_snapshot']) == 4
-    assert not result['observations']
+    for stamp in ('2026-12-14T20:30:00+09:00', '2026-12-14T11:40:00+00:00', None, 'bad'):
+        other['price_context'].update(turnover=3010, captured_at=stamp)
+        result = inspect_inputs(DAY, **data, cutoff=cutoff)
+        assert len(result['findings']['conflicting_price_snapshot']) == 4
+        assert not result['observations']
+    other['price_context'].update(turnover=0, captured_at='2026-12-14T20:30:00+09:00')
+    assert not inspect_inputs(DAY, **data, cutoff=cutoff)['findings']
 
 
 def test_late_recovery_requires_an_unambiguous_original_collection_and_no_other_writers():

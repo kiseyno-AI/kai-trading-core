@@ -139,7 +139,7 @@ def inspect_inputs(day: date, *, bars: dict, summaries: list, decisions: list, c
         ) is None:
             findings['turnover_outside_daily_range'].add(symbol)
     links = {(r['agent_name'], r['symbol']): (r['id'], r['run_id']) for r in summaries}
-    snapshots: dict[tuple, dict[float | None, set[str]]] = defaultdict(lambda: defaultdict(set))
+    snapshots: dict[str, dict[tuple, set[str]]] = defaultdict(lambda: defaultdict(set))
     for row in summaries + decisions:
         symbol, role = row['symbol'], row['agent_name']
         key = role + '/' + symbol
@@ -154,11 +154,14 @@ def inspect_inputs(day: date, *, bars: dict, summaries: list, decisions: list, c
             for issue in _context_issues(context, bars.get(symbol), symbol, day.isoformat(), cutoff):
                 findings[issue].add(key)
             price = context.get('price_context') or {}
-            if price.get('captured_at') and price.get('trade_date') == day.isoformat():
+            if (bars.get(symbol) or {}).get('original_started_at'):
                 stamp = datetime.fromisoformat(price['captured_at'])
-                snapshots[symbol, price.get('source'), stamp][finite_float(price.get('turnover'))].add(key)
+                identity = (stamp, price.get('source'), price.get('trade_date'),
+                            *(finite_float(price.get(k)) for k in _FIELDS))
+                snapshots[symbol][identity].add(key)
         except (TypeError, ValueError, KeyError, AttributeError):
             findings['malformed_context'].add(key)
+            snapshots[symbol][()].add(key)
     for values in snapshots.values():
         if len(values) > 1:
             for keys in values.values():
