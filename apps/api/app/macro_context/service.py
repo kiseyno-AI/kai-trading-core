@@ -376,6 +376,59 @@ def _global_labels(series_by_key: dict[str, dict[str, Any]]) -> dict[str, str]:
     }
 
 
+def replay_aged_fred_labels(original: Any, refreshed: Any) -> dict[str, str]:
+    """Recompute decision-time labels from refreshed facts only for proven expiry.
+
+    This is a fingerprint comparison aid. The live summary must still treat
+    stale market drivers as unknown, and the caller must compare all raw facts.
+    """
+    if not isinstance(original, dict) or not isinstance(refreshed, dict):
+        return {}
+    before, after = original.get('series'), refreshed.get('series')
+    summary = refreshed.get('macro_regime_summary')
+    if not isinstance(before, list) or not isinstance(after, list) or len(before) != len(after):
+        return {}
+    if not isinstance(summary, dict):
+        return {}
+
+    live: dict[str, dict[str, Any]] = {}
+    replay: dict[str, dict[str, Any]] = {}
+    for old, row in zip(before, after):
+        if not isinstance(old, dict) or not isinstance(row, dict):
+            return {}
+        if row.get('source') != FRED_SOURCE:
+            continue
+        config = DEFAULT_FRED_SERIES.get(str(row.get('series_id')))
+        if not config or not config.regime_key:
+            continue
+        if old.get('source') != FRED_SOURCE or old.get('series_id') != config.series_id:
+            return {}
+        live[config.regime_key] = row
+        if old.get('status') == row.get('status'):
+            replay[config.regime_key] = row
+            continue
+
+        prior = old.get('freshness')
+        current = row.get('freshness')
+        if not isinstance(prior, dict) or not isinstance(current, dict):
+            return {}
+        age = _to_float(current.get('age_hours'))
+        limit = _to_float(current.get('stale_after_hours'))
+        if not (
+            old.get('status') == 'available' and prior.get('freshness_status') == 'fresh'
+            and row.get('status') == 'stale' and current.get('freshness_status') == 'stale'
+            and current.get('fetched_at') and current['fetched_at'] == prior.get('fetched_at')
+            and age is not None and isfinite(age)
+            and limit is not None and limit == prior.get('stale_after_hours') and age > limit > 0
+        ):
+            return {}
+        replay[config.regime_key] = {**row, 'status': 'available'}
+
+    if live == replay or not (_global_labels(live).items() <= summary.items()):
+        return {}
+    return _global_labels(replay)
+
+
 def _composite_label(*, growth_label: str, inflation_label: str, labor_label: str) -> str:
     if growth_label == 'growth_slowdown' and inflation_label == 'inflation_pressure':
         return 'macro_stagflation_watch'
