@@ -4,10 +4,20 @@ import argparse
 import os
 import plistlib
 import re
+import stat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 LABEL = 'com.kiseyno.kai-krx-auction'
+
+
+def _trusted(path: Path, *, tree: bool) -> bool:
+    info = path.lstat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o022:
+        return False
+    if stat.S_ISDIR(info.st_mode):
+        return not tree or all(_trusted(child, tree=True) for child in path.iterdir())
+    return tree and stat.S_ISREG(info.st_mode)
 
 
 def main() -> None:
@@ -18,8 +28,17 @@ def main() -> None:
     if not re.fullmatch('[0-9a-f]{40}', args.revision):
         parser.error('expected a full Git revision')
 
-    home = Path.home()
-    api = home / '.local/share/kai-krx-auction' / args.revision / 'apps/api'
+    # Resolve a relocated home once. Below it, reject links and check all importable code.
+    home = Path.home().resolve(strict=True)
+    releases = home / '.local/share/kai-krx-auction'
+    release = releases / args.revision
+    parents = (home, home / '.local', releases.parent, releases)
+    try:
+        if not all(_trusted(path, tree=False) for path in parents) or not _trusted(release, tree=True):
+            parser.error('unsafe auction release')
+    except OSError:
+        parser.error('cannot verify auction release')
+    api = release / 'apps/api'
     live = home / 'kai-trading-core/apps/api'
     python = live / '.venv/bin/python'
     credentials = live / '.env'

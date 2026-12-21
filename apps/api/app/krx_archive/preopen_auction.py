@@ -20,8 +20,8 @@ _SYMBOLS = ('069500', '114260')
 _SLOTS = tuple(timedelta(minutes=n) for n in (9, 5, 1))
 
 
-def _positive(value: str) -> int:
-    if not re.fullmatch('[0-9]{1,18}', value) or int(value) == 0:
+def _nonnegative(value: str) -> int:
+    if not re.fullmatch('[0-9]{1,18}', value):
         raise ValueError('invalid KIS auction value')
     return int(value)
 
@@ -50,12 +50,14 @@ def _observation(body: dict, symbol: str, observed_at: datetime) -> dict:
         return {'status': 'stale', 'aspr_acpt_hour': hour}
 
     quote: dict[str, int | None] = {
-        k: _positive(book[k]) for k in ('askp1', 'bidp1', 'askp_rsqn1', 'bidp_rsqn1')
+        k: _nonnegative(book[k]) for k in ('askp1', 'bidp1', 'askp_rsqn1', 'bidp_rsqn1')
     }
-    quote.update({k: _positive(expected[k]) for k in ('antc_cnpr', 'antc_vol')})
+    quote.update({k: _nonnegative(expected[k]) for k in ('antc_cnpr', 'antc_vol')})
     # KIS reports anticipated volume even when anticipated matched quantity is absent.
     quantity = expected.get('antc_cnqn')
-    quote['antc_cnqn'] = _positive(quantity) if quantity not in (None, '') else None
+    quote['antc_cnqn'] = _nonnegative(quantity) if quantity not in (None, '') else None
+    if 0 in quote.values():
+        return {'status': 'incomplete', 'aspr_acpt_hour': hour, 'partial_quote': quote}
     return {'status': 'captured', 'aspr_acpt_hour': hour, 'quote': quote}
 
 

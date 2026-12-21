@@ -11,7 +11,7 @@ A user LaunchAgent wakes a lightweight shell at minutes 51, 55 and 59
 of each hour. The shell checks Seoul time before starting Python, so
 US daylight saving time shifts require no schedule changes. The CLI
 checks the exchange calendar and the actual slot. This covers 09:00 and
-10:00 KST openings. Holidays and missed slots stay empty. The Mac must
+10:00 KST openings. The job skips holidays and never backfills missed slots. The Mac must
 be awake, the user logged in and the private volume mounted.
 
 ## Installation
@@ -21,6 +21,12 @@ that commit and extract its `apps/api/app` under
 `~/.local/share/kai-krx-auction/$REVISION/` with Git archive paths intact.
 Set `REVISION` to the full commit SHA. Run the matching installer at the
 repository root. The data directory must already exist with mode 0700.
+Extract with `umask 077`. The installer resolves the user's home once.
+From that home through the release, all parent directories and the entire
+release tree must belong to the user and disallow group or other writes.
+Directories with mode 0755 are allowed. Symlinks and special files below
+the home in that path or in the release tree cause the install to stop
+before replacing the plist.
 
 ```sh
 umask 077
@@ -58,3 +64,21 @@ Keep anticipated volume (`antc_vol`) separate from optional expected
 matched quantity (`antc_cnqn`). A reserved file left by an interruption
 prevents a duplicate request. Never reconstruct missing preopen values
 from a subsequent opening print.
+
+## CLI outcomes
+
+| Result | Exit | Meaning |
+| --- | --- | --- |
+| `complete` | 0 | Both symbols captured in this invocation. |
+| `outside_slot` | 0 | No scheduled observation at this time. |
+| `busy` | 0 | Another process holds the capture lock. |
+| `reused` | 0 | Both slot paths were already occupied. Check the records for quality. |
+| `partial` | 1 | At least one new attempt, fewer than two new captures. |
+| `error` | 1 | A collector or storage failure prevented normal completion. |
+
+A symbol can record `missed_slot` when its minute ends before sending or
+`late_response` when the reply arrives after the cutoff. Either produces
+`partial`. A reported zero is retained in `partial_quote` as `incomplete`.
+A missing optional `antc_cnqn` stays null and can coexist with `captured`.
+Do not train on `stale`, `invalid`, `unavailable` or incomplete observations.
+The LaunchAgent leaves all failed attempts in place without retrying.

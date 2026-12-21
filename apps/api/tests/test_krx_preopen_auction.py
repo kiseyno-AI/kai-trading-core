@@ -88,16 +88,49 @@ def test_single_slot_preserves_indicative_data_without_issuing_tokens_or_replayi
         assert 'private' not in str(row) and 'stub-' not in str(row)
 
 
+@pytest.mark.parametrize(('section', 'field'), [
+    ('output1', 'askp1'), ('output1', 'bidp1'), ('output1', 'askp_rsqn1'), ('output1', 'bidp_rsqn1'),
+    ('output2', 'antc_cnpr'), ('output2', 'antc_vol'), ('output2', 'antc_cnqn'),
+])
+def test_reported_zero_is_preserved_separately_from_usable_quotes_and_missing_quantity(auction, section, field):
+    def respond(request):
+        data = _response(request).json()
+        if request.url.params['FID_INPUT_ISCD'] == '069500':
+            data[section][field] = '0'
+        return httpx.Response(200, json=data)
+
+    auction.send.side_effect = respond
+    assert preopen_auction.run(auction.root) == {'status': 'partial', 'results': ['incomplete', 'captured']}
+    folder = auction.root / '2026-12-21'
+    row = json.loads((folder / '0851-069500.json').read_bytes())
+    assert row['status'] == 'incomplete' and 'quote' not in row
+    assert row['partial_quote'][field] == 0 and row['aspr_acpt_hour'] == '085100'
+    other = json.loads((folder / '0851-114260.json').read_bytes())
+    assert other['quote']['antc_cnqn'] is None
+
+
+@pytest.mark.parametrize(('key', 'value'), [
+    ('kis_use_mock', True), ('kis_base_url', 'https://example.invalid'),
+])
+def test_non_production_configuration_never_opens_token_store_or_sends(auction, monkeypatch, key, value):
+    monkeypatch.setattr(settings, key, value)
+    store = Mock()
+    monkeypatch.setattr(KISClient, '_token_store', store)
+    assert preopen_auction.run(auction.root) == {'status': 'partial', 'results': ['unavailable', 'unavailable']}
+    store.assert_not_called()
+    auction.token.assert_not_called()
+    auction.slot.assert_not_awaited()
+    auction.send.assert_not_called()
+
+
 @pytest.mark.parametrize(('section', 'field', 'value', 'status'), [
     ('output1', 'aspr_acpt_hour', '085442', 'stale'),  # 76 seconds before receipt
     ('output1', 'aspr_acpt_hour', '085458', 'stale'),  # exactly one minute
     ('output1', 'aspr_acpt_hour', '085559', 'invalid'),
     ('output1', 'aspr_acpt_hour', '086000', 'invalid'),
     ('output1', 'aspr_acpt_hour', '0858', 'invalid'),
-    ('output1', 'askp1', '0', 'invalid'),
     ('output1', 'bidp_rsqn1', '-2', 'invalid'),
     ('output2', 'antc_cnpr', '42.1', 'invalid'),
-    ('output2', 'antc_vol', '0', 'invalid'),
     ('output2', 'antc_cnpr', False, 'invalid'),
     ('output2', 'stck_shrn_iscd', '114260', 'invalid'),
     ('output2', 'stck_shrn_iscd', None, 'invalid'),
