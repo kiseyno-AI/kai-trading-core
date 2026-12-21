@@ -22,7 +22,7 @@ def test_zero_turnover_needs_matching_unpaired_market_volume_evidence():
         '000003': dict(PRICE, turnover=0),
     }
     result = inspect_inputs(DAY, bars=rows, summaries=[], decisions=[])
-    assert result['findings'] == {'invalid_ohlcv': ['000002', '000003']}
+    assert result['findings'] == {'unverified_turnover': ['000002', '000003']}
 
 
 def test_turnover_range_flags_only_traded_bars_with_incompatible_cash():
@@ -132,7 +132,9 @@ def test_no_pipeline_record_cannot_be_reported_as_healthy(capsys):
 
 
 def test_verified_no_signal_and_disabled_forecast_are_not_data_loss():
-    from app.agent_context.orchestrator_helpers import validate_timesfm_forecast_evidence
+    from app.agent_context.orchestrator_helpers import (
+        validate_timesfm_forecast_evidence,
+    )
     from app.internal.daily_input_integrity import forecast_issues
 
     inputs = frozen()
@@ -204,3 +206,142 @@ def test_buffered_summaries_must_match_the_persisted_role_symbol_and_run_without
     assert 'summary_link' in inspect_inputs(DAY, **dict(inputs, summaries=inputs['summaries'][1:]))['findings']
     trace['eod-summarizer'].update(source='persisted_feedback', run_id='summary')
     assert 'summary_link' in inspect_inputs(DAY, **inputs)['findings']
+
+
+def _later_refresh():
+    data = frozen()
+    old = '2026-12-14T11:30:00+00:00'
+    cutoff = '2026-12-14T12:00:00+00:00'
+    new = '2026-12-14T19:30:00+00:00'
+    data['bars']['000001'] = dict(PRICE, source='pykrx', captured_at=new,
+                                 original_started_at='2026-12-14T11:29:00+00:00',
+                                 original_completed_at='2026-12-14T11:45:00+00:00',
+                                 refresh_started_at='2026-12-14T19:29:00+00:00',
+                                 refresh_completed_at='2026-12-14T19:32:00+00:00')
+    price = data['summaries'][0]['context_payload']['price_context']
+    price.update(turnover=0, source='pykrx', captured_at=old)
+    return data, price, cutoff
+
+
+def test_only_proven_late_turnover_is_separate_from_a_price_error():
+    data, price, cutoff = _later_refresh()
+    result = inspect_inputs(DAY, **data, cutoff=cutoff)
+    assert not result['findings']
+    assert len(result['observations']['late_turnover']) == 4
+    assert price['turnover'] == 0
+    for field, value in (('turnover', 3000), ('high_price', 105), ('captured_at', cutoff),
+                         ('source', 'kis'), ('trade_date', '2026-12-11')):
+        data, price, cutoff = _later_refresh()
+        price[field] = value
+        assert 'price_mismatch' in inspect_inputs(DAY, **data, cutoff=cutoff)['findings']
+    for field, value in (('turnover', 4500), ('refresh_started_at', None),
+                         ('refresh_completed_at', cutoff), ('source', 'kis'),
+                         ('original_started_at', cutoff), ('original_completed_at', None)):
+        data, _, cutoff = _later_refresh()
+        data['bars']['000001'][field] = value
+        assert 'price_mismatch' in inspect_inputs(DAY, **data, cutoff=cutoff)['findings']
+    data, _, cutoff = _later_refresh()
+    data['summaries'][0]['context_payload']['technical_snapshot']['volume'] = 31
+    assert 'price_mismatch' in inspect_inputs(DAY, **data, cutoff=cutoff)['findings']
+
+
+def test_audit_reconstructs_only_the_original_window_and_keeps_live_validation_strict(monkeypatch):
+    from app.agent_context.orchestrator_helpers import (
+        validate_timesfm_forecast_evidence,
+    )
+    from app.forecast_context import service
+    from app.internal.daily_input_integrity import forecast_issues
+
+    data, price, cutoff = _later_refresh()
+    market_date = DAY.isoformat()
+    dates = service.KRX_EXCHANGE_CALENDAR.sessions_in_range('2026-10-01', market_date)[-40:]
+    history = [dict(price, trade_date=d.date().isoformat(),
+                    captured_at=d.date().isoformat()+'T11:30:00+00:00') for d in dates]
+    saved = service._prepare_window(symbol='000001', market_date=DAY, bars=history,
+                                    cutoff=service._aware_datetime(cutoff), context_length=128,
+                                    min_context_length=32)
+    evidence = dict(saved, status='available', symbol='000001', market_date=market_date,
+                    model_id=service.MODEL_ID, model_revision=service.MODEL_REVISION,
+                    package_version=service.PACKAGE_VERSION, schema_version=service.SCHEMA_VERSION,
+                    knowledge_cutoff_at=cutoff)
+    evidence['evidence_fingerprint'] = service._fingerprint(evidence)
+    request = data['decisions'][0]['request_payload']
+    request['forecast_evidence'] = {'timesfm3': evidence}
+    history[-1].update(data['bars']['000001'])
+    monkeypatch.setattr(service, 'load_stored_price_bars_by_symbol', lambda **kw: {'000001': history})
+    monkeypatch.setattr(service, '_validate_date', lambda *a: None)
+    name = 'short-term-decider/000001'
+
+    def check():
+        observations = {}
+        issues = forecast_issues(DAY, data['decisions'], cutoff=cutoff, incident_symbols=set(),
+                                 validate=validate_timesfm_forecast_evidence,
+                                 bars=data['bars'], observations=observations)
+        return issues, observations
+
+    assert check() == ({}, {'late_forecast_bar': [name]})
+    assert history[-1]['captured_at'] != price['captured_at']
+    assert validate_timesfm_forecast_evidence(
+        market_date=DAY, source_items=[request], knowledge_cutoff_at=cutoff,
+    ) == {('short-term-decider', '000001'): 'forecast_source_unavailable'}
+    history[0]['close_price'] += 1
+    assert check() == ({'forecast_revalidation': [name]}, {})
+    history[0]['close_price'] -= 1
+    evidence['evidence_fingerprint'] = 'broken'
+    assert check() == ({'forecast_revalidation': [name]}, {})
+
+
+def test_failed_secondary_audit_cannot_clear_the_original_alert(monkeypatch):
+    from app.internal import daily_input_integrity as audit
+
+    def fail(*args):
+        raise TimeoutError
+
+    data, _, cutoff = _later_refresh()
+    monkeypatch.setattr(audit, '_reproduced_forecasts', fail)
+    observed = {}
+    assert audit.forecast_issues(
+        DAY, data['decisions'], cutoff=cutoff, incident_symbols=set(),
+        validate=lambda **kw: {('short-term-decider', '000001'): 'forecast_source_unavailable'},
+        bars=data['bars'], observations=observed,
+    ) == {'forecast_revalidation': ['short-term-decider/000001']}
+    assert not observed
+
+
+def test_inconsistent_original_turnover_cannot_be_explained_by_a_later_write():
+    from copy import deepcopy
+
+    data, _, cutoff = _later_refresh()
+    summary = data['summaries'][0]
+    other = deepcopy(summary['context_payload'])
+    other['price_context'].update(turnover=3010, captured_at='2026-12-14T20:30:00+09:00')
+    summary['context_payload'] = other
+    result = inspect_inputs(DAY, **data, cutoff=cutoff)
+    assert len(result['findings']['conflicting_price_snapshot']) == 4
+    assert not result['observations']
+
+
+def test_late_recovery_requires_an_unambiguous_original_collection_and_no_other_writers():
+    from app.internal.daily_input_integrity import _annotate_refreshes
+
+    data, _, cutoff = _later_refresh()
+    bar = data['bars']['000001']
+    original = {'id': 1, 'source': 'pykrx', 'status': 'completed_with_errors',
+                'started_at': bar['original_started_at'], 'completed_at': bar['original_completed_at'],
+                'invalid': ['000001']}
+    latest = {'id': 3, 'source': 'pykrx', 'status': 'completed',
+              'started_at': bar['refresh_started_at'], 'completed_at': bar['refresh_completed_at'],
+              'scope': ['000001']}
+    for runs, repairs in (([original, latest], set()), ([original, latest], {'000001'}),
+                          ([original, dict(original, id=2), latest], set()),
+                          ([dict(original, invalid=[]), latest], set()),
+                          ([original, dict(latest, scope=None)], set()),
+                          ([original, dict(latest, id=2)], set())):
+        data['bars']['000001'] = dict(PRICE, source='pykrx', eod_run_id=3, captured_at=bar['captured_at'])
+        _annotate_refreshes(data['bars'], runs, repairs)
+        result = inspect_inputs(DAY, **data, cutoff=cutoff)
+        if runs == [original, latest] and not repairs:
+            assert len(result['observations']['late_turnover']) == 4
+        else:
+            assert 'price_mismatch' in result['findings']
+            assert not result['observations']

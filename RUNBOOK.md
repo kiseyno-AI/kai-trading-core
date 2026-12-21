@@ -1231,6 +1231,18 @@ runs. Inspect retry debt and source health for flagged stages. An empty
 provider response with explicit terminal evidence and a valid numeric zero
 are separate from a missing publication or a provider failure.
 
+Check the optional `observations` section before interpreting late numeric
+recovery. `late_turnover` records an original zero later replaced by a verified
+amount from a completed post-cutoff PyKRX collection with identical OHLCV.
+Both observations require exactly two completed collections, membership in
+the initial invalid-turnover list and the later target list, matching capture
+windows, and no separately recorded bar repair or conflicting snapshot.
+`late_forecast_bar` requires the original full forecast input fingerprint
+after restoring just the same-session capture time in memory. This explanation
+is confined to the offline audit. Trading eligibility and feedback reuse still
+validate current sources. `unverified_turnover` remains a finding when valid
+OHLCV lacks either a cash amount or matching unpaired-volume evidence.
+
 Compare exact published symbol sets where available and check candle
 geometry, price, volume, turnover and fallback evidence. Compare the three
 summary roles with each decider's own frozen request, referenced feedback,

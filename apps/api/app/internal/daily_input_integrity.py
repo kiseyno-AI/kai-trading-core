@@ -3,7 +3,8 @@
 import argparse
 import json
 from collections import Counter, defaultdict
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from app.agent_context.roles import SUMMARIZER_AGENT_NAMES as _SUMMARIZERS
 from app.core.numbers import finite_float
@@ -20,7 +21,52 @@ def _valid_bar(row: dict) -> bool:
     )
 
 
-def _context_issues(context, bar, symbol, day):
+def _annotate_refreshes(bars, runs, repairs):
+    """Fail closed if there could have been an intervening price writer."""
+    if len(runs) != 2 or any(
+        r['source'] != 'pykrx' or r['status'] not in ('completed', 'completed_with_errors') for r in runs
+    ):
+        return
+    first, last = runs
+    if not isinstance(first['invalid'], list) or not isinstance(last['scope'], list):
+        return
+    scope = {s for s in last['scope'] if isinstance(s, str)}
+    for symbol in first['invalid']:
+        if not isinstance(symbol, str) or symbol not in scope or symbol in repairs:
+            continue
+        bar = bars.get(symbol)
+        if bar and bar['eod_run_id'] == last['id']:
+            bar.update(original_started_at=first['started_at'], original_completed_at=first['completed_at'],
+                       refresh_started_at=last['started_at'], refresh_completed_at=last['completed_at'])
+
+
+def _late_refresh(context, bar, symbol, day, cutoff):
+    """Only compare against a completed same-session collection after the decision cutoff."""
+    from app.forecast_context.service import _aware_datetime
+
+    price = context.get('price_context') or {}
+    if not (bar and cutoff and context.get('symbol') == symbol and context.get('market_date') == day
+            and price.get('trade_date') == day and price.get('source') == bar.get('source') == 'pykrx'
+            and valid_daily_ohlcv(price) and valid_daily_ohlcv(bar) and finite_float(price['turnover']) == 0
+            and all(finite_float(price.get(k)) == bar[k] for k in _FIELDS if k != 'turnover')):
+        return False
+    if bar['turnover'] and verified_daily_turnover(
+        low=bar['low_price'], high=bar['high_price'], volume=bar['volume'],
+        source_volume=price['volume'], amount=bar['turnover'],
+    ) is None:
+        return False
+    try:
+        original = _aware_datetime(price.get('captured_at'))
+        return (original.astimezone(ZoneInfo('Asia/Seoul')).date().isoformat() == day
+                and _aware_datetime(bar.get('original_started_at')) <= original
+                <= _aware_datetime(bar.get('original_completed_at')) < _aware_datetime(cutoff)
+                <= _aware_datetime(bar.get('refresh_started_at')) <= _aware_datetime(bar.get('captured_at'))
+                <= _aware_datetime(bar.get('refresh_completed_at')))
+    except ValueError:
+        return False
+
+
+def _context_issues(context, bar, symbol, day, cutoff):
     def matches(block):
         return block.get('symbol') == symbol and block.get('market_date') == day
 
@@ -30,9 +76,11 @@ def _context_issues(context, bar, symbol, day):
     if not all(matches(block) for block in (context, tech, signal, context.get('action_summary') or {})):
         yield 'context_identity'
     if (not bar or price.get('trade_date') != day
-            or any(finite_float(price.get(k)) != bar[k] for k in _FIELDS)
+            or any(finite_float(price.get(k)) != bar[k] for k in _FIELDS if k != 'turnover')
             or any(finite_float(tech.get(k)) != bar[k] for k in ('close_price', 'volume'))):
         yield 'price_mismatch'
+    elif finite_float(price.get('turnover')) != bar['turnover']:
+        yield 'late_turnover' if _late_refresh(context, bar, symbol, day, cutoff) else 'price_mismatch'
     if finite_float(signal.get('volume_power')) == 999.99:
         yield 'signal_placeholder'
     quality = classify_signal_feature_readiness(signal_count=signal.get('signal_count'),
@@ -79,18 +127,19 @@ def _decision_issues(row, links, day):
             yield family + '_score'
 
 
-def inspect_inputs(day: date, *, bars: dict, summaries: list, decisions: list) -> dict:
+def inspect_inputs(day: date, *, bars: dict, summaries: list, decisions: list, cutoff=None) -> dict:
     findings: dict[str, set[str]] = defaultdict(set)
     counts: Counter[str] = Counter()
     for symbol, row in bars.items():
         if not _valid_bar(row):
-            findings['invalid_ohlcv'].add(symbol)
+            findings['unverified_turnover' if valid_daily_ohlcv(row) else 'invalid_ohlcv'].add(symbol)
         elif row['turnover'] and verified_daily_turnover(
             low=row['low_price'], high=row['high_price'], volume=row['volume'],
             source_volume=row['volume'], amount=row['turnover'],
         ) is None:
             findings['turnover_outside_daily_range'].add(symbol)
     links = {(r['agent_name'], r['symbol']): (r['id'], r['run_id']) for r in summaries}
+    snapshots: dict[tuple, dict[float | None, set[str]]] = defaultdict(lambda: defaultdict(set))
     for row in summaries + decisions:
         symbol, role = row['symbol'], row['agent_name']
         key = role + '/' + symbol
@@ -102,11 +151,21 @@ def inspect_inputs(day: date, *, bars: dict, summaries: list, decisions: list) -
                 context = row['request_payload']['symbol_day_context']
                 for issue in _decision_issues(row, links, day.isoformat()):
                     findings[issue].add(key)
-            for issue in _context_issues(context, bars.get(symbol), symbol, day.isoformat()):
+            for issue in _context_issues(context, bars.get(symbol), symbol, day.isoformat(), cutoff):
                 findings[issue].add(key)
+            price = context.get('price_context') or {}
+            if price.get('captured_at') and price.get('trade_date') == day.isoformat():
+                stamp = datetime.fromisoformat(price['captured_at'])
+                snapshots[symbol, price.get('source'), stamp][finite_float(price.get('turnover'))].add(key)
         except (TypeError, ValueError, KeyError, AttributeError):
             findings['malformed_context'].add(key)
+    for values in snapshots.values():
+        if len(values) > 1:
+            for keys in values.values():
+                findings['conflicting_price_snapshot'].update(keys)
+    late = sorted(findings.pop('late_turnover', set()) - findings.get('conflicting_price_snapshot', set()))
     return {'market_date': day.isoformat(), 'bars': len(bars), 'counts': dict(counts),
+            'observations': {'late_turnover': late} if late else {},
             'findings': {k: sorted(v) for k, v in sorted(findings.items())}}
 
 
@@ -142,7 +201,74 @@ def check_scope(proofs: dict, summaries: list, decisions: list) -> dict:
     return findings
 
 
-def forecast_issues(day: date, decisions: list, *, cutoff, incident_symbols: set, validate) -> dict:
+def _reproduced_forecasts(day, cutoff, items, bars, invalid):
+    """Explain a later write without relaxing the strict validator used for trading or reuse."""
+    from app.forecast_context import service
+
+    candidates = {}
+    counts = Counter((item['role'], item['symbol']) for item in items)
+    for item in items:
+        key = item['role'], item['symbol']
+        if counts[key] != 1 or invalid.get(key) != 'forecast_source_unavailable':
+            continue
+        context = item.get('symbol_day_context')
+        if (isinstance(context, dict) and isinstance(context.get('price_context'), dict)
+                and item.get('agent_name') == key[0] and item.get('market_date') == day.isoformat()
+                and _late_refresh(context, bars.get(key[1]), key[1], day.isoformat(), cutoff)):
+            candidates[key] = context['price_context'], item['forecast_evidence']['timesfm3']
+    if not candidates:
+        return set()
+    when = service._aware_datetime(cutoff)
+    symbols = sorted({symbol for _, symbol in candidates})
+    history = service.load_stored_price_bars_by_symbol(
+        market_date=day, symbols=symbols,
+        history_days=max(ev['context_length'] for _, ev in candidates.values()),
+    )
+    reproduced = set()
+    for role in {role for role, _ in candidates}:
+        # Rebuild each lane in its own batch. No service cache or persisted row is modified.
+        batch, proofs = {}, {}
+        for (lane, symbol), (price, evidence) in candidates.items():
+            if lane != role:
+                continue
+            rows = [dict(row) for row in history.get(symbol, [])]
+            today = [r for r in rows if r.get('trade_date') == day.isoformat()]
+            if len(today) != 1:
+                continue
+            row, bar = today[0], bars[symbol]
+            try:
+                if (any(row.get(field) != bar[field] for field in (*_FIELDS, 'source'))
+                        or service._aware_datetime(row.get('captured_at')) != service._aware_datetime(bar['captured_at'])):
+                    continue
+            except ValueError:
+                continue
+            row['captured_at'] = price['captured_at']
+            batch[symbol], proofs[symbol] = rows, evidence
+        projected = [s for s, ev in proofs.items() if {
+            service.VERIFIED_CLOSE_SOURCE, service.RESET_SOURCE, service.SECTOR_RESET_SOURCE,
+        }.intersection(ev['input_sources'])]
+        if projected:
+            service.project_closes(batch, day, when, projected)
+        for source, trim in ((service.RESET_SOURCE, service.trim_reference_resets),
+                             (service.SECTOR_RESET_SOURCE, service.trim_sector_breaks)):
+            reset = [s for s, ev in proofs.items() if source in ev['input_sources']]
+            if reset:
+                trim(batch, reset, when)
+        for symbol, evidence in proofs.items():
+            try:
+                window = service._prepare_window(
+                    symbol=symbol, market_date=day, bars=batch[symbol], cutoff=when,
+                    context_length=evidence['context_length'], min_context_length=32,
+                )
+            except (ValueError, TypeError, KeyError):
+                continue
+            if window['input_fingerprint'] == evidence.get('input_fingerprint'):
+                reproduced.add((role, symbol))
+    return reproduced
+
+
+def forecast_issues(day: date, decisions: list, *, cutoff, incident_symbols: set, validate,
+                    bars=None, observations=None) -> dict:
     from app.forecast_context.close_projection import SESSION, SOURCE
 
     problems: dict[str, list[str]] = defaultdict(list)
@@ -166,6 +292,17 @@ def forecast_issues(day: date, decisions: list, *, cutoff, incident_symbols: set
         except (KeyError, ValueError, TypeError):
             problems['malformed_forecast'].append(key)
     invalid = validate(market_date=day, source_items=items, knowledge_cutoff_at=cutoff)
+    if observations is not None and bars and invalid:
+        from sqlalchemy.exc import SQLAlchemyError
+
+        try:
+            reproduced = _reproduced_forecasts(day, cutoff, items, bars, invalid)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, SQLAlchemyError):
+            # A failed secondary check must retain all original revalidation findings.
+            reproduced = set()
+        if reproduced:
+            observations['late_forecast_bar'] = sorted(f'{r}/{s}' for r, s in reproduced)
+            invalid = {k: v for k, v in invalid.items() if k not in reproduced}
     for role, symbol in invalid:
         problems['forecast_revalidation'].append(f'{role}/{symbol}')
     return dict(problems)
@@ -208,7 +345,7 @@ def _load(day: date, proof: dict | None):
     from app.forecast_context.close_projection import SESSION
     from app.repositories.eod_run_repository import load_unpaired_turnover_volumes
     from app.internal.daily_coverage_audit import COVERAGE_TABLES
-    from app.db_models import Base
+    from app.db_models import Base, DailyPriceBarRepairAudit as Repair, EODCollectionRun as Run
 
     query = select(Decision.id, Decision.agent_name, Decision.symbol, Decision.decision_run_id,
                    Decision.request_payload, Decision.response_payload).where(Decision.market_date == day)
@@ -216,9 +353,18 @@ def _load(day: date, proof: dict | None):
         query = query.where(Decision.id.in_([r['decision_snapshot_id'] for r in proof['decision_identities']]))
     with session_scope(statement_timeout_ms=15000, lock_timeout_ms=1000) as db:
         db.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))
-        rows = db.execute(select(Symbol.symbol, Bar.eod_run_id, *(getattr(Bar, k) for k in _FIELDS))
+        rows = db.execute(select(Symbol.symbol, Bar.eod_run_id, Bar.source, Bar.captured_at,
+                                 *(getattr(Bar, k) for k in _FIELDS))
                           .join(Bar, Symbol.id == Bar.symbol_id).where(Bar.trade_date == day)).mappings().all()
         bars = {r['symbol']: dict(r) for r in rows}
+        runs = db.execute(select(
+            Run.id, Run.source, Run.status, Run.started_at, Run.completed_at,
+            Run.run_metadata['turnover_invalid_symbols'].label('invalid'),
+            Run.run_metadata['invocation_scope_stock_codes'].label('scope'),
+        ).where(Run.market == 'KRX', Run.trade_date == day).order_by(Run.started_at, Run.id).limit(3)).mappings().all()
+        if len(runs) == 2:
+            repaired = set(db.scalars(select(Repair.symbol).where(Repair.trade_date == day)))
+            _annotate_refreshes(bars, runs, repaired)
         missing = {r['eod_run_id'] for r in rows if r['eod_run_id'] and r['volume'] and not r['turnover']}
         evidence = load_unpaired_turnover_volumes(db, day=day, run_ids=missing)
         for symbol, row in bars.items():
@@ -264,11 +410,15 @@ def audit(day: date) -> dict:
             key, details.get('completion_scope_proof'))
     decision = proofs['signal_decider']
     bars, incident, summaries, decisions, stored = _load(day, decision)
-    result = inspect_inputs(day, bars=bars, summaries=summaries, decisions=decisions)
+    cutoff = (decision or {}).get('knowledge_cutoff_at')
+    result = inspect_inputs(day, bars=bars, summaries=summaries, decisions=decisions, cutoff=cutoff)
     findings = result['findings']
     findings.update(check_scope(proofs, summaries, decisions))
-    findings.update(forecast_issues(day, decisions, cutoff=(decision or {}).get('knowledge_cutoff_at'),
-                                    incident_symbols=incident, validate=validate_timesfm_forecast_evidence))
+    conflicted = {key.split('/', 1)[1] for key in findings.get('conflicting_price_snapshot', [])}
+    eligible = {symbol: bar for symbol, bar in bars.items() if symbol not in conflicted}
+    findings.update(forecast_issues(day, decisions, cutoff=cutoff, bars=eligible,
+                                    observations=result['observations'], incident_symbols=incident,
+                                    validate=validate_timesfm_forecast_evidence))
     findings.update(publication_gaps(history, stored))
     coverage = evaluate_daily_coverage({k: len(v) for k, v in stored.items()}, market_date=day.isoformat())
     if runs[0]['status'] not in ('completed', 'partial'):
