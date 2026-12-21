@@ -123,3 +123,28 @@ def test_stale_flag_alone_cannot_prove_expiry(weekend, age):
     row = next(r for r in refreshed["series"] if r["series_id"] == "VIXCLS")
     row["freshness"]["age_hours"] = age
     assert not _matches(original, refreshed)
+
+
+@pytest.mark.parametrize(
+    "field,value", [("fetched_at", "2026-12-18T15:00:00+00:00"), ("stale_after_hours", 36)]
+)
+def test_weekend_cannot_hide_a_refetch_or_a_different_expiry_limit(weekend, field, value):
+    original, refreshed = weekend
+    row = next(r for r in refreshed["series"] if r["series_id"] == "VIXCLS")
+    row["freshness"][field] = value
+    assert not _matches(original, refreshed)
+
+
+def test_missing_projected_macro_summary_fails_closed(weekend, monkeypatch):
+    from app.agent_context import orchestrator_helpers as helpers
+
+    original, refreshed = weekend
+    old = build_durable_decider_input_generation(source_context={"macro_context": original})
+    new = build_durable_decider_input_generation(source_context={"macro_context": refreshed})
+    monkeypatch.setattr(helpers, "_durable_decider_source_context", lambda _: {})
+    assert not durable_decider_source_context_fingerprint_matches(
+        expected_fingerprint=old["source_context_fingerprint"],
+        observed_fingerprint=new["source_context_fingerprint"],
+        refreshed_source_context={"macro_context": refreshed},
+        expected_source_context={"macro_context": original},
+    )
