@@ -774,7 +774,11 @@ def durable_decider_source_context_fingerprint_matches(
             original = persisted.get('macro_context')
         labels = replay_aged_fred_labels(original, refreshed_source_context.get('macro_context'))
         if labels:
-            fixed['macro_context']['macro_regime_summary'].update(labels)
+            macro = fixed.get('macro_context')
+            summary = macro.get('macro_regime_summary') if isinstance(macro, dict) else None
+            if not isinstance(summary, dict):
+                return False
+            summary.update(labels)
     projected: dict[str, Any] = {
         key: fixed.pop(key)
         for key in ('company', 'context_provenance', 'agent_feedback_eligibility', 'macro_context')
