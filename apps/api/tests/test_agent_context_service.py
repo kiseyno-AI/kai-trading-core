@@ -2397,6 +2397,20 @@ class AgentContextReadServiceTests(unittest.TestCase):
                 'captured_at': '2026-04-08T15:00:00+09:00',
             }
         ]
+        annual = {
+            'business_year': 2022,
+            'fs_div': 'CFS',
+            'report_code': '11011',
+            'period_type': 'annual',
+            'receipt_date': '2023-03-22',
+            'rcept_no': '20230322000001',
+            'requested_symbol': '005930',
+            'fundamentals_issuer_symbol': '005930',
+            'corp_name': 'Unneeded full source details',
+        }
+        for loader in (load_quality_mock, load_advanced_value_mock, load_unified_value_mock):
+            payload = loader.return_value[0].setdefault('factor_payload', {})
+            payload['audit'] = {'fundamentals': {'annual_snapshot': annual}}
         load_low_risk_mock.return_value = [
             {
                 'symbol': '005930',
@@ -2801,6 +2815,17 @@ class AgentContextReadServiceTests(unittest.TestCase):
         self.assertEqual(first_item['scores']['momentum']['status'], 'available')
         self.assertEqual(first_item['scores']['momentum']['score'], 0.91)
         self.assertEqual(first_item['scores']['momentum']['components_possible'], 3)
+        from app.agent_context.orchestrator_helpers import trim_batch_item_for_prompt
+
+        compact = trim_batch_item_for_prompt({'factor_summary': first_item['factor_summary']})
+        factor_scores = compact['factor_summary']['factor_scores']
+        for family, expected in (('quality', 0.741), ('advanced_value', 0.81), ('unified_value', 0.84)):
+            self.assertEqual(factor_scores[family]['score'], expected)
+            self.assertEqual(factor_scores[family]['older_annual_source'], {
+                'business_year': 2022, 'fs_div': 'CFS', 'receipt_date': '2023-03-22',
+                'rcept_no': '20230322000001', 'issuer_symbol': '005930',
+            })
+        self.assertNotIn('older_annual_source', factor_scores['momentum'])
         self.assertEqual(first_item['factor_summary']['factor_scores']['advanced_value']['status'], 'available')
         self.assertEqual(first_item['factor_summary']['factor_scores']['low_risk']['status'], 'not_eligible')
         self.assertEqual(first_item['factor_summary']['factor_scores']['beta']['status'], 'available')
@@ -4705,6 +4730,35 @@ class AgentContextReadServiceTests(unittest.TestCase):
             {'005930': {'market_date': '2026-04-07'}},
         )
         self.assertFalse(result['factor_storage_unavailable']['value'])
+
+    def test_older_annual_source_requires_a_scored_matching_as_of_filing(self):
+        from app.agent_context.read_service import _build_factor_summary
+
+        def summary(score=0.42, **changes):
+            annual = {
+                'business_year': 2024, 'period_type': 'annual', 'report_code': '11011',
+                'fs_div': 'OFS', 'rcept_no': '20250321000001', 'receipt_date': '2025-03-21',
+                'requested_symbol': '000001', 'fundamentals_issuer_symbol': '000002',
+                **changes,
+            }
+            row = {
+                'market_date': '2026-04-08', 'symbol': '000001', 'quality_score': score,
+                'factor_payload': {'audit': {'fundamentals': {'annual_snapshot': annual}}},
+            }
+            return _build_factor_summary(
+                requested_market_date=date(2026, 4, 8), factor_rows={'quality': row},
+                factor_provenance={}, factor_storage_unavailable={}, factor_prior_storage_unavailable={},
+                scores={}, signal_features=None, signal_features_provenance={},
+            )['factor_scores']['quality']
+
+        self.assertEqual(summary()['older_annual_source']['issuer_symbol'], '000002')
+        for change in (
+            {'score': None}, {'requested_symbol': '000002'}, {'period_type': 'quarter'},
+            {'business_year': 2025}, {'receipt_date': '2026-04-09'}, {'rcept_no': None},
+            {'fs_div': 'other'}, {'business_year': False}, {'receipt_date': datetime(2025, 3, 21)},
+        ):
+            with self.subTest(change=change):
+                self.assertNotIn('older_annual_source', summary(**change))
 
     def test_build_factor_summary_entry_marks_unscored_value_families_not_eligible(self):
         cases = (

@@ -5179,6 +5179,33 @@ def _build_signal_features_summary_entry(
     }
 
 
+def _older_annual_source(row: dict[str, Any], market_date: date) -> dict[str, Any] | None:
+    """Describe the stored annual input independently of the daily score's freshness."""
+    payload = _maybe_dict(row.get('factor_payload'))
+    fundamentals = _maybe_dict(_maybe_dict(payload.get('audit')).get('fundamentals'))
+    annual = _maybe_dict(fundamentals.get('annual_snapshot'))
+    year = annual.get('business_year')
+    raw_date = annual.get('receipt_date')
+    receipt = _parse_iso_date(raw_date) if isinstance(raw_date, str) else None
+    number = annual.get('rcept_no')
+    issuer = annual.get('fundamentals_issuer_symbol')
+    if (
+        row.get('market_date') != market_date.isoformat()
+        or not row.get('symbol') or annual.get('requested_symbol') != row['symbol']
+        or annual.get('period_type') != 'annual' or annual.get('report_code') != '11011'
+        or type(year) is not int or not 1000 <= year < market_date.year - 1
+        or not receipt or receipt > market_date or receipt.year < year
+        or annual.get('fs_div') not in ('CFS', 'OFS')
+        or not isinstance(number, str) or len(number) != 14 or not number.isascii() or not number.isdecimal()
+        or not isinstance(issuer, str) or len(issuer) != 6 or not issuer.isascii() or not issuer.isalnum()
+    ):
+        return None
+    return {
+        'business_year': year, 'receipt_date': receipt.isoformat(),
+        'fs_div': annual['fs_div'], 'rcept_no': number, 'issuer_symbol': issuer,
+    }
+
+
 def _build_factor_summary(
     *,
     requested_market_date: date,
@@ -5203,6 +5230,12 @@ def _build_factor_summary(
         )
         for family in PERSISTED_FACTOR_FAMILIES
     }
+    for family in ('quality', 'advanced_value', 'unified_value'):
+        row = factor_rows.get(family)
+        if row and factor_scores[family].get('score_available'):
+            source = _older_annual_source(row, requested_market_date)
+            if source:
+                factor_scores[family]['older_annual_source'] = source
     return {
         'requested_market_date': requested_market_date.isoformat(),
         'factor_scores': factor_scores,
