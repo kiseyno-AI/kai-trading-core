@@ -51,6 +51,7 @@ from app.internal.exact_repair_manifest import (
     load_json_mapping,
     write_checkpoint,
 )
+from app.market.paired_liquidity import supplement_liquidity
 from app.market_data_store import (
     list_symbols_with_daily_bar_on_date,
     load_recent_price_bars_by_symbol,
@@ -152,6 +153,7 @@ def _fingerprint_price_history(
             symbols=symbol_chunk,
             history_days=FACTOR_PRICE_HISTORY_ROWS,
         )
+        supplement_liquidity(bars_by_symbol)
         for symbol in symbol_chunk:
             normalized_bars = [
                 {
