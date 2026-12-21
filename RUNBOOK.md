@@ -1354,6 +1354,14 @@ percentiles and composite ranks. Do not overwrite previously published
 agent inputs, dispatch new work or open a price repair batch to apply
 this interpretation.
 
+## Missing turnover in low-risk rankings
+
+The scheduled and explicit price stages group rejected market amounts by session, board and reason in `run_metadata.turnover_frame_checks`. A higher or lower quantity with matching OHLC is counted separately from a price mismatch or an invalid market bar. These counters describe the initial fetch and do not admit a symbol for trading or change retry scope.
+
+Before computing the 20-bar average, the low-risk service reads only gaps in that window. A dated PyKRX valuation quantity and amount must agree with a stored KIS J quote. KIS open, high, low, close and volume must match the saved bar, and the amount must fit its price range. All observations must have been available after that close and before the next open. The amount is a liquidity input only. The valuation close is never a replacement price.
+
+The factor payload records supplemented dates in `inputs.pykrx_valuation_kis_j_v1`. Exact factor repair fingerprints the same input. A mismatch, late record or unavailable lookup leaves the original gap in place. The lookup makes no provider requests and never rewrites stored bars, previous rankings, forecasts or decisions.
+
 ## Daily bar reconciliation (stored bars vs. the regular session)
 
 Stored daily bars come from PyKRX's per-symbol endpoint and are the KRX regular-session values. On 2026-11-08 we found that PyKRX's market-wide ticker frame, which had been treated as "official", differs from the regular session for most symbols since about 2026-09-14 (2026-11-06, 000660: frame close 1,132,000 / volume 7,907,029; regular session, stored bar and Naver 1,176,000 / 7,789,034), and that the KIS `J` daily chart is not a stable reference either (some dates carry the regular close, others a different close or volume). The stored bars matched Naver on every sampled price. Nothing was restated; the change that briefly took OHLC from the frame (PR #700) was reverted before it collected a session, and the restatement tool refuses `--apply`.
