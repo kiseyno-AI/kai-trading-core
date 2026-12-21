@@ -5,6 +5,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+from app.analytics.numeric_outcomes import numeric_outcomes
 from app.analytics.numeric_panel import load_numeric_panel
 from app.db_models import (
     Base,
@@ -82,6 +83,17 @@ def _features(db, symbol_id):
     return tech, factors
 
 
+def test_staged_friday_snapshot_ready_over_weekend_enters_monday_screen(db):
+    _bar(db, 1)
+    tech, _ = _features(db, 1)
+    tech.source = 'stage_orchestrator'
+    tech.captured_at = tech.updated_at = datetime(2026, 12, 13, 23, 59, tzinfo=UTC)
+    db.commit()
+
+    panel = load_numeric_panel(db, through=FRIDAY, sessions=1)
+    assert numeric_outcomes(panel, through=FRIDAY).entry_day.tolist() == [MONDAY_OPEN.date()]
+
+
 def test_panel_keeps_price_outcomes_when_inputs_are_missing(db):
     _bar(db, 1, '1234A0', 'KOSDAQ')
     _bar(db, 2)
@@ -139,9 +151,11 @@ def test_late_price_can_only_be_used_after_it_was_known(db):
         ('factor', 'source', 'wrong'),
     ],
 )
-def test_unsafe_source_cannot_erase_outcomes_or_other_features(db, target, field, value):
+@pytest.mark.parametrize('source', ['pykrx', 'stage_orchestrator'])
+def test_unsafe_source_cannot_erase_outcomes_or_other_features(db, target, field, value, source):
     _bar(db, 1)
     tech, factors = _features(db, 1)
+    tech.source = source
     setattr(tech if target == 'tech' else factors, field, value)
     db.commit()
     row = load_numeric_panel(db, through=FRIDAY, sessions=1).iloc[0]

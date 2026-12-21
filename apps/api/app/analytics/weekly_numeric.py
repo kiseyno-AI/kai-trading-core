@@ -340,9 +340,13 @@ def _build_review(panel, week_start, previous_review, forward_costs):
     # The digest binds the actual feature ranks, labels, and their knowledge dates.
     source = sha256(frame.to_csv(index=False, lineterminator='\n').encode()).hexdigest()
     groups, results = [], []
+    undercovered = {}
     for market in ('KOSPI', 'KOSDAQ'):
         board = frame[frame.market == market]
-        if board.groupby('day').size().reindex(current, fill_value=0).min() < MIN_NAMES:
+        counts = board.groupby('day').size().reindex(current, fill_value=0)
+        short = counts[counts < MIN_NAMES]
+        if not short.empty:
+            undercovered[market] = {day.isoformat(): int(count) for day, count in short.items()}
             continue
         for horizon in HORIZONS:
             group = _group(board, market, horizon, weeks, current, following, forward_costs)
@@ -396,6 +400,7 @@ def _build_review(panel, week_start, previous_review, forward_costs):
         },
         'coverage': {
             'eligible_rows': len(frame),
+            'undercovered_sessions': undercovered,
             'sessions': frame.day.nunique(),
             'symbols': frame.symbol.nunique(),
             'through': str(through),
