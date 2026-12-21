@@ -2397,20 +2397,21 @@ class AgentContextReadServiceTests(unittest.TestCase):
                 'captured_at': '2026-04-08T15:00:00+09:00',
             }
         ]
-        annual = {
-            'business_year': 2022,
-            'fs_div': 'CFS',
-            'report_code': '11011',
-            'period_type': 'annual',
-            'receipt_date': '2023-03-22',
-            'rcept_no': '20230322000001',
-            'requested_symbol': '005930',
-            'fundamentals_issuer_symbol': '005930',
-            'corp_name': 'Unneeded full source details',
-        }
+        from app.signals.advanced_value_factor import (
+            AnnualFundamentalsSnapshot,
+            derive_annual_financial_context,
+        )
+
+        snapshot = AnnualFundamentalsSnapshot(
+            symbol='005930', snapshot_id=1, corp_name='Unneeded full source details',
+            business_year=2022, fs_div='CFS', report_code='11011', period_type='annual',
+            receipt_date='2023-03-22', rcept_no='20230322000001', currency='KRW',
+            captured_at='2023-03-22T15:00:00+09:00', highlights_by_key={}, statement_rows=[],
+        )
+        audit = derive_annual_financial_context(snapshot)['audit']
         for loader in (load_quality_mock, load_advanced_value_mock, load_unified_value_mock):
             payload = loader.return_value[0].setdefault('factor_payload', {})
-            payload['audit'] = {'fundamentals': {'annual_snapshot': annual}}
+            payload['audit'] = {'fundamentals': audit}
         load_low_risk_mock.return_value = [
             {
                 'symbol': '005930',
@@ -4732,15 +4733,21 @@ class AgentContextReadServiceTests(unittest.TestCase):
         self.assertFalse(result['factor_storage_unavailable']['value'])
 
     def test_older_annual_source_requires_a_scored_matching_as_of_filing(self):
+        from app.agent_context.orchestrator_helpers import (
+            build_durable_decider_input_generation,
+        )
         from app.agent_context.read_service import _build_factor_summary
 
-        def summary(score=0.42, **changes):
+        def summary(score=0.42, *, legacy=False, **changes):
             annual = {
+                'schema_version': 'dart_annual_snapshot_v1',
                 'business_year': 2024, 'period_type': 'annual', 'report_code': '11011',
                 'fs_div': 'OFS', 'rcept_no': '20250321000001', 'receipt_date': '2025-03-21',
                 'requested_symbol': '000001', 'fundamentals_issuer_symbol': '000002',
                 **changes,
             }
+            if legacy:
+                annual.pop('schema_version')
             row = {
                 'market_date': '2026-04-08', 'symbol': '000001', 'quality_score': score,
                 'factor_payload': {'audit': {'fundamentals': {'annual_snapshot': annual}}},
@@ -4752,6 +4759,17 @@ class AgentContextReadServiceTests(unittest.TestCase):
             )['factor_scores']['quality']
 
         self.assertEqual(summary()['older_annual_source']['issuer_symbol'], '000002')
+
+        def generation(entry):
+            return build_durable_decider_input_generation(
+                source_context={'factor_summary': {'factor_scores': {'quality': entry}}},
+            )
+
+        original = summary()
+        original.pop('older_annual_source')
+        self.assertEqual(generation(original), generation(summary(legacy=True)))
+        self.assertNotEqual(generation(summary()), generation(summary(rcept_no='20250321000002')))
+        self.assertNotEqual(generation(summary()), generation(summary(legacy=True)))
         for change in (
             {'score': None}, {'requested_symbol': '000002'}, {'period_type': 'quarter'},
             {'business_year': 2025}, {'receipt_date': '2026-04-09'}, {'rcept_no': None},

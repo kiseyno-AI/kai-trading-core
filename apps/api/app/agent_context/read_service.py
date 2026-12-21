@@ -5184,6 +5184,10 @@ def _older_annual_source(row: dict[str, Any], market_date: date) -> dict[str, An
     payload = _maybe_dict(row.get('factor_payload'))
     fundamentals = _maybe_dict(_maybe_dict(payload.get('audit')).get('fundamentals'))
     annual = _maybe_dict(fundamentals.get('annual_snapshot'))
+    # A new field on a previously published score would revoke its frozen
+    # source fingerprint. Only newly written snapshots opt into the new shape.
+    if annual.get('schema_version') != 'dart_annual_snapshot_v1':
+        return None
     year = annual.get('business_year')
     raw_date = annual.get('receipt_date')
     receipt = _parse_iso_date(raw_date) if isinstance(raw_date, str) else None
