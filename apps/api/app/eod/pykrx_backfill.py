@@ -4544,6 +4544,29 @@ def _validated_followup_stage_debt_terminal_progression_result(
     }
 
 
+def _late_liquidity_dependents(
+    *, stages: Mapping[str, Any], market_date: str, pipeline_run_id: int, symbols: list[str],
+) -> list[str]:
+    """Rebind only rankings published for this exact pre-quote cohort."""
+    affected: list[str] = []
+    for stage_id in ('low_risk_factors', 'composite_factors', 'signal_features'):
+        row = stages.get(stage_id)
+        if (
+            not isinstance(row, Mapping) or row.get('status') != 'completed'
+            or row.get('market_date') != market_date
+            or row.get('pipeline_run_id') != pipeline_run_id or row.get('failed') != 0
+        ):
+            break
+        verified = _validated_followup_exact_partition(
+            stage_id=stage_id, stage=row, expected_market_date=market_date,
+            expected_publication_symbols=symbols, allowed_partition_symbols=symbols,
+        )
+        if verified is None or sorted(verified[0]['successful_stock_codes']) != symbols:
+            break
+        affected.append(stage_id)
+    return affected
+
+
 def _resolve_followup_recovery_stages(
     *,
     recovery_scope: Sequence[str],
@@ -8617,6 +8640,13 @@ class PykrxBackfillService:
                     preopen_rebuild_stages.append(stage_id)
                     if not numeric_only:
                         break
+        if 'market_risk_filter' in preopen_rebuild_stages:
+            # The original safety skip left no KIS J proof when pricing
+            # liquidity. Recompute downstream ranks before publishing features.
+            preopen_rebuild_stages.extend(_late_liquidity_dependents(
+                stages=stage_rows, market_date=market_date, pipeline_run_id=pipeline_run['id'],
+                symbols=full_point_in_time_scope,
+            ))
         if preopen_rebuild_stages:
             incomplete_stages = [
                 stage_id for stage_id in recovery_scope

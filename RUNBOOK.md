@@ -1362,6 +1362,12 @@ Before computing the 20-bar average, the low-risk service reads only gaps in tha
 
 The factor payload records supplemented dates in `inputs.pykrx_valuation_kis_j_v1`. Exact factor repair fingerprints the same input. A mismatch, late record or unavailable lookup leaves the original gap in place. The lookup makes no provider requests and never rewrites stored bars, previous rankings, forecasts or decisions.
 
+When a full numeric recovery can finally run a previously skipped market risk filter before the next open, it refreshes the low-risk ranking, composite ranking and signal features in order. Each completed stage must prove publication for the same run, date and whole frozen membership. Recovery stops adding dependents at the first missing or narrower proof. Independently due numeric skips retain their normal checks. This never requests agent work.
+
+## Rechecking a decision after a weekend
+
+A FRED observation can expire while the market is closed. For a saved decision, the comparison reconstructs the earlier labels only when the same fetch aged from fresh to stale under an unchanged expiry limit and the live labels agree with the refreshed series. It still checks the full durable fingerprint. A changed observation or new fetch invalidates reuse. The live macro summary continues to report stale drivers as unknown. No saved decision or execution threshold is rewritten.
+
 ## Daily bar reconciliation (stored bars vs. the regular session)
 
 Stored daily bars come from PyKRX's per-symbol endpoint and are the KRX regular-session values. On 2026-11-08 we found that PyKRX's market-wide ticker frame, which had been treated as "official", differs from the regular session for most symbols since about 2026-09-14 (2026-11-06, 000660: frame close 1,132,000 / volume 7,907,029; regular session, stored bar and Naver 1,176,000 / 7,789,034), and that the KIS `J` daily chart is not a stable reference either (some dates carry the regular close, others a different close or volume). The stored bars matched Naver on every sampled price. Nothing was restated; the change that briefly took OHLC from the frame (PR #700) was reverted before it collected a session, and the restatement tool refuses `--apply`.

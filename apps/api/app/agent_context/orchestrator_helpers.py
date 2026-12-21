@@ -21,6 +21,7 @@ from app.agent_context.model_identity import build_runtime_contract_provenance
 from app.agent_context.roles import DECISION_SUPPORT_AGENT_NAMES
 from app.core.settings import settings
 from app.forecast_context.service import timesfm_forecast_service
+from app.macro_context.service import replay_aged_fred_labels
 
 logger = logging.getLogger(__name__)
 
@@ -764,6 +765,20 @@ def durable_decider_source_context_fingerprint_matches(
     # including history and factor rows, then hash the full sorted object for
     # every candidate. Nothing is cached across symbols or refreshes.
     fixed = _durable_decider_source_context(refreshed_source_context)
+    # Only adjust the private projection used to compare the stored generation.
+    # Keep the live macro context and the original observation evidence intact.
+    if isinstance(expected_source_context, dict):
+        original = expected_source_context.get('macro_context')
+        persisted = expected_source_context.get('symbol_day_context')
+        if not isinstance(original, dict) and isinstance(persisted, dict):
+            original = persisted.get('macro_context')
+        labels = replay_aged_fred_labels(original, refreshed_source_context.get('macro_context'))
+        if labels:
+            macro = fixed.get('macro_context')
+            summary = macro.get('macro_regime_summary') if isinstance(macro, dict) else None
+            if not isinstance(summary, dict):
+                return False
+            summary.update(labels)
     projected: dict[str, Any] = {
         key: fixed.pop(key)
         for key in ('company', 'context_provenance', 'agent_feedback_eligibility', 'macro_context')
