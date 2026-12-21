@@ -34,6 +34,13 @@ read file can still have zero usable observations.
 
 - `sources` counts recorded observations per feed. `prints` and `minute_bars`
   use Core's confirmed-trade view. REST samples never supply book or bar data.
+- `exchange_ahead` counts archived rows by feed where the exchange timestamp
+  exceeds the local receipt timestamp. An empty object means no such rows were
+  saved. Older Core versions discarded these rows before storage. A backward
+  clock step can explain a spike. Inspect host time adjustments and volume gaps
+  together. The tape preserves both clocks and allows a lead of up to three
+  seconds. Confirmed trades contribute to exchange-minute bars. Exclude ahead
+  books from order matching and apply both timestamps to point-in-time analysis.
 - `fresh_books` counts continuous-session quotes received within three seconds
   of the exchange timestamp with a positive spread and positive two-sided
   size. Locked, crossed and one-sided books remain in raw counts only, even

@@ -63,6 +63,7 @@ def test_volume_breaks_across_minutes_are_visible_without_inventing_missing_prin
     # minutes skips ten. An empty minute alone need not mean a lost trade.
     record(tmp_path, trade(0, 20), trade(5, 30), trade(60, 45), trade(180, 50))
     report = tape_audit.audit(tmp_path, DAY)
+    assert report['exchange_ahead'] == {}
     assert report['prints'] == 4 and report['minute_bars'] == 3
     assert report['gapped_minutes'] == report['cross_minute_breaks'] == 1
     assert report['joint_symbols'] == report['fresh_books'] == 0
@@ -76,6 +77,7 @@ def test_only_regular_books_at_most_three_seconds_old_count(tmp_path):
     record(tmp_path, quote(AT, 3), quote(AT, -1), quote(AT.replace(hour=15, minute=20), 0))
     report = tape_audit.audit(tmp_path, DAY)
     assert report['fresh_books'] == 1
+    assert report['exchange_ahead'] == {'H0STASP0': 1}
     assert report['joint_symbols'] == report['minute_bars'] == 0
 
 

@@ -1,7 +1,9 @@
 import asyncio
 import inspect
 import json
+import sqlite3
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -2261,3 +2263,78 @@ def test_tape_uses_only_an_existing_live_price_service(monkeypatch, tmp_path, mo
 
     asyncio.run(lifecycle())
     assert not list(tmp_path.iterdir())
+
+
+def test_clock_step_keeps_trade_volume_without_advancing_monitoring_history(tmp_path, monkeypatch, caplog):
+    from app.quotes.monitoring_session_history import MonitoringSessionHistory
+    from app.quotes.research_tape import ResearchTape
+
+    at = datetime(2026, 12, 21, 3, tzinfo=timezone.utc)
+    monkeypatch.setattr(kis_realtime_prices, '_utc_now', lambda: at)
+    history = MonitoringSessionHistory(tmp_path / 'history')
+    tape = ResearchTape(str(tmp_path))
+    service = KISRealtimePriceService(session_history=history, research_tape=tape)
+    _record_open_market_session(service, now=at)
+    service._subscribed_symbols.add('005930')
+    tape.start()
+    try:
+        caplog.set_level('INFO', logger=kis_realtime_prices.__name__)
+        # The local clock steps back as the exchange crosses noon.
+        for second, lead in [(-1, 0), (0, 1.991305), (1, 3), (2, 3.000001), (3, 0)]:
+            exchange = at + timedelta(seconds=second)
+            row = _price_fields(hhmmss=exchange.astimezone(kis_realtime_prices.KST).strftime('%H%M%S'),
+                                business_date='20261221', price=str(10000 + second))
+            row.update(CNTG_VOL='10', ACML_VOL=str(100 + second * 10))
+            if second == 3:
+                row['BSOP_DATE'] = '20261218'
+            service.ingest_price_message(_message_for_rows([row]), received_at=exchange - timedelta(seconds=lead))
+    finally:
+        asyncio.run(service.stop())
+    assert history.read(at.date())['005930'].price == 9999
+    summary, = [line for line in caplog.messages if 'KRX tape shutdown counters' in line]
+    assert 'excluded_trades=2' in summary and "'written': 3" in summary
+    assert '005930' not in summary
+    path = tmp_path / 'krx-2026-12-21.sqlite3'
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+        assert db.execute('SELECT minute_kst, volume, volume_gap FROM minute_bars ORDER BY minute_kst').fetchall() == [
+            ('2026-12-21T11:59:00+09:00', 10, 0), ('2026-12-21T12:00:00+09:00', 20, 0),
+        ]
+        assert db.execute('SELECT observed_at, received_at FROM observations WHERE price=10000').fetchone() == (
+            at.isoformat(), (at - timedelta(seconds=1.991305)).isoformat(),
+        )
+
+
+def test_clock_step_archives_depth_but_never_supplies_live_orderbooks(tmp_path, monkeypatch):
+    from app.agent_context.wait_price_observations import wait_price_observations
+    from app.quotes.research_tape import ResearchTape
+
+    at = datetime(2026, 12, 21, 3, tzinfo=timezone.utc)
+    monkeypatch.setattr(kis_realtime_prices, '_utc_now', lambda: at)
+    observe = Mock()
+    monkeypatch.setattr(wait_price_observations, 'observe_ask', observe)
+    monkeypatch.setattr(wait_price_observations, 'observe_bid', observe)
+    tape = ResearchTape(str(tmp_path))
+    service = KISRealtimePriceService(research_tape=tape)
+    _record_open_market_session(service, now=at)
+    service._mark_connected()
+    service._protected_symbols.add('005930')
+    service._orderbook_symbols.add('005930')
+    book = ['005930', '120000', '0'] + ['71600'] * 10 + ['71400'] * 10 + ['2'] * 10 + ['3'] * 10 + [''] * 20
+    frame = '0|H0STASP0|001|' + '^'.join(book)
+    tape.start()
+    try:
+        service._ingest_orderbook_message(frame, received_at=at)
+        assert len(service.orderbooks_snapshot(now=at)['items']) == 1
+        assert observe.call_count == 2
+        observe.reset_mock()
+        for lead in (1.991305, 3, 3.000001, -2.000001):
+            service._ingest_orderbook_message(frame, received_at=at - timedelta(seconds=lead))
+            assert service.orderbooks_snapshot(now=at)['items'] == []
+        observe.assert_not_called()
+    finally:
+        asyncio.run(service.stop())
+    path = tmp_path / 'krx-2026-12-21.sqlite3'
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+        assert db.execute('SELECT observed_at, received_at FROM observations ORDER BY rowid').fetchall() == [
+            (at.isoformat(), (at - timedelta(seconds=lead)).isoformat()) for lead in (0, 1.991305, 3)
+        ]
