@@ -164,3 +164,38 @@ def test_no_query_for_valid_history_or_gaps_outside_twenty_bars():
     with patch.object(liquidity, '_load_pairs') as load:
         liquidity.supplement_liquidity(histories)
     load.assert_not_called()
+
+
+def test_ambiguous_observations_and_bad_records_do_not_override_verified_values():
+    bar, risk, value = sample()
+    _, other, second = sample()
+    other.snapshot_payload['raw']['acml_tr_pbmn'] = '10100'
+    second.payload['trading_value'] = 10100
+    rows = [(CODE, 'KOSPI', risk, value), (CODE, 'KOSPI', other, second)]
+    for evidence in (rows, rows[::-1]):
+        histories = {CODE: [bar]}
+        with patch.object(liquidity, '_load_pairs', return_value=evidence):
+            liquidity.supplement_liquidity(histories)
+        assert histories[CODE][0] is bar
+
+
+def test_one_cutoff_for_proof_and_rebuild_rejects_future_observations():
+    bar, risk, valuation = sample()
+    histories = {CODE: [bar]}
+    with patch.object(liquidity, '_load_pairs', return_value=[(CODE, 'KOSPI', risk, valuation)]):
+        with liquidity.liquidity_cutoff(FRIDAY):
+            liquidity.supplement_liquidity(histories)
+            assert histories[CODE][0] is bar
+            liquidity.supplement_liquidity(histories)
+            assert histories[CODE][0] is bar
+        with liquidity.liquidity_cutoff(MONDAY):
+            liquidity.supplement_liquidity(histories)
+            assert histories[CODE][0]['turnover'] == 10200
+
+
+def test_bad_date_or_optional_storage_failure_preserves_gaps():
+    bar, _, _ = sample()
+    histories = {CODE: [bar, dict(bar, trade_date='broken')]}
+    with patch.object(liquidity, '_load_pairs', side_effect=RuntimeError('unavailable')):
+        liquidity.supplement_liquidity(histories)
+    assert all(b['turnover'] == 0 for b in histories[CODE])

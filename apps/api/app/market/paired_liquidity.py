@@ -1,6 +1,9 @@
 """Recover missing liquidity inputs from two stored observations, never from an estimate."""
 
 import logging
+from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, date, datetime
 
 from sqlalchemy import Date, String, select, text
@@ -12,6 +15,17 @@ from app.market.session import KRX_EXCHANGE_CALENDAR as CALENDAR
 
 WINDOW = 20
 BASIS = 'pykrx_valuation_kis_j_v1'
+_CUTOFF: ContextVar[datetime | None] = ContextVar('liquidity_cutoff', default=None)
+
+
+@contextmanager
+def liquidity_cutoff(as_of: datetime | None = None):
+    """Bind fingerprinting and the corresponding rebuild to one evidence clock."""
+    token = _CUTOFF.set(as_of or datetime.now(UTC))
+    try:
+        yield
+    finally:
+        _CUTOFF.reset(token)
 
 
 def _load_pairs(keys):
@@ -104,26 +118,36 @@ def _amount(symbol, market, bar, risk, valuation, cutoff):
 
 def supplement_liquidity(histories: dict) -> None:
     """Replace only unavailable observations in the low-risk factor's local window."""
-    cutoff = datetime.now(UTC)
+    cutoff = _CUTOFF.get() or datetime.now(UTC)
     pending = {}
     for symbol, bars in histories.items():
+        # Store queries return newest first, as required by the 20-bar average.
         for i, bar in enumerate(bars[:WINDOW]):
             if (
                 bar.get('source') == 'pykrx'
                 and bar.get('turnover') in (None, 0)
-                and (bar.get('volume') or 0) > 0
+                and isinstance(bar.get('volume'), int) and bar['volume'] > 0
                 and bar.get('captured_at')
             ):
-                pending[symbol, date.fromisoformat(bar['trade_date'])] = i
+                try:
+                    day = date.fromisoformat(bar['trade_date'])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                pending[symbol, day] = i
     if not pending:
         return
     try:
         rows = _load_pairs(pending)
-    except SQLAlchemyError:
+    except (SQLAlchemyError, RuntimeError, OSError, ValueError):
         logging.getLogger(__name__).warning('Paired turnover unavailable for %d observations', len(pending))
         return
+    # DB constraints normally guarantee uniqueness. Never rely on join order.
+    counts = Counter((symbol, risk.market_date) for symbol, _, risk, _ in rows)
     for symbol, market, risk, valuation in rows:
-        i = pending[symbol, risk.market_date]
+        key = (symbol, risk.market_date)
+        if counts[key] != 1 or key not in pending:
+            continue
+        i = pending[key]
         bar = histories[symbol][i]
         try:
             amount = _amount(symbol, market, bar, risk, valuation, cutoff)
