@@ -94,7 +94,10 @@ def test_missing_end_of_week_is_retryable_and_constant_features_are_not_selected
     one = report['groups'][0]
     assert all(t['status'] == 'insufficient' for t in one['trials'] if 'value' in t['features'])
     missing = prices[prices.day != WEEK + timedelta(days=4)]
-    assert build_numeric_review(missing, week_start=WEEK)['summary']['status'] == 'insufficient'
+    incomplete = build_numeric_review(missing, week_start=WEEK)
+    assert incomplete['summary']['status'] == 'insufficient'
+    assert incomplete['coverage']['undercovered_sessions']['KOSPI'] == {'2026-12-11': 0}
+    assert 'KOSPI' not in report['coverage']['undercovered_sessions']
     with pytest.raises(ValueError):
         build_numeric_review(prices, week_start=WEEK + timedelta(days=1))
 

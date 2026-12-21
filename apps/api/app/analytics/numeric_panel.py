@@ -73,7 +73,8 @@ def _daily_query(day, close, opening, cutoff):
             Tech,
             and_(
                 known(Tech),
-                Tech.source == 'pykrx',
+                # Both EOD paths use the same snapshot builder. The bar source stays PyKRX.
+                Tech.source.in_(('pykrx', 'stage_orchestrator')),
                 Tech.close_price == Bar.close_price,
                 Tech.volume == Bar.volume,
             ),
