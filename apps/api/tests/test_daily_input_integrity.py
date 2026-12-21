@@ -280,6 +280,13 @@ def test_audit_reconstructs_only_the_original_window_and_keeps_live_validation_s
         return issues, observations
 
     assert check() == ({}, {'late_forecast_bar': [name]})
+    # A timestamp-only refresh can explain a close-only forecast. The unresolved
+    # cash amount is independently reportable and must never become late_turnover.
+    data['bars']['000001']['turnover'] = history[-1]['turnover'] = 0
+    assert check() == ({}, {'late_forecast_bar': [name]})
+    result = inspect_inputs(DAY, **data, cutoff=cutoff)
+    assert result['findings'] == {'unverified_turnover': ['000001']}
+    assert not result['observations']
     assert history[-1]['captured_at'] != price['captured_at']
     assert validate_timesfm_forecast_evidence(
         market_date=DAY, source_items=[request], knowledge_cutoff_at=cutoff,
@@ -295,7 +302,7 @@ def test_failed_secondary_audit_cannot_clear_the_original_alert(monkeypatch):
     from app.internal import daily_input_integrity as audit
 
     def fail(*args):
-        raise TimeoutError
+        raise IndexError
 
     data, _, cutoff = _later_refresh()
     monkeypatch.setattr(audit, '_reproduced_forecasts', fail)

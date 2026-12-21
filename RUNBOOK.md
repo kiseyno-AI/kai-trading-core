@@ -1238,7 +1238,9 @@ Both observations require exactly two completed collections, membership in
 the initial invalid-turnover list and the later target list, matching capture
 windows, and no separately recorded bar repair or conflicting snapshot.
 `late_forecast_bar` requires the original full forecast input fingerprint
-after restoring just the same-session capture time in memory. This explanation
+after restoring just the same-session capture time in memory. A timestamp-only
+refresh can explain a close-based forecast even when the cash amount is still
+unknown. It cannot clear a turnover finding or qualify as `late_turnover`. This explanation
 is confined to the offline audit. Trading eligibility and feedback reuse still
 validate current sources. `unverified_turnover` remains a finding when valid
 OHLCV lacks either a cash amount or matching unpaired-volume evidence.

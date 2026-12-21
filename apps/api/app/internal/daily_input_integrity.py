@@ -47,7 +47,8 @@ def _late_refresh(context, bar, symbol, day, cutoff):
     price = context.get('price_context') or {}
     if not (bar and cutoff and context.get('symbol') == symbol and context.get('market_date') == day
             and price.get('trade_date') == day and price.get('source') == bar.get('source') == 'pykrx'
-            and valid_daily_ohlcv(price) and valid_daily_ohlcv(bar) and finite_float(price['turnover']) == 0
+            and valid_daily_ohlcv(price) and valid_daily_ohlcv(bar) and bar['volume'] > 0
+            and finite_float(price['turnover']) == 0
             and all(finite_float(price.get(k)) == bar[k] for k in _FIELDS if k != 'turnover')):
         return False
     if bar['turnover'] and verified_daily_turnover(
@@ -296,11 +297,9 @@ def forecast_issues(day: date, decisions: list, *, cutoff, incident_symbols: set
             problems['malformed_forecast'].append(key)
     invalid = validate(market_date=day, source_items=items, knowledge_cutoff_at=cutoff)
     if observations is not None and bars and invalid:
-        from sqlalchemy.exc import SQLAlchemyError
-
         try:
             reproduced = _reproduced_forecasts(day, cutoff, items, bars, invalid)
-        except (OSError, ValueError, TypeError, KeyError, RuntimeError, SQLAlchemyError):
+        except Exception:  # noqa: BLE001 - optional diagnostic must never clear the primary finding
             # A failed secondary check must retain all original revalidation findings.
             reproduced = set()
         if reproduced:
