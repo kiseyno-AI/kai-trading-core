@@ -22,6 +22,7 @@ def audit(tape: Path, day: date) -> dict:
     opened = xkrx().session_open(session).to_pydatetime()
     auction = xkrx().session_close(session).to_pydatetime() - timedelta(minutes=10)
     sources: Counter[str] = Counter()
+    exchange_ahead: Counter[str] = Counter()
     books: set[str] = set()
     trades: set[str] = set()
     fresh = bars = prints = gaps = breaks = 0
@@ -43,6 +44,8 @@ def audit(tape: Path, day: date) -> dict:
             at = source_time(observed)
             if at.date() != day or minute != at.replace(second=0, microsecond=0).isoformat():
                 raise ValueError('wrong exchange session or minute')
+            if at > seen:
+                exchange_ahead[source] += 1
             if (source == 'H0STASP0' and opened <= at <= seen < auction and seen - at <= MAX_BOOK_AGE
                     and all(type(n) is int and n > 0 for n in book) and book[0] < book[1]):
                 fresh += 1
@@ -65,7 +68,8 @@ def audit(tape: Path, day: date) -> dict:
             previous[symbol] = stop
     return dict(day=session, sources=dict(sources), fresh_books=fresh, fresh_book_symbols=len(books),
                 prints=prints, minute_bars=bars, trade_symbols=len(trades), gapped_minutes=gaps,
-                cross_minute_breaks=breaks, joint_symbols=len(books & trades))
+                cross_minute_breaks=breaks, joint_symbols=len(books & trades),
+                exchange_ahead=dict(exchange_ahead))
 
 
 def main(argv=None):

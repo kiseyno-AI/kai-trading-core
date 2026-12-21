@@ -707,9 +707,21 @@ class KISRealtimePriceService:
         if tape is not None:
             try:
                 await asyncio.to_thread(tape.stop)
+                logger.info(
+                    'KRX tape shutdown counters invalid_trade_frames=%d excluded_trades=%d recorder_errors=%d writer=%s',
+                    self._health['metrics']['invalid_trade_frames'], self._research_excluded,
+                    self._research_errors, tape.stats(),
+                )
             except Exception:
                 self._research_errors += 1
         self._set_status('stopped')
+
+    def _research_accepts_clock_lead(self, lead: timedelta) -> bool:
+        if self._research_tape is None:
+            return False
+        from app.quotes.research_tape import MAX_EXCHANGE_LEAD
+
+        return lead <= MAX_EXCHANGE_LEAD
 
     def _offer_research(self, **event: Any) -> None:
         if self._research_tape is not None:
@@ -1986,6 +1998,7 @@ class KISRealtimePriceService:
         if width not in {59, 63}:
             return
         observations = []
+        live_books = []
         with self._state_lock:
             for offset in range(0, len(values), width):
                 symbol, hour, session_class = values[offset:offset + 3]
@@ -2009,29 +2022,36 @@ class KISRealtimePriceService:
                 bid_size = _parse_decimal(values[offset + 33])
                 if (
                     session_class != '0' or not datetime_time(9) <= exchange_time < datetime_time(15, 30)
-                    or not timedelta(0) <= received_at - as_of <= KIS_REALTIME_ORDERBOOK_MAX_AGE
+                    or received_at - as_of > KIS_REALTIME_ORDERBOOK_MAX_AGE
+                    or (as_of > received_at and not self._research_accepts_clock_lead(as_of - received_at))
                     or ask is None or bid is None or not 0 < bid <= ask
                     or ask_size is None or not 0 < ask_size == ask_size.to_integral_value()
                     or bid_size is None or not 0 < bid_size == bid_size.to_integral_value()
                 ):
                     self._orderbooks.pop(symbol, None)
                     continue
-                self._orderbooks[symbol] = KISRealtimeOrderbook(
+                book = KISRealtimeOrderbook(
                     bid=bid, ask=ask, bid_size=int(bid_size), ask_size=int(ask_size),
                     as_of=as_of, received_at=received_at,
                 )
-                observations.append((symbol, self._orderbooks[symbol], offset))
+                if self._research_tape is not None:
+                    observations.append((symbol, book, offset))
+                if as_of > received_at:
+                    self._orderbooks.pop(symbol, None)
+                    continue
+                self._orderbooks[symbol] = book
+                live_books.append((symbol, book))
         from app.agent_context.wait_price_observations import wait_price_observations
 
         for symbol, book, offset in observations:
-            if self._research_tape is not None:
-                self._offer_research(
-                    source=KIS_REALTIME_ORDERBOOK_TR_ID, symbol=symbol,
-                    observed_at=book.as_of, received_at=book.received_at,
-                    bid=book.bid, ask=book.ask, bid_size=book.bid_size, ask_size=book.ask_size,
-                    depth=[[values[offset + col + level] for col in (3, 13, 23, 33)] for level in range(10)],
-                    auction_price=values[offset + 47],
-                )
+            self._offer_research(
+                source=KIS_REALTIME_ORDERBOOK_TR_ID, symbol=symbol,
+                observed_at=book.as_of, received_at=book.received_at,
+                bid=book.bid, ask=book.ask, bid_size=book.bid_size, ask_size=book.ask_size,
+                depth=[[values[offset + col + level] for col in (3, 13, 23, 33)] for level in range(10)],
+                auction_price=values[offset + 47],
+            )
+        for symbol, book in live_books:
             wait_price_observations.observe_ask(
                 symbol, book.ask, book.ask_size, price_as_of=book.as_of, received_at=book.received_at,
                 source='kis_orderbook_websocket',
@@ -2109,9 +2129,9 @@ class KISRealtimePriceService:
             self._health['last_price_received_at'] = _isoformat(received_at)
             for tick in ticks:
                 self._prices[tick.symbol] = tick
-                accepted = self._collect_session_trade_locked(tick)
+                record_trade = self._collect_session_trade_locked(tick)
                 if self._research_tape is not None:
-                    if accepted:
+                    if record_trade:
                         verified.append(tick)
                     else:
                         self._research_excluded += 1
@@ -2149,6 +2169,7 @@ class KISRealtimePriceService:
         return [tick.to_public_dict() for tick in ticks]
 
     def _collect_session_trade_locked(self, tick: KISRealtimePriceTick) -> bool:
+        """Checkpoint a causal last price and return whether the trade qualifies for research."""
         if (
             (self._session_history is None and self._research_tape is None)
             or not self._health.get('market_session_active')
@@ -2164,12 +2185,16 @@ class KISRealtimePriceService:
         local = tick.price_as_of.astimezone(KST)
         if (
             opened_at is None or closed_at is None
-            or not opened_at <= tick.price_as_of <= min(closed_at, tick.received_at)
+            or not opened_at <= tick.price_as_of <= closed_at
             or local.date() != tick.received_at.astimezone(KST).date()
             or tick.raw_fields.get('BSOP_DATE') != local.strftime('%Y%m%d')
             or tick.raw_fields.get('STCK_CNTG_HOUR') != local.strftime('%H%M%S')
         ):
             return False
+        # A backward host clock step can put real trades ahead of receipt.
+        # Preserve both timestamps on tape only, never in the last-price checkpoint.
+        if tick.price_as_of > tick.received_at:
+            return self._research_accepts_clock_lead(tick.price_as_of - tick.received_at)
         if self._session_history is None:
             return True
         session = self._pending_session_history.setdefault(local.date(), {})

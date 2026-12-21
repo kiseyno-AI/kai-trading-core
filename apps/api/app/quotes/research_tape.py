@@ -19,6 +19,8 @@ _LOG = logging.getLogger(__name__)
 _KST = timezone(timedelta(hours=9))
 _TRADE = 'H0STCNT0'
 _BOOK = 'H0STASP0'
+MAX_EXCHANGE_LEAD = timedelta(seconds=3)
+_MAX_EXCHANGE_AGE = timedelta(seconds=30)
 _BATCH = 512
 _MIN_FREE_BYTES = 2 * 1024**3
 
@@ -90,7 +92,7 @@ def _row(event: dict[str, Any]) -> tuple[str, tuple[Any, ...]]:
     if source != 'rest':
         observed = _timestamp(event['observed_at'])
         local = observed.astimezone(_KST)
-        if local.date() != session or not -3 <= (received - observed).total_seconds() <= 30:
+        if local.date() != session or not -MAX_EXCHANGE_LEAD <= received - observed <= _MAX_EXCHANGE_AGE:
             raise ValueError('invalid exchange time')
         minute = local.replace(second=0, microsecond=0).isoformat()
 

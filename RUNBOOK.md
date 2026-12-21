@@ -1514,7 +1514,7 @@ time, so the history can miss quotes between samples.
 
 Set `KRX_RESEARCH_TAPE_DIR` to an existing private absolute directory on the
 research volume. The default is off. Live Core copies validated, subscribed
-H0STCNT0 trades, accepted H0STASP0 depth and existing REST snapshots into a
+H0STCNT0 trades, H0STASP0 depth and existing REST snapshots into a
 bounded queue. This adds no registrations, remote requests, production SQL,
 order or agent work. The independent writer stores KST session files named
 `krx-YYYY-MM-DD.sqlite3`. Missing storage, less than 2 GiB free or queue pressure
@@ -1536,9 +1536,18 @@ Trade capture is independent of closing-price persistence. Only subscribed
 regular-session trades with matching business date and exchange time qualify.
 Inactive or unverified sessions exclude trades even if their prices are valid.
 The live recorder can run without closing-price history. Mock mode never starts it.
-Health reports pre-queue exclusions in `research_excluded_trades`. Stale
-frames over 30 seconds are invalid. The existing book check is stricter at
-two seconds. While disk space remains low, the writer drops failed batches
+A backward adjustment to the host clock can make exchange times appear
+ahead of receipt. For research only, the recorder retains both timestamps
+when the lead is at most three seconds. Trades still require the correct
+business date and session. An ahead trade cannot update the last-price
+checkpoint. An ahead book clears the live book and cannot supply WAIT or
+order matching. The stale limits remain 30 seconds for trades and two for books.
+
+Health reports pre-queue exclusions in `research_excluded_trades`. On graceful
+shutdown, look for `KRX tape shutdown counters` in Core logs for process totals
+including invalid trade frames, exclusions, recorder errors and writer counts.
+An abrupt process loss can prevent this summary. New process counters start at zero.
+While disk space remains low, the writer drops failed batches
 and waits one second between attempts. The queue can fill and dropped counts
 can rise rapidly. Shutdown allows two seconds to drain. A timeout warning
 reports the queue length, excluding the batch already held by the writer.
