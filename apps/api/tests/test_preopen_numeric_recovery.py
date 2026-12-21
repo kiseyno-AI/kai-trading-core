@@ -7,7 +7,11 @@ import pytest
 from app.eod import pykrx_backfill as core
 from app.eod.daily_pipeline_stages import daily_pipeline_stage_service
 from tests.test_auto_pykrx import _stored_daily_universe_snapshot
-from tests.test_pipeline_gap_recovery import SYMBOLS, _parent_admission_outcome
+from tests.test_pipeline_gap_recovery import (
+    SYMBOLS,
+    _exact_result,
+    _parent_admission_outcome,
+)
 
 FRIDAY = '2026-12-18'
 MONDAY = date(2026, 12, 21)
@@ -247,3 +251,71 @@ def test_break_requires_linked_locked_stage_and_uses_stored_signals(closed_sessi
             assert ds._execute_stage(stage_id, **kwargs)['safe_skip']
         assert ds._execute_stage('signal_features', **kwargs)['status'] == 'completed'
         stored.assert_called_once_with(market_date=FRIDAY, exact_symbols=SYMBOLS)
+
+
+def _published_ranking(stage, symbols=SYMBOLS):
+    return {
+        'market_date': FRIDAY, 'pipeline_run_id': 746, 'status': 'completed', 'failed': 0,
+        'result': _exact_result(
+            selected=symbols, successful=symbols, retry_debt=[], stage_id=stage,
+            version=('signal_features_scope_outcomes_v1' if stage == 'signal_features'
+                     else 'factor_scope_outcomes_v1'), market_date=FRIDAY,
+        ),
+    }
+
+
+@pytest.mark.parametrize('clock', ['preopen', 'closed_session'])
+@pytest.mark.parametrize('risk_skipped', [True, False])
+def test_late_quote_proof_invalidates_only_dependent_rankings(request, clock, risk_skipped):
+    resume, stages, _, _, _, run, _ = request.getfixturevalue('preopen')
+    request.getfixturevalue(clock)
+    for stage in ('low_risk_factors', 'composite_factors', 'momentum_factors'):
+        stages[stage] = _published_ranking(stage)
+    if not risk_skipped:
+        stages['market_risk_filter'].pop('details')
+    resume()
+    run.assert_called_once()
+    args = run.call_args.kwargs
+    expected = ['fundamentals_daily_refresh', 'signal_features']
+    if risk_skipped:
+        expected = ['market_risk_filter', 'fundamentals_daily_refresh',
+                    'low_risk_factors', 'composite_factors', 'signal_features']
+    assert args['stages'] == expected
+    assert args['symbols'] == args['exact_membership_symbols'] == SYMBOLS
+    resolved = daily_pipeline_stage_service.validate_run_request(
+        market_date=FRIDAY, stages=args['stages'], resume_from_stage=args['resume_from_stage'],
+        include_provider_dependency_closure=False,
+    )
+    assert resolved['resolved_stages'] == expected
+
+
+@pytest.mark.parametrize('change', [{'market_date': '2026-12-17'}, {'pipeline_run_id': 745}])
+def test_late_quote_recovery_does_not_borrow_rankings_from_another_run(preopen, change):
+    resume, stages, _, _, _, run, _ = preopen
+    for stage in ('low_risk_factors', 'composite_factors'):
+        stages[stage] = _published_ranking(stage)
+        stages[stage].update(change)
+    resume()
+    assert run.call_args.kwargs['stages'] == list(DUE)
+
+
+@pytest.mark.parametrize('subset', ['low_risk_factors', 'composite_factors'])
+def test_late_quote_recovery_cannot_expand_a_partial_ranking(preopen, subset):
+    resume, stages, _, _, _, run, _ = preopen
+    for stage in ('low_risk_factors', 'composite_factors'):
+        stages[stage] = _published_ranking(stage, SYMBOLS[:1] if stage == subset else SYMBOLS)
+    resume()
+    selected = run.call_args.kwargs['stages']
+    assert 'composite_factors' not in selected
+    assert ('low_risk_factors' in selected) == (subset == 'composite_factors')
+
+
+def test_verified_feature_snapshot_is_rebuilt_once_after_its_ranking_inputs(preopen):
+    resume, stages, _, _, _, run, _ = preopen
+    for stage in ('low_risk_factors', 'composite_factors', 'signal_features'):
+        stages[stage] = _published_ranking(stage)
+    resume()
+    assert run.call_args.kwargs['stages'] == [
+        'market_risk_filter', 'fundamentals_daily_refresh',
+        'low_risk_factors', 'composite_factors', 'signal_features',
+    ]
