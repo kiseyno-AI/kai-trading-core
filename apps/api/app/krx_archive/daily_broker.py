@@ -18,6 +18,7 @@ from .access import now
 _PAGE_LIMIT = 100
 _HOST = 'https://openapi.koreainvestment.com:9443'
 _APIS = {
+    'inquire-asking-price-exp-ccn': ('quotations', 'FHKST01010200'),
     'merger-split': ('ksdinfo', 'HHKDB669104C0'),
     'invest-opinion': ('quotations', 'FHKST663300C0'),
     'estimate-perform': ('quotations', 'HHKST668300C0'),
@@ -30,7 +31,9 @@ class BrokerUnavailable(RuntimeError):
     retryable = True
 
 
-def _get(api: str, params: dict, guard: Callable[[], None]) -> tuple[dict, dict]:
+def _get(
+    api: str, params: dict, guard: Callable[[], None], *, before_send: Callable[[], None] | None = None,
+) -> tuple[dict, dict]:
     # Load settings only in the opt-in collector after selecting its environment.
     from app.brokers.kis.client import KISClient
     from app.core.settings import settings
@@ -51,6 +54,8 @@ def _get(api: str, params: dict, guard: Callable[[], None]) -> tuple[dict, dict]
     url = f'{_HOST}/uapi/domestic-stock/v1/{section}/{api}'
     with httpx.Client(timeout=6, follow_redirects=False, trust_env=False) as http:
         asyncio.run(client._wait_for_shared_request_slot(timeout_seconds=1.5))
+        if before_send is not None:
+            before_send()
         with http.stream('GET', url, params=params, headers=headers) as response:
             if response.status_code != 200 and not response.is_server_error:
                 raise RuntimeError('KIS request refused')
