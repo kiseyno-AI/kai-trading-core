@@ -23582,6 +23582,10 @@ class PykrxBackfillServiceTests(TestCase):
                 self.assertEqual(result['turnover_invalid_symbols'], [])
                 self.assertEqual(result['turnover_coverage']['status'], 'complete')
                 self.assertEqual(result['turnover_coverage']['unpaired_turnover_bars'], 1)
+                self.assertEqual(
+                    complete.call_args.kwargs['run_metadata']['turnover_frame_checks'],
+                    {'2026-04-03': {'KOSPI': {'volume_higher_same_ohlc': 1}}},
+                )
                 self.assertEqual(complete.call_args.kwargs['run_metadata']['turnover_unpaired_by_date'],
                                  {'2026-04-03': {'000004': 7}})
                 self.assertEqual(contexts.call_args.kwargs['symbols'], successful)

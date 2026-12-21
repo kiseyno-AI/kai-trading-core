@@ -3067,6 +3067,7 @@ def _enrich_bars_with_market_turnover(
     market_turnover_cache: dict[tuple[str, str], Any],
     turnover_coverage: dict[str, int] | None = None,
     unpaired_by_date: dict[str, dict[str, int]] | None = None,
+    frame_checks: dict[str, dict[str, dict[str, int]]] | None = None,
     run_id: int | None,
 ) -> list[dict[str, Any]]:
     coverage = turnover_coverage
@@ -3132,6 +3133,20 @@ def _enrich_bars_with_market_turnover(
                 unpaired_by_date.setdefault(trade_date, {})[symbol] = int(volume)
         else:
             counter = 'invalid_turnover_bars'
+        if volume and frame_checks is not None:
+            if not market_bar:
+                reason = 'missing_or_invalid_market_bar'
+            elif counter == 'unpaired_turnover_bars':
+                direction = 'higher' if market_bar['volume'] > volume else 'lower'
+                fields = ('open_price', 'high_price', 'low_price', 'close_price')
+                prices = 'same' if all(bar.get(k) == market_bar[k] for k in fields) else 'different'
+                reason = f'volume_{direction}_{prices}_ohlc'
+            elif market_bar['volume'] != volume:
+                reason = 'unverified_volume_mismatch'
+            else:
+                reason = 'amount_not_verified'
+            counts = frame_checks.setdefault(trade_date, {}).setdefault(market, {})
+            counts[reason] = counts.get(reason, 0) + 1
         if coverage is not None:
             coverage[counter] = coverage.get(counter, 0) + 1
         enriched.append(updated)
@@ -4105,6 +4120,7 @@ def run_market_data_pipeline(
         market_turnover_cache: dict[tuple[str, str], Any] = {}
         turnover_coverage_counters: dict[str, int] = {}
         turnover_unpaired_by_date: dict[str, dict[str, int]] = {}
+        turnover_frame_checks: dict[str, dict[str, dict[str, int]]] = {}
         turnover_invalid_symbols: list[str] = []
         for index, item in enumerate(symbols):
             symbol_started_at = time.perf_counter()
@@ -4243,6 +4259,7 @@ def run_market_data_pipeline(
                     market_turnover_cache=market_turnover_cache,
                     turnover_coverage=turnover_coverage_counters,
                     unpaired_by_date=turnover_unpaired_by_date,
+                    frame_checks=turnover_frame_checks,
                     run_id=run_id,
                 )
                 if (
@@ -4250,6 +4267,8 @@ def run_market_data_pipeline(
                     > invalid_turnover_before
                 ):
                     turnover_invalid_symbols.append(item.symbol)
+                if turnover_frame_checks:
+                    run_metadata['turnover_frame_checks'] = turnover_frame_checks
                 if turnover_unpaired_by_date:
                     run_metadata['turnover_unpaired_by_date'] = turnover_unpaired_by_date
                 persisted_count = dependencies.persist_daily_price_bars(

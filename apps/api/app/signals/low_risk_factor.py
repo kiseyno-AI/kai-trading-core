@@ -6,6 +6,7 @@ from datetime import date
 from statistics import stdev
 from typing import Any, Mapping, Sequence
 
+from app.market import paired_liquidity
 from app.market_data_store import (
     list_symbols_with_daily_bar_on_date,
     load_daily_low_risk_factor_results,
@@ -36,7 +37,7 @@ VOLATILITY_ANNUALIZATION_DAYS = 252
 VOLATILITY_60D_RETURN_DAYS = 60
 VOLATILITY_120D_RETURN_DAYS = 120
 MAX_DRAWDOWN_120D_BARS = 120
-AVG_TRADING_VALUE_20D_BARS = 20
+AVG_TRADING_VALUE_20D_BARS = paired_liquidity.WINDOW
 LOW_RISK_REQUIRED_HISTORY_DAYS = VOLATILITY_120D_RETURN_DAYS + 1
 LOW_RISK_ELIGIBLE_SCORE = 0.70
 LOW_RISK_WATCHLIST_SCORE = 0.50
@@ -520,6 +521,7 @@ class DailyLowRiskFactorService:
             symbols=matched_symbols,
             history_days=LOW_RISK_REQUIRED_HISTORY_DAYS,
         )
+        paired_liquidity.supplement_liquidity(bars_by_symbol)
         inputs = [
             LowRiskFactorInput(
                 symbol=row['symbol'],
@@ -579,6 +581,10 @@ class DailyLowRiskFactorService:
             '_current_bar_available': current_bar is not None,
             '_history_start_date': bars[-1]['trade_date'] if bars else None,
             '_latest_close_price': current_bar['close_price'] if current_bar is not None else None,
+            '_paired_turnover_days': [
+                b['trade_date'] for b in bars[:AVG_TRADING_VALUE_20D_BARS]
+                if b.get('turnover_basis') == paired_liquidity.BASIS
+            ],
             '_latest_turnover': current_bar['turnover'] if current_bar is not None else None,
         }
 
@@ -827,6 +833,7 @@ class DailyLowRiskFactorService:
         item.pop('_history_start_date', None)
         item.pop('_latest_close_price', None)
         item.pop('_latest_turnover', None)
+        item.pop('_paired_turnover_days', None)
 
     def _build_factor_payload(
         self,
@@ -893,6 +900,7 @@ class DailyLowRiskFactorService:
             'inputs': {
                 'latest_close_price': item['_latest_close_price'],
                 'latest_turnover': item['_latest_turnover'],
+                **({paired_liquidity.BASIS: item['_paired_turnover_days']} if item['_paired_turnover_days'] else {}),
             },
         }
 
