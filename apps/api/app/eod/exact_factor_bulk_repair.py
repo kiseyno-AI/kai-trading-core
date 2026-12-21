@@ -51,7 +51,7 @@ from app.internal.exact_repair_manifest import (
     load_json_mapping,
     write_checkpoint,
 )
-from app.market.paired_liquidity import supplement_liquidity
+from app.market.paired_liquidity import liquidity_cutoff, supplement_liquidity
 from app.market_data_store import (
     list_symbols_with_daily_bar_on_date,
     load_recent_price_bars_by_symbol,
@@ -1940,7 +1940,7 @@ class ExactFactorBulkRepair:
                     market_date=date.fromisoformat(market_date)
                 )
             )
-            with suppress(GuardTransactionExitError), guard_context as guard:
+            with suppress(GuardTransactionExitError), guard_context as guard, liquidity_cutoff():
                 acquired, reason = guard
                 if not acquired:
                     return {
