@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any, Callable, Mapping, Sequence
 
+from app.brokers.kis.client import KISAPIError
 from app.brokers.kis.provider import kis_client
 from app.core.settings import settings
 from app.market_data_store import (
@@ -492,6 +493,15 @@ class DailyMarketRiskSnapshotService:
             )
 
         def _is_retryable_fetch_error(exc: Exception) -> bool:
+            # Quote2 can report a receive failure inside HTTP 200. Keep this
+            # exception local to the throttled snapshot GET and its retry cap.
+            if (
+                isinstance(exc, KISAPIError)
+                and exc.status_code == 200
+                and not exc.ambiguous_submission
+                and str(exc.payload.get('msg1') or '').strip() == '호출 후처리(MCI수신) 오류 입니다.'
+            ):
+                return True
             retryable = getattr(exc, 'retryable', None)
             if isinstance(retryable, bool):
                 return retryable

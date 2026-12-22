@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from sqlalchemy import delete, select
 
-from app.brokers.kis.client import KISHTTPError
+from app.brokers.kis.client import KISAPIError, KISHTTPError
 from app.db import engine, session_scope
 from app.db_models import DailyMarketRiskSnapshot, EODCollectionRun, Symbol
 from app.market_data_store import load_daily_market_risk_snapshots
@@ -17,7 +17,11 @@ from app.signals.market_risk_snapshot import (
 
 
 class FakeKISRiskClient:
-    def __init__(self, responses: dict[str, dict], errors: dict[str, Exception] | None = None):
+    def __init__(
+        self,
+        responses: dict[str, dict],
+        errors: dict[str, Exception | list[Exception | None]] | None = None,
+    ):
         self.responses = responses
         self.errors = errors or {}
         self.calls: list[str] = []
@@ -556,6 +560,41 @@ class DailyMarketRiskSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(upsert.call_count, 0)
         retry_delays = [call.args[0] for call in sleep.call_args_list if call.args[0] >= 1.0]
         self.assertEqual(retry_delays, [1.0, 2.0, 4.0])
+
+    async def test_retry_only_quote2_receive_failure_within_existing_fetch_budget(self) -> None:
+        message = '호출 후처리(MCI수신) 오류 입니다.'
+
+        def rejection(reason: str) -> KISAPIError:
+            return KISAPIError(
+                f'KIS request rejected /uapi/domestic-stock/v1/quotations/inquire-price-2: {reason}',
+                status_code=200,
+                payload={'msg1': reason},
+                retryable=False,
+            )
+
+        symbols = ['056090', '005930', '000660', '272110']
+        inputs = [MarketRiskSymbolInput(symbol=s, name_ko=None, market=None) for s in symbols]
+        client = FakeKISRiskClient(
+            responses={s: {'output': {'trht_yn': 'N'}} for s in symbols},
+            errors={
+                '056090': [rejection(message)],
+                '000660': rejection(message),
+                '272110': rejection('호출 후처리(MCI송신) 오류 입니다.'),
+            },
+        )
+        service = DailyMarketRiskSnapshotService(client=client)
+        with (
+            patch.object(service, '_load_symbol_rows', return_value=(inputs, symbols, symbols, [])),
+            patch('app.signals.market_risk_snapshot.asyncio.sleep', return_value=None) as sleep,
+            patch('app.signals.market_risk_snapshot.upsert_daily_market_risk_snapshots') as upsert,
+        ):
+            result = await service.collect_for_market_date(market_date='2026-12-22', fetch_concurrency=1)
+
+        self.assertEqual([client.calls.count(s) for s in symbols], [2, 1, 4, 1])
+        self.assertEqual([c.args[0] for c in sleep.call_args_list if c.args[0] >= 1], [1, 1, 2, 4])
+        self.assertEqual(result['failed_symbols'], ['000660', '272110'])
+        upsert.assert_called_once()
+        self.assertCountEqual([row['symbol'] for row in upsert.call_args.args[0]], ['056090', '005930'])
 
     async def test_collect_for_market_date_honors_kis_retryable_error_contract(self) -> None:
         client = FakeKISRiskClient(
