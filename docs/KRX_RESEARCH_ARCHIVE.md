@@ -406,12 +406,20 @@ The second account halves its equity target when the preceding month-end
 KOSPI 200 is below its 126-session average and either annualized 20-session
 log-return volatility exceeds 20% or 24 adjacent monthly return pairs have
 positive correlation. The first new monthly signal applies after the first
-session closes. Both accounts start with KRW 10 million in five independent
+session closes. The asymmetric account uses the same guarded target and timing
+signal. After initial allocation it trades to the near edge of the five-point
+band, except that a risk-flagged equity reduction goes to the full target.
+All three accounts start with KRW 10 million each in five independent
 sleeves, allocate between 069500 and 114260, and rotate one sleeve per
 session. Freeze integer shares and open/close choice before 08:00 KST.
 Apply the shared forward ETF cost assumptions and a five-percentage-point
 rebalance band. Uninvested cash earns zero. Valuations exclude taxes on
 personal income and separate cash distributions.
+
+The first run upgrades the version 1 ledger under the checkpoint lock. Any
+pending two-account orders settle unchanged before the new account joins.
+Version 2 preserves historical rows and starts the third account in cash.
+Never use the version 1 reader on a version 2 ledger.
 
 Inspect `status.json` and `ledger.json` in the private directory. The latter
 holds observations, the pending plan, and daily account returns and drawdowns.
