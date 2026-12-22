@@ -387,3 +387,36 @@ outside this budget.
 ## Isolated qualitative research
 
 [Point-in-time news capture and paper replay](KRX_TEXT_PAPER.md) run under a separate timer with private local storage. No daily stage or live decider consumes the outputs.
+
+## Monthly risk guard paper accounts
+
+Run `python -B -m app.krx_archive.guard_job --root "$GUARD" --upstream "$FORWARD_ETF" --live "$PROGRESS" --seed-sha "$GUARD_SHA"`
+from a pinned API tree in a separate low-priority job. Poll every 30 minutes at
+22:00–23:59 and 02:00–06:59 Seoul time. Use a dedicated private directory.
+The CLI waits for an idle daily snapshot. It reads the forward ETF ledger and
+uses a read-only Core transaction for KOSPI features. A dated FSC observation
+is preferred for 114260. When absent, one public quote read is allowed per
+attempt, at most four per Seoul date and at least 30 minutes apart.
+
+Pin the private seed file by SHA-256. It contains the upstream seed hash,
+contiguous frozen history, four fixed regression fits, 60 common-stock close
+snapshots and 20 dated capitalization maps. Never reseed a running account.
+The baseline uses daily breadth, volatility, trend and prior-close timing.
+The second account halves its equity target when the preceding month-end
+KOSPI 200 is below its 126-session average and either annualized 20-session
+log-return volatility exceeds 20% or 24 adjacent monthly return pairs have
+positive correlation. The first new monthly signal applies after the first
+session closes. Both accounts start with KRW 10 million in five independent
+sleeves, allocate between 069500 and 114260, and rotate one sleeve per
+session. Freeze integer shares and open/close choice before 08:00 KST.
+Apply the shared forward ETF cost assumptions and a five-percentage-point
+rebalance band. Uninvested cash earns zero. Valuations exclude taxes on
+personal income and separate cash distributions.
+
+Inspect `status.json` and `ledger.json` in the private directory. The latter
+holds observations, the pending plan, and daily account returns and drawdowns.
+Check waiting dates against the upstream source. A late session never creates
+retroactive orders. Price marks commit before next-signal computation and
+unverified turnover cannot substitute for missing timing evidence. Stop the
+separate OS job to suspend the study. No production startup, trading, agent,
+or daily pipeline changes are required.

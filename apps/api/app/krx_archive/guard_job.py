@@ -1,0 +1,238 @@
+"""Post-close research only. Read upstream observations, never submit an order."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from datetime import date, datetime, time
+from pathlib import Path
+
+import httpx
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.internal.exact_repair_manifest import checkpoint_file_lock, write_checkpoint
+
+from .access import KST, now
+from .forward_job import _next, _reserve
+from .forward_prices import _fund, _one, _public_quote, _quote
+from .guard_account import LOTS, accounts, plan, settle
+from .guard_features import features
+from .guard_signal import signal
+from .openapi import idle_snapshot
+from .sessions import xkrx
+
+
+def _bond(root, archive, day):
+    folder = archive / _next(day.isoformat()).isoformat() / "fsc-etf"
+    receipt = folder / "receipt.json"
+    if receipt.is_file():
+        if json.loads(receipt.read_bytes())["source_day"] != day.isoformat():
+            raise ValueError("wrong bond archive session")
+        rows = json.loads((folder / "rows.json").read_bytes())
+        matches = [r for r in rows if r["srtnCd"] == "114260"]
+        if matches:
+            row = _one(matches)
+            if row["basDt"] != day.strftime("%Y%m%d"):
+                raise ValueError("wrong bond date")
+            return _quote(row[k] for k in ("mkp", "hipr", "lopr", "clpr", "vs", "trqu"))[:2]
+    if not _reserve(root / "attempts.json", now()):
+        return None
+    with httpx.Client(timeout=8, trust_env=False, follow_redirects=False) as client:
+        return _public_quote(day, _fund(client, "114260"))[:2]
+
+
+def _initial(seed, digest):
+    history = seed["history"]
+    # Prove the seed is usable, without fabricating a launch-day plan or prior NAV.
+    signal(history, seed["models"])
+    return {
+        "version": 1,
+        "seed": digest,
+        "last": history[-1]["date"],
+        "stocks": seed["stocks"],
+        "accounts": accounts(),
+        "pending": None,
+        "observations": [],
+        "records": [],
+    }
+
+
+def _market(book, source, day, seed):
+    key = day.isoformat()
+    row = _one([r for r in source["records"] if r["day"] == key])
+    dates = xkrx().sessions_in_range(key, source["last"])
+    i = -len(dates)
+    if (
+        row["signal_day"] != book["last"]
+        or len(source["index"]) != 200
+        or len(source["stocks"]) != 60
+        or i < -60
+        or len(book["stocks"]) != 60
+    ):
+        raise ValueError("incompatible observation window")
+    prior = (book["observations"] or seed["history"])[-1]
+    if source["index"][i - 1] != prior["ic"] or prior["date"] != book["last"]:
+        raise ValueError("previous session mismatch")
+    current = {k: v for k, v in source["stocks"][i].items() if k.startswith("KOSPI-") and k.endswith("0")}
+    return {
+        "date": key,
+        "stock_open": row["open"],
+        "stock_close": row["close"],
+        "ic": source["index"][i],
+        "closes": current,
+    }
+
+
+def _mark(book, row):
+    key = row["date"]
+    previous = book["pending"]
+    records = book["records"]
+    if previous or records:
+        slot = len(records) % LOTS
+        if previous and (
+            previous["day"] != key
+            or previous["slot"] != slot
+            or previous["signal_day"] != book["last"]
+            or datetime.fromisoformat(previous["captured"]) >= datetime.combine(_next(book["last"]), time(8), KST)
+        ):
+            raise ValueError("stale or late plan")
+        marks = settle(
+            book["accounts"],
+            slot,
+            previous["orders"] if previous else None,
+            (row["stock_open"], row["bond_open"]),
+            (row["stock_close"], row["bond_close"]),
+        )
+        records.append({"day": key, "plan": previous, "skipped": not previous, "accounts": marks})
+    book["observations"].append(row)
+    book["last"], book["pending"] = key, None
+    if records:
+        return "marked" if previous else "marked_without_trade"
+    return "warmup"
+
+
+def _prepare(book, seed, source, path):
+    for row in book["observations"]:
+        if "closes" not in row:
+            continue
+        key = row["date"]
+        ranking = xkrx().session_offset(key, -20).date().isoformat()
+        window = book["stocks"] + [row["closes"]]
+        try:
+            data = features(date.fromisoformat(key), window, rank_caps=seed["caps"].get(ranking))
+        except (ValueError, SQLAlchemyError):
+            return "waiting_features_" + key
+        if data["oc_adv"] is None and now() < datetime.combine(_next(key), time(8), KST):
+            return "waiting_turnover_" + key
+        row.update(data)
+        del row["closes"]
+        book["stocks"] = window[1:]
+        write_checkpoint(path, book)
+    key = book["last"]
+    upcoming = _next(key)
+    cutoff = datetime.combine(upcoming, time(8), KST)
+    if key != source["last"] or not source["timely"] or now() >= cutoff:
+        return "warmup"
+    for row in book["observations"][-5:]:
+        if row["oc_adv"] is None:
+            return "waiting_timing_window_" + row["date"]
+    row = book["observations"][-1]
+    decision = signal(seed["history"] + book["observations"], seed["models"])
+    slot = len(book["records"]) % LOTS
+    orders = plan(book["accounts"], slot, (row["stock_close"], row["bond_close"]), decision)
+    stamp = now()
+    if stamp >= cutoff:
+        return "warmup"
+    book["pending"] = {
+        "day": upcoming.isoformat(),
+        "signal_day": key,
+        "slot": slot,
+        "captured": stamp.isoformat(),
+        "decision": decision,
+        "orders": orders,
+    }
+    write_checkpoint(path, book)
+    return "planned"
+
+
+def run(root: Path, live: Path, upstream: Path, seed_sha: str) -> str:
+    if root.resolve() == upstream.resolve():
+        raise ValueError("separate research directories required")
+    raw = (root / "seed.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != seed_sha:
+        raise ValueError("changed guard seed")
+    seed = json.loads(raw)
+    path = root / "ledger.json"
+    with checkpoint_file_lock(path) as acquired:
+        if not acquired:
+            return "busy"
+        if not path.exists():
+            write_checkpoint(path, _initial(seed, seed_sha))
+        book = json.loads(path.read_bytes())
+        source = json.loads((upstream / "ledger.json").read_bytes())
+        if (
+            book["version"] != 1
+            or book["seed"] != seed_sha
+            or source["version"] != 1
+            or source["seed"] != seed["source_seed"]
+            or source["last"] < book["last"]
+            or source["next"] != _next(source["last"]).isoformat()
+        ):
+            raise ValueError("incompatible ledger")
+        day = _next(book["last"])
+        stamp = now()
+        due = day < stamp.date() or (day == stamp.date() and stamp.hour >= 19)
+        retry = (
+            bool(book["observations"])
+            and not book["pending"]
+            and ("closes" in book["observations"][-1] or stamp < datetime.combine(day, time(8), KST))
+        )
+        if not retry and (not due or source["last"] == book["last"]):
+            return "current" if not due else "waiting_upstream"
+        if idle_snapshot(live) is None:
+            return "core_busy"
+        marked = None
+        if due and source["last"] > book["last"]:
+            row = _market(book, source, day, seed)
+            bond = _bond(root, upstream.parent / "daily", day)
+            if bond is None:
+                return "backoff"
+            row["bond_open"], row["bond_close"] = bond
+            marked = _mark(book, row)
+            # Commit the mark before trying to build another signal. A late
+            # fundamental input cannot undo an already frozen decision.
+            write_checkpoint(path, book)
+        result = _prepare(book, seed, source, path)
+        if result.startswith("waiting_"):
+            return result
+        return marked if marked and marked.startswith("marked") else result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("root", "upstream", "live"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--seed-sha", required=True)
+    args = parser.parse_args()
+    os.umask(0o077)
+    hour = now().hour
+    if not (2 <= hour < 7 or hour >= 22):
+        return
+    if args.root.resolve() == args.upstream.resolve() or not (args.root / "seed.json").is_file():
+        raise SystemExit("invalid monthly guard directory")
+    status = args.root / "status.json"
+    try:
+        result = run(**vars(args))
+    except Exception as exc:  # noqa: BLE001 - sanitize every CLI failure before logging
+        # Neither credentials nor response bodies belong in the journal.
+        write_checkpoint(status, {"at": now().isoformat(), "result": "error:" + type(exc).__name__})
+        raise SystemExit("monthly guard failed: " + type(exc).__name__) from None
+    if result != "busy":
+        write_checkpoint(status, {"at": now().isoformat(), "result": result})
+    print(now().isoformat(), result)
+
+
+if __name__ == "__main__":
+    main()
