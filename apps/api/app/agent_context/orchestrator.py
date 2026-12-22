@@ -73,6 +73,7 @@ from app.agent_context.orchestrator_helpers import (
     request_scope_from_items as _request_scope_from_items,
     resolve_dispatch_status as _resolve_dispatch_status,
     compressed_batch_item_for_prompt as _compressed_batch_item_for_prompt,
+    restore_financial_evidence,
     slot_from_items as _slot_from_items,
     strip_runtime_session_fields as _strip_runtime_session_fields,
     subagent_test_session_key as _subagent_test_session_key,
@@ -135,6 +136,7 @@ from app.agent_context.response_contract import (
 )
 from app.agent_context.reuse_service import (
     FUNDAMENTAL_SUMMARIZER_AGENT_NAME,
+    FUNDAMENTAL_SUMMARY_PROMPT_VERSION,
     FUNDAMENTAL_SUMMARY_REUSE_POLICY_VERSION,
     FeedbackReuseStaticInputs,
     agent_context_reuse_service,
@@ -2478,7 +2480,15 @@ class OpenClawAgentClient:
                 'details': {'note': 'brief structured evidence'},
                 'improvement_notes': ['brief note about missing or helpful extra data'],
             }
-        prepared_items = [_trim_batch_item_for_prompt(item) for item in batch_items]
+        def prepare_items(transform):
+            rows = [transform(item) for item in batch_items]
+            decider = spec.role in DECISION_SUPPORT_AGENT_NAMES
+            if decider or spec.role == FUNDAMENTAL_SUMMARIZER_AGENT_NAME:
+                for row, original in zip(rows, batch_items, strict=True):
+                    restore_financial_evidence(row, original, nested=decider)
+            return rows
+
+        prepared_items = prepare_items(_trim_batch_item_for_prompt)
         example = {
             'items': [
                 {
@@ -2537,7 +2547,7 @@ class OpenClawAgentClient:
         max_chars = int(settings.openclaw_agent_max_prompt_chars or 0)
         if max_chars <= 0 or len(base_message) <= max_chars:
             return base_message
-        compressed_items = [_compressed_batch_item_for_prompt(item) for item in batch_items]
+        compressed_items = prepare_items(_compressed_batch_item_for_prompt)
         compact_header = (
             f"Request marker: {request_marker}\n"
             f"Role: {spec.role}\n"
@@ -3825,6 +3835,7 @@ class AgentFeedbackOrchestrator:
         post_decision_check_at: datetime | None = None,
         apply_entry_economics: bool | None = None,
         legacy_fundamentals_order: bool = False,
+        legacy_financial_evidence: bool = False,
     ) -> dict[tuple[str, str], dict[str, Any]]:
         symbols = _normalize_requested_symbols(
             [str(item.get('symbol') or '') for item in source_items]
@@ -3972,6 +3983,7 @@ class AgentFeedbackOrchestrator:
                         market_date=market_date,
                         symbol=symbol,
                         context=refreshed_by_symbol[symbol],
+                        legacy_financial_evidence=legacy_financial_evidence,
                         fs_div=refreshed_fs_div,
                         disclosures_limit=refreshed_disclosures_limit,
                         knowledge_cutoff_at=refreshed_knowledge_cutoff_at,
@@ -4926,6 +4938,13 @@ class AgentFeedbackOrchestrator:
                 }
                 continue
 
+            if ('financial_evidence_version' in revalidation_request and
+                    revalidation_request['financial_evidence_version'] != FUNDAMENTAL_SUMMARY_PROMPT_VERSION):
+                validation_by_snapshot_id[snapshot_id] = {
+                    'status': 'invalid',
+                    'reason': 'unsupported_financial_evidence_version',
+                }
+                continue
             raw_eligibility_scope = revalidation_request.get(
                 'eligibility_scope_symbols'
             )
@@ -5011,6 +5030,7 @@ class AgentFeedbackOrchestrator:
                 'decision_run_id': decision_run_id,
                 # Unversioned decisions must reproduce the original input hash.
                 'legacy_fundamentals_order': 'fundamentals_order' not in revalidation_request,
+                'legacy_financial_evidence': 'financial_evidence_version' not in revalidation_request,
                 'fs_div': revalidation_request.get('fs_div'),
                 'disclosures_limit': disclosures_limit,
                 'source_context_scope_symbols': revalidation_request[
@@ -5071,6 +5091,7 @@ class AgentFeedbackOrchestrator:
                         ],
                         apply_entry_economics=material['apply_entry_economics'],
                         legacy_fundamentals_order=material['legacy_fundamentals_order'],
+                        legacy_financial_evidence=material['legacy_financial_evidence'],
                         fs_div=material['fs_div'],
                         disclosures_limit=material['disclosures_limit'],
                         allow_current_run_feedback=True,
@@ -5426,6 +5447,7 @@ class AgentFeedbackOrchestrator:
             payload['source_revalidation_request'] = {
                 'schema_version': 'decider_source_revalidation_request_v1',
                 'fundamentals_order': FUNDAMENTALS_ORDER,
+                'financial_evidence_version': FUNDAMENTAL_SUMMARY_PROMPT_VERSION,
                 'candidate_selection_rule': CANDIDATE_ENTRY_ECONOMICS_RULE if apply_entry_economics else None,
                 'source_context_scope_symbols': list(
                     source_context_scope_symbols

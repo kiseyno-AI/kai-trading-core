@@ -11,6 +11,7 @@ from sqlalchemy import String, column, func, lateral, or_, select, true, values
 
 from app.agent_context.feedback_service import _normalize_market_date, _normalize_symbols
 from app.agent_context.orchestrator_helpers import (
+    restore_financial_evidence,
     trim_batch_item_for_prompt,
     validate_timesfm_forecast_evidence,
 )
@@ -41,7 +42,8 @@ from app.market.symbol_codes import is_krx_preferred_share
 
 FUNDAMENTAL_SUMMARIZER_AGENT_NAME = 'fundamental-summarizer'
 FUNDAMENTAL_SUMMARY_INPUT_FINGERPRINT_SCHEMA_VERSION = 'fundamental_summary_input_fingerprint_v2'
-FUNDAMENTAL_SUMMARY_PROMPT_VERSION = 'fundamental_summarizer_prompt_v1'
+LEGACY_FUNDAMENTAL_SUMMARY_PROMPT_VERSION = 'fundamental_summarizer_prompt_v1'
+FUNDAMENTAL_SUMMARY_PROMPT_VERSION = 'fundamental_summarizer_prompt_v2'
 FUNDAMENTAL_SUMMARY_RESPONSE_SCHEMA_VERSION = 'agent_feedback_response_contract_v1'
 FUNDAMENTAL_SUMMARY_REUSE_POLICY_VERSION = 'fundamental_summary_reuse_policy_v2'
 FUNDAMENTAL_SUMMARY_REUSE_REASON = 'reuse_unchanged_fundamental_inputs'
@@ -185,6 +187,7 @@ def build_fundamental_input_fingerprint_payload_from_context(
     fs_div: str | None,
     disclosures_limit: int,
     knowledge_cutoff_at: datetime | str | None,
+    legacy_financial_evidence: bool = False,
 ) -> dict[str, Any]:
     """Hash finalized visible context and retain source filters for audit."""
 
@@ -205,6 +208,10 @@ def build_fundamental_input_fingerprint_payload_from_context(
     normalized_disclosures_limit = int(disclosures_limit)
 
     visible_context = trim_batch_item_for_prompt(dict(context))
+    prompt_version = LEGACY_FUNDAMENTAL_SUMMARY_PROMPT_VERSION
+    if not legacy_financial_evidence:
+        restore_financial_evidence(visible_context, dict(context))
+        prompt_version = FUNDAMENTAL_SUMMARY_PROMPT_VERSION
 
     fundamentals = (
         visible_context.get('fundamentals')
@@ -253,7 +260,7 @@ def build_fundamental_input_fingerprint_payload_from_context(
         'schema_version': FUNDAMENTAL_SUMMARY_INPUT_FINGERPRINT_SCHEMA_VERSION,
         'reuse_policy_version': FUNDAMENTAL_SUMMARY_REUSE_POLICY_VERSION,
         'agent_name': FUNDAMENTAL_SUMMARIZER_AGENT_NAME,
-        'prompt_version': FUNDAMENTAL_SUMMARY_PROMPT_VERSION,
+        'prompt_version': prompt_version,
         'response_schema_version': FUNDAMENTAL_SUMMARY_RESPONSE_SCHEMA_VERSION,
         'symbol': normalized_symbol,
         'finalized_dispatch_context': {
@@ -280,7 +287,7 @@ def build_fundamental_input_fingerprint_payload_from_context(
         'schema_version': FUNDAMENTAL_SUMMARY_INPUT_FINGERPRINT_SCHEMA_VERSION,
         'reuse_policy_version': FUNDAMENTAL_SUMMARY_REUSE_POLICY_VERSION,
         'agent_name': FUNDAMENTAL_SUMMARIZER_AGENT_NAME,
-        'prompt_version': FUNDAMENTAL_SUMMARY_PROMPT_VERSION,
+        'prompt_version': prompt_version,
         'response_schema_version': FUNDAMENTAL_SUMMARY_RESPONSE_SCHEMA_VERSION,
         'requested_market_date': normalized_market_date.isoformat(),
         'source_filters': source_filters,

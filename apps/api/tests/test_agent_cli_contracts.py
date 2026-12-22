@@ -186,6 +186,51 @@ def test_rejects_decider_with_mixed_traceability(role):
         validate_output(role, DAY, SYMBOL, output)
 
 
+@pytest.mark.parametrize('role', ['fundamental-summarizer', 'short-term-decider', 'signal-decider'])
+@pytest.mark.parametrize('compress', [False, True])
+def test_financial_evidence_keeps_period_and_amounts_after_trimming(monkeypatch, role, compress):
+    monkeypatch.setattr(settings, 'openclaw_agent_max_prompt_chars', 35000)
+    amounts = {
+        'current_amount': 0, 'prior_amount': None, 'current_cumulative_amount': -80,
+        'prior_cumulative_amount': 15, 'pre_prior_amount': 17, 'currency': 'KRW',
+    }
+    facts = {key: dict(amounts) for key in (
+        'revenue', 'operating_income', 'net_income', 'operating_cash_flow',
+        'total_assets', 'total_liabilities', 'total_equity',
+    )}
+    snapshot = {
+        'filing': {'rcept_no': '20261116001234', 'receipt_date': '2026-11-16'},
+        'period': {'business_year': 2026, 'report_code': '11014', 'period_end_date': '2026-09-30'},
+        'statement': {'currency': 'KRW', 'fs_div': 'CFS'},
+        'highlights': facts, 'raw_rows': ['raw-private'],
+    }
+    row = {'fundamentals': {'latest_snapshot': snapshot}}
+    data = context() | (row if role == 'fundamental-summarizer' else {'symbol_day_context': row})
+    if compress:
+        data['noise'] = 'x' * 90000
+    prompt = build_prompt(role, DAY, SYMBOL, data)
+    [item] = json.loads(prompt.split('Assigned batch payload:\n')[1])
+    result = item.get('symbol_day_context', item)['fundamentals']['latest_snapshot']
+    for key in ('period', 'filing', 'statement'):
+        assert result[key] == snapshot[key]
+    for key, values in facts.items():
+        assert result['highlights'][key] == values
+    assert 'raw-private' not in prompt and len(prompt) <= 35000
+    assert snapshot['raw_rows'] == ['raw-private']
+
+
+def test_missing_financial_amounts_stay_unavailable_and_private_keys_stay_filtered():
+    data = context() | {'fundamentals': {'latest_snapshot': {'highlights': {
+        'total_equity': {'current_amount': None, 'provider_account_id': 'private-secret'},
+        'operating_income': {'account_id': 'private-secret'},
+    }}}}
+    prompt = build_prompt('fundamental-summarizer', DAY, SYMBOL, data)
+    [item] = json.loads(prompt.split('Assigned batch payload:\n')[1])
+    facts = item['fundamentals']['latest_snapshot']['highlights']
+    assert facts['total_equity'] == {'current_amount': None}
+    assert 'operating_income' not in facts and 'private-secret' not in prompt
+
+
 def test_compressed_technical_prompt_keeps_the_inputs_used_to_confirm_a_breakout(monkeypatch):
     monkeypatch.setattr(settings, 'openclaw_agent_max_prompt_chars', 35000)
     relative = {
