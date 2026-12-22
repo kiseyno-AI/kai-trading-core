@@ -1546,6 +1546,12 @@ class DurableDeciderInputGenerationTests(unittest.TestCase):
             decision_action='buy',
             next_day_open_action='buy',
         )
+        current = deepcopy(snapshot)
+        current.id = 103
+        current.request_payload['source_revalidation_request']['fundamentals_order'] = 'mixed_capture_period_v1'
+        unknown = deepcopy(snapshot)
+        unknown.id = 104
+        unknown.request_payload['source_revalidation_request']['fundamentals_order'] = 'future'
         service = AgentFeedbackOrchestrator()
 
         with patch.object(
@@ -1555,10 +1561,16 @@ class DurableDeciderInputGenerationTests(unittest.TestCase):
         ) as revalidate:
             result = service.revalidate_persisted_decider_snapshots(
                 market_date='2026-04-23',
-                snapshots=[snapshot],
+                snapshots=[snapshot, current, unknown],
             )
 
-        self.assertEqual(result['valid_snapshot_ids'], [102])
+        self.assertEqual(result['valid_snapshot_ids'], [102, 103])
+        self.assertEqual(result['invalid_snapshot_ids'], [104])
+        self.assertEqual(result['validations'][-1]['reason'], 'unsupported_fundamentals_order')
+        self.assertEqual(
+            [call.kwargs['legacy_fundamentals_order'] for call in revalidate.call_args_list],
+            [True, False],
+        )
         self.assertTrue(revalidate.call_args.kwargs['durable_source_generation'])
         self.assertFalse(revalidate.call_args.kwargs['revalidate_market_context'])
         self.assertTrue(
@@ -9283,6 +9295,10 @@ class AgentFeedbackOrchestratorTests(unittest.TestCase):
                 'feedback_id'
             ],
             501,
+        )
+        self.assertEqual(
+            client.decider_payloads[0]['source_revalidation_request']['fundamentals_order'],
+            'mixed_capture_period_v1',
         )
         self.assertEqual(
             client.decider_payloads[0]['source_revalidation_request'][
