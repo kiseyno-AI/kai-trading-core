@@ -170,3 +170,52 @@ def test_turnover_retry_cannot_cause_a_retroactive_order(lab, monkeypatch):
     book = json.loads((args["root"] / "ledger.json").read_bytes())
     assert book["last"] == "2026-12-22"
     assert not book["records"] and book["pending"] is None
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_legacy_ledger_starts_new_account_only_on_unfrozen_plan(lab, pending):
+    job, args, run, source, stamp = lab
+    assert run() == "planned"
+    path = args["root"] / "ledger.json"
+    book = json.loads(path.read_bytes())
+    book["version"] = 1
+    del book["accounts"]["asymmetric"]
+    del book["pending"]["orders"]["asymmetric"]
+    if not pending:
+        book["pending"] = None
+    path.write_text(json.dumps(book))
+    if pending:
+        saved = path.read_bytes()
+        assert run() == "current" and path.read_bytes() == saved
+        stamp[0] = datetime(2026, 12, 22, 22, tzinfo=job.KST)
+        source.update(last="2026-12-22", next="2026-12-23")
+        source["records"].append({"day": "2026-12-22", "signal_day": "2026-12-21", "open": 30300, "close": 30400})
+        assert run() == "marked"
+    else:
+        assert run() == "planned"
+    raw = path.read_bytes()
+    live = json.loads(raw)
+    assert live["version"] == 2
+    if pending:
+        assert live["records"][0]["plan"] == book["pending"]
+        assert set(live["records"][0]["accounts"]) == {"baseline", "guarded"}
+        assert live["accounts"]["guarded"]["lots"][0][1] > 0
+    else:
+        assert not live["records"]
+    assert live["accounts"]["asymmetric"]["lots"] == [[2_000_000, 0, 0]] * 5
+    assert live["pending"]["slot"] == int(pending)
+    assert set(live["pending"]["orders"]) == {"baseline", "guarded", "asymmetric"}
+    assert run() == "current" and path.read_bytes() == raw
+
+
+def test_incomplete_current_ledger_cannot_reseed_account(lab):
+    _, args, run, _, _ = lab
+    assert run() == "planned"
+    path = args["root"] / "ledger.json"
+    saved = json.loads(path.read_bytes())
+    del saved["accounts"]["asymmetric"]
+    del saved["pending"]["orders"]["asymmetric"]
+    path.write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match="incompatible"):
+        run()
+    assert json.loads(path.read_bytes()) == saved

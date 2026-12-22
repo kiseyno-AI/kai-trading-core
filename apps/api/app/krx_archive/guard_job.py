@@ -48,7 +48,7 @@ def _initial(seed, digest):
     # Prove the seed is usable, without fabricating a launch-day plan or prior NAV.
     signal(history, seed["models"])
     return {
-        "version": 1,
+        "version": 2,
         "seed": digest,
         "last": history[-1]["date"],
         "stocks": seed["stocks"],
@@ -57,6 +57,15 @@ def _initial(seed, digest):
         "observations": [],
         "records": [],
     }
+
+
+def _add_asymmetric(book):
+    # A frozen two-account order must settle with exactly those two accounts.
+    if book["version"] == 1 and book["pending"] is None:
+        book["accounts"]["asymmetric"] = accounts()["asymmetric"]
+        book["version"] = 2
+        return True
+    return False
 
 
 def _market(book, source, day, seed):
@@ -173,7 +182,9 @@ def run(root: Path, live: Path, upstream: Path, seed_sha: str) -> str:
         book = json.loads(path.read_bytes())
         source = json.loads((upstream / "ledger.json").read_bytes())
         if (
-            book["version"] != 1
+            book["version"] not in (1, 2)
+            or set(book["accounts"]) != ({"baseline", "guarded"} if book["version"] == 1 else set(accounts()))
+            or (book["pending"] is not None and book["pending"]["orders"].keys() != book["accounts"].keys())
             or book["seed"] != seed_sha
             or source["version"] != 1
             or source["seed"] != seed["source_seed"]
@@ -181,6 +192,8 @@ def run(root: Path, live: Path, upstream: Path, seed_sha: str) -> str:
             or source["next"] != _next(source["last"]).isoformat()
         ):
             raise ValueError("incompatible ledger")
+        if _add_asymmetric(book):
+            write_checkpoint(path, book)
         day = _next(book["last"])
         stamp = now()
         due = day < stamp.date() or (day == stamp.date() and stamp.hour >= 19)
@@ -201,6 +214,7 @@ def run(root: Path, live: Path, upstream: Path, seed_sha: str) -> str:
                 return "backoff"
             row["bond_open"], row["bond_close"] = bond
             marked = _mark(book, row)
+            _add_asymmetric(book)
             # Commit the mark before trying to build another signal. A late
             # fundamental input cannot undo an already frozen decision.
             write_checkpoint(path, book)

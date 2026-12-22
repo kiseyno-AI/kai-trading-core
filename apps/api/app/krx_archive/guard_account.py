@@ -1,17 +1,18 @@
-"""Paired virtual KODEX 200 and three-year Treasury portfolios. No broker interface."""
+"""Independent virtual KODEX 200 and three-year Treasury portfolios. No broker interface."""
 
-from math import floor, isfinite
+from math import copysign, floor, isfinite
 
 from .forward_etf import _BUY, _SELL
 
 START = 10_000_000
 LOTS = 5
+BAND = 0.05
 
 
 def accounts():
     return {
         name: {"lots": [[START / LOTS, 0, 0] for _ in range(LOTS)], "peak": START, "mdd_pct": 0.0}
-        for name in ("baseline", "guarded")
+        for name in ("baseline", "guarded", "asymmetric")
     }
 
 
@@ -31,13 +32,18 @@ def plan(book, slot, prices, signal):
     plans = {}
     for name, account in book.items():
         lot = account["lots"][slot]
-        weight = signal["broad"] * (0.5 if name == "guarded" and signal["guard"] else 1.0)
+        guarded = name in ("guarded", "asymmetric") and signal["guard"]
+        weight = signal["broad"] * (0.5 if guarded else 1.0)
         before = _value(lot, prices)
         delta = weight - lot[1] * prices[0] / before
         when = "close" if delta * signal["day1"] < 0 else "open"
-        if any(lot[1:]) and abs(delta) < 0.05 - 1e-12:
+        invested = any(lot[1:])
+        if invested and abs(delta) < BAND - 1e-12:
             plans[name] = {"weight": weight, "when": "hold", "shares": lot[1:]}
             continue
+        # Keep the original execution clock. Only risk reductions cross the entire band.
+        if name == "asymmetric" and invested and not (guarded and delta < 0):
+            weight -= copysign(min(BAND, abs(delta)), delta)
         total = before
         for _ in range(4):
             changes = (total * weight - lot[1] * prices[0], total * (1 - weight) - lot[2] * prices[1])
