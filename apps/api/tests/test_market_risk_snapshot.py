@@ -564,15 +564,16 @@ class DailyMarketRiskSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_retry_only_quote2_receive_failure_within_existing_fetch_budget(self) -> None:
         message = '호출 후처리(MCI수신) 오류 입니다.'
 
-        def rejection(reason: str) -> KISAPIError:
+        def rejection(reason: str, *, status: int = 200, ambiguous: bool = False) -> KISAPIError:
             return KISAPIError(
                 f'KIS request rejected /uapi/domestic-stock/v1/quotations/inquire-price-2: {reason}',
-                status_code=200,
+                status_code=status,
                 payload={'msg1': reason},
                 retryable=False,
+                ambiguous_submission=ambiguous,
             )
 
-        symbols = ['056090', '005930', '000660', '272110']
+        symbols = ['056090', '005930', '000660', '272110', '272120', '272130']
         inputs = [MarketRiskSymbolInput(symbol=s, name_ko=None, market=None) for s in symbols]
         client = FakeKISRiskClient(
             responses={s: {'output': {'trht_yn': 'N'}} for s in symbols},
@@ -580,6 +581,8 @@ class DailyMarketRiskSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
                 '056090': [rejection(message)],
                 '000660': rejection(message),
                 '272110': rejection('호출 후처리(MCI송신) 오류 입니다.'),
+                '272120': rejection(message, ambiguous=True),
+                '272130': rejection(message, status=403),
             },
         )
         service = DailyMarketRiskSnapshotService(client=client)
@@ -590,9 +593,9 @@ class DailyMarketRiskSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
         ):
             result = await service.collect_for_market_date(market_date='2026-12-22', fetch_concurrency=1)
 
-        self.assertEqual([client.calls.count(s) for s in symbols], [2, 1, 4, 1])
+        self.assertEqual([client.calls.count(s) for s in symbols], [2, 1, 4, 1, 1, 1])
         self.assertEqual([c.args[0] for c in sleep.call_args_list if c.args[0] >= 1], [1, 1, 2, 4])
-        self.assertEqual(result['failed_symbols'], ['000660', '272110'])
+        self.assertEqual(result['failed_symbols'], ['000660', '272110', '272120', '272130'])
         upsert.assert_called_once()
         self.assertCountEqual([row['symbol'] for row in upsert.call_args.args[0]], ['056090', '005930'])
 

@@ -499,6 +499,7 @@ class DailyMarketRiskSnapshotService:
                 isinstance(exc, KISAPIError)
                 and exc.status_code == 200
                 and not exc.ambiguous_submission
+                and isinstance(exc.payload, Mapping)
                 and str(exc.payload.get('msg1') or '').strip() == '호출 후처리(MCI수신) 오류 입니다.'
             ):
                 return True
