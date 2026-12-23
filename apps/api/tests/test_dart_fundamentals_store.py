@@ -874,6 +874,61 @@ class DartFundamentalsRepositoryTests(unittest.TestCase):
             1,
         )
 
+    def test_summary_expands_newer_period_ahead_of_undated_backfill(self):
+        code = f'T{uuid4().hex[:10]}'.upper()
+        _, old_id = self._create_event_snapshot(
+            stock_code=code, receipt_date=None, capture_status='captured',
+            business_year=2025, rcept_no=f'db{code}',
+        )
+        _, new_id = self._create_event_snapshot(
+            stock_code=code, receipt_date=date(2026, 11, 16), capture_status='captured',
+            business_year=2026, report_code='11014',
+        )
+        with session_scope() as session:
+            session.get(DartFundamentalsSnapshot, new_id).period_end_month = 9
+            session.add(DartFundamentalsHighlight(
+                snapshot_id=new_id, metric_key='revenue', metric_type='amount', current_amount=300,
+            ))
+        cutoff = date(2026, 12, 22)
+        summary = self.repository.list_stored_fundamentals_summary
+        rows = summary(stock_codes=[code], receipt_date_to=cutoff)
+        self.assertEqual([item['id'] for item in rows], [new_id, old_id])
+        self.assertEqual(rows[0]['highlights'][0]['current_amount'], 300)
+        payload = AgentContextReuseService().build_fundamental_input_fingerprint_payload(
+            market_date=cutoff, symbol=code, fs_div='CFS', disclosures_limit=0,
+        )
+        latest = payload['input']['finalized_dispatch_context']['fundamentals']['latest_snapshot']
+        self.assertEqual(latest['filing']['rcept_no'], rows[0]['rcept_no'])
+        before = summary(stock_codes=[code], receipt_date_to=date(2026, 11, 15))
+        self.assertEqual([item['id'] for item in before], [old_id])
+        legacy = summary(stock_codes=[code], receipt_date_to=cutoff, legacy_fundamentals_order=True)
+        self.assertEqual([item['id'] for item in legacy], [old_id, new_id])
+
+    def test_summary_preserves_newer_undated_quarter_until_next_filing(self):
+        code = f'T{uuid4().hex[:10]}'.upper()
+        ids = []
+        for report, month, receipt in (
+            ('11013', 3, date(2026, 5, 15)),
+            ('11012', 6, None),
+            ('11014', 9, date(2026, 11, 16)),
+            ('11011', None, date(2027, 3, 12)),
+        ):
+            _, snapshot_id = self._create_event_snapshot(
+                stock_code=code, receipt_date=receipt, capture_status='captured',
+                business_year=2026, report_code=report,
+            )
+            with session_scope() as session:
+                session.get(DartFundamentalsSnapshot, snapshot_id).period_end_month = month
+            ids.append(snapshot_id)
+        march, june, september, annual = ids
+        summary = self.repository.list_stored_fundamentals_summary
+        before = summary(stock_codes=[code], receipt_date_to=date(2026, 11, 15))
+        after = summary(stock_codes=[code], receipt_date_to=date(2026, 11, 16))
+        self.assertEqual([item['id'] for item in before], [june, march])
+        self.assertEqual([item['id'] for item in after], [september, june, march])
+        annual_rows = summary(stock_codes=[code], receipt_date_to=date(2027, 3, 12))
+        self.assertEqual([item['id'] for item in annual_rows], [annual, september, june, march])
+
     def test_summary_receipt_cutoff_preserves_direct_backfill_without_date(self):
         stock_code = f'T{uuid4().hex[:10]}'
         self._create_event_snapshot(

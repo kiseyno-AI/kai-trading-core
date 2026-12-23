@@ -4,7 +4,7 @@ from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.agent_context.orchestrator_helpers import build_upstream_feedback_bundle
+from app.agent_context.orchestrator_helpers import build_upstream_feedback_bundle, restore_financial_evidence
 from app.agent_context.reuse_service import (
     COMPLETED_SUMMARY_PARENT_REUSE_REASON,
     FUNDAMENTAL_SUMMARY_REUSE_REASON,
@@ -18,6 +18,39 @@ from app.agent_context.reuse_service import (
 from app.agent_context.retry_service import AgentFeedbackRetryService
 from app.agent_context.roles import SUMMARIZER_AGENT_NAMES
 from app.agent_context.run_modes import DAILY_RETRY_CYCLE_MODE
+
+
+def test_financial_projection_keeps_compressed_siblings_without_inventing_amounts():
+    summary = {'compression': 'dict_summary_v1', 'keys': ['latest_snapshot', 'other']}
+    target = {'fundamentals': summary}
+    restore_financial_evidence(target, {'fundamentals': {'latest_snapshot': None}})
+    assert target == {'fundamentals': summary}
+    period = {'business_year': 2026}
+    restore_financial_evidence(target, {'fundamentals': {'latest_snapshot': {
+        'period': period, 'highlights': None,
+    }}})
+    assert target['fundamentals'] == {
+        'compressed_context': summary, 'latest_snapshot': {'period': period},
+    }
+
+
+def test_financial_evidence_version_covers_restored_amounts_without_changing_legacy_hashes():
+    def fingerprint(metric, amount, **options):
+        context = {'fundamentals': {'latest_snapshot': {
+            'highlights': {metric: {'current_amount': amount}},
+        }}}
+        return build_fundamental_input_fingerprint_payload_from_context(
+            market_date='2026-12-22', symbol='005930', fs_div='CFS',
+            disclosures_limit=5, knowledge_cutoff_at=None, context=context, **options,
+        )['fingerprint']
+
+    for metric in ('operating_income', 'total_equity'):
+        assert fingerprint(metric, 0) != fingerprint(metric, None)
+        old = fingerprint(metric, 0, legacy_financial_evidence=True)
+        # The hash is from the unversioned serializer on the parent release.
+        assert old == 'sha256:36e7835d4b5f5630d93fb6445e00b6c8ae738e8263752ae51a89b95108d659da'
+        assert old != fingerprint(metric, 0)
+        assert old == fingerprint(metric, None, legacy_financial_evidence=True)
 
 
 def _decision(*, should_dispatch: bool, reason: str, fingerprint: str = 'sha256:abc'):
