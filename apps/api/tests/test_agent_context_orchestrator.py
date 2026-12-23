@@ -1555,7 +1555,7 @@ class DurableDeciderInputGenerationTests(unittest.TestCase):
         restored = deepcopy(current)
         restored.id = 105
         restored.request_payload['source_revalidation_request']['financial_evidence_version'] = (
-            'fundamental_summarizer_prompt_v2'
+            'dart_financial_amounts_v1'
         )
         future = deepcopy(current)
         future.id = 106
@@ -9312,7 +9312,7 @@ class AgentFeedbackOrchestratorTests(unittest.TestCase):
         )
         self.assertEqual(
             client.decider_payloads[0]['source_revalidation_request']['financial_evidence_version'],
-            'fundamental_summarizer_prompt_v2',
+            'dart_financial_amounts_v1',
         )
         self.assertEqual(
             client.decider_payloads[0]['source_revalidation_request'][

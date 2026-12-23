@@ -28,7 +28,7 @@ Source paths are under `apps/api/app/`. News, macro and intraday snapshots are o
 
 ## 25. agent_feedback_summaries
 
-For a financial summary or either decider, check the serialized batch as well as the stored context. The compact DART block retains filing, period, statement basis and seven financial metrics when present. Zero and null have distinct meanings. Summary input fingerprints use the v2 financial evidence version. Unversioned decision requests reproduce v1 fingerprints only for historical validation.
+For a financial summary or either decider, check the serialized batch as well as the stored context. The compact DART block retains filing, period, statement basis and seven financial metrics when present. Zero and null have distinct meanings. The projection version `dart_financial_amounts_v1` is independent of the v2 financial summary fingerprint. Unversioned decision requests reproduce v1 fingerprints only for historical validation.
 
 - **Input and output** — Verified same-date candidate universe, technical/action context, required market-risk and PyKRX evidence, applicable factor rows and optional context. Persists per-role, per-symbol summaries in `agent_context_feedback` and parent/child progress in `agent_context_feedback_runs`.
 - **Entry economics** — For a formed `long_bias` setup, compare the best observed entry and upside to the stored invalidation level before applying candidate caps. A role can exclude the setup when even gross reward/risk is below its floor. Report estimated non-spread costs and raw turnover with the reason. Missing or stale levels and breakouts without a new upside level stay eligible for analysis. Preserve protected watch and order scopes and explicit exact reruns.

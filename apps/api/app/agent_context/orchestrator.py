@@ -136,7 +136,6 @@ from app.agent_context.response_contract import (
 )
 from app.agent_context.reuse_service import (
     FUNDAMENTAL_SUMMARIZER_AGENT_NAME,
-    FUNDAMENTAL_SUMMARY_PROMPT_VERSION,
     FUNDAMENTAL_SUMMARY_REUSE_POLICY_VERSION,
     FeedbackReuseStaticInputs,
     agent_context_reuse_service,
@@ -177,6 +176,7 @@ OPENCLAW_MODEL_IDENTITY_OBSERVATION_RETRY_DELAYS_SECONDS = (0.05, 0.1, 0.2)
 OPENCLAW_AGENT_SQLITE_SCHEMA_VERSIONS = frozenset({25, 38})
 PERSISTED_SNAPSHOT_JSON_MAX_BYTES = 1024 * 1024
 FUNDAMENTALS_ORDER = 'mixed_capture_period_v1'
+FINANCIAL_EVIDENCE_VERSION = 'dart_financial_amounts_v1'
 POST_DECISION_NEWS_SCAN_LIMIT = 50
 _OPENCLAW_SESSION_REGISTRY_OBSERVATION_LOCK = threading.Lock()
 _MAX_OPENCLAW_RATE_LIMIT_COOLDOWN_SECONDS = 7 * 24 * 60 * 60
@@ -4938,8 +4938,10 @@ class AgentFeedbackOrchestrator:
                 }
                 continue
 
-            if ('financial_evidence_version' in revalidation_request and
-                    revalidation_request['financial_evidence_version'] != FUNDAMENTAL_SUMMARY_PROMPT_VERSION):
+            if (
+                'financial_evidence_version' in revalidation_request
+                and revalidation_request['financial_evidence_version'] != FINANCIAL_EVIDENCE_VERSION
+            ):
                 validation_by_snapshot_id[snapshot_id] = {
                     'status': 'invalid',
                     'reason': 'unsupported_financial_evidence_version',
@@ -5447,7 +5449,7 @@ class AgentFeedbackOrchestrator:
             payload['source_revalidation_request'] = {
                 'schema_version': 'decider_source_revalidation_request_v1',
                 'fundamentals_order': FUNDAMENTALS_ORDER,
-                'financial_evidence_version': FUNDAMENTAL_SUMMARY_PROMPT_VERSION,
+                'financial_evidence_version': FINANCIAL_EVIDENCE_VERSION,
                 'candidate_selection_rule': CANDIDATE_ENTRY_ECONOMICS_RULE if apply_entry_economics else None,
                 'source_context_scope_symbols': list(
                     source_context_scope_symbols

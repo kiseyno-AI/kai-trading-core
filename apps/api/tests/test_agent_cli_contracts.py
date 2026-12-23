@@ -219,6 +219,28 @@ def test_financial_evidence_keeps_period_and_amounts_after_trimming(monkeypatch,
     assert snapshot['raw_rows'] == ['raw-private']
 
 
+def test_financial_restore_reports_invalid_shapes_without_logging_values(caplog):
+    data = context() | {'fundamentals': {'latest_snapshot': {'highlights': {
+        'operating_income': {'current_amount': {'invalid': 'sensitive-value'}, 'prior_amount': 0},
+    }}}}
+    prompt = build_prompt('fundamental-summarizer', DAY, SYMBOL, data)
+    assert 'operating_income.current_amount' in caplog.text
+    assert 'sensitive-value' not in caplog.text and 'sensitive-value' not in prompt
+    [item] = json.loads(prompt.split('Assigned batch payload:\n')[1])
+    assert item['fundamentals']['latest_snapshot']['highlights']['operating_income'] == {'prior_amount': 0}
+
+
+def test_restored_financial_evidence_cannot_exceed_the_compressed_budget(monkeypatch):
+    monkeypatch.setattr(settings, 'openclaw_agent_max_prompt_chars', 35000)
+    data = context() | {'noise': 'x' * 90000}
+    build_prompt('fundamental-summarizer', DAY, SYMBOL, data)
+    data['fundamentals'] = {'latest_snapshot': {'highlights': {
+        'operating_income': {'current_amount': '1' * 35000},
+    }}}
+    with pytest.raises(ValueError, match='Invalid or oversized'):
+        build_prompt('fundamental-summarizer', DAY, SYMBOL, data)
+
+
 def test_missing_financial_amounts_stay_unavailable_and_private_keys_stay_filtered():
     data = context() | {'fundamentals': {'latest_snapshot': {'highlights': {
         'total_equity': {'current_amount': None, 'provider_account_id': 'private-secret'},

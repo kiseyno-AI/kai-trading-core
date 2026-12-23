@@ -47,6 +47,8 @@ def test_financial_evidence_version_covers_restored_amounts_without_changing_leg
     for metric in ('operating_income', 'total_equity'):
         assert fingerprint(metric, 0) != fingerprint(metric, None)
         old = fingerprint(metric, 0, legacy_financial_evidence=True)
+        # The hash is from the unversioned serializer on the parent release.
+        assert old == 'sha256:36e7835d4b5f5630d93fb6445e00b6c8ae738e8263752ae51a89b95108d659da'
         assert old != fingerprint(metric, 0)
         assert old == fingerprint(metric, None, legacy_financial_evidence=True)
 

@@ -2160,15 +2160,32 @@ def restore_financial_evidence(prepared, item, *, nested=False):
     path += ('fundamentals', 'latest_snapshot')
     source = item
     for key in path:
-        source = source.get(key) if isinstance(source, dict) else None
-    if not isinstance(source, dict):
-        return
+        source = source.get(key)
+        if source is None:
+            return
+        if not isinstance(source, dict):
+            logger.warning('Invalid financial evidence block at %s', key)
+            return
 
     def restore(keys, original, fields):
         if not isinstance(original, dict):
+            if original is not None:
+                logger.warning('Invalid financial evidence block at %s', '.'.join(keys))
             return
-        facts = {k: original[k] for k in fields if k in original
-                 and not isinstance(original[k], (dict, list))}
+        facts = {}
+        for field in fields:
+            if field not in original:
+                continue
+            if isinstance(original[field], (dict, list)):
+                logger.warning('Invalid financial evidence value at %s.%s', '.'.join(keys), field)
+                # A first-pass trim may have retained this malformed value.
+                block = prepared
+                for key in path + keys:
+                    block = block.get(key) if isinstance(block, dict) else None
+                if isinstance(block, dict):
+                    block.pop(field, None)
+                continue
+            facts[field] = original[field]
         if not facts:
             return
         target = prepared
@@ -2191,6 +2208,8 @@ def restore_financial_evidence(prepared, item, *, nested=False):
     restore(('statement',), source.get('statement'),
             ('fs_div', 'statement_type', 'currency', 'source_status'))
     highlights = source.get('highlights')
+    if highlights is not None and not isinstance(highlights, dict):
+        logger.warning('Invalid financial evidence block at highlights')
     if isinstance(highlights, dict):
         for metric in ('revenue', 'operating_income', 'net_income', 'operating_cash_flow',
                        'total_assets', 'total_liabilities', 'total_equity'):
