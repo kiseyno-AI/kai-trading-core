@@ -2154,6 +2154,70 @@ def _sanitize_noncanonical_execution_narratives(
     return value, 0
 
 
+def restore_financial_evidence(prepared, item, *, nested=False):
+    """Keep the same bounded DART facts in CLI inputs and new summary fingerprints."""
+    path = ('symbol_day_context',) if nested else ()
+    path += ('fundamentals', 'latest_snapshot')
+    source = item
+    for key in path:
+        source = source.get(key)
+        if source is None:
+            return
+        if not isinstance(source, dict):
+            logger.warning('Invalid financial evidence block at %s', key)
+            return
+
+    def restore(keys, original, fields):
+        if not isinstance(original, dict):
+            if original is not None:
+                logger.warning('Invalid financial evidence block at %s', '.'.join(keys))
+            return
+        facts = {}
+        for field in fields:
+            if field not in original:
+                continue
+            if isinstance(original[field], (dict, list)):
+                logger.warning('Invalid financial evidence value at %s.%s', '.'.join(keys), field)
+                # A first-pass trim may have retained this malformed value.
+                block = prepared
+                for key in path + keys:
+                    block = block.get(key) if isinstance(block, dict) else None
+                if isinstance(block, dict):
+                    block.pop(field, None)
+                continue
+            facts[field] = original[field]
+        if not facts:
+            return
+        target = prepared
+        for key in path + keys:
+            block = target.get(key)
+            if not isinstance(block, dict):
+                target[key] = {}
+            elif block.get('compression') == 'dict_summary_v1':
+                # Keep summarized siblings beside restored branches. A leaf's
+                # exact figures replace its own shape-only representation.
+                target[key] = {} if key == keys[-1] else {'compressed_context': block}
+            target = target[key]
+        target.update(facts)
+
+    restore(('filing',), source.get('filing'),
+            ('rcept_no', 'receipt_date', 'captured_at', 'is_correction'))
+    restore(('period',), source.get('period'),
+            ('business_year', 'report_code', 'period_type', 'period_scope', 'quarter',
+             'period_end_month', 'period_end_date'))
+    restore(('statement',), source.get('statement'),
+            ('fs_div', 'statement_type', 'currency', 'source_status'))
+    highlights = source.get('highlights')
+    if highlights is not None and not isinstance(highlights, dict):
+        logger.warning('Invalid financial evidence block at highlights')
+    if isinstance(highlights, dict):
+        for metric in ('revenue', 'operating_income', 'net_income', 'operating_cash_flow',
+                       'total_assets', 'total_liabilities', 'total_equity'):
+            restore(('highlights', metric), highlights.get(metric),
+                    ('current_amount', 'current_cumulative_amount', 'prior_amount',
+                     'prior_cumulative_amount', 'pre_prior_amount', 'currency'))
+
+
 def trim_batch_item_for_prompt(item: dict[str, Any]) -> dict[str, Any]:
     trimmed = json.loads(json.dumps(item, ensure_ascii=False))
     trimmed.pop('forecast_evidence_generation', None)
