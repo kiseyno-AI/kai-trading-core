@@ -1565,6 +1565,7 @@ def _compact_factor_scores(scores: dict[str, Any]) -> dict[str, Any]:
         'rank',
         'percentile',
         'status',
+        'older_annual_source',
         'value_score',
         'value_rank',
         'value_percentile',

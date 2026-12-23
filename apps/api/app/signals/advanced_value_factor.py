@@ -737,6 +737,7 @@ def derive_annual_financial_context(snapshot: AnnualFundamentalsSnapshot) -> dic
         'depreciation_and_amortization': depreciation_and_amortization,
         'audit': {
             'annual_snapshot': {
+                'schema_version': 'dart_annual_snapshot_v1',
                 'requested_symbol': snapshot.requested_symbol or snapshot.symbol,
                 'fundamentals_issuer_symbol': (
                     snapshot.fundamentals_issuer_symbol or snapshot.symbol
