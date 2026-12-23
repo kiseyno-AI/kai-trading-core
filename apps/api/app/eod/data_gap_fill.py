@@ -128,6 +128,10 @@ class DataGapFillService:
         self.last_result = result
         return result
 
+    def prior_sessions(self, today: date) -> list[str]:
+        limit = self.config.lookback_trading_days
+        return [d for d in self.sessions_loader(limit + 1) if date.fromisoformat(d) < today][-limit:]
+
     # ------------------------------------------------------------------ one run
     def _run(self, now: datetime, *, scheduled: bool) -> dict[str, Any]:
         started = self.monotonic()
@@ -138,10 +142,7 @@ class DataGapFillService:
         def window_closed() -> bool:
             return scheduled and self.clock() >= cutoff
 
-        candidates = list(self.sessions_loader(self.config.lookback_trading_days + 1))
-        sessions = [d for d in candidates if date.fromisoformat(d) < today][
-            -self.config.lookback_trading_days :
-        ]
+        sessions = self.prior_sessions(today)
         finalized: list[str] = []
         skipped_unfinalized: list[str] = []
         for market_date in sessions:
@@ -340,6 +341,74 @@ def detect_participation_context_missing(market_date: str) -> Gap | None:
             {'signal_feature_rows': rows, 'captured_symbol_count': captured},
         )
     return None
+
+
+def covers_turnover_retry(
+    *, market_date: str, run_id: int, expected: set[str], pending: set[str],
+) -> bool:
+    """Check that only the separate amount repair is needed for these bars."""
+    from sqlalchemy import select
+
+    from app.db import session_scope
+    from app.db_models import DailyPriceBar, Symbol
+    from app.market.daily_bar import valid_daily_ohlcv, verified_daily_turnover
+    from app.repositories.eod_run_repository import load_unpaired_turnover_volumes
+
+    if not pending or not pending <= expected:
+        return False
+    day = date.fromisoformat(market_date)
+    with session_scope() as session:
+        rows = session.execute(
+            select(Symbol.symbol, Symbol.market, Symbol.is_active, DailyPriceBar.open_price,
+                   DailyPriceBar.high_price, DailyPriceBar.low_price, DailyPriceBar.close_price,
+                   DailyPriceBar.volume, DailyPriceBar.turnover)
+            .join(Symbol, Symbol.id == DailyPriceBar.symbol_id)
+            .where(DailyPriceBar.trade_date == day,
+                   DailyPriceBar.eod_run_id == run_id, DailyPriceBar.source == 'pykrx')
+        ).mappings().all()
+        unpaired = load_unpaired_turnover_volumes(session, day=day, run_ids={run_id})
+    if len(rows) != len(expected) or {row['symbol'] for row in rows} != expected:
+        return False
+    needs_repair = False
+    for row in rows:
+        if not valid_daily_ohlcv(row):
+            return False
+        if row['symbol'] not in pending:
+            continue
+        if not row['is_active'] or row['market'] not in ('KOSPI', 'KOSDAQ') or not row['volume']:
+            return False
+        if row['turnover'] == 0:
+            if unpaired.get((run_id, row['symbol'])) == row['volume']:
+                return False
+            needs_repair = True
+            continue
+        # A previous gap fill may already have supplied the verified amount.
+        # The missing-only fixer cannot replace an invalid positive value.
+        if verified_daily_turnover(
+            low=row['low_price'], high=row['high_price'], volume=row['volume'],
+            source_volume=row['volume'], amount=row['turnover'],
+        ) is None:
+            return False
+    if not needs_repair:
+        return True
+
+    service = get_data_gap_fill_service()
+    config = service.config
+    now = service.clock().astimezone(KST)
+    cutoff = min(_MAINTENANCE_END, config.window_end)
+    if not (config.enabled and config.apply and max(_MAINTENANCE_START, config.window_start) < cutoff):
+        return False
+    sessions = service.prior_sessions(now.date())
+    if market_date not in sessions:
+        return False
+    # After today's window, leave room for one more close before handing off.
+    if now.time() >= cutoff and len(sessions) == config.lookback_trading_days and sessions[0] == market_date:
+        return False
+    try:
+        service.finality_validator(day, operation='data gap fill')
+    except ValueError:
+        return False
+    return True
 
 
 def detect_turnover_incomplete(market_date: str) -> Gap | None:
