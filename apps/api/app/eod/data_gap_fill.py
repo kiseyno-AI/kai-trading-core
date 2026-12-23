@@ -395,14 +395,16 @@ def covers_turnover_retry(
     service = get_data_gap_fill_service()
     config = service.config
     now = service.clock().astimezone(KST)
+    start = max(_MAINTENANCE_START, config.window_start)
     cutoff = min(_MAINTENANCE_END, config.window_end)
-    if not (config.enabled and config.apply and max(_MAINTENANCE_START, config.window_start) < cutoff):
+    if not (config.enabled and config.apply and start < cutoff):
         return False
     sessions = service.prior_sessions(now.date())
     if market_date not in sessions:
         return False
-    # After today's window, leave room for one more close before handing off.
-    if now.time() >= cutoff and len(sessions) == config.lookback_trading_days and sessions[0] == market_date:
+    # The isolated maintenance worker may already have run once its window opens.
+    # Reserve one more close if we cannot rely on today's pass.
+    if now.time() >= start and len(sessions) == config.lookback_trading_days and sessions[0] == market_date:
         return False
     try:
         service.finality_validator(day, operation='data gap fill')

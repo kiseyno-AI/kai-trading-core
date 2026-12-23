@@ -8,7 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import date, datetime
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from sqlalchemy.orm import Session
@@ -53,16 +53,19 @@ class DetectorSqlTests(unittest.TestCase):
                 bars.append(symbol.symbol)
 
         def check():
-            with patch.object(gap_fill, 'get_data_gap_fill_service') as get:
-                service = get.return_value
-                service.prior_sessions.side_effect = lambda today: gap_fill.DataGapFillService.prior_sessions(
-                    service, today,
-                )
-                service.config = gap_fill.GapFillConfig(enabled=True, apply=True)
-                service.clock.return_value = datetime(2099, 10, 6, 5, tzinfo=gap_fill.KST)
-                service.sessions_loader.return_value = [D1.isoformat()]
+            session = Session.object_session(run)
+            assert session is not None
+            clock = Mock(return_value=datetime(2099, 10, 6, 5, tzinfo=gap_fill.KST))
+            sessions = Mock(return_value=[D1.isoformat()])
+            validate = Mock()
+            service = gap_fill.DataGapFillService(
+                config=gap_fill.GapFillConfig(enabled=True, apply=True),
+                sessions_loader=sessions, detectors={}, fixers={}, finality_validator=validate, clock=clock,
+            )
+            with patch.object(gap_fill, 'get_data_gap_fill_service', return_value=service):
 
                 def covered(run_id=run.id):
+                    session.flush()
                     return gap_fill.covers_turnover_retry(
                         market_date=D1.isoformat(), run_id=run_id,
                         expected=set(bars), pending={bars[-1]},
@@ -72,9 +75,9 @@ class DetectorSqlTests(unittest.TestCase):
                 [(stock, bar)] = pending_rows
                 bar.turnover = 10_000
                 self.assertTrue(covered())
-                service.sessions_loader.return_value = []
+                sessions.return_value = []
                 self.assertTrue(covered())  # verified after the lookback window
-                service.sessions_loader.return_value = [D1.isoformat()]
+                sessions.return_value = [D1.isoformat()]
                 bar.turnover = 1
                 self.assertFalse(covered())
                 bar.turnover = 0
@@ -88,20 +91,25 @@ class DetectorSqlTests(unittest.TestCase):
                 run.run_metadata = {'turnover_unpaired_by_date': {D1.isoformat(): {stock.symbol: 100}}}
                 self.assertFalse(covered())
                 run.run_metadata = {}
-                service.clock.return_value = datetime(2099, 10, 6, 18, tzinfo=gap_fill.KST)
+                clock.return_value = datetime(2099, 10, 10, 18, tzinfo=gap_fill.KST)
+                self.assertEqual(service._not_due_reason(clock()), 'not_a_trading_day')
+                self.assertTrue(covered())  # weekend, more sessions left for repair
                 service.config = gap_fill.GapFillConfig(enabled=True, apply=True, lookback_trading_days=1)
+                for hour in (16, 18):
+                    clock.return_value = datetime(2099, 10, 6, hour, 1, tzinfo=gap_fill.KST)
+                    self.assertFalse(covered())
+                clock.return_value = datetime(2099, 10, 6, 5, tzinfo=gap_fill.KST)
+                self.assertTrue(covered())
+                validate.side_effect = ValueError('not final')
                 self.assertFalse(covered())
-                service.clock.return_value = datetime(2099, 10, 6, 5, tzinfo=gap_fill.KST)
-                service.finality_validator.side_effect = ValueError('not final')
-                self.assertFalse(covered())
-                service.finality_validator.side_effect = None
+                validate.side_effect = None
                 bars.append('missing')
                 self.assertFalse(covered())
                 bars.pop()
-                service.sessions_loader.return_value = []
+                sessions.return_value = []
                 self.assertFalse(covered())
                 service.config = gap_fill.GapFillConfig(enabled=True, apply=False)
-                service.sessions_loader.return_value = [D1.isoformat()]
+                sessions.return_value = [D1.isoformat()]
                 self.assertFalse(covered())
 
         self._with_session(setup, check)
