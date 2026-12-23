@@ -5654,6 +5654,126 @@ class PykrxBackfillServiceTests(TestCase):
         )
         refetch_snapshot.assert_not_called()
 
+    def _run_turnover_retry(self, *, eligible=True, corrupt=False, failed=False, unpaired=False):
+        from app.eod.pykrx_pipeline_runner import (
+            _build_exact_scope_outcome, _build_pykrx_invocation_scope_proof,
+        )
+
+        service = PykrxBackfillService()
+        codes = ['005930', '472220']
+        symbols = [PykrxSymbol(code, 'KOSPI', code) for code in codes]
+        metadata = {
+            'mode': 'daily_auto', 'markets': ['KOSPI'], 'limited_run': False,
+            'requested_symbols': codes, 'turnover_invalid_symbols': ['472220'],
+            'turnover_invalid_symbols_count': 1, 'failed_symbols': [], 'unattempted_symbols': [],
+            'universe_snapshot': _stored_daily_universe_snapshot(symbols),
+            **_build_pykrx_invocation_scope_proof(codes),
+            'followup_admission_scope_outcome': _build_exact_scope_outcome(
+                manifest_version='auto_eod_followup_admission_scope_outcomes_v1',
+                selected_symbols=codes, successful_symbols=codes, retry_debt_symbols=[],
+            ),
+        }
+        parent = {
+            'id': 7, 'market': 'KRX', 'source': 'pykrx', 'trigger': 'auto_close_scheduler',
+            'trade_date': '2026-04-03', 'status': 'completed_with_errors',
+            'symbols_total': 2, 'symbols_succeeded': 2, 'symbols_failed': 0,
+            'run_metadata': metadata,
+        }
+        if corrupt:
+            metadata['invocation_scope_sha256'] = 'invalid'
+        if unpaired:
+            metadata['turnover_unpaired_by_date'] = {parent['trade_date']: {'472220': 100}}
+        if failed:
+            metadata['failed_symbols'] = ['005930']
+            parent.update(symbols_succeeded=1, symbols_failed=1)
+        with (
+            patch.object(service, 'resolve_latest_trade_date', return_value=parent['trade_date']),
+            patch('app.eod.pykrx_backfill.advisory_eod_collection_lock', return_value=_lock()),
+            patch('app.eod.pykrx_backfill.load_latest_eod_collection_run', return_value=parent),
+            patch.object(service, 'reconcile_latest_daily_run_status', return_value=parent),
+            patch('app.eod.pykrx_backfill.count_eod_collection_runs', return_value=1),
+            patch('app.eod.pykrx_backfill.load_eod_run_persisted_symbols', return_value=codes[1:] if failed else codes),
+            patch('app.eod.data_gap_fill.covers_turnover_retry', return_value=eligible) as coverage,
+            patch.object(service, '_resume_auto_daily_followups_if_due', return_value=None) as resume,
+            patch.object(service, '_run_market_data_pipeline', return_value={'status': 'completed'}) as run,
+        ):
+            if isinstance(eligible, Exception):
+                coverage.side_effect = eligible
+            result = service.run_daily_pipeline_if_due(
+                market_date=parent['trade_date'], trigger='auto_close_scheduler',
+                point_in_time_recovery=True,
+            )
+        self.assertEqual(metadata['turnover_invalid_symbols'], ['472220'])
+        return result, run, resume, coverage
+
+    def test_turnover_retry_does_not_reopen_verified_siblings(self) -> None:
+        result, run, resume, coverage = self._run_turnover_retry()
+        run.assert_not_called()
+        self.assertEqual(result['reason'], 'already_completed_with_errors')
+        coverage.assert_called_once()
+        resume.assert_called_once()
+        kwargs = resume.call_args.kwargs
+        self.assertEqual(kwargs['latest_eod_run']['id'], 7)
+        self.assertTrue(kwargs['numeric_only'])
+        self.assertTrue(kwargs['turnover_gap_fill'])
+        self.assertEqual(kwargs['latest_eod_run']['run_metadata']['turnover_invalid_symbols'], ['472220'])
+
+    def test_turnover_retry_requires_valid_proof_and_available_gap_fill(self) -> None:
+        for options in ({'eligible': False}, {'corrupt': True}, {'failed': True}, {'unpaired': True}):
+            with self.subTest(options=options):
+                _, run, resume, _ = self._run_turnover_retry(**options)
+                resume.assert_not_called()
+                self.assertEqual(
+                    {s.symbol for s in run.call_args.kwargs['symbols_override']},
+                    {'005930', '472220'} if options.get('failed') else {'472220'},
+                )
+
+    def test_turnover_proof_read_error_cannot_expand_the_retry(self) -> None:
+        result, run, resume, _ = self._run_turnover_retry(eligible=TimeoutError())
+        self.assertEqual(result['reason'], 'followup_recovery_state_unavailable')
+        run.assert_not_called()
+        resume.assert_not_called()
+
+    def test_turnover_handoff_preserves_only_exact_numeric_stage_debt(self) -> None:
+        service = PykrxBackfillService()
+        day = '2026-04-03'
+        parent, debt, eod = _residual_debt_terminal_progression_fixture(
+            factor_cohort=['005930'], residual_symbol='472220', market_date=day,
+        )
+        eod['run_metadata']['turnover_invalid_symbols'] = ['005930']
+        parent['stages']['fundamentals_daily_refresh'] = {'status': 'partial'}
+        parent['stages']['signal_features'] = {'status': 'completed'}
+        debt['pending_by_stage'].pop('signal_features')
+        with (
+            patch('app.eod.pykrx_backfill._current_krx_calendar_date', return_value=date(2026, 4, 4)),
+            patch('app.eod.pykrx_backfill.daily_pipeline_run_state_service.get_latest_run_for_context',
+                  return_value=parent),
+            patch('app.eod.pykrx_backfill.daily_pipeline_run_state_service.count_runs', return_value=0),
+            patch('app.eod.pykrx_backfill._resolve_followup_stage_debt_state', return_value={
+                'required': True, 'ready': True, 'state': debt, 'source': 'persisted_stage_debt',
+            }),
+            patch.object(service, '_persist_followup_stage_debt_state', return_value={'updated': True}),
+            patch('app.eod.pykrx_backfill._resolve_dart_followup_recovery_scope',
+                  return_value={'required': False, 'ready': False}),
+            patch('app.eod.daily_pipeline_stages.daily_pipeline_stage_service.run',
+                  side_effect=RuntimeError('test dispatch boundary')) as dispatch,
+        ):
+            def resume():
+                return service._resume_auto_daily_followups_if_due(
+                    market_date=day, latest_available_trade_date=day, latest_eod_run=eod,
+                    markets=('KOSPI',), point_in_time_recovery=True, numeric_only=True,
+                    turnover_gap_fill=True,
+                )
+            with self.assertRaisesRegex(RuntimeError, 'test dispatch boundary'):
+                resume()
+            debt['pending_by_stage']['fundamentals_daily_refresh'] = ['005930', '472220']
+            debt['successful_by_stage'].clear()
+            blocked = resume()
+            self.assertEqual(blocked['reason'], 'followup_recovery_scope_unavailable', blocked.get('followup_recovery'))
+        dispatch.assert_called_once()
+        self.assertEqual(dispatch.call_args.kwargs['symbols'], ['472220'])
+        self.assertEqual(dispatch.call_args.kwargs['stages'], ['fundamentals_daily_refresh'])
+
     def test_metadata_less_retry_inherits_persisted_exact_membership_scope(
         self,
     ) -> None:

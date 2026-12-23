@@ -6,9 +6,9 @@ Every test uses far-future dates inside a transaction that is rolled back.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from sqlalchemy.orm import Session
@@ -18,6 +18,7 @@ from app.db_models import (
     DailyMarketParticipationContext,
     DailyPriceBar,
     DailySignalFeature,
+    EODCollectionRun,
     Symbol,
 )
 from app.eod import data_gap_fill as gap_fill
@@ -31,6 +32,88 @@ def _code() -> str:
 
 
 class DetectorSqlTests(unittest.TestCase):
+    def test_scheduled_turnover_repair_requires_owned_complete_active_bars(self) -> None:
+        run = EODCollectionRun(trade_date=D1, source='pykrx')
+        bars = []
+        pending_rows = []
+
+        def setup(session):
+            session.add(run)
+            session.flush()
+            for amount in (10_000, 0):
+                symbol = self._symbol(session)
+                row = DailyPriceBar(
+                    symbol_id=symbol.id, trade_date=D1, eod_run_id=run.id, open_price=100,
+                    high_price=110, low_price=90, close_price=105, volume=100, turnover=amount,
+                    source='pykrx',
+                )
+                session.add(row)
+                if not amount:
+                    pending_rows.append((symbol, row))
+                bars.append(symbol.symbol)
+
+        def check():
+            session = Session.object_session(run)
+            assert session is not None
+            clock = Mock(return_value=datetime(2099, 10, 6, 5, tzinfo=gap_fill.KST))
+            sessions = Mock(return_value=[D1.isoformat()])
+            validate = Mock()
+            service = gap_fill.DataGapFillService(
+                config=gap_fill.GapFillConfig(enabled=True, apply=True),
+                sessions_loader=sessions, detectors={}, fixers={}, finality_validator=validate, clock=clock,
+            )
+            with patch.object(gap_fill, 'get_data_gap_fill_service', return_value=service):
+
+                def covered(run_id=run.id):
+                    session.flush()
+                    return gap_fill.covers_turnover_retry(
+                        market_date=D1.isoformat(), run_id=run_id,
+                        expected=set(bars), pending={bars[-1]},
+                    )
+                self.assertTrue(covered())
+                self.assertFalse(covered(run.id + 1))
+                [(stock, bar)] = pending_rows
+                bar.turnover = 10_000
+                self.assertTrue(covered())
+                sessions.return_value = []
+                self.assertTrue(covered())  # verified after the lookback window
+                sessions.return_value = [D1.isoformat()]
+                bar.turnover = 1
+                self.assertFalse(covered())
+                bar.turnover = 0
+                stock.is_active = False
+                self.assertFalse(covered())
+                stock.is_active = True
+                stock.market = 'KONEX'
+                self.assertFalse(covered())
+                stock.market = 'KOSDAQ'
+                self.assertTrue(covered())
+                run.run_metadata = {'turnover_unpaired_by_date': {D1.isoformat(): {stock.symbol: 100}}}
+                self.assertFalse(covered())
+                run.run_metadata = {}
+                clock.return_value = datetime(2099, 10, 10, 18, tzinfo=gap_fill.KST)
+                self.assertEqual(service._not_due_reason(clock()), 'not_a_trading_day')
+                self.assertTrue(covered())  # weekend, more sessions left for repair
+                service.config = gap_fill.GapFillConfig(enabled=True, apply=True, lookback_trading_days=1)
+                for hour in (16, 18):
+                    clock.return_value = datetime(2099, 10, 6, hour, 1, tzinfo=gap_fill.KST)
+                    self.assertFalse(covered())
+                clock.return_value = datetime(2099, 10, 6, 5, tzinfo=gap_fill.KST)
+                self.assertTrue(covered())
+                validate.side_effect = ValueError('not final')
+                self.assertFalse(covered())
+                validate.side_effect = None
+                bars.append('missing')
+                self.assertFalse(covered())
+                bars.pop()
+                sessions.return_value = []
+                self.assertFalse(covered())
+                service.config = gap_fill.GapFillConfig(enabled=True, apply=False)
+                sessions.return_value = [D1.isoformat()]
+                self.assertFalse(covered())
+
+        self._with_session(setup, check)
+
     def _with_session(self, setup, check):
         with engine.connect() as connection:
             transaction = connection.begin()
@@ -173,8 +256,6 @@ class DetectorSqlTests(unittest.TestCase):
         )
 
     def test_only_verified_session_differences_avoid_gap_fill(self) -> None:
-        from app.db_models import EODCollectionRun
-
         def setup(session):
             for proof_day, volume in ((D1, 100), (D1, 101), (D2, 100)):
                 symbol = self._symbol(session)

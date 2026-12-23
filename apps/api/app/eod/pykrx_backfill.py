@@ -107,6 +107,7 @@ from app.eod.pykrx_pipeline_runner import (
     NON_DART_FACTOR_FOLLOWUP_STAGE_IDS,
     POINT_IN_TIME_RECOVERY_BOUNDARY_TRIGGERS,
     PykrxPipelineDependencies,
+    _build_pykrx_invocation_scope_proof,
     _validated_exact_scope_outcome,
     _is_canonical_point_in_time_current_only_skip,
     resolve_point_in_time_recovery,
@@ -2375,6 +2376,54 @@ def _validated_followup_admitted_symbols(
         return None
     successful_symbols = list(partition['successful_stock_codes'])
     return successful_symbols or None
+
+
+def _turnover_only_gap_fill(run: Mapping[str, Any], *, market_date: str, markets: Sequence[str]) -> bool:
+    """A verified full close must remain the parent for later stage recovery."""
+    from app.eod.data_gap_fill import covers_turnover_retry
+
+    metadata = run.get('run_metadata')
+    if not isinstance(metadata, Mapping):
+        return False
+    pending = metadata.get('turnover_invalid_symbols')
+    if not (
+        isinstance(pending, list) and pending and all(isinstance(s, str) for s in pending)
+        and len(set(pending)) == len(pending) == metadata.get('turnover_invalid_symbols_count')
+        and type(run.get('id')) is int and run['id'] > 0
+        and run.get('trade_date') == market_date and run.get('market') == 'KRX'
+        and run.get('source') == 'pykrx' and run.get('trigger') == 'auto_close_scheduler'
+        and run.get('status') == 'completed_with_errors' and run.get('symbols_failed') == 0
+        and metadata.get('mode') == 'daily_auto' and metadata.get('limited_run') is False
+        and not any(metadata.get(key) for key in (
+            'failed_symbols', 'failed_symbols_count', 'unattempted_symbols',
+            'unattempted_symbols_count', 'price_retry_symbols', 'retry',
+        ))
+    ):
+        return False
+    unpaired = metadata.get('turnover_unpaired_by_date') or {}
+    if not isinstance(unpaired, Mapping):
+        return False
+    other_volumes = unpaired.get(market_date, {})
+    if not isinstance(other_volumes, Mapping) or set(pending).intersection(other_volumes):
+        return False
+    membership = _validated_frozen_daily_membership_evidence(
+        metadata, markets=markets, expected_market_date=market_date,
+    )
+    admitted = _validated_followup_admitted_symbols(metadata)
+    if not membership or not admitted or set(admitted) != membership[0]:
+        return False
+    symbols, _ = membership
+    requested = metadata.get('requested_symbols')
+    if not (
+        isinstance(requested, list) and all(isinstance(s, str) for s in requested)
+        and len(requested) == len(admitted) == run.get('symbols_total') == run.get('symbols_succeeded')
+        and set(requested) == symbols and set(pending) <= symbols
+    ):
+        return False
+    proof = _build_pykrx_invocation_scope_proof(requested)
+    return all(metadata.get(k) == v for k, v in proof.items()) and covers_turnover_retry(
+        market_date=market_date, run_id=run['id'], expected=symbols, pending=set(pending),
+    )
 
 
 def _interrupted_technical_primary(
@@ -8158,6 +8207,7 @@ class PykrxBackfillService:
         point_in_time_recovery: bool = False,
         provider_admission_fence_owned: bool = False,
         numeric_only: bool = False,
+        turnover_gap_fill: bool = False,
     ) -> dict | None:
         """Resume proven post-collection gaps within the permitted stage list."""
 
@@ -8211,7 +8261,7 @@ class PykrxBackfillService:
             if point_in_time_recovery
             else None
         )
-        price_retry_symbols = set(
+        price_retry_symbols: set[str] = set() if turnover_gap_fill else set(
             self._metadata_retry_symbol_codes(latest_eod_run)
         )
         downstream_retry_symbols = [
@@ -10493,19 +10543,23 @@ class PykrxBackfillService:
             stage_id in AUTO_DAILY_FOLLOWUP_STAGE_ORDER
             for stage_id in incomplete_stages
         )
+        exact_retry = False
         if early_recovery_scope is not None:
             recovery_symbols = list(early_recovery_scope['retry_debt_stock_codes'])
+            exact_retry = True
         elif market_risk_recovery_scope_outcome is not None:
             # Generic restart debt can also cover unfinished sibling stages.
             recovery_symbols = list(
                 market_risk_recovery_scope_outcome['retry_debt_stock_codes']
             )
+            exact_retry = True
         elif stage_debt_terminal_progression:
             recovery_symbols = list(
                 stage_debt_terminal_progression_symbols
             )
         elif stage_debt_request is not None:
             recovery_symbols = list(stage_debt_request[1])
+            exact_retry = True
         elif terminal_continuation_in_place:
             recovery_symbols = _dedupe_symbol_codes(
                 run_metadata.get('symbols') or []
@@ -10540,6 +10594,7 @@ class PykrxBackfillService:
             and dart_recovery_scope.get('ready') is True
         ):
             recovery_symbols = list(dart_recovery_scope['symbols'])
+            exact_retry = True
         elif (
             point_in_time_recovery
             and upstream_admission_rebuild_pending
@@ -10668,6 +10723,15 @@ class PykrxBackfillService:
             not recovery_stages or not AUTO_NUMERIC_RECOVERY_STAGES.issuperset(recovery_stages)
         ):
             raise ValueError('Automatic recovery requires an explicit numeric stage scope')
+        if turnover_gap_fill and not (
+            numeric_only and exact_retry and recovery_symbols
+            and set(recovery_symbols) < set(latest_eod_metadata['requested_symbols'])
+        ):
+            # An amount gap cannot authorize an implicit or market-wide rebuild.
+            return build_daily_skip_result(
+                reason='followup_recovery_scope_unavailable', market_date=market_date,
+                latest_available_trade_date=latest_available_trade_date, existing_run=latest_eod_run,
+            )
         if numeric_only and preopen_rebuild_stages and should_skip_point_in_time_current_only_stage(
             stage_id=preopen_rebuild_stages[0], market_date=market_date,
             closed_session_recovery=numeric_only and provider_admission_fence_owned,
@@ -12126,6 +12190,22 @@ class PykrxBackfillService:
                         latest_metadata,
                         fallback=markets,
                     )
+                # A replacement EOD would hide the original stage evidence and
+                # incorrectly turn every persisted sibling into retry debt.
+                turnover_gap_fill = False
+                if trigger == 'auto_close_scheduler' and point_in_time_recovery and metadata_retry_symbols:
+                    try:
+                        turnover_gap_fill = _turnover_only_gap_fill(
+                            latest_run, market_date=market_date_iso, markets=markets,
+                        )
+                    except Exception as exc:  # Never widen the retry after an evidence read failure.
+                        logger.warning('Turnover eligibility unavailable for %s (%s)', market_date_iso, type(exc).__name__)
+                        return build_daily_skip_result(
+                            reason='followup_recovery_state_unavailable', market_date=market_date_iso,
+                            latest_available_trade_date=latest_trade_date, existing_run=latest_run,
+                        )
+                if turnover_gap_fill:
+                    metadata_retry_symbols = []
                 collection_is_terminal = bool(
                     (
                         latest_status == 'completed'
@@ -12178,6 +12258,7 @@ class PykrxBackfillService:
                         point_in_time_recovery=point_in_time_recovery,
                         provider_admission_fence_owned=True,
                         numeric_only=True,
+                        turnover_gap_fill=turnover_gap_fill,
                     )
                     recovery_exhausted = bool(
                         recovery_result is not None
