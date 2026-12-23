@@ -6787,6 +6787,7 @@ class AgentContextReadService:
         fs_div: str | None = None,
         disclosures_limit: int = 5,
         knowledge_cutoff_at: datetime | str | None = None,
+        legacy_fundamentals_order: bool = False,
     ) -> dict[str, Any]:
         normalized_symbols = _normalize_symbols(symbols)
         normalized_market_date = market_date if isinstance(market_date, date) else date.fromisoformat(market_date)
@@ -7022,6 +7023,7 @@ class AgentContextReadService:
                 fs_div=normalized_fs_div,
                 captured_before=external_news_knowledge_cutoff_at,
                 receipt_date_to=normalized_market_date,
+                **({'legacy_fundamentals_order': True} if legacy_fundamentals_order else {}),
             ) if dart_symbols else []
         except SQLAlchemyError:
             dart_storage_unavailable = True

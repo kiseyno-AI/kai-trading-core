@@ -17,7 +17,7 @@ from app.db_models import (
     DartFundamentalsRow,
     DartFundamentalsSnapshot,
 )
-from app.dart.service import classify_disclosure_event
+from app.dart.service import REPORT_CODE_METADATA, classify_disclosure_event
 from app.market.symbol_codes import is_canonical_krx_short_code
 
 
@@ -1514,6 +1514,7 @@ class DartFundamentalsRepository:
         captured_before: datetime | str | None = None,
         receipt_date_to: date | None = None,
         session: Any | None = None,
+        legacy_fundamentals_order: bool = False,
     ) -> list[dict[str, Any]]:
         return self._list_stored_fundamentals(
             stock_codes=stock_codes,
@@ -1522,6 +1523,7 @@ class DartFundamentalsRepository:
             receipt_date_to=receipt_date_to,
             include_statement_rows=False,
             session=session,
+            legacy_fundamentals_order=legacy_fundamentals_order,
         )
 
     def _list_stored_fundamentals(
@@ -1533,6 +1535,7 @@ class DartFundamentalsRepository:
         receipt_date_to: date | None,
         include_statement_rows: bool,
         session: Any | None = None,
+        legacy_fundamentals_order: bool = False,
     ) -> list[dict[str, Any]]:
         if not stock_codes:
             return []
@@ -1574,7 +1577,7 @@ class DartFundamentalsRepository:
             snapshot_rows = active_session.execute(
                 stmt.order_by(
                     DartFundamentalsSnapshot.stock_code.asc(),
-                    DartDisclosureEvent.receipt_date.desc(),
+                    DartDisclosureEvent.receipt_date.desc().nullsfirst(),
                     DartDisclosureEvent.rcept_no.desc(),
                     case(
                         (DartFundamentalsSnapshot.fs_div == requested_fs_div, 0),
@@ -1601,6 +1604,27 @@ class DartFundamentalsRepository:
                 selected_periods.add(period_key)
                 selected_snapshot_rows.append((snapshot, event))
             snapshot_rows = selected_snapshot_rows
+            if not include_statement_rows and not legacy_fundamentals_order:
+                # PostgreSQL puts undated direct captures first on DESC. Keep
+                # each period's canonical winner, then compare reporting periods
+                # only for issuers with such captures, before loading details.
+                undated = {
+                    snapshot.stock_code for snapshot, event in snapshot_rows
+                    if event.receipt_date is None
+                }
+                if undated:
+                    def summary_order(row):
+                        snapshot, _event = row
+                        code = snapshot.stock_code
+                        if code not in undated:
+                            return code, 0, 0
+                        month = snapshot.period_end_month
+                        if month is None:
+                            meta = REPORT_CODE_METADATA.get(snapshot.report_code, {})
+                            month = 3 * int(meta.get('quarter') or 0)
+                        return code, -snapshot.business_year, -month
+
+                    snapshot_rows.sort(key=summary_order)
 
             snapshot_ids = [snapshot.id for snapshot, _event in snapshot_rows]
             detail_snapshot_ids = snapshot_ids

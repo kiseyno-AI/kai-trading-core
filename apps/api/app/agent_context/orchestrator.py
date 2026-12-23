@@ -174,6 +174,7 @@ OPENCLAW_MODEL_IDENTITY_OBSERVATION_RETRY_DELAYS_SECONDS = (0.05, 0.1, 0.2)
 # Both audited layouts retain the same session identity columns and semantics.
 OPENCLAW_AGENT_SQLITE_SCHEMA_VERSIONS = frozenset({25, 38})
 PERSISTED_SNAPSHOT_JSON_MAX_BYTES = 1024 * 1024
+FUNDAMENTALS_ORDER = 'mixed_capture_period_v1'
 POST_DECISION_NEWS_SCAN_LIMIT = 50
 _OPENCLAW_SESSION_REGISTRY_OBSERVATION_LOCK = threading.Lock()
 _MAX_OPENCLAW_RATE_LIMIT_COOLDOWN_SECONDS = 7 * 24 * 60 * 60
@@ -3823,6 +3824,7 @@ class AgentFeedbackOrchestrator:
         revalidate_post_decision_material_context: bool = False,
         post_decision_check_at: datetime | None = None,
         apply_entry_economics: bool | None = None,
+        legacy_fundamentals_order: bool = False,
     ) -> dict[tuple[str, str], dict[str, Any]]:
         symbols = _normalize_requested_symbols(
             [str(item.get('symbol') or '') for item in source_items]
@@ -3849,6 +3851,7 @@ class AgentFeedbackOrchestrator:
                 fs_div=fs_div,
                 disclosures_limit=disclosures_limit,
                 knowledge_cutoff_at=source_knowledge_cutoff_at,
+                **({'legacy_fundamentals_order': True} if legacy_fundamentals_order else {}),
             )
             refreshed_by_symbol = {
                 str(item.get('symbol') or '').strip().upper(): item
@@ -4903,6 +4906,12 @@ class AgentFeedbackOrchestrator:
                 }
                 continue
 
+            if revalidation_request.get('fundamentals_order', FUNDAMENTALS_ORDER) != FUNDAMENTALS_ORDER:
+                validation_by_snapshot_id[snapshot_id] = {
+                    'status': 'invalid',
+                    'reason': 'unsupported_fundamentals_order',
+                }
+                continue
             if (
                 durable_generation.get('schema_version')
                 != 'durable_decider_input_generation_v1'
@@ -5000,6 +5009,8 @@ class AgentFeedbackOrchestrator:
                 continue
             group_material = {
                 'decision_run_id': decision_run_id,
+                # Unversioned decisions must reproduce the original input hash.
+                'legacy_fundamentals_order': 'fundamentals_order' not in revalidation_request,
                 'fs_div': revalidation_request.get('fs_div'),
                 'disclosures_limit': disclosures_limit,
                 'source_context_scope_symbols': revalidation_request[
@@ -5059,6 +5070,7 @@ class AgentFeedbackOrchestrator:
                             'eligibility_scope_symbols'
                         ],
                         apply_entry_economics=material['apply_entry_economics'],
+                        legacy_fundamentals_order=material['legacy_fundamentals_order'],
                         fs_div=material['fs_div'],
                         disclosures_limit=material['disclosures_limit'],
                         allow_current_run_feedback=True,
@@ -5413,6 +5425,7 @@ class AgentFeedbackOrchestrator:
             )
             payload['source_revalidation_request'] = {
                 'schema_version': 'decider_source_revalidation_request_v1',
+                'fundamentals_order': FUNDAMENTALS_ORDER,
                 'candidate_selection_rule': CANDIDATE_ENTRY_ECONOMICS_RULE if apply_entry_economics else None,
                 'source_context_scope_symbols': list(
                     source_context_scope_symbols

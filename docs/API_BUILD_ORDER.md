@@ -558,6 +558,7 @@ agent-sized plans remain compatible. See [quantity planning](CORE_QUANTITY_SIZIN
 - For manual reruns after an EOD capture, use `python3.11 -m app.eod.action_summaries --market-date YYYY-MM-DD` from `apps/api`.
 
 ## Agent context read-layer notes
+- For issuers with undated DART backfills, the symbol-day summary expands the newest eligible reporting period after selecting one canonical snapshot per period. Stored decision requests record the ordering in `source_revalidation_request.fundamentals_order`. Revalidation reproduces the original ordering for unversioned requests and rejects unknown versions.
 - `GET /agent-context/symbol-day` is the current machine-consumption read layer for symbol/day analysis. It does not rank names or emit final trading decisions.
 - The route aggregates persisted symbol metadata, same-day technical snapshot, same-day deterministic action summary, same-day KIS ranking signal features, latest stored DART fundamentals summary, and recent disclosure events up to the requested `market_date`.
 - The payload now also standardizes market-session metadata around the requested date. Top-level, summary, and per-item `market_session` blocks expose `requested_date`, `current_calendar_date`, `latest_valid_trading_date`, `status`, `is_trading_day`, `intraday_data_expected`, `quote_data_expected`, and `recommendation_basis`.
