@@ -11,7 +11,7 @@ The source paths in this reference are under `apps/api/app/`. The numbered order
 ## 2. pykrx_universe_refresh
 
 - **Input and output** — Requested markets and current listing/master data. Refreshes active `symbols` for PyKRX collection. An explicit symbol limit is an operator scope and does not prove full-market coverage.
-- **Completion and blocking** — Compare requested markets against the authoritative returned membership. An empty or incomplete required market is a real admission block. The historical path requires point-in-time membership rather than a current-universe shortcut.
+- **Completion and blocking** — Check the actual codes even when counts match. Full scheduled refresh waits for the session's PyKRX membership across all requested markets before creating an EOD run. A preflight delay leaves existing symbols intact. The KIS master fallback remains available for manual current-universe refresh. Historical collection requires point-in-time membership.
 - **Trace** — `eod/pykrx_backfill.py::refresh_recent_universe` and the membership logic in `eod/market_membership.py`. Check the collection run's recorded authority and membership hash.
 
 ## 3. price_collection
