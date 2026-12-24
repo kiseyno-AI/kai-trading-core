@@ -1036,6 +1036,7 @@ class DailyPiotroskiPointInTimeInputsTests(unittest.TestCase):
         self.assertEqual(result['successful_stock_codes'], ['005930'])
         self.assertEqual(result['retry_debt_stock_codes'], [])
         self.assertEqual(result['terminal_not_applicable_stock_codes'], ['005935', '28513K', '33626K'])
+        self.assertEqual(result['preferred_not_applicable_stock_codes'], ['005935', '28513K', '33626K'])
         self.assertEqual(publish.call_args.kwargs['exact_symbols'], selected)
 
     def test_preferred_only_scope_is_not_applicable_without_financial_inputs(self) -> None:

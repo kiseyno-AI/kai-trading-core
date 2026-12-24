@@ -114,7 +114,7 @@ from app.eod.pykrx_pipeline_runner import (
     should_skip_point_in_time_current_only_stage,
 )
 from app.market.clock import get_market_state
-from app.market.daily_bar import daily_bar_integer
+from app.market.daily_bar import daily_bar_integer, valid_daily_ohlcv, verified_daily_turnover
 from app.market.session import latest_krx_trading_date
 from app.eod.technical_snapshots import daily_technical_snapshot_service
 from app.signals.daily_signal_features import daily_signal_feature_service
@@ -593,6 +593,24 @@ def _coerce_pykrx_ticker_name(value: object, *, ticker: str) -> str:
 def _get_market_ohlcv_by_date(start_date: str, end_date: str, symbol: str):
     getter = getattr(stock, 'get_market_ohlcv_by_date', None) or getattr(stock, 'get_market_ohlcv')
     return _call_pykrx(getter, start_date, end_date, symbol)
+
+
+def _can_reuse_market_frame(frame: Any) -> bool:
+    """Allow the normal market fetch if the listing frame lacks usable prices."""
+    fields = ['시가', '고가', '저가', '종가', '거래량', '거래대금']
+    if not frame.columns.is_unique or not set(fields).issubset(frame.columns):
+        return False
+    for opening, high, low, close, volume, amount in frame[fields].itertuples(index=False, name=None):
+        if not valid_daily_ohlcv(dict(
+            open_price=opening, high_price=high, low_price=low,
+            close_price=close, volume=volume, turnover=amount,
+        )):
+            return False
+        if daily_bar_integer(volume) and verified_daily_turnover(
+            low=low, high=high, volume=volume, source_volume=volume, amount=amount,
+        ) is None:
+            return False
+    return True
 
 
 def _get_market_ohlcv_by_ticker(trade_date: str, market: str):
@@ -7078,14 +7096,23 @@ class PykrxBackfillService:
         limit: int | None = None,
         end_date: str | None = None,
         allow_master_fallback: bool = True,
+        market_frames: dict[tuple[str, str], Any] | None = None,
     ) -> dict:
         latest_trade_date = self.resolve_latest_trade_date(end_date=end_date)
         as_of_date = latest_trade_date.replace('-', '')
+        if market_frames is not None and (
+            allow_master_fallback or not end_date or as_of_date != _normalize_yyyymmdd(end_date)
+        ):
+            raise RuntimeError(
+                'PyKRX universe snapshot is incomplete for requested markets: '
+                'no exact trading session.'
+            )
         pykrx_snapshot = self._fetch_pykrx_market_universe(
             as_of_date=as_of_date,
             markets=markets,
             limit=limit,
             allow_master_fallback=allow_master_fallback,
+            market_frames=market_frames,
         )
         items = pykrx_snapshot['symbols']
         universe_source = pykrx_snapshot['universe_source']
@@ -7126,6 +7153,7 @@ class PykrxBackfillService:
         markets: Sequence[str],
         limit: int | None = None,
         allow_master_fallback: bool = True,
+        market_frames: dict[tuple[str, str], Any] | None = None,
     ) -> dict:
         items: list[PykrxSymbol] = []
         used_master_fallback = False
@@ -7165,6 +7193,14 @@ class PykrxBackfillService:
             _log_pykrx_fetch('fetch_market_universe', 'started', market=market, as_of_date=as_of_date, limit=limit)
             try:
                 frame = _call_pykrx(stock.get_market_ohlcv_by_ticker, as_of_date, market=market)
+                tickers = self._extract_market_universe_tickers(frame)
+                if market_frames is not None:
+                    codes = set(tickers)
+                    if (
+                        len(codes) != len(frame.index) or len(codes) != len(tickers)
+                        or any(item.symbol in codes for item in items)
+                    ):
+                        raise ValueError('Invalid or duplicate daily market ticker')
             except Exception as exc:
                 logger.warning('pykrx market universe fetch failed for %s on %s: %s', market, as_of_date, exc)
                 _log_pykrx_fetch(
@@ -7202,7 +7238,6 @@ class PykrxBackfillService:
                 if limit and len(items) >= limit:
                     break
                 continue
-            tickers = self._extract_market_universe_tickers(frame)
             if not tickers:
                 logger.warning('pykrx market universe returned no usable tickers for %s on %s', market, as_of_date)
                 _log_pykrx_fetch(
@@ -7238,6 +7273,9 @@ class PykrxBackfillService:
                 if limit and len(items) >= limit:
                     break
                 continue
+            if market_frames is not None and _can_reuse_market_frame(frame):
+                # Index and collected symbols must use the same canonical codes.
+                market_frames[(as_of_date, market)] = frame.set_axis(tickers, axis='index')
             market_status[normalized_market] = 'pykrx_market_ohlcv'
             for ticker in tickers:
                 try:

@@ -894,7 +894,8 @@ class DailyPiotroskiFilterService:
             if normalized_symbols is not None
             else sorted(set(ranking_input_symbols) | preferred_symbols)
         )
-        not_applicable_symbols = sorted(set(selected_scope_symbols) & preferred_symbols)
+        preferred_not_applicable = sorted(set(selected_scope_symbols) & preferred_symbols)
+        not_applicable_symbols = preferred_not_applicable
         applicable_symbols = set(selected_scope_symbols) - preferred_symbols
         missing_input_symbols = sorted(
             applicable_symbols - evaluated_symbols
@@ -1016,6 +1017,7 @@ class DailyPiotroskiFilterService:
             'successful_stock_codes': successful_symbols,
             'retry_debt_stock_codes': retry_debt_symbols,
             'terminal_not_applicable_stock_codes': not_applicable_symbols,
+            'preferred_not_applicable_stock_codes': preferred_not_applicable,
             'scope_outcome_manifest': [
                 {
                     'stock_code': symbol,

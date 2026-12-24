@@ -629,11 +629,12 @@ class AutoPykrxEODScheduler:
                     and self._state.preflight_failure_markets == resolved_markets
                 )
                 failure_count = self._state.preflight_failure_count + 1 if same_failure_scope else 1
-                retry_minutes = min(
-                    _INCOMPLETE_UNIVERSE_RETRY_BASE_MINUTES
-                    * (2 ** min(max(failure_count - 1, 0), 3)),
-                    _INCOMPLETE_UNIVERSE_RETRY_MAX_MINUTES,
-                )
+                # Retry only the current session's membership preflight more
+                # promptly. A missed close cannot run the agent stages later.
+                same_day = not point_in_time_recovery and market_date == datetime.now(KST).date().isoformat()
+                base = 5 if same_day else _INCOMPLETE_UNIVERSE_RETRY_BASE_MINUTES
+                cap = 30 if same_day else _INCOMPLETE_UNIVERSE_RETRY_MAX_MINUTES
+                retry_minutes = min(base * (2 ** min(failure_count - 1, 3)), cap)
                 self._state.preflight_failure_market_date = market_date
                 self._state.preflight_failure_markets = resolved_markets
                 self._state.preflight_failure_count = failure_count

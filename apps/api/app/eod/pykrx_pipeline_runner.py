@@ -2508,6 +2508,14 @@ def _required_provider_blocked_result(
     )
 
 
+def _proven_preferred_exclusions(result: Mapping[str, Any], invoked: Sequence[str]) -> list[str]:
+    return sorted(
+        set(result.get('preferred_not_applicable_stock_codes') or ())
+        & set(result.get('terminal_not_applicable_stock_codes') or ())
+        & set(invoked)
+    )
+
+
 def _run_daily_factor_followup(
     *,
     market_date: str,
@@ -2515,6 +2523,7 @@ def _run_daily_factor_followup(
     admitted_symbols: Sequence[str] | None = None,
     publication_symbols: Sequence[str] | None = None,
     price_admitted_symbols: Sequence[str] | None = None,
+    preferred_symbols: Sequence[str] = (),
     authoritative_market_scope: Mapping[str, Any] | None = None,
     stage_executor: (
         Callable[
@@ -2594,6 +2603,14 @@ def _run_daily_factor_followup(
     publication = _followup_publication_symbols(
         normalized_symbols, price_cohort_symbols, publication_symbols,
     )
+    # Keep pending symbols in the ranking universe. Only proven preferred
+    # shares leave the DART cohort. Price ranks and publication stay intact.
+    normalized_preferred = _normalize_krx_symbol_sequence(preferred_symbols)
+    if normalized_preferred is None or not set(normalized_preferred) <= set(price_cohort_symbols):
+        raise RuntimeError('Preferred exclusions conflict with the daily factor scope.')
+    preferred = set(normalized_preferred)
+    initial_admitted_symbols = [code for code in initial_admitted_symbols if code not in preferred]
+    dart_ranking_symbols = [code for code in normalized_symbols if code not in preferred]
 
     def build_stage_call(
         stage_id: str,
@@ -2602,7 +2619,10 @@ def _run_daily_factor_followup(
         common = {
             'market_date': market_date,
             'symbols': list(stage_symbols),
-            'ranking_symbols': normalized_symbols,
+            'ranking_symbols': (
+                normalized_symbols if stage_id in NON_DART_FACTOR_FOLLOWUP_STAGE_IDS
+                else dart_ranking_symbols
+            ),
             'exact_scope_symbols': publication,
             'authoritative_market_scope': authoritative_market_scope,
         }
@@ -3607,6 +3627,7 @@ def run_market_data_pipeline(
     effective_refresh_universe = (
         (refresh_universe or point_in_time_scope) and symbols_override is None
     )
+    market_turnover_cache: dict[tuple[str, str], Any] = {}
     if symbols_override is not None:
         inherited_universe_snapshot = (
             (retry_context or {}).get('point_in_time_universe_snapshot')
@@ -3631,6 +3652,12 @@ def run_market_data_pipeline(
         )
         symbols = list(symbols_override)
     elif effective_refresh_universe:
+        # A master list can silently swap a new listing for a suspended one.
+        # Let the scheduler retry preflight before freezing that membership.
+        scheduled_close = (
+            mode == 'daily_auto' and trigger == 'auto_close_scheduler'
+            and not point_in_time_scope and not symbol and limit is None
+        )
         snapshot = service.fetch_recent_universe_snapshot(
             markets=markets,
             # A requested symbol may sort beyond a caller-provided global cap;
@@ -3639,7 +3666,8 @@ def run_market_data_pipeline(
             end_date=normalized_end,
             # KIS master files represent the current listing set. Using them for
             # a historical cross-section silently introduces survivorship bias.
-            allow_master_fallback=not point_in_time_scope,
+            allow_master_fallback=not (point_in_time_scope or scheduled_close),
+            **({'market_frames': market_turnover_cache} if scheduled_close else {}),
         )
         if not snapshot.get('complete', True):
             unavailable_markets = ','.join(snapshot.get('unavailable_markets') or [])
@@ -4117,7 +4145,6 @@ def run_market_data_pipeline(
     )
 
     try:
-        market_turnover_cache: dict[tuple[str, str], Any] = {}
         turnover_coverage_counters: dict[str, int] = {}
         turnover_unpaired_by_date: dict[str, dict[str, int]] = {}
         turnover_frame_checks: dict[str, dict[str, dict[str, int]]] = {}
@@ -6323,6 +6350,7 @@ def run_market_data_pipeline(
     def run_factor_followup(
         *,
         admitted_symbols: Sequence[str] | None = None,
+        preferred_symbols: Sequence[str] = (),
     ) -> dict[str, Any]:
         started_factor_stages = {'momentum_factors'}
         record_followup_start(
@@ -6372,6 +6400,8 @@ def run_market_data_pipeline(
             }
             if partial_invocation:
                 factor_kwargs['publication_symbols'] = requested_symbol_codes
+            if preferred_symbols:
+                factor_kwargs['preferred_symbols'] = list(preferred_symbols)
             if daily_derived_market_scope_authority is not None:
                 factor_kwargs['authoritative_market_scope'] = (
                     daily_derived_market_scope_authority
@@ -6909,6 +6939,13 @@ def run_market_data_pipeline(
             )
             if pitr_piotroski_admitted_symbols:
                 factor_kwargs: dict[str, Any] = {}
+                # Current-only DART is skipped here. Require explicit preferred
+                # evidence from the validated point-in-time stage instead.
+                pitr_preferred = _proven_preferred_exclusions(
+                    result['piotroski_filter_followup'], pitr_piotroski_invocation_symbols,
+                )
+                if pitr_preferred:
+                    factor_kwargs['preferred_symbols'] = pitr_preferred
                 if set(pitr_piotroski_admitted_symbols) != set(
                     exact_followup_symbols
                 ):
@@ -7073,13 +7110,11 @@ def run_market_data_pipeline(
                 stage_id='fundamentals_daily_refresh',
             )
             fundamentals_satisfied = bool(fundamentals_admitted_symbols)
-            preferred_followup_symbols = (
-                set(result['fundamentals_followup'].get('preferred_not_applicable_stock_codes') or ())
-                & set(result['fundamentals_followup'].get('terminal_not_applicable_stock_codes') or ())
-                & set(daily_followup_admitted_symbols)
+            preferred_followup_symbols = _proven_preferred_exclusions(
+                result['fundamentals_followup'], daily_followup_admitted_symbols,
             )
             piotroski_invocation_symbols = sorted(
-                set(fundamentals_admitted_symbols or ()) | preferred_followup_symbols
+                set(fundamentals_admitted_symbols or ()).union(preferred_followup_symbols)
             )
             if fundamentals_satisfied:
                 try:
@@ -7150,6 +7185,8 @@ def run_market_data_pipeline(
             piotroski_satisfied = bool(piotroski_admitted_symbols)
             if fundamentals_satisfied and piotroski_satisfied:
                 factor_kwargs: dict[str, Any] = {}
+                if preferred_followup_symbols:
+                    factor_kwargs['preferred_symbols'] = preferred_followup_symbols
                 if set(piotroski_admitted_symbols or []) != set(
                     exact_followup_symbols
                 ):

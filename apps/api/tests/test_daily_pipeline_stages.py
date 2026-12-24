@@ -6106,6 +6106,54 @@ class DailyPipelineStageServiceTests(unittest.TestCase):
                 self.assertEqual(result['stages']['signal_features']['status'], 'completed')
                 self.assertEqual(result['stages']['external_news_collect']['status'], 'completed')
 
+    def test_partial_dart_progress_leaves_only_retryable_symbols_pending(self) -> None:
+        service = DailyPipelineStageService()
+        market_date = '2026-04-14'
+        preferred = [f'{index:05d}5' for index in range(108)]
+        selected = ['005930', '035420', *preferred]
+        refresh = {
+            'market_date': market_date,
+            'status': 'partial',
+            'preferred_not_applicable_stock_codes': preferred,
+            'symbols_failed': 1,
+            'retry_debt_count': 1,
+            **build_exact_symbol_scope_outcome(
+                manifest_version='dart_daily_data_scope_outcomes_v1',
+                selected_symbols=selected,
+                successful_symbols=['005930'],
+                retry_debt_symbols=['035420'],
+                terminal_not_applicable_symbols=preferred,
+            ),
+        }
+        for overrides, processed in (
+            ({}, 109),
+            ({'market_date': '2026-04-13'}, 1),
+            ({'scope_outcome_manifest': []}, 1),
+            ({'retry_debt_count': 2}, 1),
+        ):
+            with (
+                self.subTest(overrides=overrides),
+                patch.object(service, '_normalize_market_date', return_value=market_date),
+                patch(
+                    'app.eod.daily_pipeline_stages.dart_fundamentals_capture_service.run_daily_incremental_refresh',
+                    return_value={**refresh, **overrides},
+                ),
+            ):
+                service.run(
+                    market_date=market_date,
+                    stages=['fundamentals_daily_refresh'],
+                    symbols=selected,
+                )
+                stage = next(
+                    row for row in reversed(self.run_state_service.stage_events)
+                    if row['event'] == 'finish_stage' and row['stage_id'] == 'fundamentals_daily_refresh'
+                )
+                self.assertEqual(stage['status'], 'partial')
+                self.assertEqual(stage['total'], 110)
+                self.assertEqual(stage['processed'], processed)
+                self.assertEqual(stage['succeeded'], 1)
+                self.assertEqual(stage['failed'], 0)
+
     def test_dart_preferred_terminal_proof_survives_result_compaction(self) -> None:
         market_date = '2026-04-14'
         preferred = [f'{index:05d}5' for index in range(101)]

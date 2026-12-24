@@ -4861,6 +4861,13 @@ class DailyPipelineStageService:
             publication_symbols=publication_symbols,
             completion_parent_proof=completion_parent_proof,
         )
+        if stage_id == 'fundamentals_daily_refresh' and status == 'partial':
+            proof = details.get('exact_scope_outcome_proof')
+            if proof and proof.get('retry_debt_stock_codes') and proof.get('terminal_not_applicable_stock_codes'):
+                # Verified exclusions are settled work, without a successful DART capture.
+                pending = len(proof['retry_debt_stock_codes'])
+                if (details.get('count_semantics') or {}).get('retry_debt_count') == pending:
+                    counts['processed'] = counts['total'] - pending
         stage_reason = self._extract_stage_reason(result)
         if stage_reason:
             details.setdefault('reason', stage_reason)

@@ -811,6 +811,40 @@ class PykrxPipelineResultStatusTests(TestCase):
             'partial',
         )
 
+    def test_scheduled_close_limits_preferred_exclusions_to_dart_rankings(self) -> None:
+        calls = {}
+        membership = ['000660', '005930', '005935']
+
+        def record(stage, **kwargs):
+            calls[stage] = kwargs
+            return {
+                'status': 'completed', 'gate_status': 'ready',
+                'results_persisted': len(kwargs['symbols']), 'results_failed': 0,
+                **_atomic_exact_scope_proof(
+                    manifest_version='factor_scope_outcomes_v1', stage_id=stage,
+                    selected_symbols=kwargs['symbols'], exact_symbols=membership,
+                ),
+            }
+
+        with ExitStack() as stack:
+            for name in ('momentum_factor', 'value_factor', 'low_risk_factor', 'beta_factor',
+                         'advanced_value_factor', 'unified_value_factor', 'quality_factor', 'composite_factor'):
+                stack.enter_context(patch(
+                    f'app.signals.{name}.daily_{name}_service.rebuild_for_market_date',
+                    side_effect=lambda name=name, **kw: record(name + 's', **kw),
+                ))
+            _run_daily_factor_followup(
+                market_date='2026-04-03', exact_membership_symbols=membership,
+                admitted_symbols=['005930'], price_admitted_symbols=['005930', '005935'],
+                preferred_symbols=['005935'],
+            )
+        self.assertEqual(len(calls), 8)
+        for stage, kwargs in calls.items():
+            price_only = stage in {'momentum_factors', 'value_factors', 'low_risk_factors', 'beta_factors'}
+            self.assertEqual(kwargs['exact_scope_symbols'], membership)
+            self.assertEqual(kwargs['ranking_symbols'], membership if price_only else membership[:2])
+            self.assertEqual(kwargs['symbols'], membership[1:] if price_only else ['005930'])
+
     def test_factor_followup_advances_exact_success_cohort_and_keeps_debt(
         self,
     ) -> None:
@@ -4356,6 +4390,91 @@ class PykrxBackfillServiceTests(TestCase):
         )
         fallback_universe.assert_called_once_with(markets=('KOSPI',), limit=None)
 
+    def test_scheduled_close_waits_for_session_membership_before_writing(self) -> None:
+        service = PykrxBackfillService()
+        service.name_pause_seconds = 0
+        duplicate = pd.DataFrame({'종가': [100, 101]}, index=['005930', '5930'])
+        for missing in (KeyError('missing OHLC'), pd.DataFrame(), duplicate):
+            with (
+                self.subTest(frame=type(missing).__name__),
+                patch.object(service, 'resolve_latest_trade_date', return_value='2026-04-03'),
+                patch('app.eod.pykrx_backfill._call_pykrx', side_effect=[missing]),
+                patch.object(service, '_fetch_master_fallback_universe', return_value=[
+                    PykrxSymbol('080420', 'KOSDAQ', 'Master only'),
+                ]) as master,
+                patch.object(service, '_persist_universe', side_effect=AssertionError('premature write')) as persist,
+                patch('app.eod.pykrx_backfill.create_eod_collection_run') as create,
+            ):
+                with self.assertRaisesRegex(RuntimeError, 'universe snapshot is incomplete'):
+                    service._run_market_data_pipeline(
+                        start_date='20260403', end_date='20260403', markets=('KOSDAQ',),
+                        trigger='auto_close_scheduler', refresh_universe=True, mode='daily_auto',
+                    )
+                master.assert_not_called()
+                persist.assert_not_called()
+                create.assert_not_called()
+
+    def test_scheduled_close_incomplete_amount_does_not_invalidate_membership_or_poison_cache(self) -> None:
+        service = PykrxBackfillService()
+        service.name_pause_seconds = 0
+        frame = pd.DataFrame(
+            {'시가': [100], '고가': [110], '저가': [90], '종가': [105],
+             '거래량': [100], '거래대금': [10500]}, index=['0158J0'],
+        )
+        for incomplete in (frame.drop(columns='거래대금'), frame * 0, frame * float('nan'),
+                           pd.concat([frame, frame[['거래대금']]], axis=1)):
+            with (
+                patch.object(service, 'resolve_latest_trade_date', return_value='2026-04-03'),
+                patch('app.eod.pykrx_backfill._call_pykrx', side_effect=[incomplete, 'Listing']),
+            ):
+                cache: dict[tuple[str, str], pd.DataFrame] = {}
+                snapshot = service.fetch_recent_universe_snapshot(
+                    markets=('KOSDAQ',), end_date='20260403', allow_master_fallback=False, market_frames=cache,
+                )
+                self.assertTrue(snapshot['complete'])
+                self.assertEqual([s.symbol for s in snapshot['symbols']], ['0158J0'])
+                self.assertEqual(cache, {})
+
+    def test_scheduled_close_reuses_the_verified_market_frame_for_price_recovery(self) -> None:
+        for raw_symbol, symbol in [('0158J0', '0158J0'), ('5930', '005930')]:
+            with self.subTest(raw_symbol=raw_symbol):
+                self._check_scheduled_frame_recovery(raw_symbol, symbol)
+
+    def _check_scheduled_frame_recovery(self, raw_symbol: str, symbol: str) -> None:
+        service = PykrxBackfillService()
+        service.name_pause_seconds = service.symbol_pause_seconds = 0
+        frame = pd.DataFrame(
+            {'시가': [100], '고가': [110], '저가': [90], '종가': [105],
+             '거래량': [100], '거래대금': [10500]}, index=[raw_symbol],
+        )
+        with (
+            patch.object(service, 'resolve_latest_trade_date', return_value='2026-04-03'),
+            patch('app.eod.pykrx_backfill._call_pykrx', side_effect=[frame, 'Listing']),
+            patch.object(service, '_persist_universe', return_value=1),
+            patch('app.eod.pykrx_backfill.create_eod_collection_run', return_value=13),
+            patch('app.eod.pykrx_backfill._get_market_ohlcv_by_date', return_value=pd.DataFrame()),
+            patch('app.eod.pykrx_backfill._get_market_ohlcv_by_ticker', return_value=frame) as refetch,
+            patch('app.eod.pykrx_backfill.persist_daily_price_bars', return_value=1) as persist,
+            patch('app.eod.pykrx_backfill.update_eod_collection_run_progress'),
+            patch('app.eod.pykrx_backfill.complete_eod_collection_run'),
+            patch('app.eod.pykrx_backfill.daily_price_context_service.rebuild_for_market_date',
+                  return_value={'requested_symbols': 1, 'contexts_persisted': 1, 'contexts_failed': 0,
+                                **_atomic_exact_scope_proof(
+                                    manifest_version='price_contexts_scope_outcomes_v1',
+                                    selected_symbols=[symbol], successful_symbols=[symbol],
+                                    retry_debt_symbols=[],
+                                )}),
+        ):
+            result = service._run_market_data_pipeline(
+                start_date='20260403', end_date='20260403', markets=('KOSDAQ',),
+                trigger='auto_close_scheduler', refresh_universe=True, mode='daily_auto',
+                selected_stages=('price_collection',), chain_fundamentals_followup=False,
+            )
+        self.assertEqual(result['price_recovery']['recovered_symbols'], [symbol])
+        self.assertEqual(frame.index.tolist(), [raw_symbol])
+        self.assertEqual(persist.call_args.args[1][0]['turnover'], 10500)
+        refetch.assert_not_called()
+
     def test_historical_universe_uses_requested_end_date_and_never_current_master_fallback(self) -> None:
         service = PykrxBackfillService()
         service.name_pause_seconds = 0
@@ -4628,6 +4747,16 @@ class PykrxBackfillServiceTests(TestCase):
     def test_prior_date_daily_auto_preserves_prices_and_narrows_partial_followups(
         self,
     ) -> None:
+        self._check_prior_date_factor_scope(preferred=False)
+
+    def test_scheduled_close_prior_date_excludes_proven_preferred_only_from_dart_ranks(self) -> None:
+        self._check_prior_date_factor_scope(preferred=True)
+
+    def test_prior_date_keeps_other_terminal_symbols_in_factor_rankings(self) -> None:
+        self._check_prior_date_factor_scope(preferred=False, other_terminal=True)
+
+    def _check_prior_date_factor_scope(self, *, preferred: bool, other_terminal: bool = False) -> None:
+        terminal = preferred or other_terminal
         service = PykrxBackfillService()
         symbols = [
             PykrxSymbol(
@@ -4769,7 +4898,8 @@ class PykrxBackfillServiceTests(TestCase):
                     return_value={
                     'status': 'partial',
                     'results_persisted': 2,
-                    'results_failed': 1,
+                    'results_failed': 0 if terminal else 1,
+                    **({'preferred_not_applicable_stock_codes': symbol_codes[2:]} if preferred else {}),
                     'gate_status': 'ready',
                     **_atomic_exact_scope_proof(
                         manifest_version=(
@@ -4777,7 +4907,8 @@ class PykrxBackfillServiceTests(TestCase):
                         ),
                         selected_symbols=symbol_codes,
                         successful_symbols=symbol_codes[:2],
-                        retry_debt_symbols=symbol_codes[2:],
+                        retry_debt_symbols=[] if terminal else symbol_codes[2:],
+                        terminal_not_applicable_symbols=symbol_codes[2:] if terminal else [],
                         market_date='2026-09-11',
                     ),
                 },
@@ -4953,6 +5084,7 @@ class PykrxBackfillServiceTests(TestCase):
                 # Price-only factors are admitted by the full follow-up price
                 # cohort, not by the narrower DART/Piotroski cohort.
                 'price_admitted_symbols': symbol_codes,
+                **({'preferred_symbols': symbol_codes[2:]} if preferred else {}),
                 'stage_executor': ANY,
                 'stage_result_callback': ANY,
             },
@@ -19245,6 +19377,7 @@ class PykrxBackfillServiceTests(TestCase):
             # Price-only factors are admitted by the follow-up price cohort
             # (symbols 3-6; symbols 1-2 never passed price admission).
             price_admitted_symbols=symbol_codes[2:6],
+            preferred_symbols=preferred_symbols,
             authoritative_market_scope=ANY,
             stage_executor=ANY,
             stage_result_callback=ANY,
@@ -25833,6 +25966,20 @@ class AutoPykrxEODSchedulerTests(IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(scheduler.snapshot()['last_status'], 'partial')
+
+    async def test_scheduled_close_rechecks_missing_market_before_the_next_session(self) -> None:
+        scheduler = AutoPykrxEODScheduler()
+        today = datetime.now(KST).date().isoformat()
+        with patch(
+            'app.eod.auto_pykrx.PYKRX_BACKFILL_SERVICE.run_daily_pipeline_if_due',
+            side_effect=RuntimeError('PyKRX universe snapshot is incomplete for requested markets: KOSDAQ.'),
+        ):
+            for expected in (5, 10, 20, 30, 30):
+                await scheduler._run_scheduled_daily_pipeline(today, markets=('KOSDAQ',))
+                deadline = scheduler._state.preflight_retry_not_before
+                assert deadline is not None
+                remaining = deadline - datetime.now(timezone.utc)
+                self.assertAlmostEqual(remaining.total_seconds(), expected * 60, delta=3)
 
     async def test_incomplete_universe_preflight_uses_backoff_then_retries(self) -> None:
         scheduler = AutoPykrxEODScheduler()
