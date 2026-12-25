@@ -6,6 +6,9 @@ database URL, or loader from these files into live plans. Never put output under
 the repository, a PostgreSQL data directory or the quote recorder directory.
 Use immutable backups and the matching or a newer version of pg_restore.
 
+See [offline KOSPI 200 forecasts](KRX_REGIME_FORECAST.md) for a separate,
+local-only study of market direction, volatility and stock versus bond returns.
+
 ## Replay a local backup
 
 Set `ROOT` to an existing absolute directory, `DUMP` and `OLD` to local
