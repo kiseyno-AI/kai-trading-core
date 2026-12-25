@@ -172,6 +172,69 @@ def test_turnover_retry_cannot_cause_a_retroactive_order(lab, monkeypatch):
     assert not book["records"] and book["pending"] is None
 
 
+def test_recheck_only_missing_timing_for_future_plan_after_holiday(lab, monkeypatch):
+    job, args, run, source, stamp = lab
+    path = args["root"] / "ledger.json"
+    missing = {
+        "oc_count": 112,
+        "universe_count": 802,
+        "top2_weight": 0.4,
+        "oc_adv": None,
+        "oc_up_value": None,
+        "oc_clv": None,
+    }
+    complete = dict(missing, oc_count=781, oc_adv=0.55, oc_up_value=0.61, oc_clv=0.53)
+    monkeypatch.setattr(job, "features", lambda *a, **kw: dict(missing))
+    assert run() == "waiting_turnover_2026-12-21"
+    stamp[0] = datetime(2026, 12, 22, 8, tzinfo=job.KST)
+    assert run() == "warmup"
+    stale = json.loads(path.read_bytes())
+    assert stale["observations"][0]["oc_adv"] is None and stale["pending"] is None
+    for day in [22, 23, 24]:
+        source["records"].append(
+            {
+                "day": f"2026-12-{day}",
+                "signal_day": source["last"],
+                "open": 30200,
+                "close": 30100,
+            }
+        )
+        source.update(last=f"2026-12-{day}", next=f"2026-12-{day + 1 if day != 24 else 28}")
+        source["stocks"] = source["stocks"][1:] + [{"KOSPI-005930": 50000 + day}]
+        stamp[0] = datetime(2026, 12, day + 1, 8, tzinfo=job.KST)
+        if day == 24:
+            break
+        assert run() == "warmup"
+    monkeypatch.setattr(job, "features", lambda *a, **kw: dict(complete))
+    checked = []
+
+    def repair(day, closes):
+        checked.append((day.day, closes["KOSPI-005930"]))
+        return complete
+
+    monkeypatch.setattr(job, "session_timing", repair)
+    assert run() == "planned"
+    book = json.loads(path.read_bytes())
+    assert checked == [(21, 50000), (22, 50022), (23, 50023)]
+    assert not book["records"] and book["accounts"] == stale["accounts"]
+    assert book["pending"]["day"] == "2026-12-28" and book["pending"]["signal_day"] == "2026-12-24"
+    assert set(book["pending"]["orders"]) == {"asymmetric", "baseline", "guarded"}
+    before = path.read_bytes()
+    assert run() == "current" and path.read_bytes() == before
+
+
+def test_database_failure_preserves_observation_until_next_read(lab, monkeypatch):
+    job, _args, run, _source, _stamp = lab
+
+    def offline(*args, **kwargs):
+        raise job.SQLAlchemyError("sensitive detail")
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(job, "features", offline)
+        assert run() == "waiting_database_2026-12-21"
+    assert run() == "planned"
+
+
 @pytest.mark.parametrize("pending", [False, True])
 def test_legacy_ledger_starts_new_account_only_on_unfrozen_plan(lab, pending):
     job, args, run, source, stamp = lab

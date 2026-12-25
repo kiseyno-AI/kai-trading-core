@@ -1,4 +1,5 @@
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -8,8 +9,59 @@ TODAY = date(2026, 12, 21)
 RANK_DATE = date(2026, 11, 23)
 
 
+def _observations(rows):
+    for (
+        day,
+        code,
+        price,
+        qty,
+        shares,
+        cap,
+        value,
+        op,
+        hi,
+        lo,
+        close,
+        volume,
+        amount,
+    ) in rows:
+        stamp = datetime.combine(day, datetime.min.time(), UTC) + timedelta(hours=8)
+        v = SimpleNamespace(
+            market_date=day,
+            scope_key=code,
+            captured_at=stamp,
+            created_at=stamp,
+            updated_at=stamp,
+            payload={
+                "market": "KOSPI",
+                "close_price": price,
+                "volume": qty,
+                "listed_shares": shares,
+                "market_cap": cap,
+                "trading_value": value,
+            },
+        )
+        b = (
+            None
+            if op is None
+            else SimpleNamespace(
+                trade_date=day,
+                captured_at=stamp,
+                open_price=op,
+                high_price=hi,
+                low_price=lo,
+                close_price=close,
+                volume=volume,
+                turnover=amount,
+                source="pykrx",
+            )
+        )
+        yield v, b, None
+
+
 @pytest.fixture
 def market(monkeypatch):
+    monkeypatch.setattr(guard, "now", lambda: datetime(2026, 12, 24, 20, tzinfo=UTC))
     closes = [{"KOSDAQ-005930": 100, "KOSPI-005935": 100} for _ in range(61)]
     rows = []
     for i in range(360):
@@ -57,7 +109,7 @@ def market(monkeypatch):
 
     def read(day, rank_day):
         assert (day, rank_day) == (TODAY, RANK_DATE)
-        return rows
+        return list(_observations(rows))
 
     monkeypatch.setattr(guard, "_read", read)
     return closes, rows
@@ -109,7 +161,7 @@ def test_seeded_ranks_must_match_the_old_universe(market, monkeypatch):
 
     def today_only(day, rank_day):
         assert day == TODAY and rank_day is None
-        return rows[1::2]
+        return list(_observations(rows[1::2]))
 
     monkeypatch.setattr(guard, "_read", today_only)
     assert guard.features(TODAY, closes, rank_caps=snapshot)["small_above20"] == 0.5
@@ -154,3 +206,96 @@ def test_turnover_without_matching_volume_is_not_invented_for_price_signals(mark
     assert result["oc_adv"] == pytest.approx(179 / 360)
     assert result["oc_clv"] == pytest.approx(179 / 359)
     assert result["oc_up_value"] == pytest.approx(179 * 2040 / (180 * 3020))
+
+
+def test_distinct_valuation_close_requires_confirmed_daily_bar_and_cash(market, monkeypatch):
+    closes, rows = market
+    evidence = list(_observations(rows))
+    monkeypatch.setattr(guard, "_read", lambda *_: evidence)
+    for i in range(1, 41, 2):
+        value, bar, _ = evidence[i]
+        bar.close_price = 990
+        payload = {
+            "feature_version": "kis_quote2_snapshot_v1",
+            "source_endpoint": "inquire-price-2",
+            "market_code": "J",
+            "raw": {
+                "stck_shrn_iscd": value.scope_key,
+                "stck_bsop_date": "20261221",
+                "trht_yn": "N",
+                "stck_oprc": "1000",
+                "stck_hgpr": "1020",
+                "stck_lwpr": "980",
+                "stck_prpr": "990",
+                "acml_vol": "2",
+                "acml_tr_pbmn": "2040",
+            },
+        }
+        risk = SimpleNamespace(
+            market_date=TODAY,
+            source=payload["feature_version"],
+            source_endpoint=payload["source_endpoint"],
+            market_code="J",
+            is_trade_halted=False,
+            snapshot_payload=payload,
+            captured_at=bar.captured_at,
+            created_at=bar.captured_at,
+            updated_at=bar.captured_at,
+        )
+        evidence[i] = value, bar, risk
+    result = guard.features(TODAY, closes)
+    assert result["oc_count"] == 360
+    assert result["oc_adv"] == pytest.approx(160 / 360)
+    assert result["oc_clv"] == pytest.approx(165 / 360)
+    assert result["oc_up_value"] == pytest.approx(160 * 2040 / (180 * 3020))
+    assert result["k_above20"] == 0.5
+    evidence[1][2].snapshot_payload["raw"]["acml_vol"] = "3"
+    evidence[3][2].snapshot_payload["raw"]["acml_tr_pbmn"] = "2039"
+    evidence[5][2].snapshot_payload["raw"]["stck_bsop_date"] = "20261218"
+    evidence[7][2].updated_at += timedelta(days=1)
+    evidence[9][1].turnover = 2000
+    evidence[11][2].snapshot_payload["raw"]["stck_hgpr"] = "1030"
+    assert guard.features(TODAY, closes)["oc_count"] == 354
+    for i in range(1, 41, 2):
+        evidence[i][2].is_trade_halted = True
+    assert guard.features(TODAY, closes)["oc_adv"] is None
+
+
+def test_prior_timing_rejects_late_observations_and_invalid_json(market, monkeypatch):
+    closes, rows = market
+    evidence = list(_observations(rows[1::2]))
+    monkeypatch.setattr(guard, "_read", lambda *_: evidence)
+    evidence[0][0].updated_at += timedelta(days=1)
+    evidence[1][1].captured_at -= timedelta(hours=2)
+    assert guard.session_timing(TODAY, closes[-1])["oc_count"] == 358
+    evidence[2][0].payload = []
+    with pytest.raises(ValueError, match="valuation"):
+        guard.session_timing(TODAY, closes[-1])
+
+
+def test_transient_database_startup_retries_one_read_only(market, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    closes, _ = market
+    read = guard._read
+    attempts = []
+
+    def starting(*args):
+        attempts.append(args)
+        if len(attempts) == 1:
+            raise OperationalError(None, None, OSError("DB starting"))
+        return read(*args)
+
+    monkeypatch.setattr(guard, "_read", starting)
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    assert guard.features(TODAY, closes)["oc_count"] == 360
+    assert attempts == [(TODAY, RANK_DATE)] * 2
+
+    def offline(*args):
+        attempts.append(args)
+        raise OperationalError(None, None, OSError("DB offline"))
+
+    monkeypatch.setattr(guard, "_read", offline)
+    with pytest.raises(OperationalError):
+        guard.features(TODAY, closes)
+    assert len(attempts) == 4

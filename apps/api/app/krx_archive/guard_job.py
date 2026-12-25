@@ -18,7 +18,7 @@ from .access import KST, now
 from .forward_job import _next, _reserve
 from .forward_prices import _fund, _one, _public_quote, _quote
 from .guard_account import LOTS, accounts, plan, settle
-from .guard_features import features
+from .guard_features import features, session_timing
 from .guard_signal import signal
 from .openapi import idle_snapshot
 from .sessions import xkrx
@@ -131,7 +131,9 @@ def _prepare(book, seed, source, path):
         window = book["stocks"] + [row["closes"]]
         try:
             data = features(date.fromisoformat(key), window, rank_caps=seed["caps"].get(ranking))
-        except (ValueError, SQLAlchemyError):
+        except SQLAlchemyError:
+            return "waiting_database_" + key
+        except ValueError:
             return "waiting_features_" + key
         if data["oc_adv"] is None and now() < datetime.combine(_next(key), time(8), KST):
             return "waiting_turnover_" + key
@@ -144,9 +146,26 @@ def _prepare(book, seed, source, path):
     cutoff = datetime.combine(upcoming, time(8), KST)
     if key != source["last"] or not source["timely"] or now() >= cutoff:
         return "warmup"
-    for row in book["observations"][-5:]:
-        if row["oc_adv"] is None:
-            return "waiting_timing_window_" + row["date"]
+    # A prior day can expire without turnover. Its closes are still in the
+    # rolling window. Repair only the inputs needed for the next unfrozen plan.
+    recent = book["observations"][-5:]
+    for index, row in enumerate(recent, start=-len(recent)):
+        if row["oc_adv"] is not None:
+            continue
+        day = row["date"]
+        if "universe_count" not in row or day != xkrx().session_offset(key, index + 1).date().isoformat():
+            return "waiting_timing_window_" + day
+        try:
+            timing = session_timing(date.fromisoformat(day), book["stocks"][index])
+        except SQLAlchemyError:
+            return "waiting_database_" + day
+        except ValueError:
+            return "waiting_features_" + day
+        if timing["oc_adv"] is None or any(timing[field] != row[field] for field in ("universe_count", "top2_weight")):
+            return "waiting_timing_window_" + day
+        for field in ("oc_count", "oc_adv", "oc_up_value", "oc_clv"):
+            row[field] = timing[field]
+        write_checkpoint(path, book)
     row = book["observations"][-1]
     decision = signal(seed["history"] + book["observations"], seed["models"])
     slot = len(book["records"]) % LOTS

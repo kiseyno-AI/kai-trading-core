@@ -2,63 +2,156 @@
 
 from __future__ import annotations
 
+import time
 from datetime import date
 from math import isfinite
 from re import fullmatch
 
 import numpy as np
+from sqlalchemy import select, text
+from sqlalchemy.exc import OperationalError
 
 from app.market.daily_bar import daily_bar_integer, verified_daily_turnover
+from app.market.paired_liquidity import _amount
 
+from .access import now
 from .sessions import xkrx
 
 
 def _read(day: date, rank_day: date | None):
-    from app.db import isolated_engine
+    from app.db import IsolatedSessionLocal
+    from app.db_models import DailyMarketRiskSnapshot as Risk
+    from app.db_models import DailyPriceBar as Bar
+    from app.db_models import DailyPykrxEnrichmentRow as Value
+    from app.db_models import Symbol
 
-    with isolated_engine.connect() as conn, conn.begin():
-        conn.exec_driver_sql("SET TRANSACTION READ ONLY")
-        conn.exec_driver_sql("SET LOCAL statement_timeout='4s'")
-        conn.exec_driver_sql("SET LOCAL lock_timeout='300ms'")
-        if conn.exec_driver_sql("SHOW transaction_read_only").scalar_one() != "on":
+    # One read-only snapshot. T-20 contributes capitalization only.
+    query = (
+        select(Value, Bar, Risk)
+        .select_from(Value)
+        .outerjoin(
+            Symbol,
+            (Symbol.id == Value.symbol_id)
+            & (Symbol.symbol == Value.scope_key)
+            & (Value.market_date == day)
+            & (Symbol.market == "KOSPI")
+            & (Symbol.instrument_type == "equity"),
+        )
+        .outerjoin(Bar, (Bar.symbol_id == Symbol.id) & (Bar.trade_date == Value.market_date))
+        .outerjoin(
+            Risk,
+            (Risk.symbol_id == Symbol.id) & (Risk.market_date == Value.market_date),
+        )
+        .where(
+            Value.market_date.in_([day, rank_day]),
+            Value.category == "valuation_snapshot",
+            Value.scope_type == "symbol",
+            Value.source == "pykrx",
+            Value.market == "KOSPI",
+        )
+    )
+    with IsolatedSessionLocal() as db:
+        db.execute(text("SET TRANSACTION READ ONLY"))
+        db.execute(text("SET LOCAL statement_timeout='4s'"))
+        db.execute(text("SET LOCAL lock_timeout='300ms'"))
+        if db.scalar(text("SHOW transaction_read_only")) != "on":
             raise ValueError("read-only access required")
-        return conn.exec_driver_sql(
-            """
-            SELECT v.market_date, v.scope_key, v.payload->>'close_price', v.payload->>'volume',
-                   v.payload->>'listed_shares', v.payload->>'market_cap', v.payload->>'trading_value',
-                   b.open_price, b.high_price, b.low_price, b.close_price, b.volume, b.turnover
-            FROM daily_pykrx_enrichment_rows v
-            LEFT JOIN symbols s ON s.symbol = v.scope_key AND v.market_date = %s
-            LEFT JOIN daily_price_bars b ON b.symbol_id = s.id AND b.trade_date = v.market_date
-            WHERE v.market_date IN (%s, %s) AND v.category='valuation_snapshot' AND v.source='pykrx'
-              AND v.scope_type='symbol' AND v.market='KOSPI'
-        """,
-            (day, day, rank_day),
-        ).all()
+        return db.execute(query).all()
+
+
+def _paired_amount(value, bar, risk, cutoff):
+    # A valuation mark is not a candle. Require a complete matching KIS J
+    # candle and independently dated volume and cash before using a different close.
+    if (
+        risk is None
+        or risk.market_code != "J"
+        or risk.source != "kis_quote2_snapshot_v1"
+        or risk.source_endpoint != "inquire-price-2"
+        or bar.source != "pykrx"
+    ):
+        return None
+    fields = {
+        "trade_date": bar.trade_date.isoformat(),
+        "captured_at": bar.captured_at.isoformat(),
+        "open_price": bar.open_price,
+        "high_price": bar.high_price,
+        "low_price": bar.low_price,
+        "close_price": bar.close_price,
+        "volume": bar.volume,
+    }
+    try:
+        amount = _amount(value.scope_key, "KOSPI", fields, risk, value, cutoff)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    return amount if not bar.turnover or bar.turnover == amount else None
 
 
 def _session(day, rank_day, current, prior, rank_caps):
     caps = {}
     ranks = {} if rank_caps is None else rank_caps
     moves, amounts, positions = [], [], []
-    for stamp, code, price, volume, shares, cap, value, op, hi, lo, close, qty, turnover in _read(
-        day, rank_day if rank_caps is None else None
-    ):
-        key = f"KOSPI-{code}"
+    close_time = xkrx().session_close(day.isoformat())
+    cutoff = min(now(), xkrx().next_open(close_time))
+    lookup = rank_day if rank_caps is None else None
+    try:
+        rows = _read(day, lookup)
+    except OperationalError:
+        # A launch at login can precede Postgres readiness by a few seconds.
+        time.sleep(2)
+        rows = _read(day, lookup)
+    for value, bar, risk in rows:
+        stamp = value.market_date
+        key = f"KOSPI-{value.scope_key}"
         if stamp != day and (rank_caps is not None or stamp != rank_day):
             raise ValueError("unexpected valuation date")
         expected, weights = (current, caps) if stamp == day else (prior, ranks)
         if key not in expected:
             continue
-        price, volume, shares, cap = map(daily_bar_integer, (price, volume, shares, cap))
+        if not isinstance(value.payload, dict) or not value.payload:
+            raise ValueError("invalid KOSPI valuation")
+        price, volume, shares, cap = (
+            daily_bar_integer(value.payload.get(field))
+            for field in ("close_price", "volume", "listed_shares", "market_cap")
+        )
         if key in weights or price != expected[key] or not volume or not shares or cap != price * shares:
             raise ValueError("inconsistent KOSPI valuation")
         weights[key] = cap
-        if stamp != day or close != price or not op or not (0 < lo <= min(op, close) <= max(op, close) <= hi):
+        if stamp != day or bar is None:
             continue
-        amount = verified_daily_turnover(low=lo, high=hi, volume=qty, source_volume=qty, amount=turnover)
-        if not amount:
-            amount = verified_daily_turnover(low=lo, high=hi, volume=qty, source_volume=volume, amount=value)
+        if not all(
+            close_time <= t < cutoff
+            for t in (
+                bar.captured_at,
+                value.captured_at,
+                value.created_at,
+                value.updated_at,
+            )
+        ):
+            continue
+        op, hi, lo, close = (
+            bar.open_price,
+            bar.high_price,
+            bar.low_price,
+            bar.close_price,
+        )
+        if not (0 < lo <= min(op, close) <= max(op, close) <= hi):
+            continue
+        if close != price:
+            amount = _paired_amount(value, bar, risk, cutoff)
+        else:
+            amount = verified_daily_turnover(
+                low=lo,
+                high=hi,
+                volume=bar.volume,
+                source_volume=bar.volume,
+                amount=bar.turnover,
+            ) or verified_daily_turnover(
+                low=lo,
+                high=hi,
+                volume=bar.volume,
+                source_volume=volume,
+                amount=value.payload.get("trading_value"),
+            )
         if amount:
             moves.append(close > op)
             amounts.append(amount)
@@ -79,6 +172,14 @@ def _session(day, rank_day, current, prior, rank_caps):
         "oc_clv": float(np.mean(positions)) if valid else None,
         "top2_weight": sum(sorted(caps.values())[-2:]) / sum(caps.values()),
     }
+
+
+def session_timing(day: date, closes: dict[str, int]):
+    """Recheck an unfilled timing input without replaying the rolling price window."""
+    current = {k: v for k, v in closes.items() if k.startswith("KOSPI-") and k.endswith("0")}
+    if len(current) < 350:
+        raise ValueError("incomplete KOSPI universe")
+    return _session(day, None, current, {}, {})[1]
 
 
 def features(
