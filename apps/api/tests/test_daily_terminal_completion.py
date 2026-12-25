@@ -7,6 +7,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pandas as pd
 import pytest
 from sqlalchemy.exc import SQLAlchemyError, TimeoutError as SQLAlchemyTimeoutError
 
@@ -21,7 +22,7 @@ from app.eod.daily_pipeline_stages import DailyPipelineStageService
 from app.eod.pipeline_status import EODPipelineStatusService
 from app.eod.terminal_completion import load_plan_publication_items, validate_feedback_publications
 from app.eod.pykrx_backfill import PYKRX_STAGE_SEQUENCE, PykrxBackfillService, PykrxSymbol
-from tests.test_auto_pykrx import _AnySymbolTurnoverFrame, _FakeDailyPipelineRunStateService, _completed_factor_followup_result
+from tests.test_auto_pykrx import _FakeDailyPipelineRunStateService, _completed_factor_followup_result
 from tests.test_agent_context_response_contract import _complete_signal_decider_feedback, _complete_short_term_decider_feedback
 from tests.test_daily_pipeline_stages import _completed_decider_result, _completed_feedback_result
 from tests.test_eod_pipeline_status import _completed_next_open_history_stage, _completed_official_stage
@@ -526,7 +527,9 @@ def test_scheduled_pipeline_persists_the_same_terminal_proofs_as_explicit_writer
         'compute_and_persist_daily_trending_ranks': {'trending_ranks_persisted': 2},
         'create_eod_collection_run': 601,
         '_get_market_ohlcv_by_date': SimpleNamespace(empty=False),
-        '_get_market_ohlcv_by_ticker': _AnySymbolTurnoverFrame(),
+        '_get_market_ohlcv_by_ticker': pd.DataFrame(
+            [{'시가': 1, '고가': 2, '저가': 1, '종가': 2, '거래량': 3, '거래대금': 4}] * len(symbols), index=symbols,
+        ),
         'persist_daily_price_bars': 2,
         'update_eod_collection_run_progress': None,
         'complete_eod_collection_run': None,

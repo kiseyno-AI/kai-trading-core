@@ -2069,6 +2069,114 @@ class InterruptedTechnicalRecoveryTests(TestCase):
             run.assert_not_called()
 
 
+class MarketFrameTests(TestCase):
+    def test_krx_outage_stays_attributable_without_refetching_per_symbol(self):
+        from app.eod.pykrx_pipeline_runner import _market_frame
+
+        dependencies = MagicMock()
+        dependencies.get_market_ohlcv_by_ticker.side_effect = TimeoutError('provider outage')
+        cache, counts = {}, {}
+        for _ in range(2):
+            with self.assertRaises(TimeoutError):
+                _market_frame('2026-12-24', 'KOSPI', dependencies, cache, counts, 1, required=True)
+        dependencies.get_market_ohlcv_by_ticker.assert_called_once()
+        self.assertEqual(counts, {'market_fetch_attempts': 1, 'market_fetch_failures': 1})
+
+    def test_krx_whole_day_cash_outside_regular_range_is_recorded_separately(self) -> None:
+        frame = pd.DataFrame([{
+            '시가': 7350, '고가': 7470, '저가': 7330, '종가': 7440,
+            '거래량': 308601, '거래대금': 2160778505, '시가총액': 188360154000, '등락률': 1.22,
+        }], index=['039570'])
+        bar = dict(trade_date=date(2026, 12, 24), open_price=7350, high_price=7470, low_price=7330,
+                   close_price=7440, volume=308601, turnover=2160778505)
+        for raw in (2160778505, 0, 123, 308601, 308601 * 100000):
+            frame.at['039570', '거래대금'] = raw
+            counts, unpaired, checks = {}, {}, {}
+            row, = _enrich_bars_with_market_turnover(
+                bars=[dict(bar, turnover=raw)], symbol='039570', market='KOSPI',
+                dependencies=MagicMock(get_market_ohlcv_by_ticker=None),
+                market_turnover_cache={('20261224', 'KOSPI'): frame},
+                turnover_coverage=counts, unpaired_by_date=unpaired, frame_checks=checks, run_id=1,
+            )
+            self.assertEqual(row, dict(bar, turnover=0))
+            if raw == bar['turnover']:
+                self.assertEqual(counts['invalid_turnover_bars'], 0)
+                self.assertEqual(unpaired, {'2026-12-24': {'039570': 308601}})
+                self.assertEqual(checks['2026-12-24']['KOSPI'], {'all_trades_outside_regular_range': 1})
+            else:
+                self.assertEqual(counts['invalid_turnover_bars'], 1)
+                self.assertEqual(unpaired, {})
+
+    def test_ordinary_session_turnover_is_bounded_even_for_verified_frames(self):
+        from app.eod.pykrx_pipeline_runner import _all_trades_outside_regular_range
+
+        for change, close, cash, ok in (
+            (30, 130, 700, True), (-30, 70, 1300, True),
+            (30, 130, 699, False), (-30, 70, 1301, False),
+            (31, 131, 900, False), (-31, 69, 1100, False),
+        ):
+            with self.subTest(change=change, cash=cash):
+                row = dict(trade_date=date(2026, 12, 24), open_price=close, low_price=close,
+                           high_price=close, close_price=close, volume=10, turnover=cash)
+                frame = pd.DataFrame([{'시가총액': close * 100, '등락률': change}], index=['005930'])
+                self.assertEqual(_all_trades_outside_regular_range(row, row, frame, '005930', 'KOSPI'), ok)
+
+    def test_holiday_and_stale_provider_cannot_redirect_a_dated_write(self):
+        service = PykrxBackfillService()
+        for requested, resolved, error in (
+            ('20261225', '2026-12-24', ValueError),
+            ('20261226', '2026-12-24', ValueError),
+            ('20261224', '2026-12-23', RuntimeError),
+        ):
+            with (
+                self.subTest(requested=requested),
+                patch.object(service, 'resolve_latest_trade_date', return_value=resolved),
+                patch.object(service, 'fetch_recent_universe_snapshot', side_effect=AssertionError('loaded universe')),
+                self.assertRaisesRegex(error, 'requested price date'),
+            ):
+                service._run_market_data_pipeline(
+                    start_date=requested, end_date=requested, markets=('KOSPI',), trigger='test',
+                    refresh_universe=True, mode='historical_backfill', selected_stages=('price_collection',),
+                    chain_fundamentals_followup=False,
+                )
+
+    def test_same_day_market_frame_needs_regular_capitalization_evidence(self) -> None:
+        from app.eod import pykrx_backfill as provider
+
+        frame = pd.DataFrame.from_dict({
+            '005930': {'종가': 183700, '시가총액': 1073961380289600},
+            '000020': {'종가': 5220, '시가총액': 521000},
+            '000040': {'종가': 1234, '시가총액': 123400},
+            '000050': {'종가': 5678, '시가총액': 567800},
+        }, orient='index')
+        caps = pd.DataFrame.from_dict({
+            '005930': {'종가': 183700, '시가총액': 1073961380289600, '상장주식수': 5846278608},
+            '000020': {'종가': 5220, '시가총액': 521000, '상장주식수': 100},
+            '000040': {'종가': 1235, '시가총액': 123500, '상장주식수': 100},
+        }, orient='index')
+        frame['거래량'] = caps['거래량'] = 100
+        frame['거래대금'] = caps['거래대금'] = 18370000
+        with (
+            patch.object(provider, 'stock') as stock,
+            patch.object(provider, '_call_pykrx', side_effect=lambda fn, *a, **kw: fn(*a, **kw)),
+            patch('app.eod.finality.current_krx_datetime', return_value=datetime(2026, 12, 24, 21, tzinfo=KST)),
+        ):
+            stock.get_market_ohlcv_by_ticker.return_value = frame
+            stock.get_market_cap_by_ticker.return_value = caps
+            today = provider._get_market_ohlcv_by_ticker('20261224', 'KOSPI')
+            self.assertEqual(list(today.index), ['005930'])
+            self.assertIs(provider._get_market_ohlcv_by_ticker('20261223', 'KOSPI'), frame)
+            stock.get_market_cap_by_ticker.assert_called_once_with('20261224', 'KOSPI')
+            caps.at['005930', '거래량'] = 99
+            self.assertTrue(provider._get_market_ohlcv_by_ticker('20261224', 'KOSPI').empty)
+            with patch('app.eod.finality.current_krx_datetime', return_value=datetime(2026, 12, 25, 0, 1, tzinfo=KST)):
+                historical = frame.copy()
+                stock.get_market_ohlcv_by_ticker.return_value = historical
+                self.assertIs(provider._get_market_ohlcv_by_ticker('20261224', 'KOSPI'), historical)
+                self.assertEqual(stock.get_market_ohlcv_by_ticker.call_count, 4)
+
+
+
 class PykrxBackfillServiceTests(TestCase):
     def test_preopen_rebuilds_safety_skipped_inputs_before_debt_validation(self) -> None:
         service = PykrxBackfillService()
@@ -23529,6 +23637,56 @@ class PykrxBackfillServiceTests(TestCase):
                     refresh_universe=False, mode='daily_auto', selected_stages=('price_collection',),
                     chain_fundamentals_followup=False,
                 )
+
+    def test_extended_session_is_not_a_daily_price_source_in_either_mode(self) -> None:
+        service = PykrxBackfillService()
+        service.symbol_pause_seconds = 0
+        symbols = [PykrxSymbol(symbol=s, market='KOSPI', name_ko=s) for s in ('005930', '000660')]
+        market = pd.DataFrame([{
+            '시가': 184100, '고가': 185000, '저가': 181600, '종가': 183700,
+            '거래량': 12222643, '거래대금': 2242978098700,
+        }], index=['005930'])
+        chart = pd.DataFrame([{
+            '시가': 184100, '고가': 186000, '저가': 181600, '종가': 183900, '거래량': 11735250,
+        }], index=[date(2026, 12, 24)])
+        for mode in ('daily_auto', 'daily_stage_run', 'historical_backfill'):
+            with (
+                self.subTest(mode=mode),
+                patch.object(service, 'load_active_universe', return_value=symbols),
+                patch.object(service, 'resolve_latest_trade_date', return_value='2026-12-24'),
+                patch.object(service, 'fetch_recent_universe_snapshot', return_value=_point_in_time_universe_snapshot(
+                    symbols, market_date='2026-12-24',
+                )),
+                patch.object(service, '_load_symbol_fundamentals', return_value=pd.DataFrame(
+                    [{'EPS': 22}, {'EPS': 23}], index=[date(2026, 12, 23), date(2026, 12, 24)],
+                )),
+                patch('app.eod.pykrx_backfill.create_eod_collection_run', return_value=13),
+                patch('app.eod.pykrx_backfill._get_market_ohlcv_by_date', return_value=chart) as direct,
+                patch('app.eod.pykrx_backfill._get_market_ohlcv_by_ticker', return_value=market) as fetch,
+                patch('app.eod.pykrx_backfill.persist_daily_price_bars', return_value=1) as save,
+                patch('app.eod.pykrx_backfill.update_eod_collection_run_progress'),
+                patch('app.eod.pykrx_backfill.complete_eod_collection_run'),
+                patch('app.eod.pykrx_backfill.daily_price_context_service.rebuild_for_market_date', return_value={
+                    'requested_symbols': 1, 'contexts_persisted': 1, 'contexts_failed': 0,
+                    **_atomic_exact_scope_proof(
+                        manifest_version='price_contexts_scope_outcomes_v1', selected_symbols=['005930'],
+                    ),
+                }),
+            ):
+                result = service._run_market_data_pipeline(
+                    start_date='20261224', end_date='20261224', markets=('KOSPI',), trigger='test',
+                    refresh_universe=False, mode=mode, selected_stages=('price_collection',),
+                    chain_fundamentals_followup=False,
+                )
+                self.assertEqual([c.args[0] for c in save.call_args_list], ['005930'])
+                bar, = save.call_args.args[1]
+                self.assertEqual((bar['high_price'], bar['close_price'], bar['volume'], bar['turnover']),
+                                 (185000, 183700, 12222643, 2242978098700))
+                if mode == 'historical_backfill':
+                    self.assertEqual(bar['eps'], 23)
+                self.assertEqual(result['price_recovery']['unresolved_symbols'], ['000660'])
+                fetch.assert_called_once_with('20261224', 'KOSPI')
+                direct.assert_not_called()
 
     def test_bad_ohlcv_recovers_or_stays_symbol_local_in_both_daily_modes(self) -> None:
         service = PykrxBackfillService()

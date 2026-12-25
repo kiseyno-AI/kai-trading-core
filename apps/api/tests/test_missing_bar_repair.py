@@ -420,6 +420,17 @@ class MissingBarProviderValidationTests(unittest.TestCase):
             values,
         )
 
+    def test_only_proven_all_hours_cash_can_explain_zero_in_both_repair_paths(self):
+        from app.eod.symbol_history_repair import _extract_market_membership
+
+        for amount, evidence in ((105000, None), (88000, 1000), (5, None)):
+            frame = _FakeFrame({'005930': {'시가': 100, '고가': 110, '저가': 90, '종가': 105,
+                                           '거래량': 1000, '거래대금': amount, '시가총액': 105000, '등락률': 0}})
+            bars, _ = _extract_market_ohlcv(frame, market='KOSPI')
+            members, _ = _extract_market_membership(frame, market='KOSPI')
+            self.assertEqual(bars[0].unpaired_volume, evidence)
+            self.assertEqual(members['005930']['unpaired_volume'], evidence)
+
     def test_extracts_required_ohlcv_including_canonical_alpha_codes(self):
         frame = _FakeFrame(
             {
@@ -2427,6 +2438,12 @@ class MissingDailyBarRepairRepositoryPostgresTests(unittest.TestCase):
                 transaction.rollback()
 
     def test_apply_preserves_existing_row_and_inserts_only_missing_row(self):
+        self._check_missing_turnover(105_000, 105_000)
+
+    def test_all_trades_cash_outside_regular_range_stays_unavailable(self):
+        self._check_missing_turnover(111_000, 0)
+
+    def _check_missing_turnover(self, amount, expected):
         market_date = date(2099, 12, 29)
         first_code = f'{900000 + uuid4().int % 49_999:06d}'
         second_code = f'{950000 + uuid4().int % 49_999:06d}'
@@ -2518,7 +2535,8 @@ class MissingDailyBarRepairRepositoryPostgresTests(unittest.TestCase):
                     low_price=90,
                     close_price=105,
                     volume=1_000,
-                    turnover=105_000,
+                    turnover=amount,
+                    unpaired_volume=1000 if not expected else None,
                     per=Decimal('10.5'),
                     pbr=Decimal('1.2'),
                     bps=Decimal('50000'),
@@ -2597,7 +2615,8 @@ class MissingDailyBarRepairRepositoryPostgresTests(unittest.TestCase):
                 self.assertEqual(inserted.source, 'pykrx')
                 self.assertIsNone(inserted.eod_run_id)
                 self.assertEqual(inserted.open_price, 100)
-                self.assertEqual(inserted.turnover, 105_000)
+                self.assertEqual(inserted.turnover, expected)
+                self.assertEqual(inserted.repair_unpaired_volume, inserted.volume if not expected else None)
                 self.assertEqual(inserted.per, Decimal('10.500000'))
                 self.assertEqual(inserted.dividend_yield, Decimal('2.300000'))
                 self.assertTrue(result['rebuild_debt_recorded'])

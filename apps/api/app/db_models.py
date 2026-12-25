@@ -732,6 +732,7 @@ class DailyPriceBar(Base):
         ),
     )
     repair_origin_source: Mapped[str | None] = mapped_column(String(32))
+    repair_unpaired_volume: Mapped[int | None] = mapped_column(BigInteger)
     trade_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     open_price: Mapped[int] = mapped_column(BigInteger, nullable=False)
     high_price: Mapped[int] = mapped_column(BigInteger, nullable=False)

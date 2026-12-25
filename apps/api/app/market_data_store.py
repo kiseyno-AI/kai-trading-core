@@ -65,7 +65,7 @@ from app.eod.market_membership import (
     validate_market_membership_snapshot,
 )
 from app.market.clock import MarketState
-from app.market.daily_bar import valid_daily_ohlcv, verified_daily_turnover
+from app.market.daily_bar import KRX_AFTER_MARKET_START, valid_daily_ohlcv, verified_daily_turnover
 from app.market.symbol_codes import normalize_krx_short_code
 from app.repositories.eod_run_repository import (
     advisory_eod_collection_lock,
@@ -862,9 +862,24 @@ def persist_daily_price_bar(snapshot: dict, *, run_id: int | None = None) -> Non
             session.add(row)
             return
 
+        # A KIS chart can include the evening session. Even an exact match
+        # must keep the regular-session bar's original run and valuation.
+        if (
+            snapshot.get('source', 'kis') == 'kis'
+            and 'pykrx' in (row.source, row.repair_origin_source)
+            and row.trade_date >= KRX_AFTER_MARKET_START
+            and symbol.instrument_type == 'equity'
+            and symbol.market in ('KOSPI', 'KOSDAQ', 'KRX', 'J')
+        ):
+            fields = ('open_price', 'high_price', 'low_price', 'close_price', 'volume', 'turnover')
+            if any(getattr(row, field) != int(snapshot[field]) for field in fields):
+                raise ValueError(f'KIS conflicts with PyKRX for {symbol.symbol} on {row.trade_date}')
+            return
+
         row.eod_run_id = run_id
         row.repair_origin_eod_run_id = None
         row.repair_origin_source = None
+        row.repair_unpaired_volume = None
         row.open_price = snapshot['open_price']
         row.high_price = snapshot['high_price']
         row.low_price = snapshot['low_price']
@@ -954,6 +969,7 @@ def persist_daily_price_bars(
                     'eod_run_id': statement.excluded.eod_run_id,
                     'repair_origin_eod_run_id': None,
                     'repair_origin_source': None,
+                    'repair_unpaired_volume': None,
                     'open_price': statement.excluded.open_price,
                     'high_price': statement.excluded.high_price,
                     'low_price': statement.excluded.low_price,
@@ -1393,6 +1409,7 @@ def repair_daily_price_bar_turnovers(
                 .values(
                     volume=bindparam('repair_volume'),
                     turnover=bindparam('repair_turnover'),
+                    repair_unpaired_volume=None,
                 )
             )
             update_result = session.execute(update_statement, update_parameters)

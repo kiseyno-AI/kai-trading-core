@@ -25,6 +25,19 @@ def test_zero_turnover_needs_matching_unpaired_market_volume_evidence():
     assert result['findings'] == {'invalid_ohlcv': ['000002', '000003']}
 
 
+def test_aligned_derived_snapshots_cannot_mask_a_different_regular_close():
+    valuation = dict(close_price=101, listed_shares=1000, market_cap=101000)
+    bars = {
+        '000001': dict(PRICE, valuation=valuation),
+        '000002': dict(PRICE, valuation=dict(valuation, market_cap=102000)),
+        '000003': dict(PRICE, valuation=dict(valuation, close_price=102, market_cap=102000)),
+        '000004': dict(PRICE, valuation=None),
+    }
+    assert inspect_inputs(DAY, bars=bars, summaries=[], decisions=[])['findings'] == {
+        'regular_close_mismatch': ['000001'], 'unverified_valuation_close': ['000002'],
+    }
+
+
 def test_turnover_range_flags_only_traded_bars_with_incompatible_cash():
     bars = {
         '000001': dict(PRICE, turnover=98 * 30),

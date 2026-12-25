@@ -217,6 +217,8 @@ def test_distinct_valuation_close_requires_confirmed_daily_bar_and_cash(market, 
     for i in range(1, 41, 2):
         value, bar, _ = evidence[i]
         bar.close_price = 990
+        # The KIS J quote was taken before the 16:00 KRX after-market open.
+        stamp = datetime(2026, 12, 21, 6, 35, tzinfo=UTC)
         payload = {
             "feature_version": "kis_quote2_snapshot_v1",
             "source_endpoint": "inquire-price-2",
@@ -240,9 +242,9 @@ def test_distinct_valuation_close_requires_confirmed_daily_bar_and_cash(market, 
             market_code="J",
             is_trade_halted=False,
             snapshot_payload=payload,
-            captured_at=bar.captured_at,
-            created_at=bar.captured_at,
-            updated_at=bar.captured_at,
+            captured_at=stamp,
+            created_at=stamp,
+            updated_at=stamp,
         )
         evidence[i] = value, bar, risk
     result = guard.features(TODAY, closes)
@@ -251,13 +253,17 @@ def test_distinct_valuation_close_requires_confirmed_daily_bar_and_cash(market, 
     assert result["oc_clv"] == pytest.approx(165 / 360)
     assert result["oc_up_value"] == pytest.approx(160 * 2040 / (180 * 3020))
     assert result["k_above20"] == 0.5
+    # A late J quote can match the chart on every field but still reflect 20:00.
+    risk = evidence[13][2]
+    risk.captured_at = risk.created_at = risk.updated_at = datetime(2026, 12, 21, 12, tzinfo=UTC)
+    assert guard.features(TODAY, closes)["oc_count"] == 359
     evidence[1][2].snapshot_payload["raw"]["acml_vol"] = "3"
     evidence[3][2].snapshot_payload["raw"]["acml_tr_pbmn"] = "2039"
     evidence[5][2].snapshot_payload["raw"]["stck_bsop_date"] = "20261218"
     evidence[7][2].updated_at += timedelta(days=1)
     evidence[9][1].turnover = 2000
     evidence[11][2].snapshot_payload["raw"]["stck_hgpr"] = "1030"
-    assert guard.features(TODAY, closes)["oc_count"] == 354
+    assert guard.features(TODAY, closes)["oc_count"] == 353
     for i in range(1, 41, 2):
         evidence[i][2].is_trade_halted = True
     assert guard.features(TODAY, closes)["oc_adv"] is None

@@ -352,7 +352,8 @@ def detect_turnover_incomplete(market_date: str) -> Gap | None:
     day = date.fromisoformat(market_date)
     with session_scope() as session:
         rows = session.execute(
-            select(DailyPriceBar.eod_run_id, Symbol.symbol, DailyPriceBar.volume)
+            select(DailyPriceBar.eod_run_id, Symbol.symbol, DailyPriceBar.volume,
+                   DailyPriceBar.repair_unpaired_volume)
             .join(Symbol, Symbol.id == DailyPriceBar.symbol_id)
             .where(
                 DailyPriceBar.trade_date == day,
@@ -365,7 +366,10 @@ def detect_turnover_incomplete(market_date: str) -> Gap | None:
         evidence = load_unpaired_turnover_volumes(
             session, day=day, run_ids={r.eod_run_id for r in rows if r.eod_run_id},
         )
-        count = sum(evidence.get((run, symbol)) != volume for run, symbol, volume in rows)
+        count = sum(
+            (evidence.get((run, symbol)) if run is not None else repair_volume) != volume
+            for run, symbol, volume, repair_volume in rows
+        )
     return Gap('turnover_incomplete', market_date, count) if count else None
 
 

@@ -395,7 +395,7 @@ class EODBackgroundRunner:
         return True
 
     def _reconcile_daily_bars_sync(self) -> dict | None:
-        """Compare a sample of the latest finalized session's bars with KIS."""
+        """Compare a sample of the latest finalized session's bars with KRX history."""
 
         from app.eod.daily_bar_reconciliation import run_if_due, summarize
 

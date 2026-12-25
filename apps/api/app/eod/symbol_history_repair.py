@@ -29,6 +29,7 @@ from app.eod.pykrx_backfill import (
     _get_market_ohlcv_by_ticker,
 )
 from app.eod.finality import validate_finalized_krx_write_date
+from app.market.daily_bar import repair_turnover_fields, unpaired_market_volume
 from app.market.session import KRX_EXCHANGE_CALENDAR
 from app.market.symbol_codes import (
     is_canonical_krx_short_code,
@@ -98,6 +99,7 @@ class SymbolHistoryBar:
     close_price: int
     volume: int
     turnover: int | None = None
+    unpaired_volume: int | None = None
 
 
 @dataclass(frozen=True)
@@ -420,6 +422,7 @@ def _extract_market_membership(
             context=f'{market} exact market',
             require_turnover=True,
         )
+        values['unpaired_volume'] = unpaired_market_volume(values, row.get('시가총액'), row.get('등락률'))
         members[symbol] = values
     if not members:
         raise ValueError(f'{market} market payload has no valid stock symbols')
@@ -486,6 +489,7 @@ def repair_missing_symbol_history(
             close_price=int(values['close_price'] or 0),
             volume=int(values['volume'] or 0),
             turnover=int(values['turnover'] or 0),
+            unpaired_volume=bar.unpaired_volume,
         )
         key = (bar.symbol, bar.trade_date)
         if key in bar_by_key:
@@ -584,7 +588,7 @@ def repair_missing_symbol_history(
                     'low_price': bar.low_price,
                     'close_price': bar.close_price,
                     'volume': bar.volume,
-                    'turnover': bar.turnover,
+                    **repair_turnover_fields(bar.trade_date, bar, normalized_source),
                     'per': None,
                     'pbr': None,
                     'bps': None,
@@ -1205,6 +1209,7 @@ class SymbolHistoryRepairService:
                             close_price=exact_ohlcv[3],
                             volume=exact_ohlcv[4],
                             turnover=turnover,
+                            unpaired_volume=exact_market_bar.get('unpaired_volume'),
                         )
                     )
             # Remote payload validation stays outside the writer critical
