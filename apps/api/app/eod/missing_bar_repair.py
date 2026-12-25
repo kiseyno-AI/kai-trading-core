@@ -44,7 +44,7 @@ from app.eod.pykrx_backfill import (
 from app.eod.price_bar_repair_state import (
     exact_daily_price_bar_scope_fingerprint,
 )
-from app.market.daily_bar import repair_turnover
+from app.market.daily_bar import repair_turnover_fields, unpaired_market_volume
 from app.market.symbol_codes import normalize_krx_short_code
 from app.repositories.eod_run_repository import advisory_eod_collection_locks
 
@@ -153,6 +153,15 @@ class MissingDailyBar:
     eps: Decimal | None = None
     dividend_yield: Decimal | None = None
     dps: Decimal | None = None
+    unpaired_volume: int | None = None
+
+
+def _with_fundamentals(bar: MissingDailyBar, values: Mapping[str, Decimal | None]) -> MissingDailyBar:
+    # Fundamental fallback cannot change the price row or its quantity evidence.
+    return replace(
+        bar, per=values.get('per'), pbr=values.get('pbr'), bps=values.get('bps'),
+        eps=values.get('eps'), dividend_yield=values.get('dividend_yield'), dps=values.get('dps'),
+    )
 
 
 def _normalize_market_date(value: str | date) -> date:
@@ -1044,7 +1053,10 @@ def _extract_market_ohlcv(
                 values['close_price'],
             ):
                 raise ValueError(f'invalid OHLC low price for {symbol}')
-        bars.append(MissingDailyBar(symbol=symbol, market=market, **values))
+        bars.append(MissingDailyBar(
+            symbol=symbol, market=market, **values,
+            unpaired_volume=unpaired_market_volume(values, row.get('시가총액'), row.get('등락률')),
+        ))
 
     if not bars:
         raise ValueError(f'{market} OHLCV payload has no valid stock symbols')
@@ -1735,7 +1747,7 @@ def repair_missing_daily_price_bars(
                     'low_price': bar.low_price,
                     'close_price': bar.close_price,
                     'volume': bar.volume,
-                    'turnover': repair_turnover(normalized_date, bar),
+                    **repair_turnover_fields(normalized_date, bar, 'pykrx'),
                     'per': bar.per,
                     'pbr': bar.pbr,
                     'bps': bar.bps,
@@ -2429,15 +2441,7 @@ class MissingDailyBarRepairService:
                 )
                 for bar in market_bars:
                     values = fundamentals.get(bar.symbol, {})
-                    all_bars.append(
-                        replace(
-                            bar,
-                            **{
-                                field: values.get(field)
-                                for field in FUNDAMENTAL_COLUMNS.values()
-                            },
-                        )
-                    )
+                    all_bars.append(_with_fundamentals(bar, values))
 
             try:
                 excluded_ohlcv_codes = _normalize_excluded_provider_codes(
@@ -2591,10 +2595,7 @@ class MissingDailyBarRepairService:
                         symbol_fundamental_unavailable_symbols.append(symbol)
                         continue
                     position = bar_position_by_symbol[symbol]
-                    all_bars[position] = replace(
-                        all_bars[position],
-                        **fallback_values,
-                    )
+                    all_bars[position] = _with_fundamentals(all_bars[position], fallback_values)
                     symbol_fundamental_fallback_symbols.append(symbol)
                     try:
                         fundamental_missing_symbols.remove(symbol)

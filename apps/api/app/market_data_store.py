@@ -879,6 +879,7 @@ def persist_daily_price_bar(snapshot: dict, *, run_id: int | None = None) -> Non
         row.eod_run_id = run_id
         row.repair_origin_eod_run_id = None
         row.repair_origin_source = None
+        row.repair_unpaired_volume = None
         row.open_price = snapshot['open_price']
         row.high_price = snapshot['high_price']
         row.low_price = snapshot['low_price']
@@ -968,6 +969,7 @@ def persist_daily_price_bars(
                     'eod_run_id': statement.excluded.eod_run_id,
                     'repair_origin_eod_run_id': None,
                     'repair_origin_source': None,
+                    'repair_unpaired_volume': None,
                     'open_price': statement.excluded.open_price,
                     'high_price': statement.excluded.high_price,
                     'low_price': statement.excluded.low_price,
@@ -1407,6 +1409,7 @@ def repair_daily_price_bar_turnovers(
                 .values(
                     volume=bindparam('repair_volume'),
                     turnover=bindparam('repair_turnover'),
+                    repair_unpaired_volume=None,
                 )
             )
             update_result = session.execute(update_statement, update_parameters)

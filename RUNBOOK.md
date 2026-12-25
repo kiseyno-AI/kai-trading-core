@@ -1377,6 +1377,8 @@ PyKRX's adjusted per-symbol series uses Naver. It and a late KIS J quote can bot
 The background runner checks the latest past KST session while the pipeline is idle, outside the CLOSED window. It compares up to 3,000 stored symbols by default (`DAILY_BAR_RECONCILIATION_SAMPLE_SIZE`) to two KRX historical frames, one per market. Only v3 reports settle this check.
 
 - Price differences trigger `mismatch` and a warning. Volume-only differences remain advisory.
+- Apply migration `20261226_0095` before deploying. Insert-only KRX repairs store the verified unpaired volume without creating a scheduled run. Replacement bars clear it. Missing or stale evidence remains a gap.
+- An explicit backfill must name a trading day. A holiday cannot redirect the writer lock to the previous session.
 - Manual KIS daily snapshots and KIS final-bar repair must preserve existing KRX price evidence. A rising cumulative volume cannot certify a new regular close.
 - Report: `apps/api/var/daily-bar-reconciliation/<date>.json` (counts by field, up to 20 sample rows each for price and volume differences). A session settled as `ok` or `mismatch` is not fetched again, also across restarts; `reference_unavailable` (fewer than 80% of the sample answered) is retried at most three times per process, 30 minutes apart.
 - Status: `GET /eod/status` → `background_runner.daily_bar_reconciliation`.

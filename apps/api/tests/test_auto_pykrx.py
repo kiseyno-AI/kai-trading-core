@@ -2107,6 +2107,39 @@ class MarketFrameTests(TestCase):
                 self.assertEqual(counts['invalid_turnover_bars'], 1)
                 self.assertEqual(unpaired, {})
 
+    def test_ordinary_session_turnover_is_bounded_even_for_verified_frames(self):
+        from app.eod.pykrx_pipeline_runner import _all_trades_outside_regular_range
+
+        for change, close, cash, ok in (
+            (30, 130, 700, True), (-30, 70, 1300, True),
+            (30, 130, 699, False), (-30, 70, 1301, False),
+            (31, 131, 900, False), (-31, 69, 1100, False),
+        ):
+            with self.subTest(change=change, cash=cash):
+                row = dict(trade_date=date(2026, 12, 24), open_price=close, low_price=close,
+                           high_price=close, close_price=close, volume=10, turnover=cash)
+                frame = pd.DataFrame([{'시가총액': close * 100, '등락률': change}], index=['005930'])
+                self.assertEqual(_all_trades_outside_regular_range(row, row, frame, '005930', 'KOSPI'), ok)
+
+    def test_holiday_and_stale_provider_cannot_redirect_a_dated_write(self):
+        service = PykrxBackfillService()
+        for requested, resolved, error in (
+            ('20261225', '2026-12-24', ValueError),
+            ('20261226', '2026-12-24', ValueError),
+            ('20261224', '2026-12-23', RuntimeError),
+        ):
+            with (
+                self.subTest(requested=requested),
+                patch.object(service, 'resolve_latest_trade_date', return_value=resolved),
+                patch.object(service, 'fetch_recent_universe_snapshot', side_effect=AssertionError('loaded universe')),
+                self.assertRaisesRegex(error, 'requested price date'),
+            ):
+                service._run_market_data_pipeline(
+                    start_date=requested, end_date=requested, markets=('KOSPI',), trigger='test',
+                    refresh_universe=True, mode='historical_backfill', selected_stages=('price_collection',),
+                    chain_fundamentals_followup=False,
+                )
+
     def test_same_day_market_frame_needs_regular_capitalization_evidence(self) -> None:
         from app.eod import pykrx_backfill as provider
 
@@ -2136,6 +2169,12 @@ class MarketFrameTests(TestCase):
             stock.get_market_cap_by_ticker.assert_called_once_with('20261224', 'KOSPI')
             caps.at['005930', '거래량'] = 99
             self.assertTrue(provider._get_market_ohlcv_by_ticker('20261224', 'KOSPI').empty)
+            with patch('app.eod.finality.current_krx_datetime', return_value=datetime(2026, 12, 25, 0, 1, tzinfo=KST)):
+                historical = frame.copy()
+                stock.get_market_ohlcv_by_ticker.return_value = historical
+                self.assertIs(provider._get_market_ohlcv_by_ticker('20261224', 'KOSPI'), historical)
+                self.assertEqual(stock.get_market_ohlcv_by_ticker.call_count, 4)
+
 
 
 class PykrxBackfillServiceTests(TestCase):

@@ -227,7 +227,7 @@ def _load(day: date, proof: dict | None):
         db.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))
         rows = db.execute(
             select(Symbol.symbol, Bar.eod_run_id, *(getattr(Bar, k) for k in _FIELDS),
-                   Value.payload.label('valuation'))
+                   Bar.repair_unpaired_volume, Value.payload.label('valuation'))
             .select_from(Bar).join(Symbol, Symbol.id == Bar.symbol_id)
             .outerjoin(Value, (Value.symbol_id == Bar.symbol_id) & (Value.market_date == day)
                        & (Value.scope_key == Symbol.symbol) & (Value.scope_type == 'symbol')
@@ -239,7 +239,8 @@ def _load(day: date, proof: dict | None):
         missing = {r['eod_run_id'] for r in rows if r['eod_run_id'] and r['volume'] and not r['turnover']}
         evidence = load_unpaired_turnover_volumes(db, day=day, run_ids=missing)
         for symbol, row in bars.items():
-            row['unpaired_volume'] = evidence.get((row['eod_run_id'], symbol))
+            row['unpaired_volume'] = (evidence.get((row['eod_run_id'], symbol))
+                                      if row['eod_run_id'] is not None else row['repair_unpaired_volume'])
         if len(bars) != len(rows):
             raise ValueError('Ambiguous daily symbols')
         historical = db.execute(select(Symbol.symbol, Bar.eod_run_id, *(getattr(Bar, k) for k in _FIELDS))

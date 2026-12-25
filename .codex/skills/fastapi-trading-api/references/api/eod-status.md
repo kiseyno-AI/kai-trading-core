@@ -64,7 +64,7 @@ GET /eod/status
       "market_date": "2026-04-14",
       "checked_at": "2026-04-15T08:01:00+09:00",
       "status": "ok",
-      "reference": "naver_daily_chart",
+      "reference": "krx_historical_market_ohlcv_by_ticker",
       "warnings": [],
       "sample_count": 200,
       "compared_count": 200,
@@ -111,8 +111,9 @@ health. A runner with `status="stale"`, `staleness.is_stale=true`, or
 `task_alive=false` while enabled needs operator investigation.
 
 `background_runner.daily_bar_reconciliation` is the next-day comparison of a
-date-seeded sample of the latest finalized session's stored bars with Naver's
-regular-session daily chart (`null` until the first check in this process).
+up to 3,000 stored bars by default against KRX historical KOSPI and KOSDAQ
+frames for a past KST session. OHLC covers regular trading and volume includes
+all trades. The field is `null` until the first check in this process.
 `status` is `ok`, `mismatch` (a stored price differs) or `reference_unavailable`.
 `warnings` may include `stored_prices_differ_from_reference` and
 `stored_volume_differs_from_reference` (volume only; status stays `ok`).

@@ -819,6 +819,7 @@ def repair_existing_final_bars(
                     'new_repair_origin_eod_run_id'
                 ),
                 repair_origin_source=bindparam('new_repair_origin_source'),
+                repair_unpaired_volume=None,
             )
         )
         update_result = session.execute(update_statement, parameters)

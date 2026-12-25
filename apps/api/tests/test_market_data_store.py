@@ -3252,6 +3252,24 @@ class PykrxEnrichmentStoreIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(raw['661501'][19]['turnover'], 89_999)
 
+    def test_stale_repair_volume_cannot_excuse_missing_cash(self):
+        from app.eod.data_gap_fill import detect_turnover_incomplete
+        from app.internal.daily_input_integrity import _load, _valid_bar
+
+        symbol, day = '661503', date(2026, 12, 24)
+        prices = dict(trade_date=day, open_price=100, high_price=110, low_price=90,
+                      close_price=105, volume=1000, turnover=0)
+        persist_daily_price_bars(symbol, [prices], market='KOSPI', source='pykrx')
+        for proof, valid in ((None, False), (1000, True), (999, False)):
+            with self.subTest(proof=proof):
+                with session_scope() as db:
+                    row = db.scalar(select(DailyPriceBar).join(Symbol).where(
+                        Symbol.symbol == symbol, DailyPriceBar.trade_date == day,
+                    ))
+                    row.repair_unpaired_volume = proof
+                self.assertIs(detect_turnover_incomplete(day.isoformat()) is None, valid)
+                self.assertIs(_valid_bar(_load(day, None)[0][symbol]), valid)
+
     def test_manual_kis_capture_preserves_the_regular_pykrx_bar(self) -> None:
         prices = dict(
             open_price=100, high_price=110, low_price=90, close_price=105,

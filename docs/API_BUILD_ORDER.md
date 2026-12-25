@@ -151,6 +151,7 @@ agent-sized plans remain compatible. See [quantity planning](CORE_QUANTITY_SIZIN
 - `GET /disclosures/dart/filings/document?rcept_no=20250312000123`
 - `GET /disclosures/dart/filings/xbrl?rcept_no=20250312000123&report_code=11011`
 - `GET /eod/status` (includes `background_runner.market_authority`: the independent 15-second index collection and scoped authority delivery task, with liveness, source/action, ACK and latency diagnostics)
+  - `background_runner.daily_bar_reconciliation` compares regular OHLC against historical KRX frames on a later KST date. The reference is `krx_historical_market_ohlcv_by_ticker`. Volume differences alone remain advisory.
 - `GET /eod/freshness`
 - `GET /eod/pipeline/status?market_date=YYYY-MM-DD&fs_div=CFS&include_diagnostics=false&include_feedback_context=false`
 - `GET /eod/pipeline/live?events=40`

@@ -110,6 +110,7 @@ def _bar(
     close_price: object = 105,
     volume: object = 1_000,
     turnover: object = 105_000,
+    unpaired_volume: int | None = None,
 ) -> SymbolHistoryBar:
     return SymbolHistoryBar(
         symbol=symbol,
@@ -121,6 +122,7 @@ def _bar(
         close_price=close_price,
         volume=volume,
         turnover=turnover,
+        unpaired_volume=unpaired_volume,
     )
 
 
@@ -954,6 +956,7 @@ class SymbolHistoryRepairRepositoryPostgresTests(unittest.TestCase):
                                 second_date,
                                 close_price=106,
                                 turnover=amount,
+                                unpaired_volume=1000 if not expected else None,
                             ),
                         ],
                         apply=True,
@@ -995,6 +998,7 @@ class SymbolHistoryRepairRepositoryPostgresTests(unittest.TestCase):
                     )
                 ).scalar_one()
                 self.assertEqual(inserted.turnover, expected)
+                self.assertEqual(inserted.repair_unpaired_volume, inserted.volume if not expected else None)
                 self.assertEqual(inserted.source, source)
                 self.assertIsNone(inserted.per)
                 self.assertIsNone(inserted.pbr)

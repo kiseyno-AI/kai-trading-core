@@ -4,6 +4,8 @@ from collections.abc import Mapping
 from datetime import date
 from typing import Any
 
+from app.core.numbers import finite_float
+
 # KRX introduced the 16:00–20:00 session for listed equities on this date.
 KRX_AFTER_MARKET_START = date(2026, 9, 14)
 
@@ -47,14 +49,37 @@ def verified_daily_turnover(
     return amount if low * volume <= amount <= high * volume else None
 
 
-def repair_turnover(day: date, bar: Any) -> int:
-    """Keep both insert-only repairs on the collector's missing-cash convention."""
-    if day < KRX_AFTER_MARKET_START or bar.market not in ('KOSPI', 'KOSDAQ'):
-        return bar.turnover
-    return verified_daily_turnover(
-        low=bar.low_price, high=bar.high_price, volume=bar.volume,
-        source_volume=bar.volume, amount=bar.turnover,
-    ) or 0
+def unpaired_market_volume(bar: Mapping[str, Any], market_cap: Any, change_pct: Any) -> int | None:
+    """Recognize all-trades cash outside regular OHLC on ordinary KRX sessions only."""
+    amount, volume, close = bar['turnover'], bar['volume'], bar['close_price']
+    if not volume or not close or not amount or amount < volume:
+        return None
+    if bar['low_price'] * volume <= amount <= bar['high_price'] * volume:
+        return None
+    try:
+        cap = daily_bar_integer(market_cap)
+    except ValueError:
+        return None
+    # New listings, price resets and malformed values stay unverified. The
+    # rounded change bounds plausible total cash, never a replacement price.
+    pct = finite_float(change_pct)
+    if pct is None or abs(pct) > 30 or not cap or cap % close:
+        return None
+    value = close * volume
+    return volume if 70 * value <= amount * (100 + pct) <= 130 * value else None
+
+
+def repair_turnover_fields(day: date, bar: Any, source: str) -> dict[str, int | None]:
+    """Insert-only repairs have no run. Keep the original unpaired quantity on the row."""
+    amount, proof = bar.turnover, None
+    if day >= KRX_AFTER_MARKET_START and bar.market in ('KOSPI', 'KOSDAQ'):
+        amount = verified_daily_turnover(
+            low=bar.low_price, high=bar.high_price, volume=bar.volume,
+            source_volume=bar.volume, amount=bar.turnover,
+        ) or 0
+        if not amount and bar.volume and source == 'pykrx' and bar.unpaired_volume == bar.volume:
+            proof = bar.volume
+    return {'turnover': amount, 'repair_unpaired_volume': proof}
 
 
 def valid_daily_ohlcv(row: Mapping[str, Any]) -> bool:

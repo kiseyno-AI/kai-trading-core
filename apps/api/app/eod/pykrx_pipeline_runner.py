@@ -12,7 +12,6 @@ from typing import Any, Callable, Mapping, Sequence
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.core.numbers import finite_float
 from app.eod.agent_chain_gates import empty_agent_scope_followup, finished_partial_feeds_downstream
 from app.eod.live_progress import daily_pipeline_live_progress
 from app.eod.daily_pipeline_outcomes import (
@@ -52,10 +51,13 @@ from app.eod.scope_outcomes import (
 )
 from app.eod.stage_heartbeat import PeriodicStageHeartbeat
 from app.market.clock import KST, get_market_state
-from app.market.daily_bar import KRX_AFTER_MARKET_START, daily_bar_integer, valid_daily_ohlcv, verified_daily_turnover
+from app.market.daily_bar import (
+    KRX_AFTER_MARKET_START, daily_bar_integer, unpaired_market_volume, valid_daily_ohlcv, verified_daily_turnover,
+)
 from app.market.session import (
     CALENDAR_SOURCE_KIS_CHK_HOLIDAY,
     CALENDAR_SOURCE_STATUS_OK,
+    get_krx_exchange_calendar_day,
     previous_krx_trading_date,
 )
 from app.market.symbol_codes import normalize_krx_short_code
@@ -3092,22 +3094,11 @@ def _all_trades_outside_regular_range(bar, market_bar, frame, symbol, market) ->
     # Only recognize an intact market row. Never downgrade malformed input to N/A.
     if (not market_bar or market not in ('KOSPI', 'KOSDAQ')
             or market_bar['trade_date'] < KRX_AFTER_MARKET_START
-            or market_bar['turnover'] < market_bar['volume']
             or any(bar.get(k) != v for k, v in market_bar.items() if k != 'trade_date')):
         return False
-    try:
-        cap = daily_bar_integer(_frame_value(frame, symbol, '시가총액'))
-    except ValueError:
-        return False
-    # Only classify ordinary price-limit sessions. The reported change is
-    # rounded, so use this as a broad sanity bound, never as a price input.
-    pct = finite_float(_frame_value(frame, symbol, '등락률'))
-    close = market_bar['close_price']
-    if pct is None or abs(pct) > 30 or not cap or cap % close:
-        return False
-    value_at_close = close * market_bar['volume']
-    amount = market_bar['turnover']
-    return 70 * value_at_close <= amount * (100 + pct) <= 130 * value_at_close
+    return unpaired_market_volume(
+        market_bar, _frame_value(frame, symbol, '시가총액'), _frame_value(frame, symbol, '등락률'),
+    ) is not None
 
 
 def _enrich_bars_with_market_turnover(
@@ -3638,6 +3629,16 @@ def run_market_data_pipeline(
         selected_stages=list(resolved_selected_stages),
     )
 
+    # An explicit writer lock only covers the requested day. Never redirect
+    # it to a previous session or change the universe under a holiday lock.
+    requested_day = _parse_market_date(normalized_end)
+    resolved = (service.resolve_latest_trade_date(end_date=normalized_end)
+                if requested_day >= KRX_AFTER_MARKET_START else None)
+    if resolved is not None and _parse_market_date(resolved) != requested_day:
+        if not get_krx_exchange_calendar_day(requested_day).is_open:
+            raise ValueError(f'No KRX session on the requested price date {requested_day}')
+        raise RuntimeError('Resolved KRX session differs from the requested price date')
+
     # Historical runs must always derive membership from the requested end date.
     # ``refresh_universe=False`` is safe for current daily jobs, but loading the
     # active table here would introduce survivorship bias into a backfill.
@@ -3738,10 +3739,7 @@ def run_market_data_pipeline(
     if not symbols:
         raise RuntimeError('No active pykrx symbols are available for backfill.')
 
-    latest_trade_date = service.resolve_latest_trade_date(end_date=normalized_end)
-    requested_day = _parse_market_date(normalized_end)
-    if requested_day >= KRX_AFTER_MARKET_START and _parse_market_date(latest_trade_date) != requested_day:
-        raise RuntimeError('Resolved KRX session differs from the requested price date')
+    latest_trade_date = resolved or service.resolve_latest_trade_date(end_date=normalized_end)
     requested_symbol_codes = [item.symbol for item in symbols]
     exact_piotroski_membership_symbols = (
         _validated_exact_piotroski_membership_symbols(
