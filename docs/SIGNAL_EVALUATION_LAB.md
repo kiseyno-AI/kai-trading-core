@@ -56,3 +56,79 @@ paper-trade, not to commit money.
    lab confirms. Remove the end-of-day "spread/depth" core blocker that makes ~90% of rows block.
 4. **Entry timing.** The lab reports the entry session's open-to-close drift; if it is persistently
    negative, test entering later in that session (this is analysis only; execution changes need approval).
+
+## Paired paper reviews
+
+Both commands run from `apps/api` and print private JSON. Keep results outside Git.
+They never change a plan, an agent input, a ledger or a broker account. The
+primary observation is one screened-minus-reference net return per entry cohort
+in basis points. Do not compound overlapping cohorts or treat them as fills.
+
+### Earnings quality in the WAIT pool
+
+```sh
+DB_AUTO_UPGRADE=false python -B -m app.analytics.earnings_quality_review \
+  --start 2026-11-09 --through 2026-12-24
+```
+
+The command reads one repeatable-read, read-only Core snapshot. For each role,
+date and symbol it keeps the latest decision known strictly before the next
+exchange open, breaking timestamp ties by snapshot ID. It then keeps scored
+WAITs and ranks by confidence, conviction and ascending symbol. These scores
+define an experimental ranking, not probabilities or executable priorities.
+The output retains the selected snapshot IDs. Use one policy and agent version
+per role. An absent agent version cannot establish which engine made a decision.
+
+Each of the five slots receives 20% of starting capital. The baseline takes the
+first five. For each explicit `low_earnings_quality` flag in the frozen
+fundamental summary, try the next unflagged, unused WAIT in the same dated
+business line. Exclude the generic `other` line from matching. Leave unfilled
+slots in cash at zero return. Missing or unverified evidence preserves an
+incumbent and cannot qualify a substitute. Report replacement and cash effects
+separately. A better result driven by cash gives no evidence of better replacements.
+Count changed slots only in fully scored pairs. The matched comparison scales
+the entire original basket down to the screened invested fraction. This controls
+for cash exposure under proportional costs. It does not match sector or beta.
+
+Use the next open and the open one (short-term) or three (signal) sessions later.
+This avoids mixing regular and evening closes in the outcome. Require a valid
+stored trading bar on every session of the path. A missing selected outcome
+invalidates both baskets. A window that has yet to finish is censored. Gaps
+include dates without an eligible cohort. The [numeric panel](WEEKLY_NUMERIC_REVIEW.md)
+uses current board membership and historical inputs may have been repaired.
+Prices do not establish actual fills, corporate action proceeds or execution
+eligibility. Reference costs apply once per invested slot. Stress adds 50 bp
+of slippage on each side. There is no assumed cost on idle cash.
+
+### Monthly guard strategies
+
+```sh
+python -B -m app.krx_archive.guard_review --seed "$GUARD/seed.json" \
+  --seed-sha "$GUARD_SHA" --start 2023-01-02
+```
+
+Use the independently pinned seed from the [guard job](KRX_RESEARCH_ARCHIVE.md#monthly-risk-guard-paper-accounts).
+Start after the pre-2023 fit. Every session reuses the paper planner with
+history through the preceding close, then settles that sleeve at the prescribed
+open or close. Include first-session costs and mark final holdings without
+a forced sale. The three comparisons isolate the monthly guard, the additional
+asymmetric band and their joint change. Prior use of the test period for strategy
+design and unresolved historical data issues limit inference.
+
+For a secondary exposure check, regress each net spread on KODEX 200 close
+returns over the **previous** 60 sessions. Subtract only the estimated slope
+times the current market return, assuming zero cash yield. Compare with the raw
+spread over the same dates. This leaves the intercept in the series. The
+adjustment is descriptive and incurs no simulated hedge trade.
+
+### Interpreting uncertainty
+
+Use the existing Bartlett Newey–West variance with its finite-sample correction.
+The approximate 95% interval for the mean uses 1.96 standard errors. The lag
+is horizon minus one for overlapping stock returns and four for the five-sleeve
+guard rotation. Also inspect lag 60 on the beta-adjusted series because adjacent
+estimates share observations. No interval is reported with fewer than 40 dates,
+gaps, an unsupported lag or zero variance. The intervals do not account for
+multiple searches and do not authorize promotion. See the
+[HAC assumptions](https://www.statsmodels.org/stable/generated/statsmodels.stats.sandwich_covariance.cov_hac.html)
+and [backtesting limitations](https://www.cfainstitute.org/insights/professional-learning/refresher-readings/2026/backtesting-and-simulation).
