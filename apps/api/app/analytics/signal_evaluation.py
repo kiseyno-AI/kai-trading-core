@@ -156,10 +156,7 @@ def partial_cross_sectional_ic(
 
 
 # --------------------------------------------------------------------------- tests
-def newey_west_t(series: pd.Series, lag: int) -> float:
-    """t-statistic of the mean with a Bartlett-kernel (Newey-West) variance."""
-
-    x = series.dropna().to_numpy(dtype=float)
+def _newey_west_se(x: np.ndarray, lag: int) -> float:
     n = len(x)
     if n < 3:
         return float('nan')
@@ -173,7 +170,35 @@ def newey_west_t(series: pd.Series, lag: int) -> float:
     variance_of_mean = variance / n * (n / (n - 1.0))
     if variance_of_mean <= 0:
         return float('nan')
-    return float(x.mean() / np.sqrt(variance_of_mean))
+    return float(np.sqrt(variance_of_mean))
+
+
+def newey_west_t(series: pd.Series, lag: int) -> float:
+    """t-statistic of the mean with a Bartlett-kernel (Newey-West) variance."""
+
+    x = series.dropna().to_numpy(dtype=float)
+    return float(x.mean() / _newey_west_se(x, lag)) if len(x) >= 3 else float('nan')
+
+
+def paired_net_summary(spread_bps: pd.Series, *, lag: int) -> dict:
+    """One net portfolio difference per scheduled session, including explicit gaps."""
+    if lag < 0 or not spread_bps.index.is_unique or not spread_bps.index.is_monotonic_increasing:
+        raise ValueError('Expected unique ordered sessions and a nonnegative lag')
+    values = spread_bps.dropna().to_numpy(dtype=float)
+    if not np.isfinite(values).all():
+        raise ValueError('Nonfinite portfolio spread')
+    n = len(values)
+    mean = float(values.mean()) if n else None
+    interval = None
+    # Do not close calendar gaps or report a large-sample interval on a short trial.
+    if mean is not None and n == len(spread_bps) and n >= 40 and lag < n and np.ptp(values) > 0:
+        se = _newey_west_se(values, lag)
+        if np.isfinite(se):
+            interval = [mean - 1.96 * se, mean + 1.96 * se]
+    return {
+        'sessions': n, 'missing_sessions': len(spread_bps) - n, 'lag': lag,
+        'mean_bps': mean, 'ci95_bps': interval,
+    }
 
 
 def summarize_ic(ics: pd.Series, horizon: int) -> dict[str, float]:
@@ -276,8 +301,8 @@ def simulate_topk(
         if len(sub) < max(min_names, k):
             continue
         chosen = sub.nsmallest(k, score) if ascending else sub.nlargest(k, score)
-        gross = float(chosen[ret].mean())
-        rows.append((gross, gross - cost_pct, float(sub[ret].mean())))
+        basket_gross = float(chosen[ret].mean())
+        rows.append((basket_gross, basket_gross - cost_pct, float(sub[ret].mean())))
     if not rows:
         return {
             'periods': 0, 'mean_gross_pct': 0.0, 'mean_net_pct': 0.0, 'mean_bench_pct': 0.0,
