@@ -1,27 +1,12 @@
 """Next-day check that stored daily bars equal the KRX regular-session bars.
 
-Why this exists: stored bars are the input of every return, factor, signal and
-evaluation, and a wrong source can go unnoticed for weeks. On 2026-11-08 we found
-that PyKRX's market-wide ticker frame, which had been treated as the official
-reference, differs from the KRX regular session for most symbols since about
-2026-09-14 (it appears to carry trading outside the regular session), and that the
-KIS ``J`` daily chart is not stable either (some dates carry the regular close,
-others a different close or volume). The stored per-symbol bars equalled Naver's
-daily chart on every sampled price (36/36 symbol-dates), so Naver is the reference.
+KRX publishes regular-session OHLC for past dates in its market-wide ticker
+table (MDCSTAT015, note 1). Same-day rows can include extended trading.
+Volume covers all trades (note 2), so volume-only differences are advisory.
 
-Once per finalized session, outside the CLOSED pipeline window, this job takes a
-deterministic, date-seeded sample of the session's stored KOSPI/KOSDAQ symbols
-(``DAILY_BAR_RECONCILIATION_SAMPLE_SIZE``, default 200; a different sample every
-day), reads their Naver bar for that date (one request per symbol, spaced), and
-compares open/high/low/close and volume:
-
-* a price difference makes the session ``mismatch`` and logs one WARNING;
-* a volume-only difference (small after-hours volume is counted differently by
-  sources) stays ``ok`` with a ``stored_volume_differs_from_reference`` note;
-* the report is ``var/daily-bar-reconciliation/<date>.json`` and the summary is
-  ``background_runner.snapshot()['daily_bar_reconciliation']`` (``GET /eod/status``).
-
-It only reads. Naver has no trading value, so turnover is not checked.
+Compare a date-seeded KOSPI/KOSDAQ sample, fetching one frame per market.
+Price differences trigger a warning. This job never changes stored bars.
+Reports go to var/daily-bar-reconciliation/<date>.json and GET /eod/status.
 
 Run ``python -m app.eod.daily_bar_reconciliation --market-date YYYY-MM-DD
 [--sample-size N]`` for a one-off check (exit 0 ok, 3 mismatch, 1 failure).
@@ -30,7 +15,6 @@ Run ``python -m app.eod.daily_bar_reconciliation --market-date YYYY-MM-DD
 from __future__ import annotations
 
 import argparse
-import ast
 from dataclasses import dataclass, field
 from datetime import date, datetime
 import hashlib
@@ -39,23 +23,20 @@ import logging
 import os
 from pathlib import Path
 import sys
-import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
 KST = ZoneInfo('Asia/Seoul')
-SCHEMA_VERSION = 'daily_bar_reconciliation_v2'
-REFERENCE = 'naver_daily_chart'
-# Naver has no trading value, so turnover is not compared.
+SCHEMA_VERSION = 'daily_bar_reconciliation_v3'
+REFERENCE = 'krx_historical_market_ohlcv_by_ticker'
 FIELDS = ('open', 'high', 'low', 'close', 'volume')
 # Statuses that settle a session; anything else is retried (bounded per process).
 FINAL_STATUSES = frozenset({'ok', 'mismatch'})
 MAX_ATTEMPTS_PER_DATE = 3
 # Below this share of the sample answered by the reference the check is inconclusive.
 MIN_REFERENCE_COVERAGE = 0.8
-FETCH_SPACING_SECONDS = 0.3
 SAMPLE_LIMIT = 20
 
 Values = tuple[int, int, int, int, int]
@@ -155,44 +136,43 @@ def load_stored_bars(market_date: date) -> dict[str, Values]:
     return {str(symbol).strip().upper(): tuple(as_int(v) for v in values) for symbol, *values in rows}  # type: ignore[misc]
 
 
-def fetch_naver_bars(
+def _fetch_krx_bars(
     symbols: Sequence[str],
     market_date: date,
-    *,
-    opener: Callable[..., Any] | None = None,
-    sleep: Callable[[float], None] = time.sleep,
 ) -> tuple[dict[str, Values], dict[str, str]]:
-    """Naver daily chart (regular-session OHLCV) for one date; (bars, errors by symbol)."""
+    from app.eod.pykrx_backfill import _get_market_ohlcv_by_ticker
+    from app.eod.pykrx_pipeline_runner import _bar_from_exact_market_frame
 
-    import urllib.request
-
-    open_url = opener or (lambda request, timeout: urllib.request.urlopen(request, timeout=timeout))
+    requested = set(symbols)
+    if not requested:
+        return {}, {}
     compact = market_date.strftime('%Y%m%d')
     bars: dict[str, Values] = {}
     errors: dict[str, str] = {}
-    for index, symbol in enumerate(symbols):
-        if index:
-            sleep(FETCH_SPACING_SECONDS)
-        url = (
-            'https://api.finance.naver.com/siseJson.naver?'
-            f'symbol={symbol}&requestType=1&startTime={compact}&endTime={compact}&timeframe=day'
-        )
-        request = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+    failures: list[str] = []
+    for market in ('KOSPI', 'KOSDAQ'):
         try:
-            with open_url(request, timeout=10) as response:
-                text = response.read().decode('utf-8', 'replace')
-            rows = ast.literal_eval(text.strip())
-            row = next((item for item in rows[1:] if str(item[0]) == compact), None)
-            if row is None:
-                errors[symbol] = 'no_row_for_date'
+            frame = _get_market_ohlcv_by_ticker(compact, market)
+            if frame is None or frame.empty:
+                failures.append(f'{market}:empty_market_frame')
                 continue
-            values = tuple(int(value) for value in row[1:6])
-            if len(values) != len(FIELDS):
-                raise ValueError('reference row must contain five OHLCV values')
+            present = requested.intersection(frame.index)
         except Exception as exc:  # noqa: BLE001
-            errors[symbol] = f'{type(exc).__name__}: {exc}'[:200]
+            failures.append(f'{market}:{type(exc).__name__}')
             continue
-        bars[symbol] = values  # type: ignore[assignment]
+        for symbol in present:
+            if symbol in bars or symbol in errors:
+                bars.pop(symbol, None)
+                errors[symbol] = 'duplicate_market_row'
+                continue
+            bar = _bar_from_exact_market_frame(frame, symbol=symbol, market_date=market_date.isoformat())
+            if bar is None:
+                errors[symbol] = 'invalid_market_row'
+                continue
+            bars[symbol] = (bar['open_price'], bar['high_price'], bar['low_price'], bar['close_price'], bar['volume'])
+    missing_reason = ','.join(failures) or 'no_row_for_date'
+    for symbol in requested.difference(bars, errors):
+        errors[symbol] = missing_reason
     return bars, errors
 
 
@@ -215,7 +195,7 @@ class DailyBarReconciliation:
     sample_size: Callable[[], int] = _default_sample_size
     session_loader: Callable[[date], date | None] = load_latest_stored_session
     stored_loader: Callable[[date], Mapping[str, Values]] = load_stored_bars
-    reference_fetcher: Callable[[Sequence[str], date], tuple[Mapping[str, Values], Mapping[str, str]]] = fetch_naver_bars
+    reference_fetcher: Callable[[Sequence[str], date], tuple[Mapping[str, Values], Mapping[str, str]]] = _fetch_krx_bars
     finality_validator: Callable[[date, datetime], None] = _validate_finalized
     clock: Callable[[], datetime] = lambda: datetime.now(KST)
     _attempts: dict[date, int] = field(default_factory=dict, init=False)
@@ -228,15 +208,16 @@ class DailyBarReconciliation:
         """Check the latest finalized session once; cheap no-op once it is settled."""
 
         current = now or self.clock()
-        target = self.session_loader(current.astimezone(KST).date())
-        if target is None:
+        today = current.astimezone(KST).date()
+        target = self.session_loader(today)
+        if target is None or target >= today:
             return self.last_result
         try:
             self.finality_validator(target, current)
         except Exception:  # noqa: BLE001
             return self.last_result
         existing = self._read_report(target)
-        # A report from the earlier (market-frame) reference does not settle a session.
+        # Older reports could compare the stored chart to the same source.
         if (
             existing is not None
             and existing.get('status') in FINAL_STATUSES
@@ -257,6 +238,8 @@ class DailyBarReconciliation:
         sample_size: int | None = None,
     ) -> dict[str, Any]:
         current = now or self.clock()
+        if current.tzinfo is None or market_date >= current.astimezone(KST).date():
+            raise ValueError('Daily bar reconciliation requires a past KRX session (Asia/Seoul)')
         stored = self.stored_loader(market_date)
         size = self.sample_size() if sample_size is None else sample_size
         sample = select_sample(stored.keys(), market_date, size)
@@ -379,7 +362,7 @@ def run_if_due() -> dict[str, Any] | None:
 
 
 def main(argv: Iterable[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description='Compare a sample of stored daily bars with the Naver daily chart.')
+    parser = argparse.ArgumentParser(description='Compare stored bars with a past KRX session.')
     parser.add_argument('--market-date', required=True, help='YYYY-MM-DD')
     parser.add_argument('--sample-size', type=int, help='symbols to compare (default: the setting)')
     args = parser.parse_args(list(argv) if argv is not None else None)

@@ -521,7 +521,7 @@ def advisory_eod_collection_locks(
 def load_unpaired_turnover_volumes(
     session: Any, *, day: date, run_ids: set[int],
 ) -> dict[tuple[int, str], int]:
-    """Identify valid quantity differences only under the originating collection run."""
+    """Identify unpaired quantities or all-hours totals only under the originating run."""
     if not run_ids:
         return {}
     rows = session.execute(select(

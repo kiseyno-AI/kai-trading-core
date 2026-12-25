@@ -178,6 +178,7 @@ class EODService:
             market_code=item.market,
             start_date=market_date.replace('-', ''),
             end_date=market_date.replace('-', ''),
+            adjusted_price='1',
         )
         output = raw.get('output2', []) if isinstance(raw, dict) else []
         latest = next(

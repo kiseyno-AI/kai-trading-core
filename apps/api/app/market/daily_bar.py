@@ -1,7 +1,11 @@
 """Integer KRX daily bars at ingestion and publication boundaries."""
 
 from collections.abc import Mapping
+from datetime import date
 from typing import Any
+
+# KRX introduced the 16:00–20:00 session for listed equities on this date.
+KRX_AFTER_MARKET_START = date(2026, 9, 14)
 
 
 def daily_bar_integer(value: Any) -> int:
@@ -19,6 +23,15 @@ def daily_bar_integer(value: Any) -> int:
     return result
 
 
+def verified_cap_close(close: Any, shares: Any, cap: Any) -> int | None:
+    """A current quote can move after the close used for capitalization."""
+    try:
+        price, count, total = map(daily_bar_integer, (close, shares, cap))
+    except ValueError:
+        return None
+    return price if price and count and price * count == total else None
+
+
 def verified_daily_turnover(
     *, low: Any, high: Any, volume: Any, source_volume: Any, amount: Any,
 ) -> int | None:
@@ -32,6 +45,16 @@ def verified_daily_turnover(
     if not low or not volume or source_volume != volume:
         return None
     return amount if low * volume <= amount <= high * volume else None
+
+
+def repair_turnover(day: date, bar: Any) -> int:
+    """Keep both insert-only repairs on the collector's missing-cash convention."""
+    if day < KRX_AFTER_MARKET_START or bar.market not in ('KOSPI', 'KOSDAQ'):
+        return bar.turnover
+    return verified_daily_turnover(
+        low=bar.low_price, high=bar.high_price, volume=bar.volume,
+        source_volume=bar.volume, amount=bar.turnover,
+    ) or 0
 
 
 def valid_daily_ohlcv(row: Mapping[str, Any]) -> bool:

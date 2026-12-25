@@ -4,12 +4,13 @@ import logging
 from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 
 from sqlalchemy import Date, String, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.market.daily_bar import daily_bar_integer, verified_daily_turnover
+from app.market.clock import KST
+from app.market.daily_bar import KRX_AFTER_MARKET_START, daily_bar_integer, verified_daily_turnover
 from app.market.price_basis import _verified_quote
 from app.market.session import KRX_EXCHANGE_CALENDAR as CALENDAR
 
@@ -95,6 +96,11 @@ def _amount(symbol, market, bar, risk, valuation, cutoff):
         timestamps.extend((row.captured_at, row.created_at, row.updated_at))
     if not all(close <= stamp < deadline for stamp in timestamps):
         return None
+    # A late J quote and the per-symbol chart can agree on an evening print.
+    # Require regular-session evidence before using a conflicting close.
+    if day >= KRX_AFTER_MARKET_START and valuation.payload.get('close_price') != bar['close_price']:
+        if max(risk.captured_at, risk.created_at, risk.updated_at) >= datetime.combine(day, time(16), KST):
+            return None
     raw = _verified_quote(risk, symbol, bar['close_price'], halted=False)
     if not raw or any(
         daily_bar_integer(raw.get(field)) != bar[key]

@@ -255,4 +255,5 @@ class EODServiceDailyRowTests(IsolatedAsyncioTestCase):
                 market_code='J',
                 start_date='20260923',
                 end_date='20260923',
+                adjusted_price='1',
             )

@@ -3210,8 +3210,11 @@ class AgentContextReadServiceTests(unittest.TestCase):
         self.assertEqual(price['turnover'], 1500)
 
     def test_mismatched_valuation_cannot_promote_an_estimate_to_raw_turnover(self):
-        for volume, amount in ((12, 1000), (10, 1101), (10, 899), (10.5, 1000), (10, 950.5), (None, 1000)):
-            with self.subTest(volume=volume, amount=amount):
+        for volume, amount, close in (
+            (12, 1000, 100), (10, 1101, 100), (10, 899, 100), (10.5, 1000, 100),
+            (10, 950.5, 100), (None, 1000, 100), (10, 1000, 101), (10, 1000, 100.5),
+        ):
+            with self.subTest(volume=volume, amount=amount, close=close):
                 result = _build_turnover_context(
                     requested_market_date=date(2026, 12, 15),
                     price_context={
@@ -3220,7 +3223,9 @@ class AgentContextReadServiceTests(unittest.TestCase):
                     },
                     price_context_history=[],
                     freshness_provenance={'freshness_status': 'fresh'},
-                    valuation_context={'valuation_snapshot': {'trading_value': amount, 'volume': volume}},
+                    valuation_context={'valuation_snapshot': {
+                        'trading_value': amount, 'volume': volume, 'close_price': close,
+                    }},
                     valuation_context_freshness_provenance={
                         'freshness_status': 'fresh', 'as_of_market_date': '2026-12-15',
                         'source_provider': 'pykrx_valuation',

@@ -64,6 +64,21 @@ def sample():
     return bar, risk, valuation
 
 
+def test_late_chart_and_quote_agreement_cannot_override_a_regular_close():
+    bar, risk, value = sample()
+    day = date(2026, 12, 21)
+    cutoff = datetime(2026, 12, 21, 14, tzinfo=UTC)
+    observed = datetime(2026, 12, 21, 12, tzinfo=UTC)
+    for item in (risk, value):
+        item.market_date = day
+        item.captured_at = item.created_at = item.updated_at = observed
+    bar.update(trade_date=day.isoformat(), captured_at=observed.isoformat())
+    value.payload['close_price'] = 102
+    assert liquidity._amount(CODE, 'KOSPI', bar, risk, value, cutoff) is None
+    value.payload['close_price'] = 105
+    assert liquidity._amount(CODE, 'KOSPI', bar, risk, value, cutoff) == 10200
+
+
 def test_daily_liquidity_uses_existing_pair_without_rewriting_the_bar(monkeypatch):
     bar, risk, valuation = sample()
     rest = [dict(bar, trade_date='2025-12-18', turnover=10000) for _ in range(19)]

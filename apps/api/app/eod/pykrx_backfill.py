@@ -114,7 +114,7 @@ from app.eod.pykrx_pipeline_runner import (
     should_skip_point_in_time_current_only_stage,
 )
 from app.market.clock import get_market_state
-from app.market.daily_bar import daily_bar_integer
+from app.market.daily_bar import KRX_AFTER_MARKET_START, daily_bar_integer, verified_cap_close
 from app.market.session import latest_krx_trading_date
 from app.eod.technical_snapshots import daily_technical_snapshot_service
 from app.signals.daily_signal_features import daily_signal_feature_service
@@ -596,14 +596,36 @@ def _get_market_ohlcv_by_date(start_date: str, end_date: str, symbol: str):
 
 
 def _get_market_ohlcv_by_ticker(trade_date: str, market: str):
-    """Return market-wide OHLCV for one date.
+    """KRX historical OHLC is regular-session. Check same-day prices against capitalization.
 
-    PyKRX's per-symbol date-range API can omit/zero 거래대금 depending on the
-    endpoint/version, while the market-wide daily API carries provider trading
-    value.  Check its quantity and cash against the per-symbol bar before use.
+    MDCSTAT015 can display an after-market price in the current day's close
+    column. Never splice a computed price into a candle with unverified fields.
     """
+    from app.eod.finality import current_krx_datetime
+
+    day = date.fromisoformat(trade_date)
+    today = current_krx_datetime().date()
+    if day > today:
+        raise ValueError('Future KRX market frame')
     getter = getattr(stock, 'get_market_ohlcv_by_ticker', None) or getattr(stock, 'get_market_ohlcv')
-    return _call_pykrx(getter, trade_date, market)
+    frame = _call_pykrx(getter, trade_date, market)
+    if day < today or day < KRX_AFTER_MARKET_START or market not in ('KOSPI', 'KOSDAQ') or frame.empty:
+        return frame
+    caps = _call_pykrx(stock.get_market_cap_by_ticker, trade_date, market)
+    if not frame.index.is_unique or not caps.index.is_unique:
+        raise ValueError('Ambiguous KRX market frame')
+    verified = []
+    for symbol in frame.index.intersection(caps.index):
+        price = verified_cap_close(caps.at[symbol, '종가'], caps.at[symbol, '상장주식수'], caps.at[symbol, '시가총액'])
+        if price is None:
+            continue
+        try:
+            if all(daily_bar_integer(frame.at[symbol, key]) == daily_bar_integer(caps.at[symbol, key])
+                   for key in ('종가', '시가총액', '거래량', '거래대금')):
+                verified.append(symbol)
+        except ValueError:
+            continue
+    return frame.loc[verified]
 
 
 def _get_market_fundamental_by_date(start_date: str, end_date: str, symbol: str):

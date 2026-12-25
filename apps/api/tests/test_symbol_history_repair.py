@@ -893,6 +893,12 @@ class SymbolHistoryRepairRepositoryPostgresTests(unittest.TestCase):
                 transaction.rollback()
 
     def test_apply_preserves_existing_row_and_symbol_lifecycle(self):
+        self._check_history_turnover('kis', 106_000, 106_000)
+
+    def test_all_trades_cash_outside_regular_range_stays_unavailable(self):
+        self._check_history_turnover('pykrx', 89_000, 0)
+
+    def _check_history_turnover(self, source, amount, expected):
         first_date = date(2099, 12, 27)
         second_date = date(2099, 12, 28)
         with engine.connect() as connection:
@@ -947,15 +953,15 @@ class SymbolHistoryRepairRepositoryPostgresTests(unittest.TestCase):
                                 symbol.symbol,
                                 second_date,
                                 close_price=106,
-                                turnover=106_000,
+                                turnover=amount,
                             ),
                         ],
                         apply=True,
-                        source='kis',
+                        source=source,
                     )
 
                 self.assertEqual(result['status'], 'completed')
-                self.assertEqual(result['source'], 'kis')
+                self.assertEqual(result['source'], source)
                 self.assertEqual(result['existing_bar_count'], 1)
                 self.assertEqual(result['inserted_count'], 1)
                 session.expire_all()
@@ -988,8 +994,8 @@ class SymbolHistoryRepairRepositoryPostgresTests(unittest.TestCase):
                         DailyPriceBar.trade_date == second_date,
                     )
                 ).scalar_one()
-                self.assertEqual(inserted.turnover, 106_000)
-                self.assertEqual(inserted.source, 'kis')
+                self.assertEqual(inserted.turnover, expected)
+                self.assertEqual(inserted.source, source)
                 self.assertIsNone(inserted.per)
                 self.assertIsNone(inserted.pbr)
                 self.assertIsNone(inserted.eod_run_id)

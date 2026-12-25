@@ -52,7 +52,7 @@ class Settings(BaseSettings):
     # replaced again; leave it unset to pool everything.
     agent_generation_start_date: Optional[date] = date(2026, 11, 7)
     # Once per finalized session, compare a date-seeded sample of stored daily bars
-    # with Naver's regular-session daily chart (one spaced request per sampled symbol)
+    # with past-date KRX regular-session OHLC (one ticker frame per market)
     # and warn on a price difference (see app/eod/daily_bar_reconciliation.py). Read-only.
     daily_bar_reconciliation_enabled: bool = True
     # Weekly agent improvement loop (docs/AGENT_IMPROVEMENT_LOOP.md), started by the
@@ -61,7 +61,7 @@ class Settings(BaseSettings):
     # Independent weekly monitor-learning report: Saturday 09:00 KST with catch-up,
     # checked hourly without gating the daily pipeline or trading readiness.
     monitor_learning_enabled: bool = True
-    daily_bar_reconciliation_sample_size: int = Field(default=200, ge=1, le=3000)
+    daily_bar_reconciliation_sample_size: int = Field(default=3000, ge=1, le=3000)
 
     db_auto_upgrade: bool = True
     database_url: Optional[str] = None

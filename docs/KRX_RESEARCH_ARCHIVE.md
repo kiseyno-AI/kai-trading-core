@@ -416,7 +416,9 @@ For intraday timing, at least 95% of the session's KOSPI common-stock
 universe must have verified candles and turnover. Keep valuation closes
 for capitalization and rolling breadth. If a daily close differs, use the
 daily candle only when the stored KIS J candle agrees on all OHLCV fields
-and its cash and quantity match the dated valuation. Require post-close
+and its cash and quantity match the dated valuation. From 2026-09-14
+the conflicting-close exception requires a J quote recorded before
+16:00 KST. A later J quote can corroborate an evening print. Require post-close
 evidence recorded before the next open. The guard reads local snapshots
 in one read-only query per session and retries a transient database error
 once. It makes no live broker requests.

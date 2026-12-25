@@ -44,7 +44,7 @@ from app.external_news.provider import NAVER_NEWS_PROVIDER, NaverNewsSearchProvi
 from app.external_news.store import list_recent_external_news_for_symbols
 from app.macro_context.service import macro_context_service
 from app.market.clock import get_market_state
-from app.market.daily_bar import verified_daily_turnover
+from app.market.daily_bar import KRX_AFTER_MARKET_START, daily_bar_integer, verified_daily_turnover
 from app.market.krx_intraday_context import KIS_BREADTH_RISK_BASIS, LEGACY_KIS_BREADTH_RISK_BASIS
 from app.market.session import build_market_session_metadata
 from app.market.symbol_codes import is_krx_preferred_share
@@ -1727,9 +1727,17 @@ def _resolve_valuation_trading_value_candidate(
     valuation_context: dict[str, Any] | None,
     valuation_context_freshness_provenance: dict[str, Any] | None,
     price_context: dict[str, Any] | None,
+    requested_market_date: date,
 ) -> dict[str, Any] | None:
     payload = _maybe_dict(_maybe_dict(valuation_context).get('valuation_snapshot'))
     price = _maybe_dict(price_context)
+    if requested_market_date >= KRX_AFTER_MARKET_START or 'close_price' in payload:
+        try:
+            close = daily_bar_integer(price.get('close_price'))
+            if not close or daily_bar_integer(payload.get('close_price')) != close:
+                return None
+        except ValueError:
+            return None
     raw_trading_value_krw = verified_daily_turnover(
         low=price.get('low_price'), high=price.get('high_price'), volume=price.get('volume'),
         source_volume=payload.get('volume'), amount=payload.get('trading_value'),
@@ -1785,6 +1793,7 @@ def _build_turnover_context(
         valuation_context,
         valuation_context_freshness_provenance,
         price_context,
+        requested_market_date,
     )
     price_candidate_is_current = bool(
         price_candidate

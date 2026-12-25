@@ -28,6 +28,7 @@ from app.market_data_store import (
     advisory_eod_collection_locks,
 )
 from app.market.clock import KST
+from app.market.daily_bar import KRX_AFTER_MARKET_START
 from app.eod.finality import validate_finalized_krx_write_date
 from app.eod.price_bar_repair_state import (
     load_pending_price_bar_rebuild_batches,
@@ -468,6 +469,9 @@ def _extension_block_reason(
         return 'provider_turnover_decreased'
     stored_ohlc = stored.values[:4]
     provider_ohlc = provider.values[:4]
+    if (stored.trade_date >= KRX_AFTER_MARKET_START and stored_ohlc != provider_ohlc
+            and 'pykrx' in (stored.source, stored.repair_origin_source)):
+        return 'regular_session_price_conflict'
     if stored.open_price > 0 and provider.open_price != stored.open_price:
         return 'provider_open_mismatch'
     if stored.open_price == 0 and any(stored.values):

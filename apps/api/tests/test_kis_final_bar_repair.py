@@ -133,6 +133,15 @@ class KISFinalBarValidationTests(unittest.TestCase):
         self.assertEqual(result['safe_changed_count'], 1)
         self.assertEqual(result['unsafe_row_count'], 0)
 
+    def test_more_evening_trades_cannot_reprice_a_regular_krx_bar(self) -> None:
+        for original in (replace(_stored(), source='pykrx'),
+                         replace(_stored(), source='kis_final_bar_repair', repair_origin_source='pykrx')):
+            result = plan_final_bar_repairs(
+                stored_rows=[original], provider_bars={(original.symbol, original.trade_date): _provider()},
+            )
+            self.assertEqual(result['safe_changed_count'], 0)
+            self.assertEqual(result['unsafe_rows'][0]['reason'], 'regular_session_price_conflict')
+
     def test_rejects_open_mismatch_and_nonmonotonic_liquidity(self) -> None:
         stored = _stored()
         providers = (
@@ -953,6 +962,7 @@ class KISFinalBarRepositoryPostgresTests(unittest.TestCase):
                 session.close()
                 transaction.rollback()
 
+    @patch(__name__ + '.MARKET_DATE', date(2026, 9, 11))
     def test_second_repair_preserves_the_original_eod_root_lineage(self) -> None:
         symbol_code = uuid4().hex[:6].upper()
         with engine.connect() as connection:

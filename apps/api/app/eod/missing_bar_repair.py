@@ -44,6 +44,7 @@ from app.eod.pykrx_backfill import (
 from app.eod.price_bar_repair_state import (
     exact_daily_price_bar_scope_fingerprint,
 )
+from app.market.daily_bar import repair_turnover
 from app.market.symbol_codes import normalize_krx_short_code
 from app.repositories.eod_run_repository import advisory_eod_collection_locks
 
@@ -1734,7 +1735,7 @@ def repair_missing_daily_price_bars(
                     'low_price': bar.low_price,
                     'close_price': bar.close_price,
                     'volume': bar.volume,
-                    'turnover': bar.turnover,
+                    'turnover': repair_turnover(normalized_date, bar),
                     'per': bar.per,
                     'pbr': bar.pbr,
                     'bps': bar.bps,

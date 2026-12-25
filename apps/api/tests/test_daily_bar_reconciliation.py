@@ -10,9 +10,10 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 from uuid import uuid4
 
+from pandas import DataFrame
 from sqlalchemy.orm import Session
 
 from app.core.settings import settings
@@ -40,8 +41,15 @@ STORED = {
 }
 
 
+def _market_frame(rows: dict) -> DataFrame:
+    return DataFrame.from_dict(
+        {symbol: [*values, values[3] * values[4]] for symbol, values in rows.items()},
+        orient='index', columns=['시가', '고가', '저가', '종가', '거래량', '거래대금'],
+    )
+
+
 class _Fetcher:
-    """Fake KIS fetch that records calls; ``rows=None`` answers nothing."""
+    """Fake reference that records calls; ``rows=None`` answers nothing."""
 
     def __init__(self, rows: dict | None) -> None:
         self.rows = rows
@@ -50,7 +58,7 @@ class _Fetcher:
     def __call__(self, symbols, market_date):
         self.calls.append((list(symbols), market_date))
         if self.rows is None:
-            return {}, {symbol: 'KISError: down' for symbol in symbols}
+            return {}, {symbol: 'unavailable' for symbol in symbols}
         return {s: self.rows[s] for s in symbols if s in self.rows}, {}
 
 
@@ -115,12 +123,31 @@ class ServiceTests(unittest.TestCase):
         )
         return service, fetcher
 
+    def test_next_day_flags_an_extended_close_using_only_historical_market_frames(self) -> None:
+        service = DailyBarReconciliation(
+            reports_dir=self.root, session_loader=lambda before: DAY, stored_loader=lambda day: STORED,
+        )
+        kospi = _market_frame({'005930': STORED['005930'], '000660': (200, 215, 190, 205, 2_045)})
+        kosdaq = _market_frame({'035720': STORED['035720'], '123456': (1, 1, 1, 1, 5)})
+        with (
+            patch('app.eod.pykrx_backfill._get_market_ohlcv_by_ticker', side_effect=[kospi, kosdaq]) as fetch,
+            patch('urllib.request.urlopen') as chart,
+            self.assertLogs('app.eod.daily_bar_reconciliation', level='WARNING'),
+        ):
+            result = service.run_if_due(now=NOW)
+        self.assertEqual(result['status'], 'mismatch')
+        self.assertEqual(result['reference_count'], 3)
+        self.assertEqual(result['mismatch_samples'][0]['reference']['close'], 205)
+        self.assertEqual(result['mismatch_samples'][0]['stored']['close'], 210)
+        self.assertEqual(fetch.call_args_list, [call('20261106', 'KOSPI'), call('20261106', 'KOSDAQ')])
+        chart.assert_not_called()
+
     def test_matching_session_is_ok_and_recorded(self) -> None:
         service, fetcher = self._service()
         with self.assertNoLogs('app.eod.daily_bar_reconciliation', level='WARNING'):
             result = service.run_if_due(now=NOW)
         self.assertEqual(result['status'], 'ok')
-        self.assertEqual(result['reference'], 'naver_daily_chart')
+        self.assertEqual(result['reference'], 'krx_historical_market_ohlcv_by_ticker')
         self.assertEqual(fetcher.calls, [(sorted(STORED), DAY)])
         on_disk = json.loads((self.root / 'reports' / '2026-11-06.json').read_text(encoding='utf-8'))
         self.assertEqual((on_disk['status'], on_disk['schema_version']), ('ok', SCHEMA_VERSION))
@@ -161,10 +188,10 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(restarted_fetcher.calls, [])
         self.assertEqual(result['status'], 'ok')
 
-    def test_a_report_from_the_old_market_frame_reference_is_redone(self) -> None:
+    def test_a_settled_naver_report_is_redone(self) -> None:
         (self.root / 'reports').mkdir(parents=True)
         (self.root / 'reports' / '2026-11-06.json').write_text(
-            json.dumps({'schema_version': 'daily_bar_reconciliation_v1', 'status': 'mismatch'}), encoding='utf-8'
+            json.dumps({'schema_version': 'daily_bar_reconciliation_v2', 'status': 'ok'}), encoding='utf-8'
         )
         service, fetcher = self._service()
         self.assertEqual(service.run_if_due(now=NOW)['status'], 'ok')
@@ -189,6 +216,17 @@ class ServiceTests(unittest.TestCase):
         self.assertIsNone(service.run_if_due(now=NOW))
         self.assertEqual(fetcher.calls, [])
 
+    def test_scheduler_and_one_off_skip_same_day_even_after_close_and_reject_future_dates(self) -> None:
+        service, fetcher = self._service()
+        after_close = datetime(2026, 11, 6, 14, 59, tzinfo=timezone.utc)  # 23:59 KST
+        self.assertIsNone(service.run_if_due(now=after_close))
+        for target in (DAY, DAY + timedelta(days=1)):
+            with self.assertRaisesRegex(ValueError, 'past KRX session'):
+                service.check(target, now=after_close)
+        self.assertEqual(fetcher.calls, [])
+        self.assertFalse(service.report_path(DAY).exists())
+        self.assertEqual(service.run_if_due(now=after_close + timedelta(minutes=1))['status'], 'ok')
+
     def test_no_stored_session_is_a_no_op(self) -> None:
         service, fetcher = self._service()
         service.session_loader = lambda before: None
@@ -196,89 +234,44 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(fetcher.calls, [])
 
 
-class _Response:
-    def __init__(self, text: str) -> None:
-        self._text = text
+class HistoricalFrameTests(unittest.TestCase):
+    def _check(self, *frames, stored=STORED):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch('app.eod.pykrx_backfill._get_market_ohlcv_by_ticker', side_effect=frames) as fetch,
+            patch('urllib.request.urlopen') as chart,
+            self.assertLogs('app.eod.daily_bar_reconciliation', level='WARNING'),
+        ):
+            service = DailyBarReconciliation(reports_dir=Path(tmp), stored_loader=lambda day: stored)
+            result = service.check(DAY, now=NOW)
+        self.assertEqual(fetch.call_count, len(frames))
+        chart.assert_not_called()
+        self.assertEqual(result['status'], 'reference_unavailable')
+        return result
 
-    def __enter__(self):
-        return self
+    def test_missing_and_invalid_references_do_not_count_towards_coverage(self) -> None:
+        for bad_close in (None, 105.5, 111, -1, float('inf'), 'invalid'):
+            with self.subTest(close=bad_close):
+                kospi = _market_frame({'005930': STORED['005930']})
+                kospi['종가'] = bad_close
+                result = self._check(kospi, _market_frame({'035720': STORED['035720']}))
+                self.assertEqual(result['reference_count'], 1)
+                self.assertEqual(result['reference_error_samples'], {
+                    '005930': 'invalid_market_row', '000660': 'no_row_for_date',
+                })
 
-    def __exit__(self, *exc):
-        return False
+    def test_conflicting_market_rows_are_not_used(self) -> None:
+        result = self._check(_market_frame(STORED), _market_frame({'005930': (100, 110, 90, 107, 1_000)}))
+        self.assertEqual(result['reference_count'], 2)
+        self.assertEqual(result['reference_error_samples'], {'005930': 'duplicate_market_row'})
 
-    def read(self) -> bytes:
-        return self._text.encode('utf-8')
+    def test_failed_and_empty_market_frames_do_not_trigger_a_chart_fallback(self) -> None:
+        result = self._check(OSError('upstream details'), DataFrame())
+        self.assertEqual(result['reference_error_count'], 3)
+        self.assertEqual(result['reference_error_samples']['005930'], 'KOSPI:OSError,KOSDAQ:empty_market_frame')
 
-
-NAVER_BODY = """ [['날짜', '시가', '고가', '저가', '종가', '거래량', '외국인소진율'],
-\t\t
-["20261105", 5250, 5400, 5100, 5270, 120543, 3.64],
-\t\t
-["20261106", 5050, 5250, 4980, 5110, 189025, 3.64]
-]
-"""
-
-
-class NaverFetchTests(unittest.TestCase):
-    def test_parses_the_row_of_the_requested_date_and_reports_failures(self) -> None:
-        urls = []
-
-        def opener(request, timeout):
-            urls.append(request.full_url)
-            if 'symbol=035720' in request.full_url:
-                raise OSError('down')
-            if 'symbol=000660' in request.full_url:
-                return _Response("[['날짜'], [\"20261105\", 1, 1, 1, 1, 1, 0]]")
-            return _Response(NAVER_BODY)
-
-        sleeps = []
-        bars, errors = recon.fetch_naver_bars(sorted(STORED), DAY, opener=opener, sleep=sleeps.append)
-        self.assertEqual(bars, {'005930': (5050, 5250, 4980, 5110, 189025)})
-        self.assertEqual(errors['000660'], 'no_row_for_date')
-        self.assertIn('OSError', errors['035720'])
-        self.assertEqual(len(sleeps), 2)
-        self.assertTrue(all('startTime=20261106&endTime=20261106' in url for url in urls))
-
-    def test_a_non_literal_body_is_an_error_not_code(self) -> None:
-        def opener(request, timeout):
-            return _Response("__import__('os').system('echo pwned')")
-
-        bars, errors = recon.fetch_naver_bars(['005930'], DAY, opener=opener, sleep=lambda _: None)
-        self.assertEqual(bars, {})
-        self.assertIn('ValueError', errors['005930'])
-
-    def test_malformed_numeric_row_does_not_abort_other_symbols(self) -> None:
-        for bad_value in (None, 'not-a-price'):
-            with self.subTest(bad_value=bad_value):
-                def opener(request, timeout):
-                    if 'symbol=000660' in request.full_url:
-                        return _Response(repr([
-                            ['date', 'open', 'high', 'low', 'close', 'volume'],
-                            ['20261106', 100, 110, 90, bad_value, 1000],
-                        ]))
-                    return _Response(NAVER_BODY)
-
-                bars, errors = recon.fetch_naver_bars(
-                    ['000660', '005930'], DAY, opener=opener, sleep=lambda _: None
-                )
-
-                self.assertEqual(bars, {'005930': (5050, 5250, 4980, 5110, 189025)})
-                self.assertEqual(set(errors), {'000660'})
-                self.assertIn('Error:', errors['000660'])
-
-    def test_incomplete_ohlcv_row_is_an_error_instead_of_a_bar(self) -> None:
-        def opener(request, timeout):
-            if 'symbol=000660' in request.full_url:
-                return _Response("[['date'], ['20261106', 100, 110, 90, 105]]")
-            return _Response(NAVER_BODY)
-
-        bars, errors = recon.fetch_naver_bars(
-            ['000660', '005930'], DAY, opener=opener, sleep=lambda _: None
-        )
-
-        self.assertEqual(bars, {'005930': (5050, 5250, 4980, 5110, 189025)})
-        self.assertEqual(set(errors), {'000660'})
-        self.assertIn('ValueError:', errors['000660'])
+    def test_an_empty_sample_makes_no_provider_requests(self) -> None:
+        self.assertEqual(self._check(stored={})['reference_count'], 0)
 
 
 class DatabaseReaderTests(unittest.TestCase):

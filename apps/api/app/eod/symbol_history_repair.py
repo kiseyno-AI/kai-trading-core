@@ -29,6 +29,7 @@ from app.eod.pykrx_backfill import (
     _get_market_ohlcv_by_ticker,
 )
 from app.eod.finality import validate_finalized_krx_write_date
+from app.market.daily_bar import repair_turnover
 from app.market.session import KRX_EXCHANGE_CALENDAR
 from app.market.symbol_codes import (
     is_canonical_krx_short_code,
@@ -584,7 +585,7 @@ def repair_missing_symbol_history(
                     'low_price': bar.low_price,
                     'close_price': bar.close_price,
                     'volume': bar.volume,
-                    'turnover': bar.turnover,
+                    'turnover': repair_turnover(bar.trade_date, bar),
                     'per': None,
                     'pbr': None,
                     'bps': None,

@@ -3252,6 +3252,58 @@ class PykrxEnrichmentStoreIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(raw['661501'][19]['turnover'], 89_999)
 
+    def test_manual_kis_capture_preserves_the_regular_pykrx_bar(self) -> None:
+        prices = dict(
+            open_price=100, high_price=110, low_price=90, close_price=105,
+            volume=1_000, turnover=105_000,
+        )
+        for symbol, market, day in (
+            ('661501', 'KOSPI', '2026-09-14'),
+            ('661502', 'KOSDAQ', '2026-09-18'),
+            ('661503', 'KRX', '2026-09-18'),
+            ('661503', 'J', '2026-09-21'),
+        ):
+            with self.subTest(market=market, day=day):
+                persist_daily_price_bars(
+                    symbol, [dict(prices, trade_date=day, per=12)], market=market, source='pykrx',
+                )
+                query = dict(market_date=day, symbols=[symbol], history_days=1)
+                before = market_data_store.load_stored_price_bars_by_symbol(**query)
+                snapshot = dict(prices, symbol=symbol, market='J', business_date=day, source='kis')
+                for changes in (dict(close_price=109), dict(volume=1_100), dict(turnover=105_100)):
+                    with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, 'PyKRX'):
+                        persist_daily_price_bar(dict(snapshot, **changes))
+                persist_daily_price_bar(snapshot)
+                self.assertEqual(market_data_store.load_stored_price_bars_by_symbol(**query), before)
+                with session_scope() as db:
+                    bar = db.scalar(select(DailyPriceBar).join(Symbol).where(
+                        Symbol.symbol == symbol, DailyPriceBar.trade_date == date.fromisoformat(day),
+                    ))
+                    bar.source = 'kis_final_bar_repair'
+                    bar.repair_origin_source = 'pykrx'
+                with self.assertRaisesRegex(ValueError, 'PyKRX'):
+                    persist_daily_price_bar(dict(snapshot, close_price=109))
+
+    def test_manual_kis_capture_still_updates_other_bars(self) -> None:
+        prices = dict(
+            open_price=100, high_price=110, low_price=90, close_price=105,
+            volume=1_000, turnover=105_000,
+        )
+        for market, day, source in (
+            ('KOSPI', '2026-09-11', 'pykrx'),
+            ('KONEX', '2026-09-14', 'pykrx'),
+            ('KOSDAQ', '2026-09-14', 'kis'),
+        ):
+            with self.subTest(market=market, day=day, source=source):
+                persist_daily_price_bars(
+                    '661503', [dict(prices, trade_date=day)], market=market, source=source,
+                )
+                persist_daily_price_bar(dict(prices, symbol='661503', business_date=day, close_price=109))
+                stored = market_data_store.load_stored_price_bars_by_symbol(
+                    market_date=day, symbols=['661503'], history_days=1,
+                )['661503'][0]
+                self.assertEqual((stored['close_price'], stored['source']), (109, 'kis'))
+
     def test_incomplete_turnover_retry_preserves_valid_durable_value(self) -> None:
         trade_date = '2026-09-18'
         valid_bar = {

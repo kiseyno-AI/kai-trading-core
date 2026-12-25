@@ -7,7 +7,7 @@ from datetime import date
 
 from app.agent_context.roles import SUMMARIZER_AGENT_NAMES as _SUMMARIZERS
 from app.core.numbers import finite_float
-from app.market.daily_bar import valid_daily_ohlcv, verified_daily_turnover
+from app.market.daily_bar import KRX_AFTER_MARKET_START, valid_daily_ohlcv, verified_cap_close, verified_daily_turnover
 from app.signals.signal_feature_readiness import classify_signal_feature_readiness
 
 
@@ -90,6 +90,14 @@ def inspect_inputs(day: date, *, bars: dict, summaries: list, decisions: list) -
             source_volume=row['volume'], amount=row['turnover'],
         ) is None:
             findings['turnover_outside_daily_range'].add(symbol)
+        value = row.get('valuation')
+        if day >= KRX_AFTER_MARKET_START and row.get('volume') and value is not None:
+            data = value if isinstance(value, dict) else {}
+            close = verified_cap_close(data.get('close_price'), data.get('listed_shares'), data.get('market_cap'))
+            if close is None:
+                findings['unverified_valuation_close'].add(symbol)
+            elif close != row.get('close_price'):
+                findings['regular_close_mismatch'].add(symbol)
     links = {(r['agent_name'], r['symbol']): (r['id'], r['run_id']) for r in summaries}
     for row in summaries + decisions:
         symbol, role = row['symbol'], row['agent_name']
@@ -203,7 +211,8 @@ def _load(day: date, proof: dict | None):
     from sqlalchemy import select, text
     from app.db import session_scope
     from app.db_models import (
-        AgentContextFeedback as Feedback, DailyPriceBar as Bar, SignalDeciderDecisionSnapshot as Decision, Symbol,
+        AgentContextFeedback as Feedback, DailyPriceBar as Bar, DailyPykrxEnrichmentRow as Value,
+        SignalDeciderDecisionSnapshot as Decision, Symbol,
     )
     from app.forecast_context.close_projection import SESSION
     from app.repositories.eod_run_repository import load_unpaired_turnover_volumes
@@ -216,8 +225,16 @@ def _load(day: date, proof: dict | None):
         query = query.where(Decision.id.in_([r['decision_snapshot_id'] for r in proof['decision_identities']]))
     with session_scope(statement_timeout_ms=15000, lock_timeout_ms=1000) as db:
         db.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))
-        rows = db.execute(select(Symbol.symbol, Bar.eod_run_id, *(getattr(Bar, k) for k in _FIELDS))
-                          .join(Bar, Symbol.id == Bar.symbol_id).where(Bar.trade_date == day)).mappings().all()
+        rows = db.execute(
+            select(Symbol.symbol, Bar.eod_run_id, *(getattr(Bar, k) for k in _FIELDS),
+                   Value.payload.label('valuation'))
+            .select_from(Bar).join(Symbol, Symbol.id == Bar.symbol_id)
+            .outerjoin(Value, (Value.symbol_id == Bar.symbol_id) & (Value.market_date == day)
+                       & (Value.scope_key == Symbol.symbol) & (Value.scope_type == 'symbol')
+                       & (Value.market == Symbol.market) & (Value.market.in_(('KOSPI', 'KOSDAQ')))
+                       & (Value.category == 'valuation_snapshot') & (Value.source == 'pykrx'))
+            .where(Bar.trade_date == day)
+        ).mappings().all()
         bars = {r['symbol']: dict(r) for r in rows}
         missing = {r['eod_run_id'] for r in rows if r['eod_run_id'] and r['volume'] and not r['turnover']}
         evidence = load_unpaired_turnover_volumes(db, day=day, run_ids=missing)

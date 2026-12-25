@@ -12,6 +12,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.core.numbers import finite_float
 from app.eod.agent_chain_gates import empty_agent_scope_followup, finished_partial_feeds_downstream
 from app.eod.live_progress import daily_pipeline_live_progress
 from app.eod.daily_pipeline_outcomes import (
@@ -51,7 +52,7 @@ from app.eod.scope_outcomes import (
 )
 from app.eod.stage_heartbeat import PeriodicStageHeartbeat
 from app.market.clock import KST, get_market_state
-from app.market.daily_bar import daily_bar_integer, valid_daily_ohlcv, verified_daily_turnover
+from app.market.daily_bar import KRX_AFTER_MARKET_START, daily_bar_integer, valid_daily_ohlcv, verified_daily_turnover
 from app.market.session import (
     CALENDAR_SOURCE_KIS_CHK_HOLIDAY,
     CALENDAR_SOURCE_STATUS_OK,
@@ -3012,6 +3013,34 @@ def _bar_from_exact_market_frame(
     return bar if valid_daily_ohlcv(bar) else None
 
 
+def _market_frame(
+    day: str, market: str, dependencies: PykrxPipelineDependencies,
+    cache: dict[tuple[str, str], Any], coverage: dict[str, int] | None, run_id: int | None,
+    *, required: bool = False,
+) -> Any:
+    key = (day.replace('-', ''), market)
+    getter = dependencies.get_market_ohlcv_by_ticker
+    if getter is not None and key not in cache:
+        if coverage is not None:
+            coverage['market_fetch_attempts'] = coverage.get('market_fetch_attempts', 0) + 1
+        try:
+            cache[key] = getter(*key)
+        except Exception as exc:
+            cache[key] = exc
+            if coverage is not None:
+                coverage['market_fetch_failures'] = coverage.get('market_fetch_failures', 0) + 1
+            dependencies.log_fetch(
+                'fetch_market_ohlcv_turnover', 'failed', run_id=run_id, market=market, trade_date=day,
+                error_type=type(exc).__name__, error_message=str(exc),
+            )
+    frame = cache.get(key)
+    if isinstance(frame, Exception):
+        if required:
+            raise frame.with_traceback(None)
+        return None
+    return frame
+
+
 def _summarize_turnover_coverage(counters: Mapping[str, Any]) -> dict[str, Any]:
     total_bars = int(counters.get('total_bars') or 0)
     zero_volume_bars = int(counters.get('zero_volume_bars') or 0)
@@ -3043,7 +3072,7 @@ def _summarize_turnover_coverage(counters: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _compatible_turnover(bar: Mapping[str, Any], frame: Any, symbol: str) -> int | None:
-    """Keep per-symbol OHLCV authoritative even when the market frame includes other trades."""
+    """Keep the full-day cash total out of a bar it cannot describe."""
     volume = bar.get('volume')
     low, high = bar.get('low_price'), bar.get('high_price')
     direct = verified_daily_turnover(
@@ -3056,6 +3085,29 @@ def _compatible_turnover(bar: Mapping[str, Any], frame: Any, symbol: str) -> int
         source_volume=_frame_value(frame, symbol, '거래량'),
         amount=_frame_value(frame, symbol, '거래대금'),
     )
+
+
+def _all_trades_outside_regular_range(bar, market_bar, frame, symbol, market) -> bool:
+    # MDCSTAT015 OHLC covers regular hours, but cash and quantity include all trades.
+    # Only recognize an intact market row. Never downgrade malformed input to N/A.
+    if (not market_bar or market not in ('KOSPI', 'KOSDAQ')
+            or market_bar['trade_date'] < KRX_AFTER_MARKET_START
+            or market_bar['turnover'] < market_bar['volume']
+            or any(bar.get(k) != v for k, v in market_bar.items() if k != 'trade_date')):
+        return False
+    try:
+        cap = daily_bar_integer(_frame_value(frame, symbol, '시가총액'))
+    except ValueError:
+        return False
+    # Only classify ordinary price-limit sessions. The reported change is
+    # rounded, so use this as a broad sanity bound, never as a price input.
+    pct = finite_float(_frame_value(frame, symbol, '등락률'))
+    close = market_bar['close_price']
+    if pct is None or abs(pct) > 30 or not cap or cap % close:
+        return False
+    value_at_close = close * market_bar['volume']
+    amount = market_bar['turnover']
+    return 70 * value_at_close <= amount * (100 + pct) <= 130 * value_at_close
 
 
 def _enrich_bars_with_market_turnover(
@@ -3081,7 +3133,6 @@ def _enrich_bars_with_market_turnover(
             'market_fetch_failures',
         ):
             coverage.setdefault(key, 0)
-    getter = dependencies.get_market_ohlcv_by_ticker
     if not bars:
         return bars
     enriched: list[dict[str, Any]] = []
@@ -3089,27 +3140,7 @@ def _enrich_bars_with_market_turnover(
         if coverage is not None:
             coverage['total_bars'] += 1
         trade_date = str(bar.get('trade_date'))
-        pykrx_date = trade_date.replace('-', '')
-        cache_key = (pykrx_date, market)
-        if getter is not None and cache_key not in market_turnover_cache:
-            if coverage is not None:
-                coverage['market_fetch_attempts'] += 1
-            try:
-                market_turnover_cache[cache_key] = getter(pykrx_date, market)
-            except Exception as exc:
-                market_turnover_cache[cache_key] = None
-                if coverage is not None:
-                    coverage['market_fetch_failures'] += 1
-                dependencies.log_fetch(
-                    'fetch_market_ohlcv_turnover',
-                    'failed',
-                    run_id=run_id,
-                    market=market,
-                    trade_date=trade_date,
-                    error_type=type(exc).__name__,
-                    error_message=str(exc),
-                )
-        frame = market_turnover_cache.get(cache_key)
+        frame = _market_frame(trade_date, market, dependencies, market_turnover_cache, coverage, run_id)
         provider_turnover = _compatible_turnover(bar, frame, symbol)
         updated = dict(bar)
         if provider_turnover is not None:
@@ -3122,12 +3153,16 @@ def _enrich_bars_with_market_turnover(
         volume = bar.get('volume')
         # Distinct valid sessions cannot be reconciled by retrying the same request.
         market_bar = _bar_from_exact_market_frame(frame, symbol=symbol, market_date=trade_date) if volume else None
+        different_hours = _all_trades_outside_regular_range(bar, market_bar, frame, symbol, market)
         if not volume:
             counter = 'zero_volume_bars'
-        elif bar.get('turnover') == 0 and market_bar and market_bar['volume'] != volume and verified_daily_turnover(
-            low=market_bar['low_price'], high=market_bar['high_price'], volume=market_bar['volume'],
-            source_volume=market_bar['volume'], amount=market_bar['turnover'],
-        ) is not None:
+        elif different_hours or (
+            bar.get('turnover') == 0 and market_bar and market_bar['volume'] != volume
+            and verified_daily_turnover(
+                low=market_bar['low_price'], high=market_bar['high_price'], volume=market_bar['volume'],
+                source_volume=market_bar['volume'], amount=market_bar['turnover'],
+            ) is not None
+        ):
             counter = 'unpaired_turnover_bars'
             if unpaired_by_date is not None:
                 unpaired_by_date.setdefault(trade_date, {})[symbol] = int(volume)
@@ -3136,6 +3171,8 @@ def _enrich_bars_with_market_turnover(
         if volume and frame_checks is not None:
             if not market_bar:
                 reason = 'missing_or_invalid_market_bar'
+            elif different_hours:
+                reason = 'all_trades_outside_regular_range'
             elif counter == 'unpaired_turnover_bars':
                 direction = 'higher' if market_bar['volume'] > volume else 'lower'
                 fields = ('open_price', 'high_price', 'low_price', 'close_price')
@@ -3702,6 +3739,9 @@ def run_market_data_pipeline(
         raise RuntimeError('No active pykrx symbols are available for backfill.')
 
     latest_trade_date = service.resolve_latest_trade_date(end_date=normalized_end)
+    requested_day = _parse_market_date(normalized_end)
+    if requested_day >= KRX_AFTER_MARKET_START and _parse_market_date(latest_trade_date) != requested_day:
+        raise RuntimeError('Resolved KRX session differs from the requested price date')
     requested_symbol_codes = [item.symbol for item in symbols]
     exact_piotroski_membership_symbols = (
         _validated_exact_piotroski_membership_symbols(
@@ -4129,125 +4169,114 @@ def run_market_data_pipeline(
                     'daily_auto',
                     'daily_stage_run',
                 }
-                direct_failure: Exception | None = None
-                try:
-                    frame = dependencies.get_market_ohlcv_by_date(
-                        normalized_start,
-                        normalized_end,
-                        item.symbol,
-                    )
-                    if frame.empty:
-                        raise RuntimeError('No OHLCV rows returned.')
-                    fundamentals_frame = None
-                    if not daily_exact_collection:
-                        fundamentals_frame = service._load_symbol_fundamentals(
-                            symbol=item.symbol,
-                            start_date=normalized_start,
-                            end_date=normalized_end,
+                krx_daily = item.market in ('KOSPI', 'KOSDAQ') and requested_day >= KRX_AFTER_MARKET_START
+                if krx_daily:
+                    # The per-symbol chart can close at 20:00. Never use it as
+                    # a fallback for a missing 15:30 close or as a partial candle.
+                    run_metadata['price_basis'] = 'krx_regular_ohlc_all_trades_v1'
+                    try:
+                        market_frame = _market_frame(
+                            latest_trade_date, item.market, dependencies, market_turnover_cache,
+                            turnover_coverage_counters, run_id, required=True,
                         )
-                    bars = service._map_symbol_bars(
-                        frame,
-                        fundamentals_frame=fundamentals_frame,
-                    )
-                    if daily_exact_collection:
-                        bars = _exact_daily_bars(
-                            bars,
+                        candle = _bar_from_exact_market_frame(
+                            market_frame, symbol=item.symbol, market_date=latest_trade_date,
+                        )
+                        if candle is None:
+                            raise RuntimeError(
+                                f'KRX regular-session prices unavailable for {item.symbol} on {latest_trade_date}'
+                            )
+                    except Exception:
+                        price_recovery['attempted_symbols'].append(item.symbol)
+                        raise
+                    if historical_backfill:
+                        fundamentals = service._load_symbol_fundamentals(
+                            symbol=item.symbol, start_date=normalized_start, end_date=normalized_end,
+                        )
+                        candle.update(service._normalize_fundamental_columns(fundamentals).get(requested_day, {}))
+                    bars = [candle]
+                else:
+                    direct_failure: Exception | None = None
+                    try:
+                        frame = dependencies.get_market_ohlcv_by_date(
+                            normalized_start,
+                            normalized_end,
+                            item.symbol,
+                        )
+                        if frame.empty:
+                            raise RuntimeError('No OHLCV rows returned.')
+                        fundamentals_frame = None
+                        if not daily_exact_collection:
+                            fundamentals_frame = service._load_symbol_fundamentals(
+                                symbol=item.symbol,
+                                start_date=normalized_start,
+                                end_date=normalized_end,
+                            )
+                        bars = service._map_symbol_bars(
+                            frame,
+                            fundamentals_frame=fundamentals_frame,
+                        )
+                        if daily_exact_collection:
+                            bars = _exact_daily_bars(
+                                bars,
+                                market_date=latest_trade_date,
+                            )
+                            if not bars:
+                                raise RuntimeError(
+                                    'No exact-date usable OHLCV row returned.'
+                                )
+                    except (DailyPipelineTrackingWriteError, SQLAlchemyError):
+                        raise
+                    except Exception as exc:
+                        if not daily_exact_collection:
+                            raise
+                        direct_failure = exc
+                        price_recovery['attempted_symbols'].append(item.symbol)
+                        exact_market_frame = _market_frame(
+                            latest_trade_date, item.market, dependencies, market_turnover_cache,
+                            turnover_coverage_counters, run_id,
+                        )
+                        recovered_bar = _bar_from_exact_market_frame(
+                            exact_market_frame,
+                            symbol=item.symbol,
                             market_date=latest_trade_date,
                         )
-                        if not bars:
+                        if recovered_bar is None:
+                            if (
+                                (
+                                    exact_market_frame is None
+                                    or bool(
+                                        getattr(
+                                            exact_market_frame,
+                                            'empty',
+                                            False,
+                                        )
+                                    )
+                                )
+                                and _is_pykrx_provider_failure(direct_failure)
+                            ):
+                                raise direct_failure
                             raise RuntimeError(
-                                'No exact-date usable OHLCV row returned.'
-                            )
-                except (DailyPipelineTrackingWriteError, SQLAlchemyError):
-                    raise
-                except Exception as exc:
-                    if not daily_exact_collection:
-                        raise
-                    direct_failure = exc
-                    price_recovery['attempted_symbols'].append(item.symbol)
-                    cache_key = (
-                        latest_trade_date.replace('-', ''),
-                        item.market,
-                    )
-                    getter = dependencies.get_market_ohlcv_by_ticker
-                    if (
-                        getter is not None
-                        and cache_key not in market_turnover_cache
-                    ):
-                        turnover_coverage_counters['market_fetch_attempts'] = (
-                            int(
-                                turnover_coverage_counters.get(
-                                    'market_fetch_attempts'
-                                )
-                                or 0
-                            )
-                            + 1
+                                'Exact-date OHLCV unavailable after same-run '
+                                'symbol and market-frame attempts.'
+                            ) from direct_failure
+                        bars = [recovered_bar]
+                        price_recovery['recovered_symbols'].append(item.symbol)
+                        price_recovery['details'][item.symbol] = {
+                            'status': 'recovered',
+                            'source': 'pykrx_market_ohlcv_by_ticker',
+                            'market_date': latest_trade_date,
+                            'direct_failure_type': type(direct_failure).__name__,
+                            'direct_failure_message': str(direct_failure),
+                        }
+                        dependencies.log_fetch(
+                            'fetch_exact_market_ohlcv_recovery',
+                            'completed',
+                            run_id=run_id,
+                            symbol=item.symbol,
+                            market=item.market,
+                            trade_date=latest_trade_date,
                         )
-                        try:
-                            market_turnover_cache[cache_key] = getter(*cache_key)
-                        except Exception as fallback_exc:
-                            market_turnover_cache[cache_key] = None
-                            turnover_coverage_counters['market_fetch_failures'] = (
-                                int(
-                                    turnover_coverage_counters.get(
-                                        'market_fetch_failures'
-                                    )
-                                    or 0
-                                )
-                                + 1
-                            )
-                            dependencies.log_fetch(
-                                'fetch_exact_market_ohlcv_recovery',
-                                'failed',
-                                run_id=run_id,
-                                symbol=item.symbol,
-                                market=item.market,
-                                trade_date=latest_trade_date,
-                                error_type=type(fallback_exc).__name__,
-                                error_message=str(fallback_exc),
-                            )
-                    exact_market_frame = market_turnover_cache.get(cache_key)
-                    recovered_bar = _bar_from_exact_market_frame(
-                        exact_market_frame,
-                        symbol=item.symbol,
-                        market_date=latest_trade_date,
-                    )
-                    if recovered_bar is None:
-                        if (
-                            (
-                                exact_market_frame is None
-                                or bool(
-                                    getattr(
-                                        exact_market_frame,
-                                        'empty',
-                                        False,
-                                    )
-                                )
-                            )
-                            and _is_pykrx_provider_failure(direct_failure)
-                        ):
-                            raise direct_failure
-                        raise RuntimeError(
-                            'Exact-date OHLCV unavailable after same-run '
-                            'symbol and market-frame attempts.'
-                        ) from direct_failure
-                    bars = [recovered_bar]
-                    price_recovery['recovered_symbols'].append(item.symbol)
-                    price_recovery['details'][item.symbol] = {
-                        'status': 'recovered',
-                        'source': 'pykrx_market_ohlcv_by_ticker',
-                        'market_date': latest_trade_date,
-                        'direct_failure_type': type(direct_failure).__name__,
-                        'direct_failure_message': str(direct_failure),
-                    }
-                    dependencies.log_fetch(
-                        'fetch_exact_market_ohlcv_recovery',
-                        'completed',
-                        run_id=run_id,
-                        symbol=item.symbol,
-                        market=item.market,
-                        trade_date=latest_trade_date,
-                    )
                 invalid_turnover_before = int(
                     turnover_coverage_counters.get('invalid_turnover_bars') or 0
                 )
@@ -4417,7 +4446,7 @@ def run_market_data_pipeline(
                     error_type=type(exc).__name__,
                     error_message=str(exc),
                 )
-            if service.symbol_pause_seconds:
+            if (not krx_daily or historical_backfill) and service.symbol_pause_seconds:
                 time.sleep(service.symbol_pause_seconds)
     except Exception as exc:
         dependencies.log_fetch(
