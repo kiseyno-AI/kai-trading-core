@@ -18,7 +18,7 @@ from .access import KST, now
 from .forward_job import _next, _reserve
 from .forward_prices import _fund, _one, _public_quote, _quote
 from .guard_account import LOTS, accounts, plan, settle
-from .guard_features import features, session_timing
+from .guard_features import common_closes, features, session_timing
 from .guard_signal import signal
 from .openapi import idle_snapshot
 from .sessions import xkrx
@@ -84,7 +84,7 @@ def _market(book, source, day, seed):
     prior = (book["observations"] or seed["history"])[-1]
     if source["index"][i - 1] != prior["ic"] or prior["date"] != book["last"]:
         raise ValueError("previous session mismatch")
-    current = {k: v for k, v in source["stocks"][i].items() if k.startswith("KOSPI-") and k.endswith("0")}
+    current = common_closes(source["stocks"][i])
     return {
         "date": key,
         "stock_open": row["open"],
@@ -161,11 +161,11 @@ def _prepare(book, seed, source, path):
             return "waiting_database_" + day
         except ValueError:
             return "waiting_features_" + day
+        # top2_weight is the ratio of two integer sums, stored without rounding.
         if timing["oc_adv"] is None or any(timing[field] != row[field] for field in ("universe_count", "top2_weight")):
             return "waiting_timing_window_" + day
         for field in ("oc_count", "oc_adv", "oc_up_value", "oc_clv"):
             row[field] = timing[field]
-        write_checkpoint(path, book)
     row = book["observations"][-1]
     decision = signal(seed["history"] + book["observations"], seed["models"])
     slot = len(book["records"]) % LOTS
@@ -181,6 +181,7 @@ def _prepare(book, seed, source, path):
         "decision": decision,
         "orders": orders,
     }
+    # Commit repaired timing inputs atomically with the pending plan.
     write_checkpoint(path, book)
     return "planned"
 

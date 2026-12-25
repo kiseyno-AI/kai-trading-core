@@ -17,6 +17,8 @@ from app.market.paired_liquidity import _amount
 from .access import now
 from .sessions import xkrx
 
+MIN_BREADTH = 350
+
 
 def _read(day: date, rank_day: date | None):
     from app.db import IsolatedSessionLocal
@@ -174,12 +176,24 @@ def _session(day, rank_day, current, prior, rank_caps):
     }
 
 
+def common_closes(closes: dict[str, int]) -> dict[str, int]:
+    return {k: v for k, v in closes.items() if k.startswith("KOSPI-") and k.endswith("0")}
+
+
+def _universe(closes: dict[str, int]) -> dict[str, int]:
+    current = common_closes(closes)
+    if len(current) < MIN_BREADTH:
+        raise ValueError("incomplete KOSPI universe")
+    if not all(fullmatch(r"KOSPI-[A-Z0-9]{5}0", key) for key in current):
+        raise ValueError("invalid KOSPI identity")
+    if any(type(v) is not int or v <= 0 for v in current.values()):
+        raise ValueError("invalid close price")
+    return current
+
+
 def session_timing(day: date, closes: dict[str, int]):
     """Recheck an unfilled timing input without replaying the rolling price window."""
-    current = {k: v for k, v in closes.items() if k.startswith("KOSPI-") and k.endswith("0")}
-    if len(current) < 350:
-        raise ValueError("incomplete KOSPI universe")
-    return _session(day, None, current, {}, {})[1]
+    return _session(day, None, _universe(closes), {}, {})[1]
 
 
 def features(
@@ -188,16 +202,9 @@ def features(
     """Use T-20 size ranks before screening for continuous data through T."""
     if len(closes) != 61:
         raise ValueError("expected 61 trading sessions")
-    prior, current = [
-        {key: price for key, price in row.items() if key.startswith("KOSPI-") and key.endswith("0")}
-        for row in (closes[-21], closes[-1])
-    ]
-    if min(len(prior), len(current)) < 350:
-        raise ValueError("incomplete KOSPI universe")
+    prior, current = _universe(closes[-21]), _universe(closes[-1])
     if any(type(v) is not int or v <= 0 for row in closes for v in row.values()):
         raise ValueError("invalid close price")
-    if not all(fullmatch(r"KOSPI-[A-Z0-9]{5}0", key) for key in prior.keys() | current.keys()):
-        raise ValueError("invalid KOSPI identity")
     rank_day = xkrx().session_offset(day.isoformat(), -20).date()
     ranks, result = _session(day, rank_day, current, prior, rank_caps)
     codes = sorted(prior, key=lambda key: (-ranks[key], key))
@@ -206,7 +213,7 @@ def features(
     for n in (20, 60):
         window = changes[-n:]
         valid = (np.abs(window) <= 0.305).all(0) & (window != 0).any(0)
-        if valid.sum() < 350:
+        if valid.sum() < MIN_BREADTH:
             raise ValueError("incomplete KOSPI breadth")
         above = prices[-1] > prices[-n:].mean(0, dtype=float)
         result[f"k_above{n}"] = float(above[valid].mean())

@@ -153,6 +153,8 @@ def test_malformed_identity_is_rejected(market):
     rows[1] = (TODAY, "XX0", *rows[1][2:])
     with pytest.raises(ValueError, match="identity"):
         guard.features(TODAY, closes)
+    with pytest.raises(ValueError, match="identity"):
+        guard.session_timing(TODAY, closes[-1])
 
 
 def test_seeded_ranks_must_match_the_old_universe(market, monkeypatch):

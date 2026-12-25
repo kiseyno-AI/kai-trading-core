@@ -212,6 +212,15 @@ def test_recheck_only_missing_timing_for_future_plan_after_holiday(lab, monkeypa
         checked.append((day.day, closes["KOSPI-005930"]))
         return complete
 
+    # A changed peer set on the second day must not persist a partial repair.
+    monkeypatch.setattr(
+        job, "session_timing", lambda d, _: complete if d.day != 22 else dict(complete, universe_count=801)
+    )
+    assert run() == "waiting_timing_window_2026-12-22"
+    waiting = json.loads(path.read_bytes())
+    assert waiting["pending"] is None and waiting["observations"][0]["oc_adv"] is None
+    assert waiting["last"] == "2026-12-24"
+
     monkeypatch.setattr(job, "session_timing", repair)
     assert run() == "planned"
     book = json.loads(path.read_bytes())
