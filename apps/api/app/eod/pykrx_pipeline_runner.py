@@ -4376,6 +4376,18 @@ def run_market_data_pipeline(
                 turnover_coverage = _summarize_turnover_coverage(
                     turnover_coverage_counters
                 )
+                price_details = {
+                    'bars_upserted': bars_upserted,
+                    'price_recovery': price_recovery,
+                    'turnover_coverage': turnover_coverage,
+                    **_gap_policy_details(failed=symbols_failed, total=len(symbols)),
+                }
+                if next_symbol is None and turnover_invalid_symbols:
+                    # Save evidence before follow-ups. Only normal finalization
+                    # may promote this list to the top-level price retry scope.
+                    invalid = list(dict.fromkeys(turnover_invalid_symbols))
+                    price_details['turnover_invalid_symbols'] = invalid
+                    price_details['turnover_invalid_symbols_count'] = len(invalid)
                 persist_stage_progress(
                     stage='price_collection',
                     status='running'
@@ -4396,12 +4408,7 @@ def run_market_data_pipeline(
                     succeeded=symbols_succeeded,
                     failed=symbols_failed,
                     current_symbol=next_symbol,
-                    extra={
-                        'bars_upserted': bars_upserted,
-                        'price_recovery': price_recovery,
-                        'turnover_coverage': turnover_coverage,
-                        **_gap_policy_details(failed=symbols_failed, total=len(symbols)),
-                    },
+                    extra=price_details,
                 )
             except DailyPipelineTrackingWriteError:
                 raise

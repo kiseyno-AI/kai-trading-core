@@ -1281,6 +1281,14 @@ out-of-range stored amounts as `turnover_outside_daily_range`. These
 checks establish numerical compatibility only. They cannot detect every
 difference between sessions or restore the original trades.
 
+When collection ends with invalid amounts, the EOD run saves the full
+`turnover_invalid_symbols` list and count under `stage_progress.price_collection`
+before downstream stages start. Use this checkpoint even if a later stage was
+interrupted. Explicit stage summaries expose coverage, a preview of up to 50
+symbols and the full count. The checkpoint supplies diagnostic evidence only.
+Keep valid OHLC and separately confirmed volume mismatches out of price
+failure counts. Never replay completed analysis to repair turnover evidence.
+
 The separate paired repair also bounds the proposed cash total using
 the proposed volume after verifying the stored prices. Automatic gap
 fill can only add a missing amount to an active, traded bar when both

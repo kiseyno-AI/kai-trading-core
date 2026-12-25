@@ -22536,6 +22536,63 @@ class PykrxBackfillServiceTests(TestCase):
             run_metadata=ANY,
         )
 
+    def test_turnover_checkpoint_survives_interruption_before_followups(self) -> None:
+        service = PykrxBackfillService()
+        service.symbol_pause_seconds = 0
+        day = date(2026, 4, 3)
+        invalid = [f'{i:06d}' for i in range(1, 94)]
+        codes = [*invalid, '000094', '000095']
+        symbols = [PykrxSymbol(symbol=s, market='KOSPI', name_ko=s) for s in codes]
+        candle = {'시가': 100, '고가': 110, '저가': 90, '종가': 105, '거래량': 10, '거래대금': 0}
+        halted = {'시가': 0, '고가': 0, '저가': 0, '종가': 544, '거래량': 0, '거래대금': 0}
+        market = pd.DataFrame([dict(candle, 거래량=7, 거래대금=700)], index=['000094'])
+
+        def daily_frame(start, end, symbol):
+            return pd.DataFrame([halted if symbol == '000095' else candle], index=[day])
+
+        class Interrupted(BaseException):
+            pass
+
+        def checkpoint(run_id, **kwargs):
+            metadata = kwargs['run_metadata']
+            if metadata['current_step'] == 'price_collection_completed':
+                saved.update(deepcopy(metadata))
+                raise Interrupted
+
+        for mode in ('daily_auto', 'daily_stage_run'):
+            tracker = _FakeDailyPipelineRunStateService()
+            saved: dict = {}
+            scheduled = mode == 'daily_auto'
+            with (
+                self.subTest(mode=mode),
+                patch.object(service, 'resolve_latest_trade_date', return_value=day.isoformat()),
+                patch('app.eod.pykrx_backfill.daily_pipeline_run_state_service', tracker),
+                patch('app.eod.pykrx_backfill.create_eod_collection_run', return_value=12),
+                patch('app.eod.pykrx_backfill._get_market_ohlcv_by_date', side_effect=daily_frame),
+                patch('app.eod.pykrx_backfill._get_market_ohlcv_by_ticker', return_value=market),
+                patch('app.eod.pykrx_backfill.persist_daily_price_bars', return_value=1),
+                patch('app.eod.pykrx_backfill.update_eod_collection_run_progress', side_effect=checkpoint),
+                patch('app.eod.pykrx_backfill.complete_eod_collection_run') as finish,
+                self.assertRaises(Interrupted),
+            ):
+                service._run_market_data_pipeline(
+                    start_date='20260403', end_date='20260403', markets=('KOSPI',),
+                    trigger='auto_close_scheduler' if scheduled else 'manual_api_stage',
+                    refresh_universe=False, mode=mode, symbols_override=symbols,
+                    track_daily_pipeline=scheduled, selected_stages=('price_collection',),
+                    chain_fundamentals_followup=False,
+                )
+            finish.assert_not_called()
+            stage = saved['stage_progress']['price_collection']
+            self.assertEqual(stage['turnover_coverage']['invalid_turnover_bars'], 93)
+            self.assertEqual(stage['turnover_invalid_symbols'], invalid)
+            self.assertEqual(stage['turnover_invalid_symbols_count'], 93)
+            self.assertEqual(saved['turnover_unpaired_by_date'][day.isoformat()], {'000094': 10})
+            self.assertFalse(saved.get('turnover_invalid_symbols'))
+            self.assertFalse(saved.get('failed_symbols'))
+            if scheduled:
+                self.assertEqual(tracker.stage_updates[-1]['details']['turnover_invalid_symbols'], invalid)
+
     def test_run_market_data_pipeline_marks_and_exposes_invalid_turnover(self) -> None:
         service = PykrxBackfillService()
         service.symbol_pause_seconds = 0
