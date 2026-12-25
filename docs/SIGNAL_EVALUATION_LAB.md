@@ -84,7 +84,9 @@ first five. For each explicit `low_earnings_quality` flag in the frozen
 fundamental summary, try the next unflagged, unused WAIT in the same dated
 business line. Exclude the generic `other` line from matching. Leave unfilled
 slots in cash at zero return. Missing or unverified evidence preserves an
-incumbent and cannot qualify a substitute. Report replacement and cash effects
+incumbent and cannot qualify a substitute. A reserve must have an explicit
+`good` or `mixed` assessment and no missing cash-flow or stale financials flag.
+An explicit low-quality warning always takes precedence. Report replacement and cash effects
 separately. A better result driven by cash gives no evidence of better replacements.
 Count changed slots only in fully scored pairs. The matched comparison scales
 the entire original basket down to the screened invested fraction. This controls

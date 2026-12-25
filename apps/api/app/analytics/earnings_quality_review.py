@@ -102,9 +102,9 @@ def _warning(summary, symbol, day):
         return True
     details = summary.get('details')
     view = details.get('house_view') if isinstance(details, dict) else None
-    if codes.intersection({'cash_flow_missing', 'cash_flow_basis_unknown', 'financials_stale'}) or (
-        isinstance(view, dict) and view.get('earnings_quality') == 'unverified'
-    ):
+    if not isinstance(view, dict) or view.get('earnings_quality') not in ('good', 'mixed'):
+        return None
+    if codes.intersection({'cash_flow_missing', 'cash_flow_basis_unknown', 'financials_stale'}):
         return None
     if any(':' not in flag or not flag.partition(':')[0].strip() for flag in flags):
         return None

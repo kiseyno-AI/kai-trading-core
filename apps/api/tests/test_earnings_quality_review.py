@@ -105,7 +105,7 @@ def test_read_only_study_separates_roles_and_snapshots_and_keeps_calendar_gaps()
                         'symbol': symbol,
                         'response_contract_valid': True,
                         'market_date': str(day),
-                        'details': {'house_view': {'earnings_quality': quality}},
+                        'details': {} if quality is None else {'house_view': {'earnings_quality': quality}},
                         'risk_flags': flags,
                     }
                 }
@@ -166,4 +166,13 @@ def test_read_only_study_separates_roles_and_snapshots_and_keeps_calendar_gaps()
         assert report['roles'][general]['days'][0]['baseline'] == [10]
         assert report['roles'][general]['days'][0]['delta_bps'] is None
         assert report['roles'][general]['net']['sessions'] == 0
+
+        # An accepted summary can omit the assessment entirely.
+        db.add(decision(15, '000009', quality=None, at=prior + timedelta(minutes=1)))
+        db.commit()
+        changed = review(db, start=day, through=date(2026, 12, 17))['roles'][short]
+        assert changed['days'][0]['screened'] == [None, 3, 4, 5, 6]
+        assert changed['days'][0]['unknown'] == 3
+        assert changed['replacements'] == 0
+        assert changed['cash_instead'] == 1
     engine.dispose()
