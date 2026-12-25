@@ -1909,6 +1909,87 @@ class MarketSnapshotServiceTests(unittest.IsolatedAsyncioTestCase):
             with session_scope() as session:
                 session.execute(delete(CurrentMarketSnapshotCache))
 
+    async def test_transient_index_transport_failure_recovers_before_publishing_a_block(self) -> None:
+        class TransientClient(FakeKISClient):
+            def __init__(self, phase: str) -> None:
+                super().__init__()
+                self.phase = phase
+                self.price_reads = 0
+                self.failed = False
+
+            async def fetch_market_index_price(self, *, index_code: str) -> dict:
+                payload = await super().fetch_market_index_price(index_code=index_code)
+                if index_code == '0001':
+                    self.price_reads += 1
+                    if (self.phase, self.price_reads) in {('before', 1), ('after', 2)}:
+                        self.failed = True
+                        raise KISClientError('temporary admission failure', retryable=True) from TimeoutError()
+                return payload
+
+            async def fetch_market_index_time_series(self, *, index_code: str) -> dict:
+                payload = await super().fetch_market_index_time_series(index_code=index_code)
+                if self.phase == 'bar' and index_code == '0001' and not self.failed:
+                    self.failed = True
+                    raise KISClientError('temporary connection failure', retryable=True) from ConnectionResetError()
+                return payload
+
+        settings.kis_use_mock = False
+        settings.market_snapshot_kis_use_real = True
+        for phase in ('before', 'bar', 'after'):
+            with self.subTest(phase=phase):
+                client = TransientClient(phase)
+                cache = InMemoryCacheStore()
+                service = MarketSnapshotService(
+                    kis_api_client=client, cache_store=cache,
+                    koreaexim_service=FakeFXService(), fx_snapshot_store_instance=self.fx_snapshot_store,
+                )
+                with patch.object(cache, 'save', wraps=cache.save) as save:
+                    snapshot = await service.refresh_market_indices_if_due(trigger='transient_transport')
+
+                self.assertTrue(client.failed)
+                self.assertEqual(snapshot['markets']['kospi']['index_leg']['status'], 'ready')
+                self.assertEqual(snapshot['markets']['kosdaq']['index_leg']['status'], 'ready')
+                self.assertEqual(snapshot['markets']['kospi']['provider_observed_at'], '2026-04-29T10:05:00+09:00')
+                self.assertEqual(client.index_calls.count('1001'), 2)
+                self.assertEqual(save.call_count, 1)
+                self.assertEqual(save.call_args.kwargs['payload']['markets']['kospi']['index_leg']['status'], 'ready')
+
+    async def test_index_transport_retry_is_bounded_and_does_not_hide_invalid_proof(self) -> None:
+        class FailingClient(FakeKISClient):
+            failure = 'persistent'
+            retryable = True
+            failures = 0
+
+            async def fetch_market_index_price(self, *, index_code: str) -> dict:
+                payload = await super().fetch_market_index_price(index_code=index_code)
+                if index_code == '0001' and (self.failure == 'persistent' or self.failures == 0):
+                    self.failures += 1
+                    raise KISClientError('private failure detail', retryable=self.retryable) from TimeoutError()
+                return payload
+
+        settings.kis_use_mock = False
+        settings.market_snapshot_kis_use_real = True
+        for failure, retryable, expected_failures in (
+            ('persistent', True, 2), ('persistent', False, 1), ('stale_after_retry', True, 1),
+        ):
+            with self.subTest(failure=failure, retryable=retryable):
+                client = FailingClient()
+                client.failure, client.retryable = failure, retryable
+                if failure == 'stale_after_retry':
+                    client.provider_business_date = '20260428'
+                service = MarketSnapshotService(
+                    kis_api_client=client, cache_store=InMemoryCacheStore(),
+                    koreaexim_service=FakeFXService(), fx_snapshot_store_instance=self.fx_snapshot_store,
+                )
+                snapshot = await service.refresh_market_indices_if_due(trigger='unsafe_retry')
+
+                self.assertEqual(client.failures, expected_failures)
+                self.assertNotEqual(snapshot['markets']['kospi']['index_leg']['status'], 'ready')
+                self.assertNotIn('private failure detail', str(snapshot))
+                if failure == 'persistent':
+                    self.assertIsNone(snapshot['markets']['kospi'].get('provider_observed_at'))
+                    self.assertEqual(snapshot['markets']['kosdaq']['index_leg']['status'], 'ready')
+
     async def test_failed_fast_index_proof_stays_unavailable_until_valid_retry(self) -> None:
         settings.kis_use_mock = False
         settings.market_snapshot_kis_use_real = True
