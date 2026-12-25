@@ -412,6 +412,21 @@ band, except that a risk-flagged equity reduction goes to the full target.
 All three accounts start with KRW 10 million each in five independent
 sleeves, allocate between 069500 and 114260, and rotate one sleeve per
 session. Freeze integer shares and open/close choice before 08:00 KST.
+For intraday timing, at least 95% of the session's KOSPI common-stock
+universe must have verified candles and turnover. Keep valuation closes
+for capitalization and rolling breadth. If a daily close differs, use the
+daily candle only when the stored KIS J candle agrees on all OHLCV fields
+and its cash and quantity match the dated valuation. Require post-close
+evidence recorded before the next open. The guard reads local snapshots
+in one read-only query per session and retries a transient database error
+once. It makes no live broker requests.
+
+After an expired cutoff, recheck missing timing inputs only for the five
+observations needed by the next eligible plan. Keep previous records,
+frozen allocations and the rolling window intact. A database outage is
+reported as `waiting_database_YYYY-MM-DD`. Missing price or valuation
+evidence remains separate from an incomplete timing window.
+
 Apply the shared forward ETF cost assumptions and a five-percentage-point
 rebalance band. Uninvested cash earns zero. Valuations exclude taxes on
 personal income and separate cash distributions.
