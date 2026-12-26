@@ -60,7 +60,8 @@ retries reuse the first report. Keep earlier evidence when investigating revisio
   matching snapshot, then `no_ask_time` for no recorded ask receipt. Otherwise
   it compares `updated_at` to receipt time. `updated_by_receipt` includes
   equality and `updated_after_receipt` leaves the earlier state unknown.
-  Absent buckets count as zero. A matched plan retains both receipt times in
+  Absent buckets count as zero. See `touch.missing_watch` for decisions
+  without watch records. A matched plan retains both receipt times in
   KST when available. The weekly query deliberately omits earlier target
   dates, so carry plans count as `plan_unknown` even with a ledger entry.
   PostgreSQL can timestamp an update at transaction start. Neither bucket
