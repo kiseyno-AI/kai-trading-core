@@ -3699,6 +3699,73 @@ class EODPipelineStatusServiceTests(unittest.TestCase):
                     stage['details']['requested_scope_coverage']['evidence_source'], 'stored_rows'
                 )
 
+    def test_later_enrichment_followup_proves_scope_beyond_the_last_price_retry(self):
+        day = '2026-04-21'
+        stage_id = 'pykrx_enrichment'
+        end = day + 'T21:15:00+09:00'
+        symbols = ['000660', '005930']
+        retry = {
+            'status': 'partial', 'scope_outcome_manifest_version': 'pykrx_enrichment_scope_outcomes_v1',
+            'selected_stock_codes': ['035420'], 'successful_stock_codes': [],
+            'retry_debt_stock_codes': ['035420'], 'terminal_not_applicable_stock_codes': [],
+            'scope_outcome_manifest': [{'stock_code': '035420', 'outcome': 'retry_debt'}],
+        }
+        run = {
+            'id': 11, 'trade_date': day, 'status': 'completed_with_errors',
+            'completed_at': day + 'T21:00:00+09:00',
+            'run_metadata': {'stage_progress': {stage_id: retry}},
+        }
+        item = _incomplete_official_stage(
+            run_id=12, stage_id=stage_id, market_date=day, status='completed',
+            updated_at=end, succeeded=7, failed=0,
+        )
+        item['run'].update(trigger='auto_eod_followup_resume', status='partial')
+        item['run']['run_metadata'].update(reused_eod_collection_run_id=11, symbols=symbols[::-1])
+        proof = {
+            'schema_version': 'exact_scope_outcome_proof_v2', 'market_date': day, 'stage_id': stage_id,
+            'outcome_status': 'completed', 'manifest_version': retry['scope_outcome_manifest_version'],
+            'selected_stock_codes': symbols, 'retry_debt_stock_codes': [], 'terminal_not_applicable_stock_codes': [],
+        }
+        for key, values in [('selected', symbols), ('successful', symbols), ('retry_debt', []),
+                            ('terminal_not_applicable', [])]:
+            proof[key + '_symbol_count'] = len(values)
+            proof[key + '_symbol_sha256'] = market_membership_sha256(values)
+        item['stage'].update(pipeline_run_id=12, details={
+            'exact_scope_outcome_proof': proof,
+            'result_summary': {'market_date': day, 'status': 'completed', 'downstream_preflight': {'allowed': True}},
+        })
+        coverage = _full_pykrx_enrichment_coverage(symbol_count=1, market_count=2, updated_at=end)
+        service = EODPipelineStatusService(
+            market_state_loader=lambda: _FakeMarketState(), pykrx_run_loader=lambda **_: run,
+            pykrx_stage_counts_loader=lambda *_: {}, live_symbol_count_loader=lambda: 3,
+            fundamentals_refresh_loader=lambda **_: None, official_run_loader=lambda **_: None,
+            official_stage_history_loader=lambda **_: {stage_id: item},
+            pykrx_enrichment_loader=lambda **_: coverage,
+        )
+
+        def read(symbol='005930'):
+            return service.read(market_date=day, scope_symbols=[symbol])['stages'][stage_id]
+
+        stage = read()
+        self.assertEqual(stage['gate_status'], 'ready')
+        self.assertEqual(stage['details']['requested_scope_coverage']['evidence_source'], 'followup_scope_proof')
+        self.assertEqual(read('035420')['gate_status'], 'blocked')
+        self.assertEqual(read('005380')['gate_status'], 'blocked')
+        for target, key, invalid in [
+            (proof, 'successful_symbol_sha256', 'a' * 64),
+            (proof, 'market_date', '2026-04-20'),
+            (proof, 'outcome_status', 'partial'),
+            (item['stage']['details']['result_summary'], 'retry_debt_stock_codes', ['005930']),
+            (item['stage'], 'pipeline_run_id', 13),
+            (item['run']['run_metadata'], 'reused_eod_collection_run_id', 10),
+            (item['run']['run_metadata'], 'symbols', ['000660']),
+            (run, 'completed_at', end),
+        ]:
+            with self.subTest(key=key), patch.dict(target, {key: invalid}):
+                self.assertEqual(read()['gate_status'], 'blocked')
+        coverage['categories']['market_breadth'].update(present_rows=1, coverage_status='partial')
+        self.assertEqual(read()['gate_status'], 'blocked')
+
     def test_pykrx_stored_rows_missing_one_symbol_row_stay_blocked(self):
         coverage = _full_pykrx_enrichment_coverage(
             symbol_count=2,

@@ -826,6 +826,15 @@ class PykrxEnrichmentService:
                 }
             )
             if publish_requested_symbols_only and category in MARKET_ENRICHMENT_CATEGORIES:
+                # A partial price run can leave an entire exchange missing from
+                # breadth. The locked daily path can rederive it from all stored
+                # peers. Provider-sourced market rows stay outside symbol retries.
+                if category == 'market_breadth' and use_full_market_coverage and daily_price_bar_lock_owned:
+                    category_results[category] = self._refresh_expanded_breadth(
+                        market_date_iso=market_date_iso, markets=normalized_markets,
+                        active_symbol_rows=active_symbol_rows,
+                    )
+                    continue
                 category_results[category] = {
                     'status': 'skipped', 'reason': 'symbol_retry', 'rows_persisted': 0,
                 }
@@ -1998,6 +2007,29 @@ class PykrxEnrichmentService:
             'rows_prepared': len(rows),
             'errors': errors,
         }
+
+    def _refresh_expanded_breadth(
+        self, *, market_date_iso: str, markets: Sequence[str], active_symbol_rows: Sequence[dict[str, Any]],
+    ) -> dict[str, Any]:
+        rows, details = self._collect_market_breadth_rows(
+            market_date_iso=market_date_iso, markets=markets, active_symbol_rows=active_symbol_rows,
+        )
+        existing = load_daily_pykrx_enrichment_rows(
+            market_date=market_date_iso, markets=markets, categories=['market_breadth'],
+            statement_timeout_ms=PYKRX_ENRICHMENT_READ_TIMEOUT_MS,
+        )
+        counts = {
+            row['market']: int(row['payload']['market_symbol_count'])
+            for row in existing
+        }
+        expanded = [
+            row for row in rows
+            if row['payload']['market_symbol_count'] > counts.get(row['market'], 0)
+        ]
+        persisted = upsert_daily_pykrx_enrichment_rows(
+            rows=expanded, daily_price_bar_lock_owned=True,
+        ) if expanded else 0
+        return {**details, 'status': 'completed', 'rows_persisted': persisted}
 
     def _collect_market_breadth_rows(
         self,

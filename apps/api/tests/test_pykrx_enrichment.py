@@ -151,6 +151,41 @@ def _exact_membership_run(
 
 
 class PykrxEnrichmentServiceTests(unittest.TestCase):
+    def test_locked_price_retry_repairs_only_growing_or_missing_derived_breadth(self):
+        service = PykrxEnrichmentService()
+        peers = [{'symbol': '005930', 'market': 'KOSPI'}, {'symbol': '035720', 'market': 'KOSPI'},
+                 {'symbol': '247540', 'market': 'KOSDAQ'}]
+        stored = [{'market': 'KOSPI', 'payload': {'market_symbol_count': 1}}]
+        contexts = [dict(row, breadth={'market_symbol_count': 2 if row['market'] == 'KOSPI' else 1,
+                                      'up_count': 1}) for row in peers]
+        with (
+            patch('app.eod.pykrx_enrichment.load_symbols', return_value=peers),
+            patch('app.eod.pykrx_enrichment.load_daily_market_relative_contexts', return_value=contexts) as load,
+            patch('app.eod.pykrx_enrichment.load_daily_pykrx_enrichment_rows', return_value=stored),
+            patch('app.eod.pykrx_enrichment.upsert_daily_pykrx_enrichment_rows',
+                  side_effect=lambda **kw: len(kw['rows'])) as write,
+            patch.object(service, '_build_coverage_summary', return_value={'categories': {}}),
+            patch.object(service, '_collect_market_investor_flow_rows') as external,
+        ):
+            args = dict(market_date='2026-09-18', markets=['KOSPI', 'KOSDAQ'], symbols=['005930'],
+                        categories=['market_breadth', 'investor_flow_market'],
+                        use_full_market_coverage=True, publish_requested_symbols_only=True)
+            service.collect_for_market_date(**args)
+            load.assert_not_called()
+            service.collect_for_market_date(**args, daily_price_bar_lock_owned=True)
+            load.assert_called_once()
+            self.assertEqual(set(load.call_args.kwargs['symbols']), {p['symbol'] for p in peers})
+            rows = write.call_args.kwargs['rows']
+            self.assertEqual({r['market']: r['payload']['market_symbol_count'] for r in rows},
+                             {'KOSPI': 2, 'KOSDAQ': 1})
+            self.assertTrue(write.call_args.kwargs['daily_price_bar_lock_owned'])
+            self.assertFalse(write.call_args.kwargs.get('replace_scopes'))
+            stored[:] = deepcopy(rows)
+            stored[0]['payload']['market_symbol_count'] += 1
+            service.collect_for_market_date(**args, daily_price_bar_lock_owned=True)
+            write.assert_called_once()
+            external.assert_not_called()
+
     def setUp(self) -> None:
         def previous_weekday(value, **_kwargs):
             candidate = (
