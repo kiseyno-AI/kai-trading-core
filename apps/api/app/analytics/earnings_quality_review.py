@@ -111,7 +111,7 @@ def _warning(summary, symbol, day):
     return False
 
 
-def _snapshots(db, days):
+def _snapshots(db, days, *, profile_at_close=False):
     statement = select(
         Decision.id,
         Decision.market_date,
@@ -127,6 +127,7 @@ def _snapshots(db, days):
         Decision.feedback_received_at,
     ).where(Decision.market_date.in_(days), Decision.agent_name.in_(HORIZONS))
     cutoffs = {day: CALENDAR.session_open(CALENDAR.next_session(str(day))) for day in days}
+    profile_cutoffs = {d: CALENDAR.session_close(str(d)) for d in days} if profile_at_close else cutoffs
     latest = {}
     for row in db.execute(statement):
         known = max(
@@ -159,7 +160,7 @@ def _snapshots(db, days):
             (
                 r.business_line
                 for r in lines[symbol]
-                if r.effective_from <= day and pd.to_datetime(r.created_at, utc=True) < cutoffs[day]
+                if r.effective_from <= day and pd.to_datetime(r.created_at, utc=True) < profile_cutoffs[day]
             ),
             None,
         )

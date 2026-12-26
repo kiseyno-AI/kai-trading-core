@@ -9,6 +9,7 @@ from app.agent_context.orchestrator import (
     DISPATCH_SPECS,
     OpenClawAgentClient,
 )
+from app.agent_context.orchestrator_helpers import restore_earnings_basis
 from app.agent_context.response_contract import REQUIRED_RESPONSE_KEYS, build_contract_prompt_suffix, normalize_agent_response
 from app.agent_context.reuse_service import FUNDAMENTAL_SUMMARY_REUSE_REASON
 from app.agent_context.roles import DECISION_SUPPORT_AGENT_NAMES, DEFAULT_AGENT_NAMES, SUMMARIZER_AGENT_NAMES
@@ -181,6 +182,8 @@ def build_prompt(role: str, market_date: date, symbol: str, context: dict) -> st
                     house_view={'data_grade': 'B', 'blocking_gaps': [], 'confidence_gaps': [],
                                 'not_applicable': [], 'relevance_note': '판단에 미치는 영향'},
                 )
+            elif role == 'fundamental-summarizer':
+                details['house_view'] = {'earnings_quality': 'unverified'}
             example = {'items': [{'symbol': symbol, 'feedback': {
                 'role': role, 'symbol': symbol, 'market_date': market_date.isoformat(),
                 'summary': '근거 기반 요약', 'confidence': 0.5, 'risk_flags': [],
@@ -195,6 +198,9 @@ def build_prompt(role: str, market_date: date, symbol: str, context: dict) -> st
             )
         if role == 'technical-summarizer':
             _restore_technical_evidence(prepared, item, symbol, market_date.isoformat())
+        if role == 'fundamental-summarizer' or role in DECISION_SUPPORT_AGENT_NAMES:
+            # _public_evidence excludes account_id everywhere, including public taxonomy identifiers.
+            restore_earnings_basis(prepared, context, nested=role in DECISION_SUPPORT_AGENT_NAMES)
         blocks = item.get('decider_data_quality_context', {}).get('blocks', {})
         scores = blocks.get('factor_score_coverage', {}).get('required_scores', {})
         if scores:
