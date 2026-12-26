@@ -1,5 +1,6 @@
 """Read-only ETF and flow observations for the independent dual paper accounts."""
 
+import hashlib
 import json
 from datetime import date, datetime, time
 
@@ -55,7 +56,7 @@ def _spot(day: date) -> int:
     return result
 
 
-def _futures(day: date) -> tuple[int, str]:
+def _futures(day: date) -> tuple[int, str, str]:
     body = bytearray()
     with httpx.Client(timeout=8, trust_env=False, follow_redirects=False) as client:
         with client.stream("GET", FUTURES_URL) as response:
@@ -83,7 +84,7 @@ def _futures(day: date) -> tuple[int, str]:
     contracts = values[dates.index(key)]
     if type(contracts) not in (int, float) or not abs(contracts) < 2**63 or int(contracts) != contracts:
         raise ValueError("invalid KOSPI 200 futures contracts")
-    return int(contracts), stamp.isoformat()
+    return int(contracts), stamp.isoformat(), hashlib.sha256(body).hexdigest()
 
 
 def read_flows(day: date, closes: dict[str, int]) -> dict:
@@ -93,10 +94,10 @@ def read_flows(day: date, closes: dict[str, int]) -> dict:
         turnover = guard_features.session_timing(day, closes, include_turnover=True)["turnover"]
         if not turnover:
             raise ValueError("insufficient KOSPI common share turnover coverage")
-        contracts, fetched = _futures(day)
+        contracts, fetched, digest = _futures(day)
     except (KeyError, TypeError, OverflowError, RecursionError) as exc:
         raise ValueError("malformed flow observation") from exc
     return {
         "date": day.isoformat(), "foreign_spot": spot, "foreign_futures": contracts,
-        "turnover": turnover, "source_fetched_at": fetched,
+        "turnover": turnover, "source_fetched_at": fetched, "futures_sha256": digest,
     }

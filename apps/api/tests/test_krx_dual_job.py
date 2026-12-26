@@ -225,3 +225,48 @@ def test_no_catch_up_or_old_bull_latch_after_skipping_a_session(env, monkeypatch
     saved = json.loads(path.read_bytes())
     assert not saved["state"]["latch"] and saved["state"]["blocked"]
     assert saved["records"][0]["marks"]["combined"]["return_pct"] == 0
+
+
+@pytest.mark.parametrize("duplicates", [0, 2])
+def test_unconfirmed_observation_does_not_consume_quota(env, monkeypatch, duplicates):
+    assert job.run(**env) == "planned"
+    next_close(env, monkeypatch)
+    path = env["upstream"] / "ledger.json"
+    data = json.loads(path.read_bytes())
+    data["observations"] = data["observations"][:-1] + data["observations"][-1:] * duplicates
+    save(path, data)
+    ledger = env["root"] / "ledger.json"
+    before = ledger.read_bytes()
+    assert job.run(**env) == ("ambiguous_observations" if duplicates else "waiting_observations")
+    assert not (env["root"] / "price-attempts.json").exists()
+    assert ledger.read_bytes() == before
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_quote_failure_preserves_ledger_until_next_budgeted_retry(env, monkeypatch, malformed):
+    import httpx
+
+    from app.krx_archive import dual_prices
+
+    assert job.run(**env) == "planned"
+    next_close(env, monkeypatch)
+    ledger = env["root"] / "ledger.json"
+    before = ledger.read_bytes()
+    calls = []
+
+    def fail(day):
+        calls.append(day)
+        if malformed:
+            raise ValueError("invalid quote")
+        raise httpx.ReadTimeout("unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dual_prices, "read_fund", fail)
+        patch.setattr(job, "write_checkpoint", lambda *_: pytest.fail("unexpected ledger mutation"))
+        assert job.run(**env) == "waiting_price"
+        assert job.run(**env) == "price_backoff"
+        assert len(calls) == 1
+        assert before == ledger.read_bytes()
+    monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 28, 23, 39, tzinfo=KST))
+    assert job.run(**env) == "planned"
+    assert len(json.loads(ledger.read_bytes())["records"]) == 1

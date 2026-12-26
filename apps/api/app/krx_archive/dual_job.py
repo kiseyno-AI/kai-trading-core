@@ -47,7 +47,10 @@ def _marks(root, path, book, row):
     if not _reserve(root / "price-attempts.json", now()):
         return "price_backoff"
     day = row["date"]
-    op, close = read_fund(date.fromisoformat(day))
+    try:
+        op, close = read_fund(date.fromisoformat(day))
+    except (ValueError, httpx.HTTPError):
+        return "waiting_price"
     pending = book["pending"]
     if pending and (
         pending["day"] != day or pending["signal_day"] != book["last"]
@@ -132,6 +135,7 @@ def _prepare(root, path, book, source, market, seed):
     book["pending"] = dict(
         day=cutoff.date().isoformat(), signal_day=key, slot=slot, captured=captured.isoformat(),
         decision=decision, orders=orders, prices=prices,
+        flow=book["flows"][-1] if book["flows"][-1]["date"] == key else None,
     )
     book["state"] = decision["state"]
     write_checkpoint(path, book)
@@ -166,8 +170,10 @@ def run(root: Path, upstream: Path, live: Path, seed_sha: str) -> str:
                 return "not_closed"
             if idle_snapshot(live) is None:
                 return "core_busy"
-            row, = (x for x in source["observations"] if x["date"] == key)
-            status = _marks(root, path, book, row)
+            rows = [x for x in source["observations"] if x["date"] == key]
+            if len(rows) != 1:
+                return "ambiguous_observations" if rows else "waiting_observations"
+            status = _marks(root, path, book, rows[0])
             if status or book["last"] < source["last"]:
                 return status or "marked"
         if now() >= _opening(book["last"]):

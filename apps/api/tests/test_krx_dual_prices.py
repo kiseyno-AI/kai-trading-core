@@ -1,3 +1,4 @@
+import hashlib
 import json
 from datetime import date, datetime
 from types import SimpleNamespace
@@ -98,8 +99,9 @@ def feeds(monkeypatch, market):
 
 
 def test_read_flows_pairs_verified_turnover_with_exact_session(feeds):
-    closes, _, _, calls = feeds
+    closes, _, data, calls = feeds
     assert read_flows(DAY, closes) == {
+        "futures_sha256": hashlib.sha256(json.dumps(data).encode()).hexdigest(),
         "date": "2026-12-24", "turnover": 9000, "foreign_spot": -290, "foreign_futures": 637,
         "source_fetched_at": "2026-12-28T21:04:01+09:00",
     }
