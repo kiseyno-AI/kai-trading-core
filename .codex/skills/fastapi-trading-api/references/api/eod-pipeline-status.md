@@ -5,6 +5,13 @@ Operator-facing live status API for the post-close EOD pipeline.
 
 Canonical semantics for this route and `GET /eod/freshness` live in `docs/EOD_STATUS_SEMANTICS_CONTRACT.md`.
 
+For internal symbol-scoped status reads, the field
+`stages.pykrx_enrichment.details.requested_scope_coverage.evidence_source`
+can be `followup_scope_proof` when a later completed enrichment linked to
+the same dated price run proves every requested symbol. Required categories
+must still be ready. A retry or terminal exclusion for a requested symbol
+still blocks that scope. The public GET adds no scope parameter.
+
 Completed scheduled terminal stages normally expose their persisted
 `details.completion_scope_proof`. When that field is absent on an older completed
 run, this GET may validate its bound stored publications and return the proof

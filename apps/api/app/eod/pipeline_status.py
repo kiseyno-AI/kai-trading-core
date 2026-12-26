@@ -433,6 +433,52 @@ def _pykrx_enrichment_rows_cover_requested_scope(
     return symbol_categories > 0
 
 
+def _followup_proves_enrichment_scope(
+    *, market_date: str, price_run: dict, history: dict, requested: set[str],
+) -> bool:
+    """Bind a completed enrichment follow-up to the exact price retry it resumed."""
+    parent, stage = history.get('run'), history.get('stage')
+    if not isinstance(parent, dict) or not isinstance(stage, dict):
+        return False
+    metadata = get_run_metadata(parent)
+    details = stage.get('details') or {}
+    if not isinstance(details, dict):
+        return False
+    summary = details.get('result_summary')
+    proof = details.get('exact_scope_outcome_proof')
+    symbols = metadata.get('symbols')
+    # An unrelated sibling can leave the parent partial. The enrichment stage
+    # itself must have completed with a verified scope and no retry debt.
+    if not (
+        parent.get('trigger') == 'auto_eod_followup_resume'
+        and parent.get('status') in {'completed', 'partial'}
+        and type(parent.get('id')) is int and stage.get('pipeline_run_id') == parent['id']
+        and type(price_run.get('id')) is int and metadata.get('reused_eod_collection_run_id') == price_run['id']
+        and price_run.get('trade_date') == parent.get('market_date') == stage.get('market_date') == market_date
+        and stage.get('stage_id') == 'pykrx_enrichment' and stage.get('status') == 'completed'
+        and isinstance(symbols, list) and symbols and all(isinstance(s, str) for s in symbols)
+        and isinstance(summary, dict) and summary.get('market_date') == market_date
+        and summary.get('status') == 'completed' and not summary.get('component_retry_debt')
+        and not summary.get('retry_debt_stock_codes') and not summary.get('retry_debt_categories')
+        and isinstance(proof, dict) and proof.get('outcome_status') == 'completed'
+        and proof.get('retry_debt_stock_codes') == []
+        and isinstance(proof.get('terminal_not_applicable_stock_codes'), list)
+        and isinstance(summary.get('downstream_preflight'), dict)
+        and summary['downstream_preflight'].get('allowed') is True
+    ):
+        return False
+    finished = _parse_iso_timestamp(_coerce_iso_timestamp(price_run.get('completed_at')) or '')
+    started = _parse_iso_timestamp(_coerce_iso_timestamp(stage.get('started_at')) or '')
+    if not finished or not started or started <= finished:
+        return False
+    scope = DailyPipelineStageService._exact_partial_success_scope(
+        outcome={'status': 'completed', 'details': details, 'result': {}},
+        invocation_symbols=sorted(symbols), expected_stage_id='pykrx_enrichment',
+        expected_market_date=market_date,
+    )
+    return bool(scope and requested <= set(scope['successful_stock_codes']))
+
+
 AUTOMATIC_PIPELINE_TRIGGER_PREFIX = 'auto_'
 AUTOMATIC_PIPELINE_TRIGGERS = frozenset({'monitor_stale_continuation'})
 NON_EVIDENCE_STAGE_STATUSES = frozenset({'blocked', 'skipped'})
@@ -1766,6 +1812,7 @@ class EODPipelineStatusService:
             market_date=resolved_market_date,
             coverage=pykrx_enrichment_coverage,
             run=pykrx_run,
+            history=official_stage_history.get('pykrx_enrichment'),
             scope_symbols=normalized_scope_symbols,
         )
         fundamentals_stage = self._build_fundamentals_stage(
@@ -5763,6 +5810,7 @@ class EODPipelineStatusService:
         coverage: dict[str, Any],
         run: dict[str, Any] | None = None,
         scope_symbols: list[str] | None = None,
+        history: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         category_rows = dict(coverage.get('categories') or {})
         run_metadata = get_run_metadata(run) if run else {}
@@ -6021,9 +6069,19 @@ class EODPipelineStatusService:
                 requested_scope_count=requested_scope_count,
             )
         )
-        if stored_row_scope_complete:
+        # A narrow price retry can be followed by a wider, separately persisted
+        # enrichment. Only fill an uncovered scope, never relax a category gate.
+        followup_complete = (
+            requested_scope_count > 0 and exact_partition_valid and not exact_scope_loaded
+            and not normalized_scope_set.intersection(retry_scope_set | terminal_scope_set)
+            and gate_status == 'ready' and isinstance(history, dict) and run is not None
+            and _followup_proves_enrichment_scope(
+                market_date=market_date, price_run=run, history=history, requested=normalized_scope_set,
+            )
+        )
+        if stored_row_scope_complete or followup_complete:
             missing_scope_symbols = []
-        scope_evidence_loaded = exact_scope_loaded or stored_row_scope_complete
+        scope_evidence_loaded = exact_scope_loaded or stored_row_scope_complete or followup_complete
         requested_scope_coverage = None
         if requested_scope_count:
             nonready_category_gates = [
@@ -6067,6 +6125,8 @@ class EODPipelineStatusService:
                 'evidence_source': (
                     'run_scope_outcome_manifest'
                     if exact_scope_loaded
+                    else 'followup_scope_proof'
+                    if followup_complete
                     else 'stored_rows'
                     if stored_row_scope_complete
                     else None
