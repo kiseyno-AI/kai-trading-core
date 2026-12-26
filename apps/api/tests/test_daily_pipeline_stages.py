@@ -4516,6 +4516,27 @@ class DailyPipelineStageServiceTests(unittest.TestCase):
             'blocked',
         )
 
+    def test_auth_preflight_is_waiting_without_dispatching_followups(self):
+        from app.eod.pykrx_import import PykrxSessionUnavailable
+
+        runner = MagicMock()
+        runner.run_daily_pipeline_stages.side_effect = PykrxSessionUnavailable('KRX session in backoff')
+        service = DailyPipelineStageService(pykrx_service=runner)
+        with (
+            patch.object(service, '_normalize_market_date', return_value='2026-04-14'),
+            patch.object(service, '_execute_stage', return_value={'status': 'completed'}) as execute,
+            self.assertRaises(PykrxSessionUnavailable),
+        ):
+            service.run(
+                market_date='2026-04-14',
+                stages=['master_refresh', 'pykrx_universe_refresh', 'price_collection', 'technical_snapshots'],
+            )
+        execute.assert_called_once()
+        self.assertEqual(self.run_state_service.runs[-1]['status'], 'waiting')
+        finish = self.run_state_service.stage_events[-1]
+        self.assertEqual(finish['status'], 'waiting')
+        self.assertEqual(finish['details']['result_summary']['reason'], 'krx_session_unavailable')
+
     def test_universe_acquisition_failure_stops_before_downstream_stages(
         self,
     ) -> None:

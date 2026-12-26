@@ -4386,7 +4386,11 @@ def run_market_data_pipeline(
                     provider_failure_count += 1
                 # Market failures already have one audit event. Retain exact
                 # symbol debt without pretending each symbol made a request.
-                if item.market not in unavailable_markets:
+                if item.market in unavailable_markets:
+                    # Checkpoint the unavailable cohort once, at its boundary.
+                    if index + 1 < len(symbols) and symbols[index + 1].market == item.market:
+                        continue
+                else:
                     logger.warning('pykrx backfill failed for %s: %s', item.symbol, exc)
                     dependencies.log_fetch(
                         'fetch_symbol_ohlcv',

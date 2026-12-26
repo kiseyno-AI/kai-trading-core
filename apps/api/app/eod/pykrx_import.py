@@ -155,7 +155,9 @@ def pykrx_request_context(*, timeout_seconds: int | float) -> Iterator[None]:
             webio.get_session = get_session_with_timeout
         try:
             yield
-        except Exception:
+        except KeyError:
+            # Preserve unrelated exceptions, including application failures
+            # that occur after a login exception was already handled.
             if session_failure is None:
                 raise
         finally:

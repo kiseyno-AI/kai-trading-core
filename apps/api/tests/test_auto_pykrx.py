@@ -2092,7 +2092,7 @@ class MarketFrameTests(TestCase):
             patch.object(provider, '_session_retry_at', 0),
             patch('time.monotonic', return_value=10) as clock,
         ):
-            for _ in range(20):
+            for _ in range(2044):
                 with self.assertRaisesRegex(ConnectionError, 'KRX session.*JSONDecodeError|KRX session.*backoff'):
                     _call_pykrx(wrapped_price)
                 self.assertIs(webio.get_session, login)
@@ -2100,6 +2100,21 @@ class MarketFrameTests(TestCase):
             clock.return_value += 301
             self.assertIsNotNone(_call_pykrx(wrapped_price))
             self.assertEqual(login.call_count, 2)
+
+    def test_session_exception_does_not_hide_an_unrelated_failure(self):
+        from app.eod import pykrx_import as provider
+
+        webio = SimpleNamespace(requests=object(), get_session=MagicMock(side_effect=TimeoutError()))
+        with (
+            patch.object(provider, 'import_pykrx_webio', return_value=webio),
+            patch.object(provider, '_session_retry_at', 0),
+            self.assertRaisesRegex(RuntimeError, 'unrelated'),
+            provider.pykrx_request_context(timeout_seconds=0),
+        ):
+            try:
+                webio.get_session()
+            except provider.PykrxSessionUnavailable:
+                raise RuntimeError('unrelated')
 
     def test_rejected_session_does_not_run_anonymous_while_credentials_are_set(self):
         from app.eod import pykrx_import as provider
@@ -23743,7 +23758,7 @@ class PykrxBackfillServiceTests(TestCase):
                 patch('app.eod.pykrx_backfill._get_market_ohlcv_by_ticker') as fetch,
                 patch('app.eod.pykrx_backfill.create_eod_collection_run', return_value=13) as start,
                 patch('app.eod.pykrx_backfill.persist_daily_price_bars', return_value=1) as save,
-                patch('app.eod.pykrx_backfill.update_eod_collection_run_progress'),
+                patch('app.eod.pykrx_backfill.update_eod_collection_run_progress') as progress,
                 patch('app.eod.pykrx_backfill.complete_eod_collection_run'),
                 patch('app.eod.pykrx_backfill.daily_price_context_service.rebuild_for_market_date', return_value={
                     'requested_symbols': 1, 'contexts_persisted': 1, 'contexts_failed': 0,
@@ -23764,7 +23779,7 @@ class PykrxBackfillServiceTests(TestCase):
                 start.assert_not_called()
                 save.assert_not_called()
                 fetch.reset_mock()
-                fetch.side_effect = [TimeoutError(), TimeoutError(), KeyError('시가'), frame]
+                fetch.side_effect = [KeyError('시가'), KeyError('시가'), TimeoutError(), frame]
                 result = collect()
                 self.assertEqual(fetch.call_count, 4)
                 self.assertEqual([c.args[1] for c in fetch.call_args_list], ['KOSPI'] * 2 + ['KOSDAQ'] * 2)
@@ -23772,6 +23787,7 @@ class PykrxBackfillServiceTests(TestCase):
                 self.assertEqual(result['price_retry_symbols'], [item.symbol for item in kospi])
                 self.assertEqual(result['turnover_coverage']['market_fetch_failures'], 1)
                 start.assert_called_once()
+                self.assertLess(progress.call_count, len(kospi))
                 self.assertFalse(any(c.args[:2] == ('fetch_symbol_ohlcv', 'failed') for c in audit.call_args_list))
                 self.assertTrue(any(c.args[:2] == ('fetch_market_ohlcv_turnover', 'failed') for c in audit.call_args_list))
 

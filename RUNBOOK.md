@@ -1268,8 +1268,10 @@ Check `preflight_retry_not_before` and the provider log. A session
 failure suppresses login probes for five minutes within the process.
 A scheduler tick after the deadline checks the inputs again. This
 wait consumes no price run or numeric recovery attempt. A KIS master
-list cannot replace authentication or prove a closing price. Never
-force agent replays to clear a provider wait.
+list cannot replace authentication or prove a closing price. An explicit
+stage request records the wait and returns the provider error to its caller.
+Only the scheduler automatically checks again. Never force agent replays
+to clear a provider wait.
 
 Reject malformed daily OHLCV before publication. A multi-date write is atomic for one symbol. Silently
 skipping a broken date would make a partial history look complete.
