@@ -301,6 +301,7 @@ def test_missing_watch_and_non_ask_entry_do_not_supply_receipts(tmp_path):
 
     case = next(c for c in report['cases'] if c['cohort'] == 'new')
     assert case['touch'] == 'missing_watch'
+    assert case['plan']['known_by_ask'] is None
     assert case['plan']['watch_ask_received_at'] is None
     assert case['plan']['entry_ask_received_at'] is None
     assert case['plan']['known_by_entry'] is False
@@ -310,3 +311,8 @@ def test_missing_watch_and_non_ask_entry_do_not_supply_receipts(tmp_path):
     assert report['carry']['plan_timing_counts'] == {
         'watch_ask': {'plan_unknown': 1}, 'paper_entry': {'plan_unknown': 1},
     }
+
+
+def test_watch_timing_rejects_an_ambiguous_local_clock():
+    with pytest.raises(ValueError, match='timezone-aware'):
+        review([watch(ask_entry={'price_received_at': DAY + 'T09:00:00'})], plans=[plan()])

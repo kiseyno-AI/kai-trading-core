@@ -56,14 +56,18 @@ retries reuse the first report. Keep earlier evidence when investigating revisio
   observations are outside this universe.
 - For each role and the carry cohort, `plan_timing_counts` partitions decisions
   separately at the watch's in-range ask (`watch_ask`) and the paper ledger's
-  ask entry (`paper_entry`). Each counter uses `plan_unknown` for no unique
+  ask entry (`paper_entry`). Both counters cover the full cohort, including
+  open and unverified entries excluded from the return comparison.
+  Each counter uses `plan_unknown` for no unique
   matching snapshot, then `no_ask_time` for no recorded ask receipt. Otherwise
   it compares `updated_at` to receipt time. `updated_by_receipt` includes
   equality and `updated_after_receipt` leaves the earlier state unknown.
   Absent buckets count as zero. See `touch.missing_watch` for decisions
   without watch records. A matched plan retains both receipt times in
-  KST when available. The weekly query deliberately omits earlier target
-  dates, so carry plans count as `plan_unknown` even with a ledger entry.
+  KST when available. For compatibility a missing watch receipt leaves
+  `known_by_ask` null and a missing entry receipt leaves `known_by_entry`
+  false. The CLI currently queries only target dates in the review week.
+  Its carry plans therefore count as `plan_unknown` even with ledger entries.
   PostgreSQL can timestamp an update at transaction start. Neither bucket
   proves commit visibility or an active veto at the ask.
 - Audit counts include retries. First and last timestamps cannot establish a
