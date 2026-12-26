@@ -2070,6 +2070,68 @@ class InterruptedTechnicalRecoveryTests(TestCase):
 
 
 class MarketFrameTests(TestCase):
+    def test_precheck_refreshes_only_an_expired_session_before_the_operation(self):
+        from app.eod import pykrx_import as provider
+
+        for expired in (False, True):
+            events = []
+            session = SimpleNamespace(session=object())
+
+            def resolve():
+                events.append('check')
+                if expired:
+                    events.append('refresh')
+                return session
+
+            def operation():
+                events.append('operation')
+                first = webio.get_session()
+                self.assertIs(first, webio.get_session())
+                return first
+
+            webio = SimpleNamespace(requests=object(), get_session=resolve)
+            with (
+                self.subTest(expired=expired),
+                patch.object(provider, 'import_pykrx_webio', return_value=webio),
+                patch.dict(os.environ, {'KRX_ID': 'test', 'KRX_PW': 'test'}),
+                provider.pykrx_request_context(timeout_seconds=0),
+            ):
+                self.assertIs(operation(), session)
+            self.assertEqual(events, ['check', 'refresh', 'operation'] if expired else ['check', 'operation'])
+            self.assertIs(webio.get_session, resolve)
+
+    def test_precheck_blocks_the_callback_until_login_recovers(self):
+        from app.eod import pykrx_import as provider
+
+        login = MagicMock(side_effect=[TimeoutError(), SimpleNamespace(session=object())])
+        webio = SimpleNamespace(requests=object(), get_session=login)
+        operation = MagicMock(return_value='quotes')
+        with (
+            patch.object(provider, 'import_pykrx_webio', return_value=webio),
+            patch.object(provider, '_session_retry_at', 0),
+            patch.dict(os.environ, {'KRX_ID': 'test', 'KRX_PW': 'test'}),
+            patch('time.monotonic', return_value=10) as clock,
+        ):
+            for _ in range(2):
+                with self.assertRaises(provider.PykrxSessionUnavailable):
+                    _call_pykrx(operation)
+            operation.assert_not_called()
+            login.assert_called_once()
+            self.assertIs(webio.get_session, login)
+            clock.return_value += 301
+            self.assertEqual(_call_pykrx(operation), 'quotes')
+            operation.assert_called_once()
+            self.assertEqual(login.call_count, 2)
+
+    def test_precheck_leaves_anonymous_local_work_alone(self):
+        webio = SimpleNamespace(requests=object(), get_session=MagicMock())
+        with (
+            patch('app.eod.pykrx_import.import_pykrx_webio', return_value=webio),
+            patch.dict(os.environ, {'KRX_ID': '', 'KRX_PW': ''}),
+        ):
+            self.assertEqual(_call_pykrx(lambda: 1), 1)
+            webio.get_session.assert_not_called()
+
     def test_login_failure_survives_pykrx_empty_frame_and_limits_refreshes(self):
         from json import JSONDecodeError
         from app.eod import pykrx_import as provider
@@ -2090,6 +2152,7 @@ class MarketFrameTests(TestCase):
         with (
             patch.object(provider, 'import_pykrx_webio', return_value=webio),
             patch.object(provider, '_session_retry_at', 0),
+            patch.dict(os.environ, {'KRX_ID': '', 'KRX_PW': ''}),
             patch('time.monotonic', return_value=10) as clock,
         ):
             for _ in range(2044):
@@ -2108,6 +2171,7 @@ class MarketFrameTests(TestCase):
         with (
             patch.object(provider, 'import_pykrx_webio', return_value=webio),
             patch.object(provider, '_session_retry_at', 0),
+            patch.dict(os.environ, {'KRX_ID': '', 'KRX_PW': ''}),
             self.assertRaisesRegex(RuntimeError, 'unrelated'),
             provider.pykrx_request_context(timeout_seconds=0),
         ):
@@ -3540,11 +3604,12 @@ class PykrxBackfillServiceTests(TestCase):
         def authenticated_provider():
             return os.environ.get('KRX_ID'), os.environ.get('KRX_PW')
 
-        with patch.dict(
-            os.environ,
-            {'KRX_ID': 'test-id', 'KRX_PW': 'test-password'},
+        with (
+            patch.dict(os.environ, {'KRX_ID': 'test-id', 'KRX_PW': 'test-password'}),
+            patch('app.eod.pykrx_import.import_pykrx_webio') as webio,
         ):
             result = _call_pykrx(authenticated_provider)
+            webio.return_value.get_session.assert_called_once()
 
         self.assertEqual(result, ('test-id', 'test-password'))
 

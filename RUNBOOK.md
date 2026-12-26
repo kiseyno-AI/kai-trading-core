@@ -1261,6 +1261,11 @@ the run. A transient market failure gets one additional attempt. An
 unavailable exchange stays in the exact retry scope if another market
 can publish. Older sessions retain the exact-date chart fallback.
 
+Before each authenticated price or enrichment call, PyKRX checks the
+local session and signs in only when the session is missing or due for
+renewal. The call reuses that session. Cache hits, anonymous reads and
+KRX OPEN API key requests do not trigger this preflight.
+
 If the shared PyKRX login fails, the scheduler reports
 `waiting / krx_session_unavailable`. If no required market has a
 usable response it reports `waiting / krx_market_data_unavailable`.

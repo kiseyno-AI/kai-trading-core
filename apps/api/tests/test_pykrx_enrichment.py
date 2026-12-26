@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import date, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 from uuid import uuid4
 
 import pandas as pd
@@ -950,9 +950,9 @@ class PykrxEnrichmentServiceTests(unittest.TestCase):
             self.assertEqual(os.environ.get('KRX_PW'), 'test-password')
             return pd.DataFrame({'value': [1]})
 
-        with patch.dict(
-            os.environ,
-            {'KRX_ID': 'test-id', 'KRX_PW': 'test-password'},
+        with (
+            patch.dict(os.environ, {'KRX_ID': 'test-id', 'KRX_PW': 'test-password'}),
+            patch('app.eod.pykrx_import.import_pykrx_webio') as webio,
         ):
             result = service._fetch_frame(
                 cache={},
@@ -961,7 +961,33 @@ class PykrxEnrichmentServiceTests(unittest.TestCase):
                 func=authenticated_provider,
             )
 
+        webio.return_value.get_session.assert_called_once()
         self.assertEqual(result['value'].tolist(), [1])
+
+    def test_precheck_runs_after_cache_lookup_and_before_enrichment_retries(self):
+        from app.eod import pykrx_import as provider
+
+        service = PykrxEnrichmentService()
+        service._retry_count = 2
+        service._retry_backoff_seconds = 1
+        cached = pd.DataFrame({'value': [1]})
+        login = MagicMock(side_effect=TimeoutError())
+        webio = SimpleNamespace(requests=object(), get_session=login)
+        operation = MagicMock(return_value=cached)
+        with (
+            patch.dict(os.environ, {'KRX_ID': 'test', 'KRX_PW': 'test'}),
+            patch.object(provider, 'import_pykrx_webio', return_value=webio),
+            patch.object(provider, '_session_retry_at', 0),
+            patch('app.eod.pykrx_enrichment.time.sleep') as sleep,
+        ):
+            args = dict(cache_key=('prices',), operation='prices', func=operation)
+            self.assertIs(service._fetch_frame(cache={('prices',): cached}, **args), cached)
+            login.assert_not_called()
+            with self.assertRaises(provider.PykrxSessionUnavailable):
+                service._fetch_frame(cache={}, **args)
+            login.assert_called_once()
+            operation.assert_not_called()
+            sleep.assert_not_called()
 
     def test_fetch_frame_retries_required_empty_frame(self):
         service = PykrxEnrichmentService()

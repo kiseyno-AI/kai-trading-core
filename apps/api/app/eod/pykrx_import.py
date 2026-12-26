@@ -5,6 +5,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
+from functools import cache
 from types import ModuleType
 from typing import Any, Iterator
 
@@ -138,6 +139,7 @@ def pykrx_request_context(*, timeout_seconds: int | float) -> Iterator[None]:
         session_failure = None
         get_session_with_timeout = None
         if callable(original_get_session):
+            @cache
             def get_session_with_timeout():
                 nonlocal session_failure
                 try:
@@ -148,6 +150,11 @@ def pykrx_request_context(*, timeout_seconds: int | float) -> Iterator[None]:
                 if krx_session is None or timeout_seconds <= 0:
                     return krx_session
                 return KrxSessionWithDefaultTimeout(krx_session)
+
+            # PyKRX checks expiry and renews only when needed. Resolve before
+            # provider code can mask login errors, and reuse only for this call.
+            if os.getenv('KRX_ID') and os.getenv('KRX_PW'):
+                get_session_with_timeout()
 
         if timeout_seconds > 0:
             webio.requests = requests_with_timeout
