@@ -265,5 +265,27 @@ class SimulationTests(unittest.TestCase):
         self.assertEqual(empty['periods'], 0)
 
 
+def test_paired_net_interval_uses_daily_spreads_and_preserves_zero_mean():
+    # Forty alternating +/- 1 bp differences. Bartlett lag 1 gives variance 1/40.
+    report = ev.paired_net_summary(pd.Series([-1., 1.] * 20), lag=1)
+    assert report['mean_bps'] == 0
+    assert report['sessions'] == 40
+    assert report['lag'] == 1
+    np.testing.assert_allclose(report['ci95_bps'], [-1.96 / np.sqrt(1560), 1.96 / np.sqrt(1560)])
+    assert ev.paired_net_summary(pd.Series([1., 2., 3.]), lag=1)['ci95_bps'] is None
+    assert ev.paired_net_summary(pd.Series([0.] * 50), lag=1)['ci95_bps'] is None
+
+
+def test_missing_sessions_do_not_collapse_into_adjacent_hac_observations():
+    values = pd.Series([1., 2.] * 22)
+    values.iloc[12] = np.nan
+    report = ev.paired_net_summary(values, lag=1)
+    assert report['missing_sessions'] == 1
+    assert report['sessions'] == 43
+    assert report['ci95_bps'] is None
+    with np.testing.assert_raises(ValueError):
+        ev.paired_net_summary(values.iloc[::-1], lag=1)
+
+
 if __name__ == '__main__':
     unittest.main()

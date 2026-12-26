@@ -114,3 +114,45 @@ def test_missing_timing_evidence_expires_after_five_sessions():
     rows[-5]["oc_adv"] = None
     with pytest.raises(ValueError, match="market inputs"):
         signal(rows, _models())
+
+
+def test_guard_review_uses_yesterdays_target_and_includes_first_purchase_cost():
+    from app.krx_archive.guard_review import review
+
+    history = _history()
+    # One session. Prior close determines the order, even after an overnight price jump.
+    first = history[-1]
+    first.update(stock_open=120., stock_close=120., bond_open=100., bond_close=100.)
+    report = review(history, _models(), start=first["date"])
+    assert report["first"] == report["last"] == "2024-01-05"
+    assert report["promotion_allowed"] is False
+    assert report["accounts"]["baseline"]["cost_krw"] > 0
+    assert report["accounts"]["baseline"]["net_pct"] == pytest.approx(
+        -report["accounts"]["baseline"]["cost_krw"] / 100_000
+    )
+    assert report["pairs"]["asymmetric-baseline"]["raw"]["sessions"] == 1
+    assert report["pairs"]["asymmetric-baseline"]["raw"]["ci95_bps"] is None
+    assert report["pairs"]["asymmetric-baseline"]["beta_adjusted"]["sessions"] == 0
+    assert review(history, _models(), start="2024-01-04")["pairs"]["guarded-baseline"]["raw"]["sessions"] == 2
+    with pytest.raises(ValueError):
+        review(history, _models(), start="2022-01-03")
+    with pytest.raises(ValueError):
+        review(history[:-2] + history[-1:], _models(), start=first["date"])
+
+
+def test_guard_market_adjustment_fits_only_past_returns_and_keeps_intercept():
+    import pandas as pd
+
+    from app.krx_archive.guard_review import compare
+
+    dates = xkrx().sessions_in_range("2024-01-02", "2024-05-01")[:61].strftime("%Y-%m-%d")
+    market = pd.Series([-10., 10.] * 30 + [100.], index=dates)
+    spread = 3. + 2. * market
+    spread.iloc[-1] += 50.
+    result = compare(spread, market)
+    assert result["same_window_raw"]["mean_bps"] == 253.
+    assert result["beta_adjusted"]["mean_bps"] == pytest.approx(53.)
+    assert result["beta_adjusted"]["sessions"] == 1
+    assert result["beta_adjusted_lag60"]["lag"] == 60
+    with pytest.raises(ValueError):
+        compare(spread, market.iloc[:-1])
