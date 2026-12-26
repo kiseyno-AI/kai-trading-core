@@ -134,3 +134,67 @@ gaps, an unsupported lag or zero variance. The intervals do not account for
 multiple searches and do not authorize promotion. See the
 [HAC assumptions](https://www.statsmodels.org/stable/generated/statsmodels.stats.sandwich_covariance.cov_hac.html)
 and [backtesting limitations](https://www.cfainstitute.org/insights/professional-learning/refresher-readings/2026/backtesting-and-simulation).
+
+### Financial evidence and conditional scenarios
+
+Use a private output directory. From `apps/api`, with the Core database configured, run
+
+```sh
+umask 077
+DB_AUTO_UPGRADE=false python -B -m app.analytics.financial_evidence_review \
+  --start 2026-11-09 --through 2026-12-24 --filings "$PRIVATE_DIR/filings" \
+  > "$PRIVATE_DIR/financial-evidence.json"
+```
+
+The command uses a repeatable-read, read-only transaction. It never dispatches agents,
+updates a snapshot, rewrites a flag, touches an account or promotes a strategy. Keep
+the output private because it includes symbols and local snapshot IDs. The run uses
+the same scored WAIT selection per role and session as the earnings study. Business
+lines must exist at that session's close. A valid stored knowledge cutoff between
+the close and decision creation is required for enrichment.
+
+- `recorded` separates the original warning logic from the actual house view,
+  missing-data flags and raw amounts. The original warning takes precedence in
+  the historical experiment. Missing cash flow can coexist with a low-quality
+  flag, so counting those flags alone does not measure poor earnings.
+- `cash_flow` selects the latest dated period and receipt already available at
+  the cutoff. Direct undated backfills cannot displace dated statements. Validate
+  the issuer, receipt, account, currency, report, period label and publication and
+  capture times. Keep CFS and OFS separate. Subsequent syncs can touch the event
+  index, so use immutable receipt identity and exact snapshot and row version times.
+  See [OpenDART statement fields](https://opendart.fss.or.kr/guide/detail.do?apiGrpCd=DS003&apiId=2019020).
+  Interim IS/CIS uses cumulative group profit. CF uses reported operating cash flow.
+  If the CF profit line is present it must agree. Ignore owner-only profit. A
+  matched pair is evidence of comparability, never a grade. Report CFO divided
+  by positive profit and the accrual gap divided by average opening and closing
+  assets when available. Do not grade loss-makers, financials or preferred shares.
+- `valuation` examines ordinary signal-decider candidates with positive trailing
+  dividend yield and a dated 120-session beta. A low-beta factor eligibility flag
+  does not determine whether a beta is observable. For illustrative annual KRW
+  risk-free rate and equity premium pairs of (2%, 4%), (3%, 5%) and (4%, 6%),
+  compute k = rf + beta * ERP and implied g = (k - D0/P)/(1 + D0/P) in decimal
+  units. These are sensitivities. A separately supplied confirmed, stable forward
+  yield in `valuation_review` uses g = k - D1/P. Do not infer dividend stability
+  or a forecast from two historical payments. See [Gordon model assumptions](https://pages.stern.nyu.edu/~adamodar/New_Home_Page/lectures/ddm.html).
+- `fx` checks the frozen [FRED DEXKOUS](https://fred.stlouisfed.org/series/DEXKOUS)
+  observation and fetch times. Shock KRW per USD by ±10% and invert the shocked
+  quote. In `fx_review`, only confirmed receipts, payments and hedge amounts for
+  the same future maturity support a company cash-flow scenario. The historical
+  panel leaves that impact null.
+- `financing` shocks reported operating profit by minus 20% of its absolute
+  amount. Use an explicit positive interest expense or a separately identified
+  cash-paid proxy when unique. A conflicting CF period disqualifies the proxy.
+  Add 200 annual basis points only to an unambiguous observed current borrowing
+  balance pro rata for the report period. Missing debt permits the earnings-only
+  scenario. This does not model the full debt schedule, contractual reset dates,
+  EBIT adjustments, lease obligations or issuer-specific spreads.
+
+Omit `--filings` to skip retrospective checks. Otherwise supply unmodified
+[OpenDART document ZIPs](https://opendart.fss.or.kr/guide/detail.do?apiGrpCd=DS001&apiId=2019003)
+named `<14-digit receipt>.zip` from the existing DART document client. The receipt
+list is the unique nonempty `cash_flow.evidence.rcept_no` values. No network work
+occurs during analysis. The bounded reader checks the archive and its main member.
+Only explicit common-share KRW per-share rows and a strictly labeled USD sensitivity
+table supply numbers. Other FX, interest and maturity excerpts are review leads.
+Treat absent, oversized or ambiguous disclosures as unknown. All such evidence
+is isolated in `retrospective_notes` and excluded from decision-time metrics.
