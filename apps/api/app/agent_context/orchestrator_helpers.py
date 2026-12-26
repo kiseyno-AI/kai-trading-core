@@ -20,6 +20,7 @@ from app.agent_context.response_contract import build_agent_contract_provenance
 from app.agent_context.model_identity import build_runtime_contract_provenance
 from app.agent_context.roles import DECISION_SUPPORT_AGENT_NAMES
 from app.core.settings import settings
+from app.dart.service import CANONICAL_FACT_MATCHERS, REPORT_CODE_METADATA
 from app.forecast_context.service import timesfm_forecast_service
 from app.macro_context.service import replay_aged_fred_labels
 
@@ -2154,7 +2155,61 @@ def _sanitize_noncanonical_execution_narratives(
     return value, 0
 
 
-def restore_financial_evidence(prepared, item, *, nested=False):
+def restore_earnings_basis(prepared, item, *, nested=False):
+    """Only public DART taxonomy codes and the selected amount basis may cross CLI redaction."""
+    source, target = item, prepared
+    path = ('symbol_day_context',) if nested else ()
+    for key in (*path, 'fundamentals', 'latest_snapshot'):
+        source, target = source.get(key), target.get(key)
+        if not isinstance(source, dict) or not isinstance(target, dict):
+            return
+    highlights, output = source.get('highlights'), target.get('highlights')
+    if not isinstance(output, dict):
+        return
+    metrics = ('net_income', 'operating_cash_flow')
+    for metric in metrics:
+        # Never trust a pre-filled label retained by the first-pass trim.
+        if isinstance(output.get(metric), dict):
+            output[metric].pop('current_value_scope', None)
+            output[metric].pop('current_value_basis', None)
+    context = source.get('fundamental_context')
+    period, statement = source.get('period'), source.get('statement')
+    if not all(isinstance(block, dict) for block in (highlights, context, period, statement)):
+        return
+    meta = REPORT_CODE_METADATA.get(str(period.get('report_code')))
+    facts = context.get('normalized_facts')
+    if (not meta or not isinstance(facts, dict) or period.get('period_type') != meta['period']
+            or period.get('period_scope') != meta['scope'] or statement.get('source_status') != '000'
+            or statement.get('fs_div') not in ('CFS', 'OFS')):
+        return
+    for metric in metrics:
+        matcher = CANONICAL_FACT_MATCHERS[metric]
+        section = facts.get(matcher['section'])
+        fact = section.get(metric) if isinstance(section, dict) else None
+        highlight, result = highlights.get(metric), output.get(metric)
+        if not all(isinstance(block, dict) for block in (highlight, result, fact)):
+            continue
+        account, kind = fact.get('account_id'), fact.get('statement_type')
+        basis = 'current_cumulative_amount' if highlight.get('current_cumulative_amount') is not None else 'current_amount'
+        if (not isinstance(account, str) or account not in matcher['account_ids']
+                or not isinstance(kind, str) or kind not in matcher['statement_types']
+                or fact.get('status') != 'available' or fact.get('current_value_basis') != basis
+                or type(fact.get('current_value')) is not int or type(highlight.get(basis)) is not int
+                or fact['current_value'] != highlight[basis]
+                or not isinstance(fact.get('currency'), str) or not fact['currency']
+                or fact['currency'] != statement.get('currency')
+                or any(fact.get(k) != highlight.get(k) for k in ('account_id', 'statement_type', 'currency'))):
+            continue
+        if (metric == 'operating_cash_flow' and basis == 'current_cumulative_amount'
+                and highlight.get('current_amount') not in (None, highlight[basis])):
+            continue
+        scope = meta['scope']
+        if metric == 'net_income' and meta['period'] in ('half', 'q3') and basis == 'current_amount':
+            scope = 'standalone_quarter'
+        result.update(account_id=account, statement_type=kind, current_value_basis=basis, current_value_scope=scope)
+
+
+def restore_financial_evidence(prepared, item, *, nested=False, include_basis=True):
     """Keep the same bounded DART facts in CLI inputs and new summary fingerprints."""
     path = ('symbol_day_context',) if nested else ()
     path += ('fundamentals', 'latest_snapshot')
@@ -2216,6 +2271,8 @@ def restore_financial_evidence(prepared, item, *, nested=False):
             restore(('highlights', metric), highlights.get(metric),
                     ('current_amount', 'current_cumulative_amount', 'prior_amount',
                      'prior_cumulative_amount', 'pre_prior_amount', 'currency'))
+    if include_basis:
+        restore_earnings_basis(prepared, item, nested=nested)
 
 
 def trim_batch_item_for_prompt(item: dict[str, Any]) -> dict[str, Any]:

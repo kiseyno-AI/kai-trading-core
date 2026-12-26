@@ -219,6 +219,90 @@ def test_financial_evidence_keeps_period_and_amounts_after_trimming(monkeypatch,
     assert snapshot['raw_rows'] == ['raw-private']
 
 
+@pytest.mark.parametrize('role', ['fundamental-summarizer', 'short-term-decider', 'signal-decider'])
+@pytest.mark.parametrize('compress', [False, True])
+def test_only_verified_dart_accounts_survive_cli_redaction_and_compression(monkeypatch, role, compress):
+    from app.dart.service import build_fundamental_context_from_highlights
+
+    monkeypatch.setattr(settings, 'openclaw_agent_max_prompt_chars', 35000)
+    highlights = {
+        'net_income': {
+            'account_id': 'ifrs-full_ProfitLoss', 'statement_type': 'CIS',
+            'current_amount': 15, 'current_cumulative_amount': 35, 'currency': 'KRW',
+        },
+        'operating_cash_flow': {
+            'account_id': 'ifrs-full_CashFlowsFromUsedInOperatingActivities',
+            'statement_type': 'CF', 'current_amount': 20, 'currency': 'KRW',
+        },
+    }
+    snapshot = {
+        'period': {'report_code': '11014', 'period_type': 'q3', 'period_scope': 'year_to_date'},
+        'statement': {'currency': 'KRW', 'fs_div': 'CFS', 'source_status': '000'},
+        'highlights': highlights,
+        'fundamental_context': build_fundamental_context_from_highlights(highlights),
+    }
+    row = {'fundamentals': {'latest_snapshot': snapshot}}
+    data = context() | (row if role == 'fundamental-summarizer' else {'symbol_day_context': row})
+    if compress:
+        data['noise'] = 'x' * 90000
+    prompt = build_prompt(role, DAY, SYMBOL, data)
+    [item] = json.loads(prompt.split('Assigned batch payload:\n')[1])
+    facts = item.get('symbol_day_context', item)['fundamentals']['latest_snapshot']['highlights']
+    for key, basis in [('net_income', 'current_cumulative_amount'), ('operating_cash_flow', 'current_amount')]:
+        assert facts[key]['account_id'] == highlights[key]['account_id']
+        assert facts[key]['statement_type'] == highlights[key]['statement_type']
+        assert facts[key]['current_value_basis'] == basis
+        assert facts[key]['current_value_scope'] == 'year_to_date'
+        assert 'current_value_basis' not in highlights[key]
+    assert len(prompt) <= 35000
+    # An inconsistent pair of cash-flow amounts cannot establish the YTD basis.
+    highlights['operating_cash_flow']['current_cumulative_amount'] = 18
+    snapshot['fundamental_context'] = build_fundamental_context_from_highlights(highlights)
+    prompt = build_prompt(role, DAY, SYMBOL, data)
+    [item] = json.loads(prompt.split('Assigned batch payload:\n')[1])
+    facts = item.get('symbol_day_context', item)['fundamentals']['latest_snapshot']['highlights']
+    assert 'current_value_scope' not in facts['operating_cash_flow']
+    highlights['net_income']['account_id'] = 'private-identifier'
+    assert 'private-identifier' not in build_prompt(role, DAY, SYMBOL, data)
+
+
+def test_fundamental_prompt_distinguishes_missing_evidence_from_adverse_findings():
+    role = 'fundamental-summarizer'
+    message = build_prompt(role, DAY, SYMBOL, context())
+    assert 'details.house_view.earnings_quality' in message
+    assert 'low_earnings_quality' in message
+    assert 'standalone_quarter' in message
+    assert 'available_but_old' in message
+    assert example(role)['items'][0]['feedback']['details']['house_view']['earnings_quality'] == 'unverified'
+
+
+def test_single_quarter_is_explicit_and_an_unverified_scope_cannot_be_injected():
+    from app.dart.service import build_fundamental_context_from_highlights
+
+    income = {
+        'account_id': 'ifrs-full_ProfitLoss', 'statement_type': 'IS', 'current_amount': 0,
+        'currency': 'KRW', 'current_value_scope': 'year_to_date',
+    }
+    facts = {'net_income': income}
+    snapshot = {
+        'period': {'report_code': '11012', 'period_type': 'half', 'period_scope': 'year_to_date'},
+        'statement': {'currency': 'KRW', 'fs_div': 'OFS', 'source_status': '000'},
+        'highlights': facts,
+        'fundamental_context': build_fundamental_context_from_highlights(facts),
+    }
+
+    def projected():
+        data = context() | {'fundamentals': {'latest_snapshot': snapshot}}
+        prompt = build_prompt('fundamental-summarizer', DAY, SYMBOL, data)
+        [item] = json.loads(prompt.split('Assigned batch payload:\n')[1])
+        return item['fundamentals']['latest_snapshot']['highlights']['net_income']
+
+    assert projected()['current_value_scope'] == 'standalone_quarter'
+    income['currency'] = 'USD'
+    assert 'current_value_scope' not in projected()
+    assert 'account_id' not in projected()
+
+
 def test_financial_restore_reports_invalid_shapes_without_logging_values(caplog):
     data = context() | {'fundamentals': {'latest_snapshot': {'highlights': {
         'operating_income': {'current_amount': {'invalid': 'sensitive-value'}, 'prior_amount': 0},

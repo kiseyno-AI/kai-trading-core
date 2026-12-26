@@ -1560,6 +1560,9 @@ class DurableDeciderInputGenerationTests(unittest.TestCase):
         future = deepcopy(current)
         future.id = 106
         future.request_payload['source_revalidation_request']['financial_evidence_version'] = 'future'
+        basis = deepcopy(current)
+        basis.id = 107
+        basis.request_payload['source_revalidation_request']['financial_evidence_version'] = 'dart_financial_amounts_v2'
         service = AgentFeedbackOrchestrator()
 
         with patch.object(
@@ -1569,17 +1572,17 @@ class DurableDeciderInputGenerationTests(unittest.TestCase):
         ) as revalidate:
             result = service.revalidate_persisted_decider_snapshots(
                 market_date='2026-04-23',
-                snapshots=[snapshot, current, unknown, restored, future],
+                snapshots=[snapshot, current, unknown, restored, future, basis],
             )
 
-        self.assertEqual(result['valid_snapshot_ids'], [102, 103, 105])
+        self.assertEqual(result['valid_snapshot_ids'], [102, 103, 105, 107])
         self.assertEqual(result['invalid_snapshot_ids'], [104, 106])
         self.assertEqual(result['validations'][2]['reason'], 'unsupported_fundamentals_order')
-        self.assertEqual(result['validations'][-1]['reason'], 'unsupported_financial_evidence_version')
+        self.assertEqual(result['validations'][4]['reason'], 'unsupported_financial_evidence_version')
         self.assertEqual(
-            [(call.kwargs['legacy_fundamentals_order'], call.kwargs['legacy_financial_evidence'])
+            [(call.kwargs['legacy_fundamentals_order'], call.kwargs['financial_evidence_version'])
              for call in revalidate.call_args_list],
-            [(True, True), (False, True), (False, False)],
+            [(True, None), (False, None), (False, 'dart_financial_amounts_v1'), (False, 'dart_financial_amounts_v2')],
         )
         self.assertTrue(revalidate.call_args.kwargs['durable_source_generation'])
         self.assertFalse(revalidate.call_args.kwargs['revalidate_market_context'])
@@ -6230,6 +6233,9 @@ class AgentFeedbackOrchestratorTests(unittest.TestCase):
         self.assertIn('DART', fundamental_message)
         self.assertIn('SEC', fundamental_message)
         self.assertIn('market and source metadata', fundamental_message)
+        self.assertIn('details.house_view.earnings_quality', fundamental_message)
+        self.assertIn('low_earnings_quality', fundamental_message)
+        self.assertNotIn('details.house_view.earnings_quality', short_term_message)
 
     def test_eod_prompt_limits_a_bounded_batch_to_per_symbol_readiness_and_anomalies(self):
         eod_spec = next(
@@ -9312,7 +9318,7 @@ class AgentFeedbackOrchestratorTests(unittest.TestCase):
         )
         self.assertEqual(
             client.decider_payloads[0]['source_revalidation_request']['financial_evidence_version'],
-            'dart_financial_amounts_v1',
+            'dart_financial_amounts_v2',
         )
         self.assertEqual(
             client.decider_payloads[0]['source_revalidation_request'][
