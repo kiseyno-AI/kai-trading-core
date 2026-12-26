@@ -38,6 +38,28 @@ For a financial summary or either decider, check the serialized batch as well as
 
 ## 26. signal_decider
 
+New KRX requests may include `signal_decider_policy.financial_context`. Check the
+rendered prompt for each role. Form the market and execution thesis first. Use
+material financial evidence once to support or challenge that thesis, with a
+period and limitation in `supporting_evidence`, `tactical_risks` (short term)
+or `decision_risks` (signal). Short-term relevance requires a concrete link
+to the next one to three sessions. Missing or omitted evidence is neutral.
+
+`agent_context/financial_context.py` reuses the [financial evidence checks](../../../../docs/SIGNAL_EVALUATION_LAB.md#financial-evidence-and-conditional-scenarios)
+at the source cutoff. Only identified ordinary shares qualify. Cash and interest
+stress require a matching dated KRW statement pair and a known nonfinancial
+industry. Trailing dividend sensitivities assume unverified dividend stability.
+The dated exchange-rate scenario has no issuer impact without net exposure.
+Treat all four as optional context. They supply no action, blocker, score,
+ranking, position size or trading authority.
+
+Check both scheduled and recovery runs at the shared role dispatch point.
+Both generation fingerprints bind the request evidence. Revalidation keeps it
+frozen, including legacy absence. Reusing a completed decision does not
+regenerate it. Under prompt pressure Core omits duplicate field indexes and,
+if needed, retries rendering without the optional block. Verify delivery in
+the rendered prompt before attributing any outcome to the evidence.
+
 - **Input and output** — Proven summary cohort and knowledge cutoff. Runs the independent `signal-decider` and `short-term-decider` roles. Writes feedback run/items and `signal_decider_decision_snapshots`. Optional forecast and nullable supporting evidence can be absent.
 - **Completion and blocking** — A valid decision can be wait, skip or another non-actionable outcome. Preserve role-specific completed scopes. Missing summaries, conflicting cutoff or scope, invalid decision payload, unresolved/in-flight children and actual gateway failures are distinct. A valid decision from one role must not be made conditional on the other role choosing the same symbol.
 - **Trace** — `eod/agent_chain_gates.py`, `eod/summary_cutoff_contract.py`, `eod/daily_pipeline_stages.py` and `GET /agent-context/feedback/latest`. For resume inspect the completed-summary cutoff proof and the terminal completion evidence by role.

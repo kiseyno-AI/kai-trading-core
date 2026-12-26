@@ -41,6 +41,11 @@ from app.agent_context.eligibility import (
     split_requested_symbols_by_agent_feedback_eligibility_with_diagnostics,
 )
 from app.agent_context.entry_pattern_policy import build_entry_pattern_policy
+from app.agent_context.financial_context import (
+    build_financial_contexts,
+    financial_context_guidance,
+    without_financial_context,
+)
 from app.agent_context.feedback_failure_service import agent_context_feedback_failure_service
 from app.agent_context.feedback_failure_taxonomy import (
     FeedbackFailureKind,
@@ -2311,6 +2316,7 @@ class OpenClawAgentClient:
         return (
             f"Role: {spec.role}\n"
             f"Instruction: {spec.instruction}\n"
+            f"{financial_context_guidance(spec.role, [payload])}"
             f"{build_contract_prompt_suffix(role=spec.role)}\n\n"
             f"Payload:\n{json.dumps(payload, ensure_ascii=False)}"
         )
@@ -2498,6 +2504,9 @@ class OpenClawAgentClient:
                     restore_financial_evidence(row, original, nested=decider)
             return rows
 
+        financial_guidance = financial_context_guidance(spec.role, batch_items)
+        # Compress the example before reducing evidence when adding optional context.
+        example_separators = (',', ':') if financial_guidance else None
         prepared_items = prepare_items(_trim_batch_item_for_prompt)
         example = {
             'items': [
@@ -2520,6 +2529,7 @@ class OpenClawAgentClient:
             f"Request marker: {request_marker}\n"
             f"Role: {spec.role}\n"
             f"Instruction: {spec.instruction}\n"
+            f"{financial_guidance}"
             f"Assigned symbols (exact authoritative strings): {assigned_symbols_json}\n"
             "Analyze each assigned symbol directly using only the supplied payload.\n"
             "Return one aggregated JSON object for the whole batch.\n"
@@ -2550,7 +2560,7 @@ class OpenClawAgentClient:
             "Immediately before sending, re-check the final JSON formatting one last time. If any closing brace/bracket count is wrong, fix it before answering.\n"
             "Your final answer must be a raw JSON object only, beginning with { and ending with }.\n"
             f"{contract_prompt_suffix}\n"
-            f"JSON example:\n{json.dumps(example, ensure_ascii=False)}\n\n"
+            f"JSON example:\n{json.dumps(example, ensure_ascii=False, separators=example_separators)}\n\n"
             f"Market date: {market_date.isoformat()}\n"
             f"Assigned batch payload:\n{json.dumps(list(prepared_items), ensure_ascii=False)}"
         )
@@ -2562,6 +2572,7 @@ class OpenClawAgentClient:
             f"Request marker: {request_marker}\n"
             f"Role: {spec.role}\n"
             f"Instruction: {spec.instruction}\n"
+            f"{financial_guidance}"
             f"Assigned symbols (exact authoritative strings): {assigned_symbols_json}\n"
             "Analyze every assigned symbol directly and return one aggregated JSON object.\n"
             "Return {\"items\": [{\"symbol\": \"...\", \"feedback\": {...}}]} with exactly one item per assigned symbol.\n"
@@ -2585,6 +2596,12 @@ class OpenClawAgentClient:
         compact_message = compact_header + json.dumps(compressed_items, ensure_ascii=False, separators=(',', ':'))
         if len(compact_message) <= max_chars:
             return compact_message
+        if financial_guidance:
+            # Never trade an existing decision input or an assigned symbol for optional financial context.
+            return self._build_batch_message(
+                spec=spec, market_date=market_date, request_marker=request_marker,
+                batch_items=[without_financial_context(item) for item in batch_items],
+            )
         if any('material_news_provenance' in item for item in compressed_items):
             # Optional news provenance must not consume space needed by the existing batch.
             for item in compressed_items:
@@ -2823,6 +2840,7 @@ class OpenClawAgentClient:
             f"Read and follow /Users/shawn/.openclaw/agents/{spec.agent_name}/agent/SUBAGENT_WORKER.md exactly.\n"
             f"Role: {spec.role}\n"
             f"Instruction: {spec.instruction}\n"
+            f"{financial_context_guidance(spec.role, [task_payload])}"
             "You are a leaf worker, not a conversational assistant.\n"
             "Analyze exactly one assigned symbol. Do not spawn children.\n"
             "Return JSON only in the worker output shape: {\"items\":[{\"symbol\":\"...\",\"feedback\":{...}}]}.\n"
@@ -4157,6 +4175,10 @@ class AgentFeedbackOrchestrator:
             refreshed_policy_context = refreshed_policy_by_role.get(decision_role, {})
             dispatched_policy = source_item.get('signal_decider_policy')
             refreshed_policy_context = dict(refreshed_policy_context)
+            # Freeze optional advice at dispatch. A later disclosure must not revoke an earlier request.
+            refreshed_policy_context.pop('financial_context', None)
+            if isinstance(dispatched_policy, dict) and isinstance(dispatched_policy.get('financial_context'), dict):
+                refreshed_policy_context['financial_context'] = dispatched_policy['financial_context']
             refreshed_policy_context.pop('entry_pattern_policy', None)
             if isinstance(dispatched_policy, dict) and 'entry_pattern_policy' in dispatched_policy:
                 # Bind new planning evidence without retroactively changing legacy requests.
@@ -5243,6 +5265,9 @@ class AgentFeedbackOrchestrator:
                     expected_weekly_policy_binding
                 ),
             )
+            financial_contexts = build_financial_contexts(
+                symbol_context_items, market_date=market_date, knowledge_cutoff_at=source_knowledge_cutoff_at,
+            )
         dispatch_items: list[dict[str, Any]] = []
         for item in symbol_context_items:
             symbol = str(item.get('symbol') or '')
@@ -5451,7 +5476,10 @@ class AgentFeedbackOrchestrator:
                 market_context=market_context,
                 upstream_summaries=upstream_summaries,
                 upstream_traceability=upstream_traceability,
-                signal_decider_policy=active_signal_decider_policy,
+                signal_decider_policy=(
+                    {**(active_signal_decider_policy or {}), 'financial_context': financial_contexts[symbol]}
+                    if symbol in financial_contexts else active_signal_decider_policy
+                ),
                 agent_name=role,
                 previous_decision_context=previous_decision_context,
                 source_knowledge_cutoff_at=source_knowledge_cutoff_at,

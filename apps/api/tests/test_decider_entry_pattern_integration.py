@@ -106,6 +106,10 @@ def test_persisted_feedback_revalidates_the_dispatched_pattern_and_preserves_leg
     payload = request(role, policy=policy)
     if legacy:
         payload['signal_decider_policy'].pop('entry_pattern_policy', None)
+    else:
+        payload['signal_decider_policy']['financial_context'] = {
+            'authority': 'advisory_only', 'cash_flow': {'conversion': 0.6},
+        }
     source = {'symbol': payload['symbol'], **payload['symbol_day_context']}
     summaries = {name: {'role': name, 'summary': 'source evidence'} for name in UPSTREAM_SUMMARY_ROLES}
     traces = {name: {'source': 'persisted_feedback', 'run_id': 'upstream-test'} for name in UPSTREAM_SUMMARY_ROLES}
@@ -170,6 +174,12 @@ def test_persisted_feedback_revalidates_the_dispatched_pattern_and_preserves_leg
 
     assert unchanged['valid_snapshot_ids'] == [1], unchanged['validations']
     if not legacy:
+        # Frozen, optional facts are bound to this request. Changing them invalidates the fingerprint.
+        cash = payload['signal_decider_policy']['financial_context']['cash_flow']
+        cash['conversion'] = 0.9
+        altered = service.revalidate_persisted_decider_snapshots(market_date=MARKET_DATE, snapshots=[snapshot])
+        assert altered['invalid_snapshot_ids'] == [1]
+        cash['conversion'] = 0.6
         payload['signal_decider_policy']['entry_pattern_policy']['source_condition']['min_pct'] = -2
         for name, builder in [
             ('decision_input_generation', build_decider_input_generation),
