@@ -67,11 +67,13 @@ def _plan_snapshot(rows: list[dict], watch: dict) -> dict | None:
     if at.date().isoformat() > watch['market_date'] or plan['source_market_date'] != watch['source_market_date']:
         return None
     ask = (watch.get('ask_entry') or {}).get('price_received_at')
+    watch_ask_at = _aware(ask) if ask else None
     selection = plan.get('entry_selection') or {}
     reasons = plan.get('blocking_reasons')
     codes = {_code(reason.get('code')) or 'unknown' for reason in reasons} if isinstance(reasons, list) else {'unknown'}
     return {
-        'as_of': at.isoformat(), 'known_by_ask': at <= _aware(ask) if ask else None,
+        'as_of': at.isoformat(), 'known_by_ask': at <= watch_ask_at if watch_ask_at else None,
+        'watch_ask_received_at': watch_ask_at.isoformat() if watch_ask_at else None,
         'eligibility': _code(plan.get('eligibility_status')),
         'execution': _code(plan.get('execution_status')),
         'blocking_codes': sorted(codes), 'entry_score_10': _score(selection.get('entry_score_10')),
@@ -115,10 +117,10 @@ def review_cases(*, week_start: date, sessions: list[dict], execution: dict, pla
         plan = _plan_snapshot(plan_index[index], watch or row)
         entry = (paper or {}).get('entry') or {}
         if plan:
-            plan['known_by_entry'] = bool(
-                entry.get('kind') == 'ask' and entry.get('price_received_at')
-                and _aware(plan['as_of']) <= _aware(entry['price_received_at'])
-            )
+            receipt = entry.get('price_received_at') if entry.get('kind') == 'ask' else None
+            entry_ask_at = _aware(receipt) if receipt else None
+            plan['entry_ask_received_at'] = entry_ask_at.isoformat() if entry_ask_at else None
+            plan['known_by_entry'] = entry_ask_at is not None and _aware(plan['as_of']) <= entry_ask_at
         cases.append({
             'decision_snapshot_id': key, 'decision_agent_name': role, 'symbol': symbol,
             'market_date': day, 'cohort': cohort, 'touch': _touch(watch) if watch else 'missing_watch',
@@ -169,11 +171,23 @@ def _paper_result(row: dict | None, week_start: date) -> tuple[str, float | None
     return ('win' if net > 0 else 'loss' if net < 0 else 'flat'), round(float(100 * net / capital), 6)
 
 
+def _timing_bucket(plan: dict | None, receipt: str, known: str) -> str:
+    if plan is None:
+        return 'plan_unknown'
+    if plan[receipt] is None:
+        return 'no_ask_time'
+    return 'updated_by_receipt' if plan[known] else 'updated_after_receipt'
+
+
 def _summary(cases: list[dict], floor: float) -> dict:
     retrospective: defaultdict[str, Counter[str]] = defaultdict(Counter)
     events: Counter[str] = Counter()
     decisions: Counter[str] = Counter()
+    watch_timing: Counter[str] = Counter()
+    entry_timing: Counter[str] = Counter()
     for case in cases:
+        watch_timing[_timing_bucket(case['plan'], 'watch_ask_received_at', 'known_by_ask')] += 1
+        entry_timing[_timing_bucket(case['plan'], 'entry_ask_received_at', 'known_by_entry')] += 1
         plan = case['plan'] or {}
         tags = {'plan:' + code for code in plan.get('blocking_codes', [])}
         tags.update('context:' + flag for flag in plan.get('flags', []))
@@ -196,8 +210,9 @@ def _summary(cases: list[dict], floor: float) -> dict:
                          'constant': len(scores) > 1 and distinct == 1,
                          'at_or_above_floor': sum(score >= floor for score in scores)},
         **{key: dict(Counter(c[key] for c in cases)) for key in ('touch', 'actual', 'paper')},
-        'plan_unknown': sum(c['plan'] is None for c in cases),
-        'plan_known_by_ask': sum((c['plan'] or {}).get('known_by_ask') is True for c in cases),
+        'plan_timing_counts': {'watch_ask': dict(watch_timing), 'paper_entry': dict(entry_timing)},
+        'plan_unknown': watch_timing['plan_unknown'],
+        'plan_known_by_ask': watch_timing['updated_by_receipt'],
         'blocking_codes': dict(Counter(code for c in cases for code in (c['plan'] or {}).get('blocking_codes', []))),
         'exec_event_counts': dict(events), 'exec_event_decisions': dict(decisions),
         'retrospective_flags': {key: dict(value) for key, value in retrospective.items()},
