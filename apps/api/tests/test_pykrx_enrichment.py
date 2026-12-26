@@ -175,6 +175,7 @@ class PykrxEnrichmentServiceTests(unittest.TestCase):
                     **dict(args, use_full_market_coverage=full), daily_price_bar_lock_owned=locked,
                 )
                 self.assertEqual(result['categories']['market_breadth']['status'], 'skipped')
+                self.assertEqual(result['categories']['market_breadth']['reason'], 'symbol_retry')
             load.assert_not_called()
             result = service.collect_for_market_date(**args, daily_price_bar_lock_owned=True)
             self.assertEqual(result['categories']['market_breadth']['status'], 'completed')
@@ -227,6 +228,11 @@ class PykrxEnrichmentServiceTests(unittest.TestCase):
             self.assertEqual(breadth['status'], 'partial')
             self.assertEqual(breadth['missing_markets'], ['KOSDAQ'])
             rows = write.call_args.kwargs['rows'] + stored
+            with patch.object(service, '_collect_market_breadth_rows', return_value=(
+                rows[:1] + [{'payload': {'market_symbol_count': 1}}], {},
+            )):
+                self.assertEqual(collect()['status'], 'partial')
+                self.assertEqual(write.call_args.kwargs['rows'], rows[:1])
             for details in [{'errors': ['source failed']}, {'status': 'partial'}]:
                 with patch.object(service, '_collect_market_breadth_rows', return_value=(rows, details)):
                     self.assertEqual(collect()['status'], 'partial')

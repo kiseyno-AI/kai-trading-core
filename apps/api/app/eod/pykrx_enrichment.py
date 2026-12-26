@@ -2029,7 +2029,7 @@ class PykrxEnrichmentService:
             return value if type(value) is int and value > 0 else 0
 
         counts = {row.get('market'): peer_count(row) for row in existing}
-        valid_rows = [row for row in rows if peer_count(row)]
+        valid_rows = [row for row in rows if row.get('market') in markets and peer_count(row)]
         missing = sorted(set(markets) - {row['market'] for row in valid_rows})
         expanded = [row for row in valid_rows if peer_count(row) > counts.get(row['market'], 0)]
         persisted = upsert_daily_pykrx_enrichment_rows(
