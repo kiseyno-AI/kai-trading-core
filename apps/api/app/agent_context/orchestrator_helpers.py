@@ -2566,7 +2566,7 @@ def _scalar_summary(value: Any) -> Any:
     return _truncate_prompt_string(str(value), limit=220)
 
 
-def _compressed_list_summary(value: list[Any], *, depth: int) -> dict[str, Any]:
+def _compressed_list_summary(value: list[Any], *, depth: int, decider: bool = False) -> dict[str, Any]:
     numeric_values = [item for item in value if isinstance(item, (int, float)) and not isinstance(item, bool)]
     scalar_counts: dict[str, int] = {}
     for item in value:
@@ -2577,10 +2577,10 @@ def _compressed_list_summary(value: list[Any], *, depth: int) -> dict[str, Any]:
         'compression': 'list_summary_v1',
         'item_count': len(value),
         'hash': _stable_prompt_hash(value),
-        'samples': [_compress_prompt_value(item, depth=depth + 1) for item in value[:5]],
+        'samples': [_compress_prompt_value(item, depth=depth + 1, decider=decider) for item in value[:5]],
     }
     if len(value) > 5:
-        summary['tail_sample'] = _compress_prompt_value(value[-1], depth=depth + 1)
+        summary['tail_sample'] = _compress_prompt_value(value[-1], depth=depth + 1, decider=decider)
     if numeric_values:
         summary['numeric_range'] = {
             'min': min(numeric_values),
@@ -2595,9 +2595,9 @@ def _compressed_list_summary(value: list[Any], *, depth: int) -> dict[str, Any]:
     return summary
 
 
-def _compressed_dict_summary(value: dict[str, Any], *, depth: int) -> dict[str, Any]:
+def _compressed_dict_summary(value: dict[str, Any], *, depth: int, decider: bool = False) -> dict[str, Any]:
     priority_payload = {
-        key: _compress_prompt_value(value[key], depth=depth + 1)
+        key: _compress_prompt_value(value[key], depth=depth + 1, decider=decider)
         for key in _PROMPT_SLIM_PRIORITY_KEYS
         if key in value
     }
@@ -2615,13 +2615,23 @@ def _compressed_dict_summary(value: dict[str, Any], *, depth: int) -> dict[str, 
         elif isinstance(item, list):
             nested_shapes[key_text] = {'type': 'list', 'item_count': len(item)}
         elif isinstance(item, dict):
-            nested_shapes[key_text] = {'type': 'dict', 'key_count': len(item), 'keys': list(item.keys())[:12]}
+            nested_shapes[key_text] = {'type': 'dict', 'key_count': len(item)}
+            # The full policy is restored separately. Routing metadata needs only type and count.
+            if not decider or key_text not in {
+                'signal_decider_policy', 'orchestration', 'signal_decider_trace', 'output_contract',
+                'decision_input_generation', 'durable_decision_input_generation', 'pre_decider_warning_resolution',
+            }:
+                nested_shapes[key_text]['keys'] = list(item)[:12]
     summary: dict[str, Any] = {
         'compression': 'dict_summary_v1',
         'key_count': len(value),
-        'keys': list(value.keys())[:30],
         'hash': _stable_prompt_hash(value),
     }
+    # Avoid repeating the same field index throughout a large compressed decision request.
+    names = list(value)[:30]
+    groups = (priority_payload, numeric_fields, scalar_fields, nested_shapes)
+    if not decider or not all(any(name in group for group in groups) for name in names):
+        summary['keys'] = names
     if priority_payload:
         summary['priority_fields'] = priority_payload
     if numeric_fields:
@@ -2633,7 +2643,7 @@ def _compressed_dict_summary(value: dict[str, Any], *, depth: int) -> dict[str, 
     return summary
 
 
-def _compress_prompt_value(value: Any, *, depth: int = 0) -> Any:
+def _compress_prompt_value(value: Any, *, depth: int = 0, decider: bool = False) -> Any:
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
@@ -2642,11 +2652,11 @@ def _compress_prompt_value(value: Any, *, depth: int = 0) -> Any:
         return value
     if isinstance(value, list):
         if len(value) > (8 if depth <= 2 else 4):
-            return _compressed_list_summary(value, depth=depth)
-        return [_compress_prompt_value(item, depth=depth + 1) for item in value]
+            return _compressed_list_summary(value, depth=depth, decider=decider)
+        return [_compress_prompt_value(item, depth=depth + 1, decider=decider) for item in value]
     if isinstance(value, dict):
         if depth >= 5:
-            return _compressed_dict_summary(value, depth=depth)
+            return _compressed_dict_summary(value, depth=depth, decider=decider)
 
         ordered_keys = [
             key for key in _PROMPT_SLIM_PRIORITY_KEYS if key in value
@@ -2662,19 +2672,19 @@ def _compress_prompt_value(value: Any, *, depth: int = 0) -> Any:
         compact = {
             str(key): (
                 {
-                    'compressed_payload': _compress_prompt_value(value[key], depth=depth + 1),
+                    'compressed_payload': _compress_prompt_value(value[key], depth=depth + 1, decider=decider),
                     'source_field': str(key),
                     'note': 'Large/raw field compressed for prompt transport; not dropped.',
                 }
                 if str(key) in _PROMPT_COMPRESS_RAW_KEYS
-                else _compress_prompt_value(value[key], depth=depth + 1)
+                else _compress_prompt_value(value[key], depth=depth + 1, decider=decider)
             )
             for key in selected_keys
         }
         dropped_count = max(0, len(ordered_keys) - len(selected_keys))
         if dropped_count:
             remaining = {str(key): value[key] for key in ordered_keys[limit:]}
-            compact['compressed_remaining_fields'] = _compressed_dict_summary(remaining, depth=depth + 1)
+            compact['compressed_remaining_fields'] = _compressed_dict_summary(remaining, depth=depth + 1, decider=decider)
         return compact
     return _text_evidence_summary(str(value))
 
@@ -2682,10 +2692,11 @@ def _compress_prompt_value(value: Any, *, depth: int = 0) -> Any:
 def compressed_batch_item_for_prompt(item: dict[str, Any]) -> dict[str, Any]:
     """Return a bounded one-symbol prompt payload without silently dropping raw evidence."""
     trimmed = trim_batch_item_for_prompt(item)
-    compressed = _compress_prompt_value(trimmed)
+    decider = trimmed.get('role', trimmed.get('agent_name')) in DECISION_SUPPORT_AGENT_NAMES
+    compressed = _compress_prompt_value(trimmed, decider=decider)
     if not isinstance(compressed, dict):
         return {'payload': compressed}
-    if trimmed.get('role', trimmed.get('agent_name')) in DECISION_SUPPORT_AGENT_NAMES:
+    if decider:
         symbol_context = trimmed.get('symbol_day_context')
         external_news = symbol_context.get('recent_external_news') if isinstance(symbol_context, dict) else None
         material_items = external_news.get('material_items') if isinstance(external_news, dict) else None

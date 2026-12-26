@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import date
 import json
 
+from app.agent_context.financial_context import without_financial_context
 from app.agent_context.orchestrator import (
     AgentDispatchTerminalError,
     DISPATCH_SPECS,
@@ -217,6 +218,8 @@ def build_prompt(role: str, market_date: date, symbol: str, context: dict) -> st
         message = header + marker + json.dumps([prepared], sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
         limit = settings.openclaw_agent_max_prompt_chars
         if limit and len(message) > limit:
+            if role in DECISION_SUPPORT_AGENT_NAMES and 'financial_context' in prepared.get('signal_decider_policy', {}):
+                return build_prompt(role, market_date, symbol, without_financial_context(context))
             raise ValueError('Complete agent evidence exceeds the prompt limit')
         return message
     except (AgentDispatchTerminalError, AttributeError, ValueError, TypeError, KeyError, OverflowError):
