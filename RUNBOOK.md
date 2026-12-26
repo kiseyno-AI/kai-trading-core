@@ -1254,10 +1254,24 @@ classifying that condition as a price defect.
 
 ## Daily candle admission and historical inputs
 
-Reject malformed daily OHLCV before publication. Both scheduled and
-explicit daily runs can use the exact-session market frame once per
-market if the direct candle fails. Only unresolved symbols remain in
-price retry debt. A multi-date write is atomic for one symbol. Silently
+From 2026-09-14, scheduled and explicit KOSPI/KOSDAQ collections
+check the required market frames before creating the price run or
+publishing a refreshed universe. A verified frame is reused within
+the run. A transient market failure gets one additional attempt. An
+unavailable exchange stays in the exact retry scope if another market
+can publish. Older sessions retain the exact-date chart fallback.
+
+If the shared PyKRX login fails, the scheduler reports
+`waiting / krx_session_unavailable`. If no required market has a
+usable response it reports `waiting / krx_market_data_unavailable`.
+Check `preflight_retry_not_before` and the provider log. A session
+failure suppresses login probes for five minutes within the process.
+A scheduler tick after the deadline checks the inputs again. This
+wait consumes no price run or numeric recovery attempt. A KIS master
+list cannot replace authentication or prove a closing price. Never
+force agent replays to clear a provider wait.
+
+Reject malformed daily OHLCV before publication. A multi-date write is atomic for one symbol. Silently
 skipping a broken date would make a partial history look complete.
 Use the symbol and date in the rejection to target the retry. Missing
 KIS chart fields must not be coerced into zero values.
@@ -1268,7 +1282,7 @@ liquidity. Keep the provider and collection trigger accurate during
 manual repair. Never estimate a provider cash value from price times
 volume or accept positional fields without checking their names.
 
-For both daily price paths, keep the per-symbol prices and volume.
+For both daily price paths, keep prices and volume from the same candle.
 Use the candle's own positive cash total when it falls within low × volume
 through high × volume, inclusive. A market-wide amount can fill a gap
 only for the same symbol, date and volume within those bounds. If that

@@ -87,6 +87,8 @@ from app.eod.summary_cutoff_contract import (
     summary_cutoff_proof_from_stage as _summary_cutoff_proof_from_stage,
 )
 from app.eod.pykrx_import import (
+    PykrxMarketUnavailable,
+    PykrxSessionUnavailable,
     import_pykrx_stock,
     pykrx_request_context,
 )
@@ -613,7 +615,7 @@ def _get_market_ohlcv_by_ticker(trade_date: str, market: str):
         return frame
     caps = _call_pykrx(stock.get_market_cap_by_ticker, trade_date, market)
     if not frame.index.is_unique or not caps.index.is_unique:
-        raise ValueError('Ambiguous KRX market frame')
+        raise PykrxMarketUnavailable('Ambiguous KRX market frame')
     verified = []
     for symbol in frame.index.intersection(caps.index):
         price = verified_cap_close(caps.at[symbol, '종가'], caps.at[symbol, '상장주식수'], caps.at[symbol, '시가총액'])
@@ -7187,6 +7189,9 @@ class PykrxBackfillService:
             _log_pykrx_fetch('fetch_market_universe', 'started', market=market, as_of_date=as_of_date, limit=limit)
             try:
                 frame = _call_pykrx(stock.get_market_ohlcv_by_ticker, as_of_date, market=market)
+            except PykrxSessionUnavailable:
+                # A KIS symbol list cannot restore the missing authenticated prices.
+                raise
             except Exception as exc:
                 logger.warning('pykrx market universe fetch failed for %s on %s: %s', market, as_of_date, exc)
                 _log_pykrx_fetch(
@@ -7264,6 +7269,8 @@ class PykrxBackfillService:
             for ticker in tickers:
                 try:
                     raw_name_ko = _call_pykrx(stock.get_market_ticker_name, ticker)
+                except PykrxSessionUnavailable:
+                    raise
                 except Exception:
                     logger.warning('Falling back to ticker as name for %s', ticker)
                     name_ko = ticker

@@ -2070,7 +2070,84 @@ class InterruptedTechnicalRecoveryTests(TestCase):
 
 
 class MarketFrameTests(TestCase):
-    def test_krx_outage_stays_attributable_without_refetching_per_symbol(self):
+    def test_login_failure_survives_pykrx_empty_frame_and_limits_refreshes(self):
+        from json import JSONDecodeError
+        from app.eod import pykrx_import as provider
+
+        login = MagicMock(side_effect=[
+            JSONDecodeError('invalid login response', '<html>private</html>', 0),
+            SimpleNamespace(session=object()),
+        ])
+        webio = SimpleNamespace(requests=object(), get_session=login)
+
+        def wrapped_price():
+            # PyKRX catches auth errors and indexes an empty dataframe.
+            try:
+                return webio.get_session().session
+            except Exception:
+                return pd.DataFrame()[['시가', '고가', '저가', '종가']]
+
+        with (
+            patch.object(provider, 'import_pykrx_webio', return_value=webio),
+            patch.object(provider, '_session_retry_at', 0),
+            patch('time.monotonic', return_value=10) as clock,
+        ):
+            for _ in range(20):
+                with self.assertRaisesRegex(ConnectionError, 'KRX session.*JSONDecodeError|KRX session.*backoff'):
+                    _call_pykrx(wrapped_price)
+                self.assertIs(webio.get_session, login)
+            login.assert_called_once()
+            clock.return_value += 301
+            self.assertIsNotNone(_call_pykrx(wrapped_price))
+            self.assertEqual(login.call_count, 2)
+
+    def test_rejected_session_does_not_run_anonymous_while_credentials_are_set(self):
+        from app.eod import pykrx_import as provider
+
+        webio = SimpleNamespace(requests=object(), get_session=MagicMock(return_value=None))
+        with (
+            patch.object(provider, 'import_pykrx_webio', return_value=webio),
+            patch.object(provider, '_session_retry_at', 0),
+            patch.dict(os.environ, {'KRX_ID': 'test', 'KRX_PW': 'test'}),
+        ):
+            with self.assertRaisesRegex(provider.PykrxSessionUnavailable, 'rejected'):
+                _call_pykrx(lambda: webio.get_session())
+
+    @patch('app.eod.pykrx_pipeline_runner.time.sleep')
+    def test_price_frame_schema_is_validated_before_any_rows_are_admitted(self, sleep):
+        from app.eod.pykrx_pipeline_runner import _market_frame
+        from app.eod.pykrx_import import PykrxMarketUnavailable
+
+        frame = pd.DataFrame([{'시가': 10, '고가': 11, '저가': 9, '종가': 10, '거래량': 10, '거래대금': 100}],
+                             index=['005930'])
+        for bad in [frame.drop(columns=['시가']), pd.concat([frame, frame])]:
+            dependencies = MagicMock()
+            dependencies.get_market_ohlcv_by_ticker.return_value = bad
+            with self.assertRaises(PykrxMarketUnavailable):
+                _market_frame('2026-12-24', 'KOSPI', dependencies, {}, {}, None, required=True)
+            self.assertEqual(dependencies.get_market_ohlcv_by_ticker.call_count, 2)
+
+    def test_bad_login_never_substitutes_the_kis_master(self):
+        from json import JSONDecodeError
+        from app.eod import pykrx_import as provider
+
+        login = MagicMock(side_effect=JSONDecodeError('invalid', '', 0))
+        webio = SimpleNamespace(requests=object(), get_session=login)
+        service = PykrxBackfillService()
+        with (
+            patch.object(provider, 'import_pykrx_webio', return_value=webio),
+            patch.object(provider, '_session_retry_at', 0),
+            patch('app.eod.pykrx_backfill.stock') as stock,
+            patch.object(service, '_fetch_master_fallback_for_market', return_value=[]) as fallback,
+        ):
+            stock.get_market_ohlcv_by_ticker.side_effect = lambda *a, **kw: webio.get_session()
+            with self.assertRaisesRegex(ConnectionError, 'KRX session'):
+                service._fetch_pykrx_market_universe(as_of_date='20261224', markets=('KOSPI', 'KOSDAQ'))
+            fallback.assert_not_called()
+            login.assert_called_once()
+
+    @patch('app.eod.pykrx_pipeline_runner.time.sleep')
+    def test_krx_outage_stays_attributable_without_refetching_per_symbol(self, sleep):
         from app.eod.pykrx_pipeline_runner import _market_frame
 
         dependencies = MagicMock()
@@ -2079,8 +2156,8 @@ class MarketFrameTests(TestCase):
         for _ in range(2):
             with self.assertRaises(TimeoutError):
                 _market_frame('2026-12-24', 'KOSPI', dependencies, cache, counts, 1, required=True)
-        dependencies.get_market_ohlcv_by_ticker.assert_called_once()
-        self.assertEqual(counts, {'market_fetch_attempts': 1, 'market_fetch_failures': 1})
+        self.assertEqual(dependencies.get_market_ohlcv_by_ticker.call_count, 2)
+        self.assertEqual(counts, {'market_fetch_attempts': 2, 'market_fetch_failures': 1})
 
     def test_krx_whole_day_cash_outside_regular_range_is_recorded_separately(self) -> None:
         frame = pd.DataFrame([{
@@ -23638,6 +23715,66 @@ class PykrxBackfillServiceTests(TestCase):
                     chain_fundamentals_followup=False,
                 )
 
+    def test_price_preflight_never_burns_a_first_run_or_discards_a_healthy_market(self):
+        from app.eod.pykrx_import import PykrxMarketUnavailable, PykrxSessionUnavailable
+
+        service = PykrxBackfillService()
+        kospi = [PykrxSymbol(symbol=f'{i:06d}', name_ko='A', market='KOSPI') for i in range(1, 22)]
+        kosdaq = PykrxSymbol(symbol='247540', name_ko='B', market='KOSDAQ')
+        symbols = kospi + [kosdaq]
+        frame = pd.DataFrame([{
+            '시가': 100, '고가': 110, '저가': 90, '종가': 105, '거래량': 10, '거래대금': 1020,
+        }], index=[kosdaq.symbol])
+
+        def collect():
+            return service._run_market_data_pipeline(
+                start_date='20261224', end_date='20261224', markets=('KOSPI', 'KOSDAQ'),
+                trigger='auto_close_scheduler', refresh_universe=False, mode=mode,
+                selected_stages=('price_collection',), chain_fundamentals_followup=False,
+            )
+
+        for mode in ('daily_auto', 'daily_stage_run'):
+            with (
+                self.subTest(mode=mode),
+                patch.object(service, 'load_active_universe', return_value=symbols),
+                patch.object(service, 'resolve_latest_trade_date', return_value='2026-12-24'),
+                patch('app.eod.pykrx_pipeline_runner.time.sleep'),
+                patch('app.eod.pykrx_backfill._log_pykrx_fetch') as audit,
+                patch('app.eod.pykrx_backfill._get_market_ohlcv_by_ticker') as fetch,
+                patch('app.eod.pykrx_backfill.create_eod_collection_run', return_value=13) as start,
+                patch('app.eod.pykrx_backfill.persist_daily_price_bars', return_value=1) as save,
+                patch('app.eod.pykrx_backfill.update_eod_collection_run_progress'),
+                patch('app.eod.pykrx_backfill.complete_eod_collection_run'),
+                patch('app.eod.pykrx_backfill.daily_price_context_service.rebuild_for_market_date', return_value={
+                    'requested_symbols': 1, 'contexts_persisted': 1, 'contexts_failed': 0,
+                    **_atomic_exact_scope_proof(
+                        manifest_version='price_contexts_scope_outcomes_v1', selected_symbols=[kosdaq.symbol],
+                    ),
+                }),
+            ):
+                fetch.side_effect = PykrxSessionUnavailable('KRX session refresh failed')
+                with self.assertRaises(PykrxSessionUnavailable):
+                    collect()
+                fetch.assert_called_once()
+                fetch.reset_mock()
+                fetch.side_effect = lambda *args: pd.DataFrame()
+                with self.assertRaises(PykrxMarketUnavailable):
+                    collect()
+                self.assertEqual(fetch.call_count, 4)
+                start.assert_not_called()
+                save.assert_not_called()
+                fetch.reset_mock()
+                fetch.side_effect = [TimeoutError(), TimeoutError(), KeyError('시가'), frame]
+                result = collect()
+                self.assertEqual(fetch.call_count, 4)
+                self.assertEqual([c.args[1] for c in fetch.call_args_list], ['KOSPI'] * 2 + ['KOSDAQ'] * 2)
+                self.assertEqual([c.args[0] for c in save.call_args_list], [kosdaq.symbol])
+                self.assertEqual(result['price_retry_symbols'], [item.symbol for item in kospi])
+                self.assertEqual(result['turnover_coverage']['market_fetch_failures'], 1)
+                start.assert_called_once()
+                self.assertFalse(any(c.args[:2] == ('fetch_symbol_ohlcv', 'failed') for c in audit.call_args_list))
+                self.assertTrue(any(c.args[:2] == ('fetch_market_ohlcv_turnover', 'failed') for c in audit.call_args_list))
+
     def test_extended_session_is_not_a_daily_price_source_in_either_mode(self) -> None:
         service = PykrxBackfillService()
         service.symbol_pause_seconds = 0
@@ -25991,6 +26128,39 @@ class AutoPykrxEODSchedulerTests(IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(scheduler.snapshot()['last_status'], 'partial')
+
+    async def test_session_outage_waits_and_starts_the_original_daily_run_after_recovery(self):
+        from app.eod.pykrx_import import PykrxSessionUnavailable
+
+        scheduler = AutoPykrxEODScheduler()
+        now = datetime.now(KST)
+        market = MarketState(
+            market='KRX', state='CLOSED', is_trading_day=True, is_open=False,
+            server_time=now.isoformat(), session_close_at=(now - timedelta(minutes=290)).isoformat(),
+            session_open_at=(now - timedelta(hours=12)).isoformat(),
+        )
+        with (
+            patch('app.eod.auto_pykrx.async_get_market_state', return_value=market),
+            patch('app.eod.auto_pykrx.PYKRX_BACKFILL_SERVICE.run_daily_pipeline_if_due', side_effect=[
+                PykrxSessionUnavailable('KRX session refresh failed (JSONDecodeError)'),
+                {'triggered': True, 'status': 'completed'},
+            ]) as run,
+        ):
+            await scheduler.schedule_daily_pipeline_if_due()
+            await scheduler._task
+            scheduler._state.last_result = {'status': 'skipped', 'reason': 'separate_preopen_check'}
+            await scheduler.schedule_daily_pipeline_if_due()
+            run.assert_called_once()
+            self.assertEqual(scheduler.snapshot()['last_status'], 'waiting')
+            self.assertEqual(scheduler.snapshot()['last_reason'], 'krx_session_unavailable')
+            self.assertGreater(scheduler._state.preflight_retry_not_before, now + timedelta(minutes=4))
+            scheduler._state.preflight_retry_not_before = now - timedelta(seconds=1)
+            await scheduler.schedule_daily_pipeline_if_due()
+            await scheduler._task
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args_list[0], run.call_args_list[1])
+            self.assertEqual(scheduler.snapshot()['last_status'], 'completed')
+            self.assertIsNone(scheduler._state.preflight_retry_not_before)
 
     async def test_incomplete_universe_preflight_uses_backoff_then_retries(self) -> None:
         scheduler = AutoPykrxEODScheduler()

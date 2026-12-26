@@ -32,6 +32,7 @@ from app.eod.market_membership import (
     market_membership_sha256,
     validate_market_membership_snapshot,
 )
+from app.eod.pykrx_import import PykrxMarketUnavailable, PykrxSessionUnavailable
 from app.eod.pykrx_pipeline_support import (
     append_stage_error,
     build_stage_failure_result,
@@ -3023,18 +3024,37 @@ def _market_frame(
     key = (day.replace('-', ''), market)
     getter = dependencies.get_market_ohlcv_by_ticker
     if getter is not None and key not in cache:
-        if coverage is not None:
-            coverage['market_fetch_attempts'] = coverage.get('market_fetch_attempts', 0) + 1
-        try:
-            cache[key] = getter(*key)
-        except Exception as exc:
-            cache[key] = exc
+        for attempt in range(2 if required else 1):
             if coverage is not None:
-                coverage['market_fetch_failures'] = coverage.get('market_fetch_failures', 0) + 1
-            dependencies.log_fetch(
-                'fetch_market_ohlcv_turnover', 'failed', run_id=run_id, market=market, trade_date=day,
-                error_type=type(exc).__name__, error_message=str(exc),
-            )
+                coverage['market_fetch_attempts'] = coverage.get('market_fetch_attempts', 0) + 1
+            try:
+                frame = getter(*key)
+                if required and (frame is None or frame.empty):
+                    raise PykrxMarketUnavailable('Empty KRX price frame')
+                if required and (
+                    not {'시가', '고가', '저가', '종가', '거래량', '거래대금'}.issubset(frame.columns)
+                    or not frame.index.is_unique
+                ):
+                    raise PykrxMarketUnavailable('Invalid KRX price frame')
+                cache[key] = frame
+                break
+            except PykrxSessionUnavailable:
+                raise
+            except Exception as exc:
+                retry = required and not attempt and (
+                    isinstance(exc, KeyError) or _is_pykrx_provider_failure(exc)
+                )
+                dependencies.log_fetch(
+                    'fetch_market_ohlcv_turnover', 'retrying' if retry else 'failed',
+                    run_id=run_id, market=market, trade_date=day, error_type=type(exc).__name__,
+                )
+                if retry:
+                    time.sleep(1)
+                    continue
+                cache[key] = exc
+                if coverage is not None:
+                    coverage['market_fetch_failures'] = coverage.get('market_fetch_failures', 0) + 1
+                break
     frame = cache.get(key)
     if isinstance(frame, Exception):
         if required:
@@ -3688,11 +3708,6 @@ def run_market_data_pipeline(
         symbols = snapshot['symbols']
         historical_snapshot = point_in_time_scope
         deactivate_missing = not historical_snapshot and limit is None and symbol is None
-        persisted = (
-            0
-            if historical_snapshot
-            else service._persist_universe(symbols, deactivate_missing=deactivate_missing)
-        )
         market_membership = build_market_membership_snapshot(
             symbols=symbols,
             markets=markets,
@@ -3711,7 +3726,7 @@ def run_market_data_pipeline(
             'source': 'pykrx',
             'markets': list(markets),
             'symbol_count': len(symbols),
-            'persisted_count': persisted,
+            'persisted_count': 0,
             'latest_trade_date': snapshot['latest_trade_date'],
             'universe_source': snapshot['universe_source'],
             'membership_basis': snapshot.get('membership_basis', 'end_date_snapshot'),
@@ -3740,6 +3755,34 @@ def run_market_data_pipeline(
         raise RuntimeError('No active pykrx symbols are available for backfill.')
 
     latest_trade_date = resolved or service.resolve_latest_trade_date(end_date=normalized_end)
+    # Check the required exchange frames before consuming a daily attempt.
+    # A retry run intentionally cannot launch the original agent chain.
+    market_turnover_cache: dict[tuple[str, str], Any] = {}
+    turnover_coverage_counters: dict[str, int] = {}
+    unavailable_markets: list[str] = []
+    if mode in {'daily_auto', 'daily_stage_run'} and requested_day >= KRX_AFTER_MARKET_START:
+        price_markets = dict.fromkeys(item.market for item in symbols)
+        for market in price_markets:
+            if market not in ('KOSPI', 'KOSDAQ'):
+                continue
+            try:
+                _market_frame(
+                    latest_trade_date, market, dependencies, market_turnover_cache,
+                    turnover_coverage_counters, None, required=True,
+                )
+            except PykrxSessionUnavailable:
+                raise
+            except Exception as exc:
+                if not (_is_pykrx_provider_failure(exc) or isinstance(exc, KeyError)):
+                    raise
+                unavailable_markets.append(market)
+        if len(unavailable_markets) == len(price_markets):
+            raise PykrxMarketUnavailable(f'KRX market prices unavailable for {",".join(unavailable_markets)}')
+    if effective_refresh_universe and not point_in_time_scope:
+        universe_snapshot['persisted_count'] = service._persist_universe(
+            snapshot['symbols'], deactivate_missing=deactivate_missing,
+        )
+
     requested_symbol_codes = [item.symbol for item in symbols]
     exact_piotroski_membership_symbols = (
         _validated_exact_piotroski_membership_symbols(
@@ -4155,8 +4198,6 @@ def run_market_data_pipeline(
     )
 
     try:
-        market_turnover_cache: dict[tuple[str, str], Any] = {}
-        turnover_coverage_counters: dict[str, int] = {}
         turnover_unpaired_by_date: dict[str, dict[str, int]] = {}
         turnover_frame_checks: dict[str, dict[str, dict[str, int]]] = {}
         turnover_invalid_symbols: list[str] = []
@@ -4343,21 +4384,26 @@ def run_market_data_pipeline(
                 price_failure_types.add(_pykrx_failure_type(exc))
                 if _is_pykrx_provider_failure(exc):
                     provider_failure_count += 1
-                logger.warning('pykrx backfill failed for %s: %s', item.symbol, exc)
-                dependencies.log_fetch(
-                    'fetch_symbol_ohlcv',
-                    'failed',
-                    run_id=run_id,
-                    symbol=item.symbol,
-                    market=item.market,
-                    start_date=normalized_start,
-                    end_date=normalized_end,
-                    duration_ms=round((time.perf_counter() - symbol_started_at) * 1000, 3),
-                    error_type=type(exc).__name__,
-                    error_message=str(exc),
-                )
+                # Market failures already have one audit event. Retain exact
+                # symbol debt without pretending each symbol made a request.
+                if item.market not in unavailable_markets:
+                    logger.warning('pykrx backfill failed for %s: %s', item.symbol, exc)
+                    dependencies.log_fetch(
+                        'fetch_symbol_ohlcv',
+                        'failed',
+                        run_id=run_id,
+                        symbol=item.symbol,
+                        market=item.market,
+                        start_date=normalized_start,
+                        end_date=normalized_end,
+                        duration_ms=round((time.perf_counter() - symbol_started_at) * 1000, 3),
+                        error_type=type(exc).__name__,
+                        error_message=str(exc),
+                    )
                 if (
                     mode == 'daily_auto'
+                    # A cached market failure is one failure, not 20 different calls.
+                    and not krx_daily
                     and symbols_succeeded == 0
                     and symbols_failed >= min(PYKRX_PROVIDER_OUTAGE_EARLY_ABORT_FAILURES, len(symbols))
                     and provider_failure_count == symbols_failed
