@@ -447,6 +447,8 @@ def _followup_proves_enrichment_scope(
     summary = details.get('result_summary')
     proof = details.get('exact_scope_outcome_proof')
     symbols = metadata.get('symbols')
+    # An unrelated sibling can leave the parent partial. The enrichment stage
+    # itself must have completed with a verified scope and no retry debt.
     if not (
         parent.get('trigger') == 'auto_eod_followup_resume'
         and parent.get('status') in {'completed', 'partial'}

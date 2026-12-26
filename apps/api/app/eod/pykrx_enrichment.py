@@ -834,6 +834,8 @@ class PykrxEnrichmentService:
                         market_date_iso=market_date_iso, markets=normalized_markets,
                         active_symbol_rows=active_symbol_rows,
                     )
+                    if category_results[category]['status'] != 'completed':
+                        categories_with_errors.append(category)
                     continue
                 category_results[category] = {
                     'status': 'skipped', 'reason': 'symbol_retry', 'rows_persisted': 0,
@@ -2018,18 +2020,30 @@ class PykrxEnrichmentService:
             market_date=market_date_iso, markets=markets, categories=['market_breadth'],
             statement_timeout_ms=PYKRX_ENRICHMENT_READ_TIMEOUT_MS,
         )
-        counts = {
-            row['market']: int(row['payload']['market_symbol_count'])
-            for row in existing
-        }
-        expanded = [
-            row for row in rows
-            if row['payload']['market_symbol_count'] > counts.get(row['market'], 0)
-        ]
+
+        def peer_count(row: dict[str, Any]) -> int:
+            payload = row.get('payload')
+            value = payload.get('market_symbol_count') if isinstance(payload, dict) else None
+            if isinstance(value, str) and value.isascii() and value.isdecimal():
+                value = _to_int(value)
+            return value if type(value) is int and value > 0 else 0
+
+        counts = {row.get('market'): peer_count(row) for row in existing}
+        valid_rows = [row for row in rows if peer_count(row)]
+        missing = sorted(set(markets) - {row['market'] for row in valid_rows})
+        expanded = [row for row in valid_rows if peer_count(row) > counts.get(row['market'], 0)]
         persisted = upsert_daily_pykrx_enrichment_rows(
             rows=expanded, daily_price_bar_lock_owned=True,
         ) if expanded else 0
-        return {**details, 'status': 'completed', 'rows_persisted': persisted}
+        complete = (
+            not missing and not details.get('errors')
+            and details.get('status', 'completed') == 'completed'
+            and persisted == len(expanded)
+        )
+        return {
+            **details, 'status': 'completed' if complete else 'partial',
+            'missing_markets': missing, 'rows_persisted': persisted,
+        }
 
     def _collect_market_breadth_rows(
         self,

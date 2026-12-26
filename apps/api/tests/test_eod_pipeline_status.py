@@ -3763,6 +3763,20 @@ class EODPipelineStatusServiceTests(unittest.TestCase):
         ]:
             with self.subTest(key=key), patch.dict(target, {key: invalid}):
                 self.assertEqual(read()['gate_status'], 'blocked')
+        # A wider follow-up cannot clear an explicit exclusion in the price run.
+        with patch.dict(coverage, _full_pykrx_enrichment_coverage(symbol_count=2, market_count=2, updated_at=end)):
+            def mixed_scope():
+                return service.read(market_date=day, scope_symbols=symbols)['stages'][stage_id]['gate_status']
+
+            self.assertEqual(mixed_scope(), 'ready')
+            for outcome in ('retry_debt', 'terminal_not_applicable'):
+                with self.subTest(outcome=outcome), patch.dict(retry, {
+                    'selected_stock_codes': ['005930'],
+                    'retry_debt_stock_codes': ['005930'] if outcome == 'retry_debt' else [],
+                    'terminal_not_applicable_stock_codes': ['005930'] if outcome == 'terminal_not_applicable' else [],
+                    'scope_outcome_manifest': [{'stock_code': '005930', 'outcome': outcome}],
+                }):
+                    self.assertEqual(mixed_scope(), 'blocked')
         coverage['categories']['market_breadth'].update(present_rows=1, coverage_status='partial')
         self.assertEqual(read()['gate_status'], 'blocked')
 

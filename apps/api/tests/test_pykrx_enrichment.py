@@ -170,9 +170,14 @@ class PykrxEnrichmentServiceTests(unittest.TestCase):
             args = dict(market_date='2026-09-18', markets=['KOSPI', 'KOSDAQ'], symbols=['005930'],
                         categories=['market_breadth', 'investor_flow_market'],
                         use_full_market_coverage=True, publish_requested_symbols_only=True)
-            service.collect_for_market_date(**args)
+            for full, locked in [(True, False), (False, True)]:
+                result = service.collect_for_market_date(
+                    **dict(args, use_full_market_coverage=full), daily_price_bar_lock_owned=locked,
+                )
+                self.assertEqual(result['categories']['market_breadth']['status'], 'skipped')
             load.assert_not_called()
-            service.collect_for_market_date(**args, daily_price_bar_lock_owned=True)
+            result = service.collect_for_market_date(**args, daily_price_bar_lock_owned=True)
+            self.assertEqual(result['categories']['market_breadth']['status'], 'completed')
             load.assert_called_once()
             self.assertEqual(set(load.call_args.kwargs['symbols']), {p['symbol'] for p in peers})
             rows = write.call_args.kwargs['rows']
@@ -185,6 +190,46 @@ class PykrxEnrichmentServiceTests(unittest.TestCase):
             service.collect_for_market_date(**args, daily_price_bar_lock_owned=True)
             write.assert_called_once()
             external.assert_not_called()
+
+    def test_locked_price_retry_recovers_corrupt_breadth_and_reports_incomplete_work(self):
+        service = PykrxEnrichmentService()
+        peers = [{'symbol': '005930', 'market': 'KOSPI'}, {'symbol': '247540', 'market': 'KOSDAQ'}]
+        stored = [{'market': 'KOSDAQ', 'payload': {'market_symbol_count': '7'}}]
+        contexts = [dict(row, breadth={'market_symbol_count': 1}) for row in peers]
+
+        def collect():
+            return service.collect_for_market_date(
+                market_date='2026-09-18', markets=['KOSPI', 'KOSDAQ'], symbols=['005930'],
+                categories=['market_breadth'], use_full_market_coverage=True,
+                publish_requested_symbols_only=True, daily_price_bar_lock_owned=True,
+            )
+
+        with (
+            patch('app.eod.pykrx_enrichment.load_symbols', return_value=peers),
+            patch('app.eod.pykrx_enrichment.load_daily_market_relative_contexts', return_value=contexts),
+            patch('app.eod.pykrx_enrichment.load_daily_pykrx_enrichment_rows', return_value=stored),
+            patch('app.eod.pykrx_enrichment.upsert_daily_pykrx_enrichment_rows', return_value=1) as write,
+            patch.object(service, '_build_coverage_summary', return_value={'categories': {}}),
+        ):
+            for payload in [None, {}, {'market_symbol_count': None}, {'market_symbol_count': 'bad'}]:
+                with self.subTest(payload=payload):
+                    stored[1:] = [{'market': 'KOSPI', 'payload': payload}]
+                    self.assertEqual(collect()['status'], 'completed')
+                    self.assertEqual([r['market'] for r in write.call_args.kwargs['rows']], ['KOSPI'])
+            stored[1:] = []
+            write.return_value = 0
+            self.assertEqual(collect()['status'], 'partial')
+            write.return_value = 1
+            contexts.pop()
+            partial = collect()
+            self.assertEqual(partial['status'], 'partial')
+            breadth = partial['categories']['market_breadth']
+            self.assertEqual(breadth['status'], 'partial')
+            self.assertEqual(breadth['missing_markets'], ['KOSDAQ'])
+            rows = write.call_args.kwargs['rows'] + stored
+            for details in [{'errors': ['source failed']}, {'status': 'partial'}]:
+                with patch.object(service, '_collect_market_breadth_rows', return_value=(rows, details)):
+                    self.assertEqual(collect()['status'], 'partial')
 
     def setUp(self) -> None:
         def previous_weekday(value, **_kwargs):
