@@ -42,8 +42,13 @@ from app.market.symbol_codes import is_krx_preferred_share
 
 FUNDAMENTAL_SUMMARIZER_AGENT_NAME = 'fundamental-summarizer'
 FUNDAMENTAL_SUMMARY_INPUT_FINGERPRINT_SCHEMA_VERSION = 'fundamental_summary_input_fingerprint_v2'
-LEGACY_FUNDAMENTAL_SUMMARY_PROMPT_VERSION = 'fundamental_summarizer_prompt_v1'
-FUNDAMENTAL_SUMMARY_PROMPT_VERSION = 'fundamental_summarizer_prompt_v2'
+FINANCIAL_EVIDENCE_V1 = 'dart_financial_amounts_v1'
+FINANCIAL_EVIDENCE_VERSION = 'dart_financial_amounts_v2'
+_FUNDAMENTAL_PROMPTS = {
+    None: 'fundamental_summarizer_prompt_v1',
+    FINANCIAL_EVIDENCE_V1: 'fundamental_summarizer_prompt_v2',
+    FINANCIAL_EVIDENCE_VERSION: 'fundamental_summarizer_prompt_v3',
+}
 FUNDAMENTAL_SUMMARY_RESPONSE_SCHEMA_VERSION = 'agent_feedback_response_contract_v1'
 FUNDAMENTAL_SUMMARY_REUSE_POLICY_VERSION = 'fundamental_summary_reuse_policy_v2'
 FUNDAMENTAL_SUMMARY_REUSE_REASON = 'reuse_unchanged_fundamental_inputs'
@@ -187,7 +192,7 @@ def build_fundamental_input_fingerprint_payload_from_context(
     fs_div: str | None,
     disclosures_limit: int,
     knowledge_cutoff_at: datetime | str | None,
-    legacy_financial_evidence: bool = False,
+    financial_evidence_version: str | None = FINANCIAL_EVIDENCE_VERSION,
 ) -> dict[str, Any]:
     """Hash finalized visible context and retain source filters for audit."""
 
@@ -208,10 +213,11 @@ def build_fundamental_input_fingerprint_payload_from_context(
     normalized_disclosures_limit = int(disclosures_limit)
 
     visible_context = trim_batch_item_for_prompt(dict(context))
-    prompt_version = LEGACY_FUNDAMENTAL_SUMMARY_PROMPT_VERSION
-    if not legacy_financial_evidence:
-        restore_financial_evidence(visible_context, dict(context))
-        prompt_version = FUNDAMENTAL_SUMMARY_PROMPT_VERSION
+    prompt_version = _FUNDAMENTAL_PROMPTS[financial_evidence_version]
+    if financial_evidence_version is not None:
+        restore_financial_evidence(
+            visible_context, dict(context), include_basis=financial_evidence_version == FINANCIAL_EVIDENCE_VERSION,
+        )
 
     fundamentals = (
         visible_context.get('fundamentals')

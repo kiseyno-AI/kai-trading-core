@@ -135,6 +135,8 @@ from app.agent_context.response_contract import (
     normalize_agent_response,
 )
 from app.agent_context.reuse_service import (
+    FINANCIAL_EVIDENCE_V1,
+    FINANCIAL_EVIDENCE_VERSION,
     FUNDAMENTAL_SUMMARIZER_AGENT_NAME,
     FUNDAMENTAL_SUMMARY_REUSE_POLICY_VERSION,
     FeedbackReuseStaticInputs,
@@ -176,7 +178,6 @@ OPENCLAW_MODEL_IDENTITY_OBSERVATION_RETRY_DELAYS_SECONDS = (0.05, 0.1, 0.2)
 OPENCLAW_AGENT_SQLITE_SCHEMA_VERSIONS = frozenset({25, 38})
 PERSISTED_SNAPSHOT_JSON_MAX_BYTES = 1024 * 1024
 FUNDAMENTALS_ORDER = 'mixed_capture_period_v1'
-FINANCIAL_EVIDENCE_VERSION = 'dart_financial_amounts_v1'
 POST_DECISION_NEWS_SCAN_LIMIT = 50
 _OPENCLAW_SESSION_REGISTRY_OBSERVATION_LOCK = threading.Lock()
 _MAX_OPENCLAW_RATE_LIMIT_COOLDOWN_SECONDS = 7 * 24 * 60 * 60
@@ -539,7 +540,13 @@ DISPATCH_SPECS: tuple[AgentDispatchSpec, ...] = (
         agent_name='fundamental-summarizer',
         instruction=(
             'Summarize the latest fundamentals conservatively using the supplied market and source metadata: KRX inputs may come from DART filings/XBRL, while US inputs may come from SEC EDGAR filings/company facts. '
-            'Emphasize business quality, balance-sheet risks, cash-flow traits, anomalies, and data gaps without assuming every payload is DART-specific.'
+            'Emphasize business quality, balance-sheet risks, cash-flow traits, anomalies, and data gaps without assuming every payload is DART-specific. '
+            'For KRX always set details.house_view.earnings_quality to good, mixed, poor or unverified. '
+            'Check filing age by reporting period. A daily available_but_old label alone does not establish a missing or stale quarterly statement. '
+            'Use unverified for missing, stale, conflicting or incomparable evidence and explain the gap. '
+            'Reserve low_earnings_quality for supported adverse findings. '
+            'For DART cash conversion compare only net_income and operating_cash_flow with matching currency, '
+            'filing scope and current_value_scope using each current_value_basis. Never mix standalone_quarter with year_to_date.'
         ),
     ),
     AgentDispatchSpec(
@@ -2480,6 +2487,9 @@ class OpenClawAgentClient:
                 'details': {'note': 'brief structured evidence'},
                 'improvement_notes': ['brief note about missing or helpful extra data'],
             }
+            if spec.role == FUNDAMENTAL_SUMMARIZER_AGENT_NAME:
+                example_feedback['details']['house_view'] = {'earnings_quality': 'unverified'}
+
         def prepare_items(transform):
             rows = [transform(item) for item in batch_items]
             decider = spec.role in DECISION_SUPPORT_AGENT_NAMES
@@ -3835,7 +3845,7 @@ class AgentFeedbackOrchestrator:
         post_decision_check_at: datetime | None = None,
         apply_entry_economics: bool | None = None,
         legacy_fundamentals_order: bool = False,
-        legacy_financial_evidence: bool = False,
+        financial_evidence_version: str | None = FINANCIAL_EVIDENCE_VERSION,
     ) -> dict[tuple[str, str], dict[str, Any]]:
         symbols = _normalize_requested_symbols(
             [str(item.get('symbol') or '') for item in source_items]
@@ -3983,7 +3993,7 @@ class AgentFeedbackOrchestrator:
                         market_date=market_date,
                         symbol=symbol,
                         context=refreshed_by_symbol[symbol],
-                        legacy_financial_evidence=legacy_financial_evidence,
+                        financial_evidence_version=financial_evidence_version,
                         fs_div=refreshed_fs_div,
                         disclosures_limit=refreshed_disclosures_limit,
                         knowledge_cutoff_at=refreshed_knowledge_cutoff_at,
@@ -4940,7 +4950,7 @@ class AgentFeedbackOrchestrator:
 
             if (
                 'financial_evidence_version' in revalidation_request
-                and revalidation_request['financial_evidence_version'] != FINANCIAL_EVIDENCE_VERSION
+                and revalidation_request['financial_evidence_version'] not in (FINANCIAL_EVIDENCE_V1, FINANCIAL_EVIDENCE_VERSION)
             ):
                 validation_by_snapshot_id[snapshot_id] = {
                     'status': 'invalid',
@@ -5032,7 +5042,7 @@ class AgentFeedbackOrchestrator:
                 'decision_run_id': decision_run_id,
                 # Unversioned decisions must reproduce the original input hash.
                 'legacy_fundamentals_order': 'fundamentals_order' not in revalidation_request,
-                'legacy_financial_evidence': 'financial_evidence_version' not in revalidation_request,
+                'financial_evidence_version': revalidation_request.get('financial_evidence_version'),
                 'fs_div': revalidation_request.get('fs_div'),
                 'disclosures_limit': disclosures_limit,
                 'source_context_scope_symbols': revalidation_request[
@@ -5093,7 +5103,7 @@ class AgentFeedbackOrchestrator:
                         ],
                         apply_entry_economics=material['apply_entry_economics'],
                         legacy_fundamentals_order=material['legacy_fundamentals_order'],
-                        legacy_financial_evidence=material['legacy_financial_evidence'],
+                        financial_evidence_version=material['financial_evidence_version'],
                         fs_div=material['fs_div'],
                         disclosures_limit=material['disclosures_limit'],
                         allow_current_run_feedback=True,

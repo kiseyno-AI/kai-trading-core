@@ -46,11 +46,50 @@ def test_financial_evidence_version_covers_restored_amounts_without_changing_leg
 
     for metric in ('operating_income', 'total_equity'):
         assert fingerprint(metric, 0) != fingerprint(metric, None)
-        old = fingerprint(metric, 0, legacy_financial_evidence=True)
+        old = fingerprint(metric, 0, financial_evidence_version=None)
         # The hash is from the unversioned serializer on the parent release.
         assert old == 'sha256:36e7835d4b5f5630d93fb6445e00b6c8ae738e8263752ae51a89b95108d659da'
         assert old != fingerprint(metric, 0)
-        assert old == fingerprint(metric, None, legacy_financial_evidence=True)
+        assert old == fingerprint(metric, None, financial_evidence_version=None)
+
+
+def test_earnings_basis_fingerprint_preserves_both_historical_projections():
+    from app.dart.service import build_fundamental_context_from_highlights
+
+    highlights = {
+        'net_income': {
+            'account_id': 'ifrs-full_ProfitLoss', 'statement_type': 'CIS',
+            'current_amount': 15, 'current_cumulative_amount': 35, 'currency': 'KRW',
+        },
+        'operating_cash_flow': {
+            'account_id': 'ifrs-full_CashFlowsFromUsedInOperatingActivities',
+            'statement_type': 'CF', 'current_amount': 20, 'currency': 'KRW',
+        },
+    }
+    snapshot = {
+        'period': {'report_code': '11014', 'period_type': 'q3', 'period_scope': 'year_to_date'},
+        'statement': {'currency': 'KRW', 'fs_div': 'CFS', 'source_status': '000'},
+        'highlights': highlights,
+        'fundamental_context': build_fundamental_context_from_highlights(highlights),
+    }
+
+    def fingerprint(**options):
+        return build_fundamental_input_fingerprint_payload_from_context(
+            market_date='2026-12-22', symbol='005930', fs_div='CFS', disclosures_limit=5,
+            knowledge_cutoff_at=None, context={'fundamentals': {'latest_snapshot': snapshot}}, **options,
+        )
+
+    # Computed before introducing the earnings basis projection.
+    unversioned = 'sha256:1cb76f55fba8e4a14d6cc12dbdde3a65c9dd203f9d4cc5527daa7b824f3c7582'
+    amounts = 'sha256:a7b35909ea942d39250a9e6676e05251e0b34f9eb0ee61a47568476dacb71a0f'
+    assert fingerprint(financial_evidence_version=None)['fingerprint'] == unversioned
+    assert fingerprint(financial_evidence_version='dart_financial_amounts_v1')['fingerprint'] == amounts
+    current = fingerprint()
+    assert current['prompt_version'] == 'fundamental_summarizer_prompt_v3'
+    assert current['fingerprint'] not in (unversioned, amounts)
+    snapshot['fundamental_context']['normalized_facts']['income_statement']['net_income']['current_value'] = 999
+    assert fingerprint()['fingerprint'] != current['fingerprint']
+    assert fingerprint(financial_evidence_version='dart_financial_amounts_v1')['fingerprint'] == amounts
 
 
 def _decision(*, should_dispatch: bool, reason: str, fingerprint: str = 'sha256:abc'):
