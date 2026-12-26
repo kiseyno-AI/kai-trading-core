@@ -26,8 +26,8 @@ def mark(book, session, signals, opening, close):
     """Fill only the due sleeve. Without a timely plan, keep previous cash and shares."""
     if not all(isfinite(price) and price > 0 for price in (opening, close)):
         raise ValueError('missing ETF price')
-    for key, (rule, period) in _RULES.items():
-        account = book[key]
+    for key, account in book.items():
+        rule, period = _RULES[key]
         sleeves = account['sleeves']
         i = session % period
         account['weight'] = None

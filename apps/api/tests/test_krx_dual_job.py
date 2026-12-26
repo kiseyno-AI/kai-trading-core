@@ -1,0 +1,227 @@
+"""Virtual-only close to next-session transition. No data provider or broker required."""
+
+import hashlib
+import json
+from datetime import datetime
+
+import pytest
+
+from app.krx_archive import dual_job as job
+from app.krx_archive.access import KST
+
+
+def save(path, value):
+    data = json.dumps(value).encode()
+    path.write_bytes(data)
+    return hashlib.sha256(data).hexdigest()
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    root, upstream = tmp_path / "dual", tmp_path / "guard"
+    root.mkdir()
+    upstream.mkdir()
+    guard = save(upstream / "seed.json", {"history": [], "models": {}})
+    prior = dict(latch=False, shield=True, relief=True, blocked=False)
+    seed = dict(day="2026-12-24", guard_sha=guard, prior=prior, fit={}, flows=[{"date": "2026-12-24"}],
+                fund=[65000, 64000])
+    digest = save(root / "seed.json", seed)
+    row = dict(date=seed["day"], stock_open=80000, stock_close=81495, bond_open=61500, bond_close=61580)
+    pending = {"day": "2026-12-28", "signal_day": seed["day"], "captured": "2026-12-26T06:44:58+09:00"}
+    source = dict(version=2, seed=guard, last=seed["day"], observations=[row], pending=pending, stocks=[{}])
+    save(upstream / "ledger.json", source)
+    monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 27, 6, tzinfo=KST))
+    monkeypatch.setattr(job, "idle_snapshot", lambda path: {})
+    monkeypatch.setattr(job, "baseline", lambda *a: {})
+    monkeypatch.setattr(job, "signal", lambda *a: dict(
+        broad=.186759, guard=True, day1=.07, leveraged_fraction=0., emergency=False, state=prior, reason=None,
+    ))
+    return dict(root=root, upstream=upstream, seed_sha=digest, live=tmp_path / "live")
+
+
+def test_two_independent_paper_books_freeze_once(env):
+    path = env["root"] / "ledger.json"
+    assert job.run(**env) == "planned"
+    raw = path.read_bytes()
+    book = json.loads(raw)
+    assert book["pending"]["day"] == "2026-12-28"
+    assert set(book["accounts"]) == {"plain", "leveraged"}
+    for name in book["accounts"]:
+        assert book["accounts"][name]["start"] == 5_000_000
+        assert book["pending"]["orders"][name][0]["shares"] == [1, 0, 14]
+    assert job.run(**env) == "current"
+    assert path.read_bytes() == raw
+
+
+def next_close(env, monkeypatch):
+    from app.krx_archive import dual_prices
+
+    path = env["upstream"] / "ledger.json"
+    src = json.loads(path.read_bytes())
+    src["observations"].append(dict(src["observations"][0], date="2026-12-28"))
+    src["last"] = "2026-12-28"
+    src["pending"] = dict(day="2026-12-29", signal_day=src["last"], captured="2026-12-28T22:05:00+09:00")
+    save(path, src)
+    monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 28, 23, tzinfo=KST))
+    monkeypatch.setattr(dual_prices, "read_fund", lambda day: (65000, 64000))
+    monkeypatch.setattr(dual_prices, "read_flows", lambda day, closes: {"date": day.isoformat()})
+
+
+def test_settle_once_after_close_preserves_both_sleeves(env, monkeypatch):
+    assert job.run(**env) == "planned"
+    next_close(env, monkeypatch)
+    assert job.run(**env) == "planned"
+    assert job.run(**env) == "current"
+    book = json.loads((env["root"] / "ledger.json").read_bytes())
+    assert len(book["records"]) == 1
+    assert book["records"][0]["day"] == "2026-12-28"
+    assert book["pending"]["slot"] == 1
+    assert book["pending"]["day"] == "2026-12-29"
+    for acct in book["accounts"].values():
+        assert acct["lots"][0][1:4] == [1, 0, 14]
+        assert acct["lots"][1][0] == 1_000_000
+
+
+def test_expired_seed_never_retroactively_trades(env, monkeypatch):
+    monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 28, 8, tzinfo=KST))
+    assert job.run(**env) == "expired"
+    next_close(env, monkeypatch)
+    assert job.run(**env) == "planned"
+    row = json.loads((env["root"] / "ledger.json").read_bytes())["records"][0]
+    assert row["pending"] is None
+    assert row["marks"]["combined"]["nav"] == 10_000_000
+
+
+def test_missing_flow_preserves_fill_and_never_replays(env, monkeypatch):
+    from app.krx_archive import dual_prices
+
+    assert job.run(**env) == "planned"
+    next_close(env, monkeypatch)
+
+    def missing(*args):
+        raise ValueError("missing data")
+
+    monkeypatch.setattr(dual_prices, "read_flows", missing)
+    assert job.run(**env) == "waiting_flow"
+    path = env["root"] / "ledger.json"
+    before = path.read_bytes()
+    assert job.run(**env) == "waiting_flow"
+    assert path.read_bytes() == before
+    assert json.loads(before)["records"][0]["pending"]["slot"] == 0
+
+
+def test_new_data_reads_yield_to_core(env, monkeypatch):
+    assert job.run(**env) == "planned"
+    next_close(env, monkeypatch)
+    monkeypatch.setattr(job, "idle_snapshot", lambda path: None)
+    assert job.run(**env) == "core_busy"
+    assert not (env["root"] / "price-attempts.json").exists()
+
+
+def test_changed_seed_or_reused_upstream_fails_closed(env):
+    with pytest.raises(ValueError, match="separate"):
+        job.run(**dict(env, root=env["upstream"]))
+    with pytest.raises(ValueError, match="seed"):
+        job.run(**dict(env, seed_sha="bad"))
+    assert not (env["root"] / "ledger.json").exists()
+
+
+def test_overnight_retries_cannot_exhaust_final_morning_read(env, monkeypatch):
+    from app.krx_archive import dual_prices
+
+    job.run(**env)
+    next_close(env, monkeypatch)
+    calls = []
+
+    def delayed(day, closes):
+        calls.append(job.now().hour)
+        if job.now().hour != 7:
+            raise ValueError("not published")
+        return {"date": day.isoformat()}
+
+    monkeypatch.setattr(dual_prices, "read_flows", delayed)
+    for hour in range(7):
+        monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 29, hour, tzinfo=KST))
+        assert job.run(**env) == "waiting_flow"
+    monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 29, 7, 35, tzinfo=KST))
+    assert job.run(**env) == "planned"
+    assert calls[-1] == 7
+
+
+def test_missing_older_flow_does_not_starve_today(env, monkeypatch):
+
+    job.run(**env)
+    next_close(env, monkeypatch)
+    path = env["root"] / "ledger.json"
+    book = json.loads(path.read_bytes())
+    book["flows"] = [{"date": "2026-12-23"}]
+    save(path, book)
+    monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 29, 7, 35, tzinfo=KST))
+    assert job.run(**env) == "planned"
+    assert json.loads(path.read_bytes())["flows"][-1]["date"] == "2026-12-28"
+
+
+def test_only_gap_before_latest_is_healed_without_rewriting_frozen_order(env, monkeypatch):
+
+    job.run(**env)
+    next_close(env, monkeypatch)
+    path = env["root"] / "ledger.json"
+    book = json.loads(path.read_bytes())
+    book["flows"] = [{"date": "2026-12-23"}]
+    save(path, book)
+    upstream = env["upstream"] / "ledger.json"
+    save(upstream, dict(json.loads(upstream.read_bytes()), stocks=[{}, {}]))
+    assert job.run(**env) == "planned"
+    plan = json.loads(path.read_bytes())["pending"]
+    monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 29, 2, 10, tzinfo=KST))
+    assert job.run(**env) == "current"
+    repaired = json.loads(path.read_bytes())
+    assert repaired["pending"] == plan
+    assert repaired["flows"][-2]["date"] == "2026-12-24"
+
+
+def test_future_market_capture_cannot_freeze(env):
+    path = env["upstream"] / "ledger.json"
+    market = json.loads(path.read_bytes())
+    market["pending"]["captured"] = "2026-12-28T07:59:00+09:00"
+    save(path, market)
+    assert job.run(**env) == "waiting_guard"
+    assert not (env["root"] / "ledger.json").exists()
+
+
+def test_slightly_early_retry_does_not_forfeit_last_read(env, monkeypatch):
+    from app.krx_archive import dual_prices
+
+    job.run(**env)
+    next_close(env, monkeypatch)
+    calls = []
+
+    def morning(day, closes):
+        calls.append(job.now().minute)
+        if len(calls) == 1:
+            raise ValueError("not ready")
+        return {"date": day.isoformat()}
+
+    monkeypatch.setattr(dual_prices, "read_flows", morning)
+    for minute, second in [(0, 8), (30, 2)]:
+        monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 29, 7, minute, second, tzinfo=KST))
+        assert job.run(**env) == "waiting_flow"
+    monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 29, 7, 40, tzinfo=KST))
+    assert job.run(**env) == "planned"
+    assert calls == [0, 40]
+
+
+def test_no_catch_up_or_old_bull_latch_after_skipping_a_session(env, monkeypatch):
+    job.run(**env)
+    next_close(env, monkeypatch)
+    path = env["root"] / "ledger.json"
+    book = json.loads(path.read_bytes())
+    book["pending"] = None
+    book["state"].update(latch=True, blocked=False)
+    save(path, book)
+    src = env["upstream"] / "ledger.json"
+    save(src, dict(json.loads(src.read_bytes()), pending=None))
+    assert job.run(**env) == "waiting_guard"
+    saved = json.loads(path.read_bytes())
+    assert not saved["state"]["latch"] and saved["state"]["blocked"]
+    assert saved["records"][0]["marks"]["combined"]["return_pct"] == 0
