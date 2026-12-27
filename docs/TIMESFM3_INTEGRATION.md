@@ -10,7 +10,7 @@ direct Python/CLI invocation retains the disabled setting default. It does not a
 a specialist vote, change an order rule, activate a policy, or replace summaries.
 
 The first version uses KRX `daily_price_bars.close_price`: up to 512 observations,
-at least 128 by default, with 1-, 5-, and 20-trading-bar forecasts. These values are
+at least 128 by default, with 1-, 3-, 5-, and 20-trading-bar forecasts. These values are
 configuration choices, not validated investment horizons or a minimum guaranteed
 to produce useful forecasts. The stored close adjustment basis is not verified;
 corporate actions and discontinuities remain a research limitation. US histories,
@@ -72,7 +72,7 @@ next-open execution gates remain in force.
 - Checkpoint revision: `43046b85ec22d584a13f8098c2ed39c889e129c2`.
 - Backend: native Apple Silicon MLX, FP32, compilation enabled.
 - Input: univariate stored closes, no external normalization, padding, or covariates.
-- Forecast once to horizon 20, then select steps 1, 5, and 20.
+- Forecast once to horizon 20, then select steps 1, 3, 5, and 20. The third step forecasts the closing price only. Previously saved 1-, 5-, and 20-bar evidence retains its original source fingerprint.
 - Native nine-decile indices 0, 4, and 8 give Q10, Q50, and Q90.
 
 `median_return_pct = (price_q50 / anchor_close - 1) * 100`; the same monotonic

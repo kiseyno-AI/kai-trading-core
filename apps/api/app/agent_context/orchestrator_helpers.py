@@ -2651,11 +2651,24 @@ def _compress_prompt_value(value: Any, *, depth: int = 0, decider: bool = False)
             return _text_evidence_summary(value)
         return value
     if isinstance(value, list):
+        if decider and 4 < len(value) <= 8 and all(
+            v is None or type(v) in (bool, int, float) or (isinstance(v, str) and len(v) <= 64)
+            for v in value
+        ):
+            return value.copy()
         if len(value) > (8 if depth <= 2 else 4):
             return _compressed_list_summary(value, depth=depth, decider=decider)
         return [_compress_prompt_value(item, depth=depth + 1, decider=decider) for item in value]
     if isinstance(value, dict):
         if depth >= 5:
+            # Wrapping an already flat observation adds a digest and duplicate field groups.
+            # Keep exact scalar values. Private, nested or long fields use normal compression.
+            if decider and all(
+                isinstance(k, str) and not k.startswith('_')
+                and (v is None or type(v) in (bool, int, float) or (isinstance(v, str) and len(v) <= 220))
+                for k, v in value.items()
+            ):
+                return value.copy()
             return _compressed_dict_summary(value, depth=depth, decider=decider)
 
         ordered_keys = [

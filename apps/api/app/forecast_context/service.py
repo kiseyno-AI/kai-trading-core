@@ -29,7 +29,9 @@ from app.market.session import KRX_EXCHANGE_CALENDAR, KRX_EXCHANGE_CALENDAR_SOUR
 from app.market_data_store import load_stored_price_bars_by_symbol
 
 logger = logging.getLogger(__name__)
-HORIZONS = (1, 5, 20)
+# Keep the v1 input identity for the same cached 20-step worker output.
+WORKER_HORIZONS = (1, 5, 20)
+HORIZONS = (1, 3, 5, 20)
 SCHEMA_VERSION = 'timesfm3_decision_evidence_v1'
 MAX_CACHE_ITEMS = 4096
 FAILURE_COOLDOWN_SECONDS = 60.0
@@ -108,7 +110,7 @@ def _prepare_window(
         'symbol': symbol, 'market_date': market_date.isoformat(),
         'model_id': MODEL_ID, 'model_revision': MODEL_REVISION,
         'package_version': PACKAGE_VERSION, 'context_length': context_length,
-        'horizons': list(HORIZONS), 'target': 'stored_daily_close',
+        'horizons': list(WORKER_HORIZONS), 'target': 'stored_daily_close',
         'target_transform': 'none', 'rows': normalized,
     }
     return {
@@ -157,7 +159,7 @@ def _run_worker(request: dict[str, Any]) -> dict[str, Any]:
 
 
 def _validated_quantiles(value: Any) -> list[list[float]]:
-    if not isinstance(value, list) or len(value) != max(HORIZONS):
+    if not isinstance(value, list) or len(value) != max(WORKER_HORIZONS):
         raise ForecastUnavailable('invalid_forecast_shape')
     result = []
     for row in value:
@@ -231,7 +233,7 @@ class TimesFMForecastService:
                     response = _run_worker({
                         'model_id': MODEL_ID, 'model_revision': MODEL_REVISION,
                         'context_length': settings.timesfm_context_length,
-                        'horizon': max(HORIZONS), 'batch_size': settings.timesfm_batch_size,
+                        'horizon': max(WORKER_HORIZONS), 'batch_size': settings.timesfm_batch_size,
                         'series': [{'symbol': s, 'values': windows[s]['values']} for s in missing],
                     })
                     worker_ms = (perf_counter() - started) * 1000

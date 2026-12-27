@@ -32,7 +32,8 @@ def test_latest_book_receivable_by_submit_beats_future_trade_and_rest(tmp_path):
     tape = ResearchTape(str(tmp_path))
     tape.start()
     for source, delay, price in [('H0STASP0', 0, 99), ('H0STASP0', .2, 101),
-                                 ('H0STCNT0', .5, 103), ('rest', 1, 104), ('H0STASP0', 2, 105)]:
+                                 ('H0STCNT0', .5, 103), ('rest', 1, 104), ('rest_book', 1.5, 104),
+                                 ('H0STASP0', 2, 105)]:
         tape.offer(dict(source=source, symbol='005930', observed_at=at, received_at=at+timedelta(seconds=delay),
                         ask=price, bid=price-1, bid_size=5, ask_size=10, price=price))
     # Both timestamps precede submission, but receipt predates the exchange clock.

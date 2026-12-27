@@ -60,6 +60,17 @@ def test_single_feedback_contract_matches_each_core_role(role):
     assert (feedback['symbol'], feedback['market_date']) == (SYMBOL, DAY.isoformat())
 
 
+@pytest.mark.parametrize(('role', 'sessions'), [('short-term-decider', 3), ('signal-decider', 5)])
+def test_krx_wait_example_has_an_evaluable_lane_horizon(role, sessions):
+    from types import SimpleNamespace
+
+    from app.orders.entry_expectancy_observations import holding_horizon_sessions
+
+    feedback = example(role)['items'][0]['feedback']
+    snapshot = SimpleNamespace(agent_name=role, response_payload=feedback)
+    assert holding_horizon_sessions(snapshot) == sessions
+
+
 def test_eod_prompt_and_schema_agree_on_the_readiness_contract():
     from app.agent_cli.runner import output_schema
 
@@ -337,6 +348,59 @@ def test_missing_financial_amounts_stay_unavailable_and_private_keys_stay_filter
     assert 'operating_income' not in facts and 'private-secret' not in prompt
 
 
+@pytest.mark.parametrize('role', ['short-term-decider', 'signal-decider'])
+@pytest.mark.parametrize('compressed', [False, True])
+def test_deciders_keep_numeric_breakout_levels_from_the_assigned_snapshot(monkeypatch, role, compressed):
+    monkeypatch.setattr(settings, 'openclaw_agent_max_prompt_chars', 35000)
+    signal = {
+        'symbol': SYMBOL, 'market_date': DAY.isoformat(),
+        'range': {'prior_20d_high': 8230, 'prior_20d_low': None, 'extra': 'private1'},
+        'moving_averages': {'ma_10': True, 'ma_20': 7750, 'ma_50': 7734.6, 'alignment': 'private2'},
+        'price_bar_context': {'noise': 'private3'},
+    }
+    snapshot = {
+        'symbol': SYMBOL, 'market_date': DAY.isoformat(), 'source': 'pykrx',
+        'close_price': 8320, 'volume': 1000, 'trend_state': 'uptrend', 'ma_alignment': 'bullish',
+        'breakout_20d': True, 'breakdown_20d': False, 'return_5d': 0, 'return_20d': -0.015,
+        'volume_ratio_20d': 1.8, 'atr_14': 212, 'atr_pct_14': 2.55, 'signal_payload': signal,
+    }
+    data = context() | {'role': role, 'symbol_day_context': {'technical_snapshot': snapshot}}
+    if compressed:
+        data['noise'] = 'x' * 90000
+    prompt = build_prompt(role, DAY, SYMBOL, data)
+    [item] = json.loads(prompt.split('Assigned batch payload:\n')[1])
+    technical = item['symbol_day_context']['technical_snapshot']
+    assert technical['breakout_20d'] is True
+    compressed_fields = technical.get('compressed_remaining_fields', {}).get('numeric_fields', {})
+    for key in ('return_5d', 'return_20d', 'volume_ratio_20d', 'atr_14', 'atr_pct_14'):
+        assert [block[key] for block in (technical, compressed_fields) if key in block] == [snapshot[key]]
+    assert technical['signal_payload'] == {
+        'range': {'prior_20d_high': 8230},
+        'moving_averages': {'ma_20': 7750, 'ma_50': 7734.6},
+    }
+    assert 'private' not in prompt and len(prompt) <= 35000
+
+
+@pytest.mark.parametrize('identity', [{'market_date': '2026-12-11'}, {'symbol': '005930'}])
+def test_decider_rejects_levels_from_a_different_snapshot(identity):
+    signal = {'symbol': SYMBOL, 'market_date': DAY.isoformat(), 'range': {'prior_20d_high': 8230}} | identity
+    data = context() | {'symbol_day_context': {'technical_snapshot': {'signal_payload': signal}}}
+    with pytest.raises(ValueError, match='Invalid or oversized KRX context'):
+        build_prompt('short-term-decider', DAY, SYMBOL, data)
+
+
+def test_decider_omits_unattributed_and_non_price_levels():
+    for signal in (
+        {'range': {'prior_20d_high': 8230}},
+        {'symbol': SYMBOL, 'market_date': DAY.isoformat(), 'range': {'prior_20d_high': 0},
+         'moving_averages': {'ma_20': -1, 'ma_50': '123'}},
+    ):
+        data = context() | {'symbol_day_context': {'technical_snapshot': {'signal_payload': signal}}}
+        prompt = build_prompt('signal-decider', DAY, SYMBOL, data)
+        [item] = json.loads(prompt.split('Assigned batch payload:\n')[1])
+        assert 'signal_payload' not in item['symbol_day_context']['technical_snapshot']
+
+
 def test_compressed_technical_prompt_keeps_the_inputs_used_to_confirm_a_breakout(monkeypatch):
     monkeypatch.setattr(settings, 'openclaw_agent_max_prompt_chars', 35000)
     relative = {
@@ -415,3 +479,22 @@ def test_deciders_accept_only_verified_reuse_of_unchanged_fundamentals(role):
     for field in ('role', 'symbol'):
         with pytest.raises(ValueError, match='Invalid or oversized'):
             prompt(evidence={k: v for k, v in summary.items() if k != field})
+
+
+def test_compact_decider_preserves_small_nested_measurements_without_a_larger_summary(monkeypatch):
+    monkeypatch.setattr(settings, 'openclaw_agent_max_prompt_chars', 35000)
+    role = 'short-term-decider'
+    small = {'trading_bars': 3, 'negative_return': -0.1, 'verified': False, 'missing': None, 'basis': 'close'}
+    data = context() | {
+        'role': role, 'noise': 'x' * 90000,
+        'symbol_day_context': {'technical_snapshot': {'series': {'recent': {
+            'sample': small, 'moves': [1, -2, 3, None, 0, 1], 'private': {'_hidden': 'private-field'}, 'long': {'excerpt': 'z' * 5000},
+        }}}},
+    }
+    prompt = build_prompt(role, DAY, SYMBOL, data)
+    [item] = json.loads(prompt.split('Assigned batch payload:\n')[1])
+    recent = item['symbol_day_context']['technical_snapshot']['series']['recent']
+    assert recent['sample'] == small
+    assert recent['moves'] == [1, -2, 3, None, 0, 1]
+    assert 'private-field' not in prompt and 'z' * 5000 not in prompt
+    assert recent['long']['compression'] == 'dict_summary_v1'

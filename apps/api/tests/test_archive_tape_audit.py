@@ -27,12 +27,14 @@ def test_no_orders_needed_to_distinguish_prints_books_and_rest(tmp_path, capsys)
     path = record(tmp_path, trade, dict(trade, volume=0),
                   book, dict(book, symbol='888888', received_at=AT + timedelta(seconds=3, microseconds=1)),
                   dict(book, ask=100), dict(book, bid_size=0),
+                  dict(book, source='rest_book', symbol='999999'),
+                  dict(book, source='rest', symbol='999999', observed_at=None),
                   dict(source='rest', symbol='999999', price=999))
     original = sha256(path.read_bytes()).digest()
     tape_audit.main(['--day', DAY.isoformat(), '--tape', str(tmp_path)])
     output = capsys.readouterr().out
     report = json.loads(output)
-    assert report['sources'] == {'H0STCNT0': 2, 'H0STASP0': 4, 'rest': 1}
+    assert report['sources'] == {'H0STCNT0': 2, 'H0STASP0': 4, 'rest': 2, 'rest_book': 1}
     assert report['prints'] == report['minute_bars'] == 1
     assert report['fresh_books'] == report['fresh_book_symbols'] == report['joint_symbols'] == 1
     assert all(symbol not in output for symbol in ('0123A0', '888888', '999999'))

@@ -1482,9 +1482,11 @@ class KISRealtimePriceService:
             ask = _parse_decimal(row.get('inter2_askp'))
             bid = _parse_decimal(row.get('inter2_bidp'))
             previous_close = _parse_decimal(row.get('inter2_prdy_clpr'))
-            if price is not None and price > 0:
+            if price is not None and price <= 0:
+                price = None
+            valid_book = ask is not None and bid is not None and 0 < bid <= ask
+            if price is not None:
                 change = price - previous_close if previous_close is not None and previous_close > 0 else None
-                valid_book = ask is not None and bid is not None and 0 < bid <= ask
                 with self._state_lock:
                     # REST snapshots have no exchange trade time and must never become execution ticks.
                     self._sampled_display_prices[symbol] = {
@@ -1500,11 +1502,13 @@ class KISRealtimePriceService:
                         'ask_price': _to_json_number(ask) if valid_book else None,
                     }
 
-                if self._research_tape is not None:
-                    self._offer_research(
-                        source='rest', symbol=symbol, received_at=received_at, observed_at=None,
-                        price=price, bid=bid if valid_book else None, ask=ask if valid_book else None,
-                    )
+            if self._research_tape is not None and (price is not None or valid_book):
+                # Keep the displayed quantities from this row, never total depth or a prior quote.
+                self._offer_research(
+                    source='rest', symbol=symbol, received_at=received_at, observed_at=None,
+                    price=price, bid=bid if valid_book else None, ask=ask if valid_book else None,
+                    bid_size=row.get('shnu_rsqn'), ask_size=row.get('seln_rsqn'),
+                )
 
             # Non-WAIT monitoring samples provide display prices, never passive execution evidence.
             if symbol not in wait_symbols:
@@ -1549,12 +1553,21 @@ class KISRealtimePriceService:
             or ask is None or bid is None or not 0 < bid <= ask
         ):
             return
+        bid_size_text = _normalize_text(book.get('bidp_rsqn1'))
+        if self._research_tape is not None:
+            self._offer_research(
+                source='rest_book', symbol=symbol, observed_at=as_of, received_at=received_at,
+                bid=bid, ask=ask, bid_size=bid_size_text, ask_size=size_text,
+                depth=[
+                    [book.get(f'{key}{level}') for key in ('askp', 'bidp', 'askp_rsqn', 'bidp_rsqn')]
+                    for level in range(1, 11)
+                ],
+            )
         await asyncio.to_thread(
             wait_price_observations.observe_ask,
             symbol, ask, int(size_text), price_as_of=as_of, received_at=received_at,
             source='kis_orderbook_rest_confirmed',
         )
-        bid_size_text = _normalize_text(book.get('bidp_rsqn1'))
         if bid_size_text.isascii() and bid_size_text.isdecimal():
             await asyncio.to_thread(
                 wait_price_observations.observe_bid,
