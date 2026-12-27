@@ -74,12 +74,23 @@ def portfolio_risk_headroom(
             if not isinstance(family, dict):
                 raise ValueError('quantity_portfolio_inventory_unproven')
             key = family.get('entry_family_key')
-            units, stop = _whole(family.get('held_quantity')), _decimal(family.get('stop_loss_price'))
-            if not isinstance(key, str) or not key or key in seen_families or units is None or units <= 0 or stop is None or stop <= 0:
+            units = _whole(family.get('held_quantity'))
+            if not isinstance(key, str) or not key or key in seen_families or units is None or units <= 0:
                 raise ValueError('quantity_portfolio_inventory_unproven')
+            if family.get('risk_basis') == 'quarantined_full_mark':
+                # A legacy buy fence cannot prove a protective sell will execute.
+                protective = _decimal(family.get('protective_stop_price'))
+                if family.get('stop_loss_price') is not None or protective is None or protective <= 0:
+                    raise ValueError('quantity_portfolio_inventory_unproven')
+                downside = mark
+            else:
+                stop = _decimal(family.get('stop_loss_price'))
+                if 'risk_basis' in family or 'protective_stop_price' in family or stop is None or stop <= 0:
+                    raise ValueError('quantity_portfolio_inventory_unproven')
+                downside = max(mark - stop, Decimal(0))
             seen_families.add(key)
             covered += units
-            held_risk += units * (max(mark - stop, Decimal(0)) + mark * cost_rate)
+            held_risk += units * (downside + mark * cost_rate)
         if covered != quantity:
             raise ValueError('quantity_portfolio_inventory_mismatch')
     if seen_symbols != set(broker):

@@ -58,10 +58,10 @@ def uses_individual_wait_score(selection: dict[str, Any]) -> bool:
 
 def _score_individual_wait(
     result: dict[str, Any], *, model: Decimal, entry: Decimal, target: Decimal,
-    stop: Decimal, expected_return_pct: Any,
+    stop: Decimal, expected_return_pct: Any, cost_bps: Any,
 ) -> dict[str, Any]:
     """Rank conditional payoffs. Model conviction is a weight, not a measured probability."""
-    cost_bps = finite_float(settings.signal_decider_next_open_non_spread_round_trip_cost_bps)
+    cost_bps = finite_float(cost_bps)
     if cost_bps is None or cost_bps < 0:
         result['reason'] = 'invalid_entry_cost'
         return result
@@ -89,7 +89,7 @@ def _score_individual_wait(
     return result
 
 
-def resolve_snapshot_entry_selection(snapshot: Any) -> dict[str, Any]:
+def resolve_snapshot_entry_selection(snapshot: Any, *, frozen_cost_bps: Any = None) -> dict[str, Any]:
     """Derive a reproducible selection utility without changing a stored decision.
 
     Reuse the same snapshot geometry and action adapters used by the planner.
@@ -180,6 +180,8 @@ def resolve_snapshot_entry_selection(snapshot: Any) -> dict[str, Any]:
         result['price_condition_matched'] = price_match
         return _score_individual_wait(
             result, model=Decimal(str(model_score)), entry=worst_entry, target=target, stop=stop,
+            cost_bps=(settings.signal_decider_next_open_non_spread_round_trip_cost_bps
+                      if frozen_cost_bps is None else frozen_cost_bps),
             expected_return_pct=getattr(snapshot, 'expected_return_pct', None),
         )
     if not matched:

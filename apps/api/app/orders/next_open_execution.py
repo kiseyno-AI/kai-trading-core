@@ -123,6 +123,8 @@ from app.market_data_store import (
 )
 from app.orders.account_scope import parse_kis_account_reference
 from app.orders.buy_authority_contract import OBSERVED_ONLY_MARKET_POLICY
+from app.orders.signal_entry_policy import MODEL as SIGNAL_REBOUND_MODEL, signal_policy
+from app.orders.signal_rebound import load_signal_edges
 from app.orders.entry_pattern_entry_score import (
     ENTRY_SELECTION_POLICY_FINGERPRINT, resolve_snapshot_entry_selection, uses_individual_wait_score,
 )
@@ -3370,6 +3372,7 @@ def _next_open_policy_fingerprint(account_targets: Sequence[NextOpenAccountTarge
         'next_open_execution_enabled': bool(settings.signal_decider_next_open_enabled),
         'execution_cost_evidence_policy_version': NEXT_OPEN_COST_EVIDENCE_POLICY_VERSION,
         'entry_selection_policy_fingerprint': ENTRY_SELECTION_POLICY_FINGERPRINT,
+        **({'signal_watch_policy': SIGNAL_REBOUND_MODEL} if settings.signal_rebound_enabled else {}),
         'trigger_contract_return_policy_version': 'pattern_wait_contract_return_v1',
         'non_spread_round_trip_cost_bps': _decimal_to_text(
             _to_decimal(settings.signal_decider_next_open_non_spread_round_trip_cost_bps)
@@ -4937,6 +4940,15 @@ class SignalDeciderNextOpenExecutionService:
             **signal_candidate_enrichment_by_symbol,
             **short_term_candidate_enrichment_by_symbol,
         }
+        # Load matured outcomes once per batch, before locking or sampling live authority.
+        signal_edges = {}
+        if (settings.signal_rebound_enabled and _exec_agent_sizing_dispatch_enabled()
+                and any(_is_signal_trigger_entry_snapshot(s) for s in snapshots)):
+            try:
+                signal_edges = load_signal_edges(as_of=_utcnow(), target_trade_date=resolved_target_date)
+            except Exception as exc:
+                logger.warning('Signal WAIT evidence unavailable (%s)', type(exc).__name__)
+
         # Source validation and enrichment repair can take longer than the live
         # snapshot freshness window. Refresh and sample live authority only
         # after that expensive pre-lock work, then bind the same generation
@@ -5627,6 +5639,8 @@ class SignalDeciderNextOpenExecutionService:
                         enrichment_preflight=enrichment_preflight,
                         candidate_enrichment=candidate_enrichment_by_symbol.get(snapshot.symbol),
                         agent_context_completeness=candidate_agent_context,
+                        signal_edge=signal_edges.get(snapshot.id),
+                        entry_session=resolved_target_date,
                     )
                     validation['decision_authority'] = (
                         _decision_authority_context(
@@ -8871,6 +8885,8 @@ class SignalDeciderNextOpenExecutionService:
         enrichment_preflight: dict[str, Any] | None = None,
         candidate_enrichment: dict[str, Any] | None = None,
         agent_context_completeness: dict[str, Any] | None = None,
+        signal_edge: dict | None = None,
+        entry_session: date | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         decision_agent_name = _snapshot_agent_name(snapshot)
         response_payload = _snapshot_response_payload(snapshot)
@@ -8992,12 +9008,19 @@ class SignalDeciderNextOpenExecutionService:
             confidence_score is None or min_confidence_threshold is None
             or confidence_score < min_confidence_threshold
         )
+        rebound = None
+        if settings.signal_rebound_enabled and signal_trigger_entry and raw_signal_action == 'wait' and entry_session:
+            rebound = signal_policy(snapshot, entry_selection, target_date=entry_session, edge=signal_edge)
+            if not below_floor and entry_selection.get('trigger_direction') == 'at_or_below' and (
+                _exec_agent_sizing_dispatch_enabled() and not rebound
+            ):
+                blocking_reasons.append(_reason('signal_rebound_unverified', 'Missing frozen signal watch inputs.'))
         if entry_selection['applied'] and not selection_ready:
             blocking_reasons.append(_reason(
                 entry_selection.get('reason') or 'entry_pattern_unavailable',
                 'The trigger-WAIT plan has no usable entry selection. See entry_selection.reason.',
             ))
-        elif below_floor:
+        elif below_floor and (not rebound or rebound['reason'] != 'positive_net'):
             blocking_reasons.append(
                 _reason(
                     'confidence_below_threshold',
@@ -9509,7 +9532,10 @@ class SignalDeciderNextOpenExecutionService:
                     for block in performance_blocks:
                         code = block.get('code')
                         if code == 'performance_adjusted_confidence_below_threshold' and below_floor:
-                            continue  # Already explained above. Preserve the nested evidence.
+                            # The net exception replaces only the standard 6 point gate.
+                            adjusted = _to_decimal(block.get('adjusted_min_confidence_score_10'))
+                            if not rebound or adjusted == min_confidence_threshold:
+                                continue
                         if (
                             dispatches_to_exec and selection_ready
                             and code in {'reward_risk_ratio_below_threshold',
@@ -9569,6 +9595,7 @@ class SignalDeciderNextOpenExecutionService:
             )
             existing_block_codes.add(code)
         validation_payload = {
+            **({'signal_rebound': rebound} if rebound else {}),
             'entry_selection': entry_selection,
             'blocking_reasons': blocking_reasons,
             'warnings': warnings,

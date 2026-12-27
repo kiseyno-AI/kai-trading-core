@@ -479,3 +479,70 @@ def test_maximum_score_and_upside_cannot_relax_exposure_or_risk(role, stop, maxi
     assert row['target_quantity'] == maximum
     assert row['target_quantity'] * 100 <= 30_000
     assert row['target_quantity'] * (100 - int(stop)) <= 1_500
+
+
+def signal_candidate():
+    return candidate(
+        1, '005930', decision_snapshot_id=42, entry_score_10=4.5,
+        entry_expectancy_eligible=True, holding_horizon_sessions=5,
+        signal_rebound={
+            'model': 'signal_rebound_v1', 'atr': '8', 'reason': 'positive_net',
+            'edge': {
+                'score': 4.5, 'symbol': '005930', 'snapshot_id': 42,
+                'trigger': 100, 'chase_limit': 100, 'target': 130, 'stop': 95,
+                'net_pct': 0.2, 'cost_bps': 51, 'source_dates': 3, 'holding_sessions': 5,
+            },
+        },
+    )
+
+
+def test_positive_net_signal_keeps_real_weight_and_all_risk_limits():
+    row = signal_candidate()
+    result, = calculate_core_quantity_targets(
+        [row], account_equity_krw='100000', available_cash_krw='10000',
+        available_portfolio_risk_krw=55, min_entry_score_10=6,
+    )
+    assert result['target_quantity'] == 10  # 55 KRW / (5 KRW stop + 0.5 KRW costs)
+    assert Decimal(result['audit']['allocation_weight']) == Decimal('0.45') * Decimal('29.5') / 5
+    assert result['audit']['signal_rebound'] == row['signal_rebound']
+
+
+@pytest.mark.parametrize('changes', [
+    {'decision_agent_name': 'short-term-decider'}, {'entry_expectancy_eligible': False},
+    {'holding_horizon_sessions': 3}, {'decision_snapshot_id': 99}, {'symbol': '000660'},
+    {'entry_score_10': 4.6}, {'entry_score_10': 0}, {'trigger_price': 99}, {'chase_limit_price': 101},
+    {'stop_loss_price': 96}, {'target_price': 131}, {'signal_rebound': None},
+])
+def test_positive_net_signal_cannot_transfer_to_a_different_source_or_contract(changes):
+    row = signal_candidate() | changes
+    result, = calculate_core_quantity_targets(
+        [row], account_equity_krw='100000', available_cash_krw='10000',
+    )
+    assert result['target_quantity'] == 0
+    assert 'observation_only_confidence' in result['audit']['reasons']
+
+
+@pytest.mark.parametrize('changes', [
+    {'net_pct': -0.01}, {'net_pct': 0}, {'net_pct': 'NaN'}, {'net_pct': True},
+    {'source_dates': 2}, {'cost_bps': 49}, {'cost_bps': None},
+])
+def test_positive_net_signal_rejects_inadequate_evidence(changes):
+    row = signal_candidate()
+    row['signal_rebound']['edge'].update(changes)
+    result, = calculate_core_quantity_targets(
+        [row], account_equity_krw='100000', available_cash_krw='10000',
+    )
+    assert result['target_quantity'] == 0
+    assert 'observation_only_confidence' in result['audit']['reasons']
+
+
+@pytest.mark.parametrize('limits', [
+    {'min_entry_score_10': 7}, {'round_trip_cost_bps': 52}, {'available_portfolio_risk_krw': 0},
+])
+def test_positive_net_signal_cannot_override_tighter_limits_or_reduce_existing_fills(limits):
+    row = signal_candidate() | {'filled_quantity': 3}
+    result, = calculate_core_quantity_targets(
+        [row], account_equity_krw='100000', available_cash_krw='10000', **limits,
+    )
+    assert result['target_quantity'] == 3
+    assert result['additional_buy_quantity'] == 0

@@ -75,6 +75,11 @@ authority only and retries after the 300-second event debounce. Do not bypass
 the evidence check or rerun agents. Fill/cancel changes and changes to another
 cohort's conditional BUY allowance or risk prices trigger bounded quantity
 refreshes; price ticks and own ACK timestamps do not.
+For a reconciled legacy buy fenced only after a proven fill, Exec may return
+`risk_basis=quarantined_full_mark` with a null `stop_loss_price` and the
+verified monitor level in `protective_stop_price`. Reserve the entire current
+broker mark plus costs. Never infer sell authority from that monitor or restore
+a quarantined buy. Older Core releases reject the null stop and freeze increases.
 Core and Exec evidence must use synchronized UTC clocks: future timestamps or
 evidence older than 300 seconds are rejected rather than treated as risk-free.
 
@@ -1570,3 +1575,27 @@ add the separate private key file with `--fsc-credentials`. Store the decoded
 portal key. HTTPX encodes the query parameter once. Check source_day,
 observed_at and review counts under each fsc-* directory. Remove the option
 to stop these reads without changing Core, broker or KRX access.
+
+### KRX signal rebound entry
+
+Enable SIGNAL_REBOUND_ENABLED only after the KIS Exec revision supports
+signal_rebound_v1 and KAI_EXEC_KRX_WATCH_REBOUND_ENABLED is true. Regenerate
+the next-open plan from the completed snapshots without forcing enrichment
+or running agents. The flag participates in the preopen policy fingerprint.
+
+Only signal-decider trigger WAIT plans with a dated ATR14 and at-or-below
+entry qualify. The ordinary score remains unchanged. At the standard 6-point
+floor a positive five-session forecast can independently qualify. It uses
+completed same-score-band outcomes available at publication, a 48-calendar-day
+lookback, equal date weights, at least three entered dates and ten neutral
+prior dates. The fee, tax and slippage floor is 50.57756 bps. Missing evidence
+does not authorize an exception. Other blocks and account limits still apply.
+
+The original plan and each quantity revision carry the same rule. The fifth
+KRX session includes the entry session. The close request starts 11 minutes
+before the scheduled close, before the single-price auction. Exec checks the
+live spread and binding again. A watch is not an order or a guaranteed fill.
+
+Disable this flag to stop creating new rules. For already delegated authority
+use Exec controls or scoped revocation, retaining the release that understands
+the audited exits until every affected position is closed.

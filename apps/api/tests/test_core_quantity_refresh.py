@@ -1668,3 +1668,102 @@ def test_floor_change_after_failed_dispatch_requires_definitive_nonacceptance(mo
         assert updated['initial_policy']['target_quantity'] > 0
         assert updated['retired_initial_policies']
         assert row.submission_payload['exec_dispatch']['plan_id'] == 'old-attempt'
+
+
+@pytest.mark.parametrize('change', ['none', 'raise_floor', 'raise_cost', 'disable_admission', 'score_floor'])
+def test_frozen_rebound_must_match_initial_current_and_pending_quantity_evidence(persisted_runtime, monkeypatch, change):
+    integration, accounts, accept = persisted_runtime
+    service = CoreQuantityRefreshService(integration, accounts)
+    now = accounts.now = NOW.replace(month=12, day=21)
+    source = snapshot()
+    source.symbol = '005930'
+    source.market_date = date(2026, 12, 18)
+    source.decision_action = source.next_day_open_action = 'wait'
+    source.entry_price_basis = 'trigger_limit'
+    source.confidence_score_10 = 4.5
+    source.suggested_holding_period = '5 trading days'
+    source.request_payload = {'symbol_day_context': {
+        'market': 'KOSPI',
+        'price_context': {'trade_date': '2026-12-18', 'open_price': 97, 'close_price': 101},
+        'technical_snapshot': {'symbol': '005930', 'market_date': '2026-12-18', 'atr_14': 8},
+    }}
+    monkeypatch.setattr(core_quantity_refresh.settings, 'signal_rebound_enabled', True)
+    monkeypatch.setattr(core_quantity_refresh.settings, 'signal_decider_exec_integration_mode', 'dispatch')
+    monkeypatch.setattr(integration, '_load_snapshots', lambda rows: {1: source})
+    policy = {
+        'model': 'signal_rebound_v1', 'atr': '8.0', 'reason': 'positive_net',
+        'edge': {
+            'snapshot_id': source.id, 'score': 4.5, 'symbol': source.symbol,
+            'trigger': 100, 'chase_limit': 100, 'stop': 95, 'target': 130,
+            'net_pct': 0.3, 'cost_bps': 51, 'source_dates': 5, 'holding_sessions': 5,
+            'source_day': '2026-12-18', 'entry_session': '2026-12-21',
+        },
+    }
+    if change == 'score_floor':
+        source.confidence_score_10 = 7
+        policy = {'model': 'signal_rebound_v1', 'atr': '8.0', 'reason': 'score'}
+    with core_quantity_refresh.session_scope() as db:
+        row = db.get(SignalDeciderExecutionPlanItem, 1)
+        row.target_trade_date = now.date()
+        row.source_market_date = source.market_date
+        row.validation_payload = {
+            'entry_selection': core_quantity_refresh.resolve_snapshot_entry_selection(source),
+            'signal_rebound': copy.deepcopy(policy),
+        }
+    rows = integration._load_next_open_rows(target_trade_date=now.date())
+    result = asyncio.run(service.prepare_initial(rows, {1: source}, now=now))
+    assert result['prepared_count'] == 1
+    initial = rows[0].submission_payload['core_quantity_sizing']['initial_policy']
+    assert initial['target_quantity'] > 0
+    assert initial['sizing_inputs']['signal_rebound'] == policy
+    accept()
+    if change in {'raise_floor', 'score_floor'}:
+        monkeypatch.setattr(core_quantity_refresh.settings, 'signal_decider_next_open_min_confidence_score_10', 8)
+    if change == 'raise_cost':
+        monkeypatch.setattr(core_quantity_refresh.settings, 'signal_decider_next_open_non_spread_round_trip_cost_bps', 60)
+    if change == 'disable_admission':
+        monkeypatch.setattr(core_quantity_refresh.settings, 'signal_rebound_enabled', False)
+    accounts.now = now + timedelta(hours=2)
+    result = asyncio.run(service.refresh_if_due(now.date(), now=accounts.now))
+    assert result['updated_count'] == 1
+    request = integration.client.calls[0]['items'][0]
+    assert request['revision'] == 2
+    assert request['sizing_inputs']['signal_rebound'] == policy
+    if change in {'raise_floor', 'raise_cost', 'score_floor'}:
+        # This fixture already filled 20. A revision can withdraw the remainder only.
+        assert request['target_quantity'] == 20
+    row = integration._load_next_open_rows(target_trade_date=now.date())[0]
+    state = row.submission_payload['core_quantity_sizing']
+    state['pending_request'] = copy.deepcopy(request)
+    for key in ('initial_policy', 'policy', 'pending_request'):
+        with patch.dict(state[key]['sizing_inputs'], signal_rebound=None):
+            assert not service.policy_matches_source(row, source)
+    assert service.policy_matches_source(row, source)
+    source.request_payload['symbol_day_context']['technical_snapshot']['atr_14'] = 9
+    assert not service.policy_matches_source(row, source)
+
+
+@pytest.mark.parametrize('conflict', [None, 'missing_basis', 'conflicting_stop', 'unknown_basis'])
+def test_quarantined_buy_reserves_full_mark_plus_costs(conflict):
+    from app.orders.core_portfolio_risk import portfolio_risk_headroom
+
+    evidence = runtime_snapshot()['core_quantity_account']['portfolio_risk']
+    family = {'entry_family_key': 'old', 'held_quantity': 1, 'risk_basis': 'quarantined_full_mark',
+              'stop_loss_price': None, 'protective_stop_price': '90'}
+    if conflict == 'missing_basis':
+        family.pop('risk_basis')
+    elif conflict == 'conflicting_stop':
+        family['stop_loss_price'] = '90'
+    elif conflict == 'unknown_basis':
+        family['risk_basis'] = 'ignored'
+    evidence['positions'] = [{'symbol': '000660', 'quantity': 1, 'families': [family]}]
+    kwargs = dict(
+        account_reference=evidence['account_reference'], current_entries={}, known_entries={},
+        positions=[{'symbol': '000660', 'quantity': 1, 'market_value': '100'}],
+        equity=Decimal('10000'), risk_fraction=Decimal('0.015'), cost_rate=Decimal('0.005'), now=NOW,
+    )
+    if conflict:
+        with pytest.raises(ValueError, match='inventory_unproven'):
+            portfolio_risk_headroom(evidence, **kwargs)
+        return
+    assert portfolio_risk_headroom(evidence, **kwargs)['available_risk_krw'] == Decimal('49.50')

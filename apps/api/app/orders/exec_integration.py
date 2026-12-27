@@ -10615,6 +10615,19 @@ class SignalDeciderExecIntegrationService:
                 quantity_policy = CoreQuantityPolicy.model_validate(
                     quantity_state['initial_policy'],
                 ).model_dump(mode='json')
+            if 'signal_rebound' in validation:
+                from app.orders.signal_entry_policy import signal_close_exit_at
+
+                rebound = (quantity_policy.get('sizing_inputs') or {}).get('signal_rebound')
+                if (quantity_policy.get('type') != 'core_sized' or not isinstance(rebound, dict)
+                        or row_decision_agent_name != SIGNAL_DECIDER_AGENT_NAME
+                        or rebound != validation['signal_rebound']):
+                    raise SignalDeciderExecPayloadContractError('signal_rebound_quantity_required')
+                entry_common_risk_context['max_holding_close_policy'] = {
+                    'enabled': True, 'type': 'signal_rebound_v1', 'intent': 'max_holding_close_sell',
+                    'max_holding_trading_sessions': 5,
+                    'close_exit_at': signal_close_exit_at(row.target_trade_date),
+                }
             entry_risk_context = _bounded_dispatch_object(
                 {
                     **entry_common_risk_context,
@@ -10665,6 +10678,7 @@ class SignalDeciderExecIntegrationService:
                     'entry_execution_mode',
                     'trigger_direction',
                     'entry_selection',
+                    'max_holding_close_policy',
                     'delegated_gate_codes',
                     'delegated_gate_confirmation_required',
                     'delegated_gates',
@@ -10694,6 +10708,7 @@ class SignalDeciderExecIntegrationService:
                 ),
                 preserve_bounded_keys=(
                     'entry_selection',
+                    'max_holding_close_policy',
                     'flow_short_sector_context',
                     'data_quality_warnings',
                 ),
