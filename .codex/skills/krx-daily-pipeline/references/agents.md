@@ -4,6 +4,8 @@ Source paths are under `apps/api/app/`. News, macro and intraday snapshots are o
 
 ## 21. external_news_collect
 
+Check the independent `external_news/session_capture.py` nightly receipt when the main pass stalls. Search success, articles published on the session date, and articles available at the decision cutoff are three different counts. A supplemental search does not attest to stage completion or authorize another model call.
+
 - **Input and output** — Strategy-eligible candidate scope and provider search results. Persists `external_news_items` and `external_news_item_symbols` as observed evidence.
 - **Completion and blocking** — A successful search with no recent article is terminal collection for that symbol. Keep no-result, stale and failed requests distinct. Optional provider degradation can finish without usable news. A provider/search failure does not prove there was no relevant news.
 - **Trace** — `external_news/service.py::collect_for_agent_feedback_candidates`, `GET /external/news/health` and `GET /external/news`.

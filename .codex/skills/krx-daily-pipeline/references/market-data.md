@@ -16,7 +16,7 @@ The source paths in this reference are under `apps/api/app/`. The numbered order
 
 ## 3. price_collection
 
-- **Input and output** — Date-bound symbol membership and PyKRX prices. From 2026-09-14 require the KRX market frame for KOSPI/KOSDAQ regular OHLC, with same-day capitalization proof. Volume and cash cover all trades. A late J quote and a per-symbol chart can both reflect evening trades. Publishes `daily_price_bars` and a linked `eod_collection_runs` outcome.
+- **Input and output** — Date-bound symbol membership and PyKRX prices. For full daily runs, confirm neither the roster nor a per-market source uses KIS master fallback, and compare canonical stock codes against the verified market frames even when counts agree. From 2026-09-14 require the KRX market frame for KOSPI/KOSDAQ regular OHLC, with same-day capitalization proof. Volume and cash cover all trades. A late J quote and a per-symbol chart can both reflect evening trades. Publishes `daily_price_bars` and a linked `eod_collection_runs` outcome.
 - **Completion and blocking** — The exact-date persisted bar is required for the price-backed symbol scope. Missing/invalid date bars and write errors are real retry debt. Preserve exact successful symbols when partial progression is authorized. An unexpected symbol, wrong date or missing market membership proof cannot substitute for a valid bar.
 - **Trace** — `eod/pykrx_pipeline_runner.py::run_market_data_pipeline` and `eod/pykrx_backfill.py`. Inspect `GET /eod/pipeline/status` and the price/downstream retry partition on the linked run.
 

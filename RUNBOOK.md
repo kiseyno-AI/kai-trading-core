@@ -951,6 +951,11 @@ elapsed time. These are forecast diagnostics, not parent-stage success counts.
 
 ## External-news point-in-time integrity
 
+- The regular candidate pass stays in the daily pipeline. A separate stock-news job checks every three minutes from 22:30 KST through 03:59 for that single KRX session, even while price collection is waiting. It defers to a running or completed whole-session search. A targeted manual run cannot certify the full roster.
+- Before risk and factor inputs are ready, it can use the last successful scheduled roster within seven days as search terms only. Once those inputs are available it checks the session's own candidates, skipping successful searches including genuine empty responses. It accepts articles published on the target date, keeps actual collection and association times, and never runs feedback, changes an order or marks a blocked stage successful. Migration `20261228_0096` records the source of each new symbol association. Daily counts exclude `stock_news_observation` even for a shared article. Older associations use the original article source.
+- Inspect `apps/api/var/stock-news/YYYY-MM-DD.json` for the scope, attempts and successful searches. Each pass is bounded to 50 symbols, with a maximum of three attempts per symbol per scope and a stop after three consecutive circuit openings per scope. Confirming the session roster resets the failure budgets once and retains successful observations. A previous roster is provisional. If prerequisites never become available, it cannot establish coverage of newly eligible names.
+
+
 - Apply migrations through `20260906_0079` with `python3.11 -m alembic upgrade head` before collecting or reading external news. Revision `0078` adds article-to-symbol associations; `0079` adds append-only classifier versions.
 - Article rows are immutable; repeated provider IDs or URLs may add an idempotent row in `external_news_item_symbols` but must not rewrite title, payload, `published_at`, or `collected_at`.
 - Historical symbol reads require the article observation, its `associated_at`, and the selected classifier version's `classified_at` to be earlier than the exclusive knowledge cutoff.
@@ -1187,7 +1192,8 @@ Local overrides:
 
 - Set `EOD_AUTO_PYKRX_ENABLED=false` in `apps/api/.env` to disable the recurring scheduler.
 - Automatic collection defaults to `EOD_AUTO_PYKRX_MARKETS=KOSPI,KOSDAQ`. Add `KONEX` only after verifying that the provider returns a complete KONEX universe for the target session; an incomplete requested market fails closed instead of silently shrinking the universe.
-- An incomplete-universe preflight failure enters exponential backoff for the same market date and exact market configuration (30, 60, 120, then at most 240 minutes). This prevents one-minute retry storms while still allowing same-day recovery when the provider feed returns. A successful run, the next market date, or a changed `EOD_AUTO_PYKRX_MARKETS` value clears the backoff.
+- Full daily scheduled and explicit price runs require the exact session KRX roster. Current KIS master substitutions do not establish ranking, historical recovery or coverage authority. Missing session evidence and verified listings outside the roster defer full daily price admission before the run starts.
+- An incomplete-universe preflight failure outside that daily gate enters exponential backoff for the same market date and exact market configuration (30, 60, 120, then at most 240 minutes). This prevents one-minute retry storms while still allowing same-day recovery when the provider feed returns. A successful run, the next market date, or a changed `EOD_AUTO_PYKRX_MARKETS` value clears the backoff.
 - Tune `EOD_AUTO_PYKRX_AFTER_CLOSE_MINUTES`, `EOD_AUTO_PYKRX_POLL_SECONDS`, `EOD_AUTO_PYKRX_MARKETS`, `EOD_AUTO_PYKRX_REFRESH_UNIVERSE`, `EOD_AUTO_PYKRX_STALE_RUN_MINUTES`, and `EOD_PYKRX_REQUEST_TIMEOUT_SECONDS` in `apps/api/.env`, then restart the API.
 - Tune `DART_FUNDAMENTALS_DAILY_MISSING_SYMBOL_PROBE_LIMIT` to bound the rotating daily check of active symbols that still have no stored fundamentals (`0` disables that probe; default `500`, the maximum, so every no-fundamentals symbol — about 140 on 2026-11-06 — is checked daily; a lower limit leaves a rotating handful as retry debt and keeps the DART stage partial). This does not enable the separate full initial-backfill path.
 - Tune `DART_FUNDAMENTALS_DAILY_STALE_DRAIN_LIMIT` (default `100`, max `500`, `0` restores the old behavior) to bound how many symbols whose last resolved receipt is older than `DART_FUNDAMENTALS_DAILY_INCREMENTAL_LOOKBACK_DAYS` are re-checked per daily run. Before this, such a symbol was reported as `stale_incremental_backfill_deferred` every day and only a manual backfill could recover it, so one missed stretch (an outage, a quota day) permanently shrank the DART-dependent factor cohort. Drained symbols are checked from their real gap start (not the lookback floor) and chosen by the same deterministic rotation as the missing-symbol probe, so every stale symbol is revisited within `ceil(candidates / limit)` days even if some never gain a newer filing. The run metadata records `bounded_stale_drain_limit`, `bounded_stale_drain_candidate_count` and `bounded_stale_drain_sample`.
@@ -1260,10 +1266,31 @@ classifying that condition as a price defect.
 
 ## Daily candle admission and historical inputs
 
-Reject malformed daily OHLCV before publication. Both scheduled and
-explicit daily runs can use the exact-session market frame once per
-market if the direct candle fails. Only unresolved symbols remain in
-price retry debt. A multi-date write is atomic for one symbol. Silently
+From 2026-09-14, scheduled and explicit KOSPI/KOSDAQ collections
+check the required market frames before creating the price run or
+publishing a refreshed universe. A verified frame is reused within
+the run. A transient market failure gets one additional attempt. An
+unavailable exchange stays in the exact retry scope if another market
+can publish. Older sessions retain the exact-date chart fallback.
+
+Before each authenticated price or enrichment call, PyKRX checks the
+local session and signs in only when the session is missing or due for
+renewal. The call reuses that session. Cache hits, anonymous reads and
+KRX OPEN API key requests do not trigger this preflight.
+
+If the shared PyKRX login fails, the scheduler reports
+`waiting / krx_session_unavailable`. If no required market has a
+usable response it reports `waiting / krx_market_data_unavailable`.
+Check `preflight_retry_not_before` and the provider log. A session
+failure suppresses login probes for five minutes within the process.
+A scheduler tick after the deadline checks the inputs again. This
+wait consumes no price run or numeric recovery attempt. A KIS master
+list cannot replace authentication or prove a closing price. An explicit
+stage request records the wait and returns the provider error to its caller.
+Only the scheduler automatically checks again. Never force agent replays
+to clear a provider wait.
+
+Reject malformed daily OHLCV before publication. A multi-date write is atomic for one symbol. Silently
 skipping a broken date would make a partial history look complete.
 Use the symbol and date in the rejection to target the retry. Missing
 KIS chart fields must not be coerced into zero values.
@@ -1274,7 +1301,7 @@ liquidity. Keep the provider and collection trigger accurate during
 manual repair. Never estimate a provider cash value from price times
 volume or accept positional fields without checking their names.
 
-For both daily price paths, keep the per-symbol prices and volume.
+For both daily price paths, keep prices and volume from the same candle.
 Use the candle's own positive cash total when it falls within low × volume
 through high × volume, inclusive. A market-wide amount can fill a gap
 only for the same symbol, date and volume within those bounds. If that

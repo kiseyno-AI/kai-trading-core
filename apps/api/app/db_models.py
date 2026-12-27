@@ -229,6 +229,8 @@ class ExternalNewsItemSymbol(Base):
         ForeignKey('symbols.id', ondelete='CASCADE'),
         nullable=False,
     )
+    # Legacy rows use the immutable article's original source.
+    source: Mapped[str | None] = mapped_column(String(64), nullable=True)
     associated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

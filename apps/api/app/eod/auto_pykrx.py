@@ -12,6 +12,7 @@ from time import monotonic
 from app.core.settings import settings
 from app.eod.historical_recovery import run_historical_recovery
 from app.eod.pykrx_backfill import DEFAULT_MARKETS, PYKRX_BACKFILL_SERVICE
+from app.eod.pykrx_import import PykrxMarketUnavailable
 from app.eod.pykrx_pipeline_support import (
     build_daily_skip_result,
     compact_daily_pipeline_result,
@@ -139,6 +140,7 @@ class AutoPykrxEODState:
     preflight_failure_market_date: str | None = None
     preflight_failure_markets: tuple[str, ...] = ()
     preflight_failure_count: int = 0
+    preflight_wait_reason: str | None = None
     preflight_retry_not_before: datetime | None = None
 
     def snapshot(self) -> dict:
@@ -521,8 +523,12 @@ class AutoPykrxEODScheduler:
             and self._state.preflight_retry_not_before is not None
             and datetime.now(timezone.utc) < self._state.preflight_retry_not_before
         ):
-            self._state.last_status = 'blocked'
-            self._state.last_reason = 'incomplete_universe_preflight_backoff'
+            if self._state.preflight_wait_reason:
+                self._state.last_status = 'waiting'
+                self._state.last_reason = self._state.preflight_wait_reason
+            else:
+                self._state.last_status = 'blocked'
+                self._state.last_reason = 'incomplete_universe_preflight_backoff'
             return (
                 RecoveryOnlyScheduleDisposition.DUE_BLOCKED
                 if recovery_only
@@ -620,6 +626,18 @@ class AutoPykrxEODScheduler:
                 'already_completed', 'already_completed_with_errors',
             }:
                 self._start_history_if_idle(market_date)
+        except PykrxMarketUnavailable as exc:
+            logger.warning('Deferring KRX daily start for %s: %s', market_date, exc)
+            self._state.preflight_failure_market_date = market_date
+            self._state.preflight_failure_markets = resolved_markets
+            self._state.preflight_wait_reason = exc.reason
+            self._state.preflight_retry_not_before = datetime.now(timezone.utc) + timedelta(seconds=exc.retry_seconds)
+            self._state.last_status = 'waiting'
+            self._state.last_reason = exc.reason
+            self._state.last_result = {
+                'status': 'waiting', 'reason': exc.reason, 'error': str(exc),
+                'retry_not_before': self._state.preflight_retry_not_before.isoformat(),
+            }
         except Exception as exc:
             logger.exception('Automatic pykrx EOD scheduler failed for %s: %s', market_date, exc)
             error_message = str(exc)
@@ -636,6 +654,7 @@ class AutoPykrxEODScheduler:
                 )
                 self._state.preflight_failure_market_date = market_date
                 self._state.preflight_failure_markets = resolved_markets
+                self._state.preflight_wait_reason = None
                 self._state.preflight_failure_count = failure_count
                 self._state.preflight_retry_not_before = (
                     datetime.now(timezone.utc) + timedelta(minutes=retry_minutes)
@@ -662,6 +681,7 @@ class AutoPykrxEODScheduler:
         self._state.preflight_failure_market_date = None
         self._state.preflight_failure_markets = ()
         self._state.preflight_failure_count = 0
+        self._state.preflight_wait_reason = None
         self._state.preflight_retry_not_before = None
 
 

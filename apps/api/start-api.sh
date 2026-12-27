@@ -86,7 +86,8 @@ is_truthy() {
 }
 
 NEEDS_BOOTSTRAP=0
-if ! "$PYTHON_BIN" - <<'PYCODE' >/dev/null 2>&1
+# PyKRX logs in on import. The dependency probe cannot share a session with the API.
+if ! KRX_ID= KRX_PW= "$PYTHON_BIN" - <<'PYCODE' >/dev/null 2>&1
 import fastapi, uvicorn, httpx, pydantic_settings, sqlalchemy, psycopg, alembic, pykrx
 PYCODE
 then

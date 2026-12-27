@@ -61,6 +61,7 @@ from app.db_models import (
 from app.eod.finality import validate_finalized_krx_write_date
 from app.eod.market_membership import (
     MARKET_MEMBERSHIP_SCHEMA_VERSION,
+    has_master_fallback,
     market_membership_sha256,
     validate_market_membership_snapshot,
 )
@@ -2252,6 +2253,7 @@ def _completed_eod_turnover_run_is_eligible(
         and len(set(requested_symbols)) == total
         and universe.get('complete') is True
         and universe.get('source') == 'pykrx'
+        and not has_master_fallback(universe or {})
         and universe.get('membership_basis') == 'end_date_snapshot'
         and isinstance(universe.get('unavailable_markets'), list)
         and not universe.get('unavailable_markets')

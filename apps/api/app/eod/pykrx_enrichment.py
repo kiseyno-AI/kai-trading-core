@@ -19,8 +19,12 @@ from app.brokers.kis.provider import kis_real_client
 from app.db import session_scope
 from app.db_models import DailyPriceBar, DailyPykrxEnrichmentRow, Symbol
 from app.eod.finality import validate_finalized_krx_write_date
-from app.eod.market_membership import validate_market_membership_snapshot
-from app.eod.pykrx_import import import_pykrx_stock, pykrx_request_context
+from app.eod.market_membership import has_master_fallback, validate_market_membership_snapshot
+from app.eod.pykrx_import import (
+    PykrxSessionUnavailable,
+    import_pykrx_stock,
+    pykrx_request_context,
+)
 from app.market.daily_bar import daily_bar_integer
 from app.market.session import previous_krx_trading_date
 from app.market_data_store import (
@@ -515,6 +519,7 @@ def _exact_eod_membership_by_market(
         and required_markets.issubset(metadata_markets)
         and universe.get('complete') is True
         and universe.get('source') == 'pykrx'
+        and not has_master_fallback(universe or {})
         and universe.get('universe_source') != 'point_in_time_retry_scope'
         and universe.get('membership_basis') == 'end_date_snapshot'
         and not raw_unavailable_markets
@@ -1512,7 +1517,7 @@ class PykrxEnrichmentService:
                     error_type=type(exc).__name__,
                     error_message=str(exc),
                 )
-                if attempt >= self._retry_count:
+                if isinstance(exc, PykrxSessionUnavailable) or attempt >= self._retry_count:
                     raise
                 if self._retry_backoff_seconds > 0:
                     time.sleep(self._retry_backoff_seconds * (attempt + 1))

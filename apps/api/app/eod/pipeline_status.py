@@ -65,7 +65,7 @@ from app.eod.daily_pipeline_outcomes import (
 from app.eod.daily_pipeline_state import daily_pipeline_run_state_service
 from app.eod.pykrx_backfill import DEFAULT_MARKETS
 from app.eod.pykrx_enrichment import DEFAULT_PYKRX_ENRICHMENT_CATEGORIES, pykrx_enrichment_service
-from app.eod.market_membership import validate_market_membership_snapshot
+from app.eod.market_membership import has_master_fallback, validate_market_membership_snapshot
 from app.eod.pipeline_status_support import (
     PYKRX_STAGE_ORDER,
     STAGE_LABELS,
@@ -87,6 +87,7 @@ from app.eod.run_stage_support import (
 from app.eod.summary_cutoff_contract import (
     summary_cutoff_proof_from_stage,
 )
+from app.external_news.provider import STOCK_NEWS_OBSERVATION
 from app.external_news.classifier import (
     CLASSIFIER_VERSION,
     external_news_classification_has_schema_contract,
@@ -725,6 +726,8 @@ def _load_external_news_counts(*, market_date: str) -> dict[str, Any]:
                 ExternalNewsItemSymbol,
                 ExternalNewsItemSymbol.external_news_item_id == ExternalNewsItem.id,
             )
+            # A shared article can be linked to another symbol by a different job.
+            .where(func.coalesce(ExternalNewsItemSymbol.source, ExternalNewsItem.source) != STOCK_NEWS_OBSERVATION)
             .where(ExternalNewsItemSymbol.associated_at >= start)
             .where(ExternalNewsItemSymbol.associated_at < end)
         ).all()
@@ -1399,6 +1402,8 @@ def _resolve_exact_run_universe_symbols(
         if isinstance(metadata.get('universe_snapshot'), dict)
         else {}
     )
+    if has_master_fallback(universe_snapshot or {}):
+        return []
     requested_symbols = EODPipelineStatusService._normalize_symbol_list(
         metadata.get('requested_symbols')
     )

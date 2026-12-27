@@ -364,6 +364,48 @@ class ExternalNewsAssociationStoreTests(unittest.TestCase):
             payload={'provider_payload': 'first'},
         )
 
+    def test_late_source_observation_cannot_complete_the_next_sessions_stage(self):
+        seen = datetime(2026, 5, 8, 16, 0, tzinfo=timezone.utc)
+        with (
+            patch('app.external_news.store.session_scope', self._session_scope),
+            patch('app.external_news.store._utcnow', return_value=seen),
+            patch('app.eod.pipeline_status.session_scope', self._session_scope),
+        ):
+            persist_external_news_items(
+                symbol='005930', items=[self._provider_item(title='Prior session')],
+                source='stock_news_observation',
+            )
+            self.assertEqual(_load_external_news_counts(market_date='2026-05-09')['items'], 0)
+            with self.session_factory() as db:
+                article = db.query(StoredExternalNewsItem).one()
+                self.assertEqual(article.collected_at, seen.replace(tzinfo=None))
+
+    def test_cross_midnight_association_uses_its_own_source_in_both_directions(self):
+        for original, late, expected in (
+            ('fake_news', 'stock_news_observation', (1, 0)),
+            ('stock_news_observation', 'fake_news', (0, 1)),
+        ):
+            with (
+                self.subTest(original=original),
+                patch('app.external_news.store.session_scope', self._session_scope),
+                patch('app.eod.pipeline_status.session_scope', self._session_scope),
+                patch('app.external_news.store._utcnow', side_effect=[
+                    datetime(2026, 5, 8, 12, tzinfo=timezone.utc),
+                    datetime(2026, 5, 8, 16, tzinfo=timezone.utc),
+                ]),
+            ):
+                with self.session_factory.begin() as db:
+                    db.execute(delete(ExternalNewsItemSymbol))
+                    db.execute(delete(ExternalNewsItemClassification))
+                    db.execute(delete(StoredExternalNewsItem))
+                item = self._provider_item(title='Shared article')
+                persist_external_news_items(symbol='005930', items=[item], source=original)
+                persist_external_news_items(symbol='000660', items=[item], source=late)
+                self.assertEqual(tuple(_load_external_news_counts(market_date=d)['items']
+                                       for d in ('2026-05-08', '2026-05-09')), expected)
+                with self.session_factory() as db:
+                    self.assertEqual(db.query(StoredExternalNewsItem).one().source, original)
+
     def test_conflict_keeps_article_immutable_and_adds_point_in_time_symbol_association(self):
         first_seen = datetime(2026, 5, 8, 6, 0, tzinfo=timezone.utc)
         second_symbol_seen = first_seen + timedelta(hours=1)

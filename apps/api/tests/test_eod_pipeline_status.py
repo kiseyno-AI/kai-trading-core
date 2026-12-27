@@ -1240,17 +1240,21 @@ class EODPipelineStatusServiceTests(unittest.TestCase):
                 },
             },
         }
-        for label, refreshed, complete, snapshot_date, expected_status in (
-            ('verified', True, True, market_date, 'completed'),
-            ('not_refreshed', False, True, market_date, 'skipped'),
-            ('incomplete', True, False, market_date, 'skipped'),
-            ('wrong_date', True, True, '2026-04-20', 'skipped'),
+        for label, refreshed, complete, snapshot_date, expected_status, marker in (
+            ('verified', True, True, market_date, 'completed', {}),
+            ('not_refreshed', False, True, market_date, 'skipped', {}),
+            ('incomplete', True, False, market_date, 'skipped', {}),
+            ('wrong_date', True, True, '2026-04-20', 'skipped', {}),
+            ('mixed', True, True, market_date, 'skipped',
+             {'universe_source': 'pykrx_market_ohlcv_with_master_fallback'}),
+            ('master', True, True, market_date, 'skipped', {'universe_source': 'kis_master_fallback'}),
+            ('per_market', True, True, market_date, 'skipped', {'market_status': {'KOSPI': 'kis_master_fallback'}}),
         ):
             with self.subTest(label=label):
                 run = deepcopy(saved_run)
                 run['run_metadata']['universe_refreshed'] = refreshed
                 run['run_metadata']['universe_snapshot'].update(
-                    complete=complete, latest_trade_date=snapshot_date,
+                    complete=complete, latest_trade_date=snapshot_date, **marker,
                 )
                 service = EODPipelineStatusService(
                     market_state_loader=_FakeMarketState,
@@ -1260,6 +1264,9 @@ class EODPipelineStatusServiceTests(unittest.TestCase):
                     fundamentals_refresh_loader=lambda **_: None,
                     official_run_loader=lambda **_: None,
                     price_bar_count_loader=lambda **_: 2,
+                    row_count_scope_gap_loader=lambda **_: _scope_gap_evidence(
+                        requested_count=2, present_count=2,
+                    ),
                 )
                 result = service.read(market_date=market_date)
                 stage = result['stages']['pykrx_universe_refresh']
@@ -1268,6 +1275,15 @@ class EODPipelineStatusServiceTests(unittest.TestCase):
                 if expected_status == 'completed':
                     self.assertEqual(stage['total'], 2)
                     self.assertEqual(stage['source_run_ids'], {'eod_run_id': 593})
+                    self.assertTrue(result['stages']['price_collection']['details']['exact_universe_verified'])
+                if marker:
+                    price = result['stages']['price_collection']
+                    self.assertEqual((price['status'], price['total'], price['succeeded']), ('completed', 2, 2))
+                    self.assertEqual(price['details']['coverage_verification_status'], 'unverified')
+                    self.assertFalse(price['details']['exact_universe_verified'])
+                    self.assertEqual(
+                        price['details']['expected_rows_source'], 'eod_run_requested_symbol_count_unverified',
+                    )
 
     def test_factor_stage_count_queries_classify_all_score_fields(self):
         class AggregateResult:

@@ -65,6 +65,7 @@ from app.eod.pykrx_enrichment_gate import (
     REQUIRED_EXEC_DECIDER_PYKRX_ENRICHMENT_CATEGORIES,
     build_pykrx_enrichment_preflight,
 )
+from app.eod.pykrx_import import PykrxMarketUnavailable
 from app.eod.pykrx_pipeline_runner import (
     POINT_IN_TIME_RECOVERY_CURRENT_ONLY_STAGE_IDS,
     POINT_IN_TIME_RECOVERY_BOUNDARY_TRIGGERS,
@@ -2729,10 +2730,12 @@ class DailyPipelineStageService:
                     **pykrx_kwargs,
                 )
             except Exception as exc:
+                preflight_wait = isinstance(exc, PykrxMarketUnavailable)
+                terminal_status = 'waiting' if preflight_wait else 'failed'
                 if universe_stage_started:
                     universe_failure = {
-                        'status': 'failed',
-                        'reason': 'authoritative_universe_acquisition_failed',
+                        'status': terminal_status,
+                        'reason': exc.reason if preflight_wait else 'authoritative_universe_acquisition_failed',
                         'error_message': str(exc),
                         'market_date': resolved_market_date,
                     }
@@ -2749,7 +2752,7 @@ class DailyPipelineStageService:
                     )
                 self._finish_run_preserving_primary_error(
                     pipeline_run_id=pipeline_run_id,
-                    status='failed',
+                    status=terminal_status,
                     error_message=str(exc),
                 )
                 raise
