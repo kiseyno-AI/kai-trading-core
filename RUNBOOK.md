@@ -83,6 +83,35 @@ refresh procedure are documented in [ENTRY_PATTERN_PLANNING.md](docs/ENTRY_PATTE
 
 See [weekly numeric research](docs/WEEKLY_NUMERIC_REVIEW.md) for the isolated Saturday screen and its summary-only review.
 
+### Historical WAIT payoff check
+
+From `apps/api`, use a timezone-aware cutoff and the existing local paper ledger.
+
+```bash
+python -B -m app.analytics.wait_payoff_replay --as-of 2026-12-27T14:00:00+09:00 \
+  --lookback-days 48 --ledger var/decider-evaluation-refresh/watch-audit/paper-ledger
+```
+
+This read-only check prints aggregates and leaves agents, orders and plans alone.
+It compares the current six-point rule, raw score versus cost-adjusted break-even,
+past outcomes by score band and a stricter match on price geometry. Each forecast
+uses earlier decisions with the same role and declared horizon. Incomplete
+publication at decision time makes a band unavailable. Historical scores precede
+the new target-first wording and cannot validate its effect.
+
+Each simulation starts with KRW 10 million per role, reserves equal cash and
+stop risk before touches, caps a name at 10% and shares a 1.5% initial stop-risk
+budget. It marks open positions net of exit costs at each close. The declared
+session limit is a research exit for signal positions. Actual signal positions
+have no equivalent automatic time exit. `daily` infers touches from bars.
+`observed` requires a dated ask and caps quantity at the original simulated fill.
+It prefers a sufficient later same-day bid, then uses the close for ambiguous
+entry-day extremes and stop-first daily bars for later sessions. `without_ask`
+counts otherwise funded plans without qualifying ask evidence. This can include
+missing observations. `displayed` permits full displayed depth, `mature` limits
+entry cohorts to elapsed horizons, `adverse` gives ambiguous stops priority and
+`stress` adds 50 bps per side. No scenario asserts actual fills.
+
 ## Goal
 Run `kai-trading-core` as a 24/7 local service.
 
