@@ -1741,3 +1741,29 @@ def test_frozen_rebound_must_match_initial_current_and_pending_quantity_evidence
     assert service.policy_matches_source(row, source)
     source.request_payload['symbol_day_context']['technical_snapshot']['atr_14'] = 9
     assert not service.policy_matches_source(row, source)
+
+
+@pytest.mark.parametrize('conflict', [None, 'missing_basis', 'conflicting_stop', 'unknown_basis'])
+def test_quarantined_buy_reserves_full_mark_plus_costs(conflict):
+    from app.orders.core_portfolio_risk import portfolio_risk_headroom
+
+    evidence = runtime_snapshot()['core_quantity_account']['portfolio_risk']
+    family = {'entry_family_key': 'old', 'held_quantity': 1, 'risk_basis': 'quarantined_full_mark',
+              'stop_loss_price': None, 'protective_stop_price': '90'}
+    if conflict == 'missing_basis':
+        family.pop('risk_basis')
+    elif conflict == 'conflicting_stop':
+        family['stop_loss_price'] = '90'
+    elif conflict == 'unknown_basis':
+        family['risk_basis'] = 'ignored'
+    evidence['positions'] = [{'symbol': '000660', 'quantity': 1, 'families': [family]}]
+    kwargs = dict(
+        account_reference=evidence['account_reference'], current_entries={}, known_entries={},
+        positions=[{'symbol': '000660', 'quantity': 1, 'market_value': '100'}],
+        equity=Decimal('10000'), risk_fraction=Decimal('0.015'), cost_rate=Decimal('0.005'), now=NOW,
+    )
+    if conflict:
+        with pytest.raises(ValueError, match='inventory_unproven'):
+            portfolio_risk_headroom(evidence, **kwargs)
+        return
+    assert portfolio_risk_headroom(evidence, **kwargs)['available_risk_krw'] == Decimal('49.50')
