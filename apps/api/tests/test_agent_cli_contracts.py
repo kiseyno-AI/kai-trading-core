@@ -479,3 +479,22 @@ def test_deciders_accept_only_verified_reuse_of_unchanged_fundamentals(role):
     for field in ('role', 'symbol'):
         with pytest.raises(ValueError, match='Invalid or oversized'):
             prompt(evidence={k: v for k, v in summary.items() if k != field})
+
+
+def test_compact_decider_preserves_small_nested_measurements_without_a_larger_summary(monkeypatch):
+    monkeypatch.setattr(settings, 'openclaw_agent_max_prompt_chars', 35000)
+    role = 'short-term-decider'
+    small = {'trading_bars': 3, 'negative_return': -0.1, 'verified': False, 'missing': None, 'basis': 'close'}
+    data = context() | {
+        'role': role, 'noise': 'x' * 90000,
+        'symbol_day_context': {'technical_snapshot': {'series': {'recent': {
+            'sample': small, 'moves': [1, -2, 3, None, 0, 1], 'private': {'_hidden': 'private-field'}, 'long': {'excerpt': 'z' * 5000},
+        }}}},
+    }
+    prompt = build_prompt(role, DAY, SYMBOL, data)
+    [item] = json.loads(prompt.split('Assigned batch payload:\n')[1])
+    recent = item['symbol_day_context']['technical_snapshot']['series']['recent']
+    assert recent['sample'] == small
+    assert recent['moves'] == [1, -2, 3, None, 0, 1]
+    assert 'private-field' not in prompt and 'z' * 5000 not in prompt
+    assert recent['long']['compression'] == 'dict_summary_v1'

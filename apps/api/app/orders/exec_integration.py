@@ -354,6 +354,8 @@ EXEC_V4_WORKING_ITEM_STATUSES = {
     'watch_buy_triggered_pending_dispatch',
 }
 
+_PASSIVE_WAIT_PRIORITY = 150
+
 UI_RUNTIME_STATUS_READY = 'ready'
 UI_RUNTIME_STATUS_DEGRADED = 'degraded'
 UI_RUNTIME_STATUS_OFFLINE = 'offline'
@@ -16627,7 +16629,7 @@ class SignalDeciderExecIntegrationService:
     ) -> list[str]:
         def rank(symbol: str) -> tuple[int, str, str]:
             priority = cls._runtime_symbol_realtime_priority(grouped[symbol])
-            tie = cls._passive_wait_key(market_date, symbol) if priority == 150 else symbol
+            tie = cls._passive_wait_key(market_date, symbol) if priority == _PASSIVE_WAIT_PRIORITY else symbol
             return -priority, tie, symbol
 
         return sorted(grouped, key=rank)
@@ -16684,7 +16686,7 @@ class SignalDeciderExecIntegrationService:
                 priority = max(priority, 200)
                 continue
             if item.get('passive_wait_observation'):
-                priority = max(priority, 150)
+                priority = max(priority, _PASSIVE_WAIT_PRIORITY)
             if item.get('planned_intents') or cls._has_target_stop_watch_facts(item):
                 priority = max(priority, 100)
         return priority
