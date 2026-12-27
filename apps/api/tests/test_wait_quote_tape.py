@@ -225,3 +225,23 @@ def test_pressure_uses_completed_seconds_and_coherent_trading_counters(tmp_path)
     )
     path = list(books(tmp_path, DAY, {'005930'}, as_of=AT + timedelta(seconds=123), with_pressure=True))
     assert [b.pressure for b in path] == [None, None, None, True, True, False, None]
+
+
+def test_rest_pair_order_across_equivalent_offsets_and_nonconsecutive_duplicates(tmp_path, caplog):
+    from app.analytics.wait_quote_tape import books
+
+    later = AT + timedelta(seconds=1)
+    record(tmp_path, {'received_at': later}, {'received_at': later, 'observed_at': later})
+    ledger = tmp_path / 'paper-ledger'
+    write_ledger(ledger, DAY, 1, [
+        rest_event('ask', price_received_at=AT.strftime('%Y-%m-%dT09:00:01+09:00')),
+        rest_event('bid', price_received_at=AT.isoformat().replace('+00:00', 'Z')),
+        rest_event('ask', price_received_at=later.isoformat()),
+        rest_event('bid', price_received_at=later.isoformat()),
+    ])
+    (ledger / DAY / '2.json').write_text(DAY + ' kis_orderbook_rest_confirmed broken')
+    (ledger / DAY / '3.json').symlink_to(ledger / DAY / '2.json')
+    path = list(books(tmp_path, DAY, {'005930'}, as_of=later, ledger=ledger))
+    assert [b.source for b in path] == ['ledger_rest_book', 'H0STCNT0', 'H0STCNT0']
+    assert [b.received for b in path] == [AT, later, later]
+    assert 'skipped 1' in caplog.text

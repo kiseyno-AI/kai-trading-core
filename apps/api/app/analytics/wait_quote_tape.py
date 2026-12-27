@@ -1,12 +1,13 @@
 """Read paired KRX quotes from the local research tape in receipt order."""
 
 import json
+import logging
 import sqlite3
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from heapq import merge
 from operator import itemgetter
 from pathlib import Path
@@ -72,12 +73,21 @@ def _events(row):
     channels = row.get('channel_events')
     if isinstance(channels, dict):
         yield from channels.values()
-    for event in row.get('events') or []:
+    if not isinstance(row.get('events'), list):
+        return
+    for event in row['events']:
         if isinstance(event, dict):
             yield event
             updates = event.get('updates')
             if isinstance(updates, dict) and isinstance(updates.get('channel_events'), dict):
                 yield from updates['channel_events'].values()
+
+
+def _canonical(stamp: str) -> str:
+    value = datetime.fromisoformat(stamp)
+    if value.tzinfo is None:
+        raise ValueError('missing observation offset')
+    return value.astimezone(UTC).isoformat()
 
 
 def _ledger_rows(ledger: Path, session: str, symbols: set[str]):
@@ -86,13 +96,18 @@ def _ledger_rows(ledger: Path, session: str, symbols: set[str]):
     pairs: dict[tuple[str, str, str], dict[str, set[tuple[int, int]]]] = defaultdict(
         lambda: {'ask': set(), 'bid': set()}
     )
+    skipped = 0
     for path in ledger.glob('????-??-??/*.json'):
         if path.parent.name > session or path.parent.is_symlink() or path.is_symlink():
             continue
-        raw = path.read_bytes()
-        if session.encode() not in raw or b'kis_orderbook_rest_confirmed' not in raw:
+        try:
+            raw = path.read_bytes()
+            if session.encode() not in raw or b'kis_orderbook_rest_confirmed' not in raw:
+                continue
+            row = json.loads(raw)
+        except (OSError, ValueError):
+            skipped += 1
             continue
-        row = json.loads(raw)
         if not isinstance(row, dict) or row.get('market_date') != path.parent.name:
             continue
         symbol = row.get('symbol')
@@ -109,7 +124,13 @@ def _ledger_rows(ledger: Path, session: str, symbols: set[str]):
                 and isinstance(price, str) and len(price) <= 19 and price.isascii() and price.isdecimal()
                 and type(size) is int and size > 0
             ):
-                pairs[seen, symbol, at][kind].add((int(price), size))
+                try:
+                    # Match the tape writer's canonical UTC representation before sorting.
+                    pairs[_canonical(seen), symbol, _canonical(at)][kind].add((int(price), size))
+                except (ValueError, OverflowError):
+                    continue
+    if skipped:
+        logging.getLogger(__name__).warning('For session %s skipped %d unreadable ledger files', session, skipped)
     for (seen, symbol, at), sides in sorted(pairs.items()):
         if len(sides['ask']) == len(sides['bid']) == 1:
             ask, ask_size = next(iter(sides['ask']))
@@ -145,7 +166,8 @@ def books(
                 ORDER BY received_at, source='rest_book', rowid""",
             (*symbols, ledger is not None),
         )
-        latest_receipt: dict[str, tuple[datetime, datetime]] = {}
+        receipt = None
+        at_receipt: set[tuple[str, datetime]] = set()
         if ledger is not None:
             rows = merge(rows, _ledger_rows(ledger, session, symbols), key=itemgetter(2))
         for symbol, observed, received, *values in rows:
@@ -167,9 +189,12 @@ def books(
                 source = values[4]
                 if ledger is not None:
                     # At equal receipt times prefer WS, then the tape, then the ledger.
-                    if source in ('rest_book', 'ledger_rest_book') and latest_receipt.get(symbol) == (at, seen):
+                    if receipt != seen:
+                        receipt = seen
+                        at_receipt.clear()
+                    if source in ('rest_book', 'ledger_rest_book') and (symbol, at) in at_receipt:
                         continue
-                    latest_receipt[symbol] = (at, seen)
+                    at_receipt.add((symbol, at))
                 pressure = None
                 if with_pressure and at >= last_time.get(symbol, at):
                     last_time[symbol] = at

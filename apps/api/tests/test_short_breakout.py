@@ -169,3 +169,12 @@ def test_restatement_is_reported_without_rewriting_the_historical_signal():
     assert close_audit(ROW, {1: {"close": None}}, source) == "missing"
     assert close_audit(ROW, {1: {"close": 9900}}, {}) == "missing"
     assert ROW["trigger_price"] == 10000
+
+
+def test_multiple_plans_per_role_or_missing_window_are_not_silently_scored():
+    from app.analytics.short_breakout import compare
+
+    with pytest.raises(ValueError, match="one decision per symbol"):
+        replay([ROW, ROW | {"source_snapshot_id": 42}], [b(0)], confirmations=0)
+    with pytest.raises(ValueError, match="no closed sessions"):
+        compare([], [], {}, {}, {})

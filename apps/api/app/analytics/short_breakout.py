@@ -161,6 +161,7 @@ def replay(rows, path, *, confirmations):
                 ):
                     steps[symbol] += 1
                     previous[symbol] = b
+            # paired_entries consumes this quote and checks its steps before advancing.
             yield b
 
     return paired_entries(
@@ -170,6 +171,8 @@ def replay(rows, path, *, confirmations):
 
 def compare(rows, sessions, bars, atr, paths):
     """Reference strategies share a cash account specification and the same eligible book path."""
+    if not sessions or not paths:
+        raise ValueError("no closed sessions or tape dates")
     short = [r for r in rows if _short(r)]
     # Missing tape days must not suppress a stop or a third-session close on an existing holding.
     marks = [d for d in sessions if d >= min(paths)]
@@ -199,7 +202,11 @@ def compare(rows, sessions, bars, atr, paths):
             result["adverse_pct"] = portfolio(
                 cohort, marks, bars, asks=entries, adverse=True
             )["return_pct"]
-            fixed = portfolio(candidates, marks, bars, asks=entries)
+            fixed = (
+                result
+                if cohort is candidates
+                else portfolio(candidates, marks, bars, asks=entries)
+            )
             result["fixed_reservation_pct"] = fixed["return_pct"]
             result["fixed_reservation_mdd_pct"] = fixed["max_drawdown_pct"]
             outputs[label][method] = result
@@ -230,7 +237,9 @@ def close_audit(row, meta, bars):
 def study(as_of, ledger, tape, lookback_days):
     groups, sessions, bars, _, _, snapshots = load_panel(as_of, ledger, lookback_days)
     meta, atr = _inputs(snapshots)
-    rows = [r for r in groups["short-term-decider"] if _short(r)]
+    rows = [r for r in groups.get("short-term-decider", []) if _short(r)]
+    if not rows:
+        raise ValueError("no three-session breakout plans")
     paths = {}
     coverage = {}
     for day in sessions:
