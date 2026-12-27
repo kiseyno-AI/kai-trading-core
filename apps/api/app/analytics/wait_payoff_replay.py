@@ -185,10 +185,13 @@ def portfolio(
     displayed=False,
     fill_ids=None,
     quote_stage='observed',
+    pricing=None,
 ):
     """One role per account. Reserve cash and stop risk before learning who actually enters."""
     if quote_stage not in ('price', 'quantity', 'observed'):
         raise ValueError('invalid quote stage')
+    if pricing is not None and (asks is None or quote_stage != 'observed'):
+        raise ValueError('pricing requires observed entries')
     extra = ADDITIONAL_STRESS_BPS if stress else 0
     paid = (1 + (_COSTS.buy_slippage_bps + extra) / 10000) * (1 + BUY_COMMISSION_PCT / 100)
     received = paid * _COSTS.multiplier(extra)
@@ -207,13 +210,26 @@ def portfolio(
 
     for day in sessions:
         new = [r for r in by_day[day] if r['symbol'] not in holdings]
-        reserved = sum((entry * paid - r['stop_loss_price'] * received) * qty for r, entry, qty in holdings.values())
+        reserved = sum(
+            max(
+                entry * paid - r['stop_loss_price'] * received,
+                float(pricing[r['source_snapshot_id']].unit_risk) if pricing is not None else 0,
+            )
+            * qty
+            for r, entry, qty in holdings.values()
+        )
         per_order = min(nav * 0.10, cash / max(1, len(new)))
         risk = max(0, nav * 0.015 - reserved) / max(1, len(new))
         for row in new:
             symbol = row['symbol']
-            cap = _worst_entry(row) * paid
+            plan = pricing[row['source_snapshot_id']] if pricing is not None else None
+            ceiling = plan.cap if plan is not None else _worst_entry(row)
+            if not ceiling:
+                continue
+            cap = ceiling * paid
             qty = int(min(per_order / cap, risk / (cap - row['stop_loss_price'] * received)))
+            if plan is not None:
+                qty = min(qty, plan.quantity(cash=per_order, risk=risk))
             # Attribution filters are known only after sizing. Never redistribute missed reservations.
             if qty <= 0 or (fill_ids is not None and row['source_snapshot_id'] not in fill_ids):
                 continue
@@ -227,6 +243,8 @@ def portfolio(
                     counts['without_ask'] += 1
                     continue
                 entry = quote.price
+                if plan is not None and not plan.stop < entry <= ceiling:
+                    raise ValueError('fill outside pricing plan')
                 if quote_stage != 'price':
                     qty = min(qty, quote.ask_size if displayed and quote.ask_size else quote.quantity)
             holdings[symbol] = (row, entry, qty)

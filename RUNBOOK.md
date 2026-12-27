@@ -137,6 +137,46 @@ zero to two ticks. This is a gate only. The P&L applies paper costs once.
 ratio at both the planned trigger and the recorded ask. The recent window is
 a sensitivity check on the same history.
 
+### Core WAIT pricing in paper mode
+
+Deciders still provide structural trigger and chase bounds, a target, a hard
+stop and its invalidation rationale. Core prices a separate paper entry. For
+a signal pullback the risk reference is the lower of the hard stop and the
+trigger minus one ATR14 rounded down to the KRX grid. For a short breakout
+the hard stop is the reference and the default chase allowance is zero ticks.
+The executable ceiling is the lower of the structural limit and
+`(target + 1.8 * risk_reference) / (2.8 * (1 + cost_fraction))`, rounded
+down to a stock tick. Cost includes the current paired spread at evaluation.
+The pre-open reservation assumes zero spread. Quantity also respects the
+cash and loss budgets with a minimum risk distance of one ATR for signals
+and half an ATR for shorts. The actual stop never moves.
+
+For hydrated watches with a verified source ATR, cost and positive paper size,
+the observer checks each paired book until the first eligible ask or a bid at
+or below the stop. It uses displayed size and the frozen paper quantity as
+caps. It accepts exchange-dated books during continuous trading with at most
+three seconds of delay. The first terminal observation is queued to
+`price-observations/<session>/pricing/<snapshot>.json`. It grants no authority,
+does not change score eligibility and does not request additional broker data.
+
+Run the independent comparison from `apps/api` with local data paths.
+
+```bash
+python -B -m app.analytics.wait_pricing_replay --as-of 2026-12-27T14:00:00+09:00 \
+  --lookback-days 48 --recent-from 2026-12-14 \
+  --ledger var/decider-evaluation-refresh/watch-audit/paper-ledger \
+  --tape /path/to/krx-research/tape
+```
+
+Both price policies use the same normalized paper account and historical
+candidate set. The one- and two-tick cases use the first verified ask, including
+independently verified asks after a trade-only record. `paired` replays available
+two-sided books in receipt order and limits fills by displayed size. It can
+retry after an unaffordable spread. `paired_first` stops at the first in-band
+book. Neither run reconstructs real account approvals or guarantees execution.
+Open positions are marked net at the last close. A missing tape means no
+paired evidence. The strategy comparisons are exploratory and share history.
+
 ## Goal
 Run `kai-trading-core` as a 24/7 local service.
 
