@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 class StartAPIScriptTests(unittest.TestCase):
@@ -28,6 +29,10 @@ set -euo pipefail
 
 printf 'PYTHON_EXECUTABLE=%s\\n' "$0" >> "${FAKE_PYTHON_LOG:?}"
 printf '%s\\n' "$*" >> "${FAKE_PYTHON_LOG:?}"
+
+if [ -n "${KRX_ID:-}" ] && [ -n "${KRX_PW:-}" ]; then
+  echo "KRX_LOGIN_AVAILABLE=$*" >> "${FAKE_PYTHON_LOG:?}"
+fi
 
 if [ "${1:-}" = "-m" ] && [ "${2:-}" = "app.internal.deploy_hygiene" ]; then
   if [ "${3:-}" = "preflight" ] && [ "${4:-}" = "--format" ] && [ "${5:-}" = "json" ]; then
@@ -68,6 +73,13 @@ exit 1
             encoding='utf-8',
         )
         self.wrapper_path.chmod(0o755)
+
+    def test_dependency_probe_cannot_log_in_to_krx_before_the_api_starts(self) -> None:
+        with patch.dict(os.environ, {'KRX_ID': 'test', 'KRX_PW': 'test'}):
+            lines = self._run_script(db_auto_upgrade='false')
+        self.assertIn('-', lines)
+        self.assertNotIn('KRX_LOGIN_AVAILABLE=-', lines)
+        self.assertTrue(any(line.startswith('KRX_LOGIN_AVAILABLE=-m uvicorn ') for line in lines))
 
     def test_default_python_runtime_is_312(self) -> None:
         script = self.script_path.read_text(encoding='utf-8')

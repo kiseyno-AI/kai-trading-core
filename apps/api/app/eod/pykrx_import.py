@@ -2,13 +2,45 @@ from __future__ import annotations
 
 import os
 import threading
+import time
+from collections.abc import Callable
 from contextlib import contextmanager
+from functools import cache
 from types import ModuleType
 from typing import Any, Iterator
 
 _PYKRX_IMPORT_LOCK = threading.RLock()
 _PYKRX_STOCK_MODULE: ModuleType | None = None
 _PYKRX_WEBIO_MODULE: ModuleType | None = None
+_session_retry_at = 0.0
+
+
+class PykrxMarketUnavailable(ConnectionError):
+    """No usable market response before price collection starts."""
+
+    reason = 'krx_market_data_unavailable'
+    retry_seconds = 300
+
+
+class PykrxSessionUnavailable(PykrxMarketUnavailable):
+    reason = 'krx_session_unavailable'
+
+
+def _get_session(get_session: Callable[[], Any]) -> Any:
+    # All PyKRX webio consumers share this login, including the chart client.
+    # Serialize probes under the existing import lock. Never retain credentials.
+    global _session_retry_at
+    if time.monotonic() < _session_retry_at:
+        raise PykrxSessionUnavailable('KRX session refresh in backoff')
+    try:
+        session = get_session()
+    except Exception as exc:
+        _session_retry_at = time.monotonic() + PykrxSessionUnavailable.retry_seconds
+        raise PykrxSessionUnavailable(f'KRX session refresh failed ({type(exc).__name__})') from None
+    if session is None and os.getenv('KRX_ID') and os.getenv('KRX_PW'):
+        _session_retry_at = time.monotonic() + PykrxSessionUnavailable.retry_seconds
+        raise PykrxSessionUnavailable('KRX session authentication rejected')
+    return session
 
 
 @contextmanager
@@ -54,10 +86,6 @@ def pykrx_request_context(*, timeout_seconds: int | float) -> Iterator[None]:
     """
 
     with _PYKRX_IMPORT_LOCK:
-        if timeout_seconds <= 0:
-            yield
-            return
-
         webio = import_pykrx_webio()
         original_requests = webio.requests
         original_get_session = getattr(webio, 'get_session', None)
@@ -108,19 +136,37 @@ def pykrx_request_context(*, timeout_seconds: int | float) -> Iterator[None]:
 
         requests_with_timeout = RequestsWithDefaultTimeout()
 
+        session_failure = None
         get_session_with_timeout = None
         if callable(original_get_session):
+            @cache
             def get_session_with_timeout():
-                krx_session = original_get_session()
-                if krx_session is None:
-                    return None
+                nonlocal session_failure
+                try:
+                    krx_session = _get_session(original_get_session)
+                except PykrxSessionUnavailable as exc:
+                    session_failure = exc
+                    raise
+                if krx_session is None or timeout_seconds <= 0:
+                    return krx_session
                 return KrxSessionWithDefaultTimeout(krx_session)
 
-        webio.requests = requests_with_timeout
+            # PyKRX checks expiry and renews only when needed. Resolve before
+            # provider code can mask login errors, and reuse only for this call.
+            if os.getenv('KRX_ID') and os.getenv('KRX_PW'):
+                get_session_with_timeout()
+
+        if timeout_seconds > 0:
+            webio.requests = requests_with_timeout
         if get_session_with_timeout is not None:
             webio.get_session = get_session_with_timeout
         try:
             yield
+        except KeyError:
+            # Preserve unrelated exceptions, including application failures
+            # that occur after a login exception was already handled.
+            if session_failure is None:
+                raise
         finally:
             if webio.requests is requests_with_timeout:
                 webio.requests = original_requests
@@ -129,6 +175,10 @@ def pykrx_request_context(*, timeout_seconds: int | float) -> Iterator[None]:
                 and getattr(webio, 'get_session', None) is get_session_with_timeout
             ):
                 webio.get_session = original_get_session
+        # PyKRX can swallow a login exception and return an empty dataframe
+        # or raise a secondary missing-column KeyError.
+        if session_failure is not None:
+            raise session_failure from None
 
 
 def import_pykrx_stock():
