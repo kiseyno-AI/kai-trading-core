@@ -35,7 +35,11 @@ from app.market_data_store import (
 )
 from app.repositories.eod_run_repository import list_eod_collection_runs
 from app.eod.live_progress import daily_pipeline_live_progress
-from app.market.symbol_codes import normalize_symbol_text as _normalize_symbol, split_symbol_list as _normalize_symbols
+from app.market.symbol_codes import (
+    is_canonical_krx_short_code,
+    normalize_symbol_text as _normalize_symbol,
+    split_symbol_list as _normalize_symbols,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +99,7 @@ CATEGORY_SCOPE_TYPE = {
     'foreign_ownership': 'symbol',
 }
 SECTOR_SUPPORTED_MARKETS = {'KOSPI', 'KOSDAQ'}
+CROSS_CHECKED_MEMBERSHIP = 'verified_pykrx_sector_short_and_daily_bars'
 SHORTING_SUPPORTED_MARKETS = {'KOSPI', 'KOSDAQ', 'KONEX'}
 CATEGORY_SUPPORTED_MARKETS = {
     'sector_classification': SECTOR_SUPPORTED_MARKETS,
@@ -536,6 +541,86 @@ def _exact_eod_membership_by_market(
         requested_symbols=requested_symbols,
         markets=metadata_markets,
     )
+
+
+def _substituted_daily_scope(run: Mapping[str, Any], market_date: str) -> bool:
+    """A legacy close run may identify the requested exchanges, never their codes."""
+    metadata = run.get('run_metadata')
+    if not isinstance(metadata, Mapping):
+        return False
+    snapshot = metadata.get('universe_snapshot')
+    full_markets = (['KOSPI', 'KOSDAQ'], ['KOSDAQ', 'KOSPI'])
+    return (
+        run.get('market') == 'KRX'
+        and run.get('source') == 'pykrx'
+        and run.get('trade_date') == market_date
+        and run.get('trigger') == 'auto_close_scheduler'
+        and run.get('status') in ('completed', 'completed_with_errors')
+        and metadata.get('mode') == 'daily_auto'
+        and metadata.get('limited_run') is False
+        and metadata.get('point_in_time_recovery') is False
+        and metadata.get('symbol') in (None, '')
+        and 'retry' not in metadata
+        and metadata.get('markets') in full_markets
+        and isinstance(snapshot, Mapping)
+        and snapshot.get('markets') in full_markets
+        and snapshot.get('latest_trade_date') == market_date
+        and snapshot.get('source') == 'pykrx'
+        and snapshot.get('membership_basis') == 'end_date_snapshot'
+        and snapshot.get('point_in_time') is False
+        and snapshot.get('complete') is True
+        and snapshot.get('unavailable_markets') == []
+        and snapshot.get('universe_source') == 'pykrx_market_ohlcv_with_master_fallback'
+    )
+
+
+def _verified_daily_membership(
+    market_date: str, rows: Sequence[dict[str, Any]], prices: Sequence[dict[str, Any]],
+) -> bool:
+    """Require each exchange's entire ticker digest twice and a matching unfiltered bar set."""
+    codes: dict[str, set[str]] = {market: set() for market in SECTOR_SUPPORTED_MARKETS}
+    for price in prices:
+        market, symbol = price.get('market'), price.get('symbol')
+        if (
+            price.get('trade_date') != market_date or price.get('source') != 'pykrx'
+            or market not in codes or not is_canonical_krx_short_code(symbol)
+            or symbol in codes[market]
+        ):
+            return False
+        codes[market].add(symbol)
+    if not all(codes.values()) or not codes['KOSPI'].isdisjoint(codes['KOSDAQ']):
+        return False
+
+    for market, symbols in codes.items():
+        digest = _symbol_membership_sha256(symbols)
+        for category in ('sector_classification', 'short_selling'):
+            seen: set[str] = set()
+            has_activity = False
+            for item in rows:
+                if item.get('category') != category or item.get('market') != market:
+                    continue
+                symbol, payload = item.get('symbol'), item.get('payload')
+                if (
+                    item.get('market_date') != market_date or item.get('source') != 'pykrx'
+                    or item.get('scope_type') != 'symbol' or item.get('scope_key') != symbol
+                    or symbol not in symbols or symbol in seen or not isinstance(payload, dict)
+                    or payload.get('market') != market
+                    or payload.get('universe_market_complete') is not True
+                    or payload.get('universe_reference_source') != 'pykrx_market_ticker_list'
+                    or payload.get('universe_reference_sha256') != digest
+                    or any(
+                        type(payload.get(key)) is not int or payload[key] != len(symbols)
+                        for key in ('universe_reference_count', 'universe_market_row_count')
+                    )
+                    or not is_decision_usable_pykrx_enrichment_row(item)
+                ):
+                    return False
+                seen.add(symbol)
+                if category == 'short_selling' and (_to_int(payload['short_volume']['total_volume']) or 0) > 0:
+                    has_activity = True
+            if seen != symbols or (category == 'short_selling' and not has_activity):
+                return False
+    return True
 
 
 def _normalize_categories(categories: Sequence[str] | None) -> list[str]:
@@ -1655,6 +1740,7 @@ class PykrxEnrichmentService:
                     'market': symbol.market,
                     'name_ko': symbol.name_ko,
                     'standard_code': symbol.standard_code,
+                    'trade_date': bar.trade_date.isoformat(),
                     'open_price': int(bar.open_price),
                     'high_price': int(bar.high_price),
                     'low_price': int(bar.low_price),
@@ -2890,11 +2976,7 @@ class PykrxEnrichmentService:
             markets=normalized_markets,
             symbols=normalized_symbols,
         )
-        expected_symbol_count = len(normalized_symbols) if normalized_symbols else len(active_symbol_rows)
-        requested_markets = normalized_markets or sorted(
-            {_row_market(row) for row in active_symbol_rows if row.get('market')}
-        )
-        expected_market_count = len(requested_markets)
+        verify_legacy_scope = active_symbol_rows is None
         normalized_symbol_set = set(normalized_symbols)
         symbol_categories = [category for category in categories if CATEGORY_SCOPE_TYPE[category] == 'symbol']
         market_categories = [category for category in categories if CATEGORY_SCOPE_TYPE[category] == 'market']
@@ -2902,7 +2984,7 @@ class PykrxEnrichmentService:
         fresh_stock_universe_categories = set(time_sensitive_categories)
         coverage_symbol_categories = list(symbol_categories)
         if (
-            fresh_stock_universe_categories
+            (fresh_stock_universe_categories or verify_legacy_scope)
             and not normalized_symbols
             and 'sector_classification' not in coverage_symbol_categories
         ):
@@ -2942,6 +3024,22 @@ class PykrxEnrichmentService:
                     include_symbol_metadata=False,
                 )
             )
+
+        verified_prices: list[dict[str, Any]] | None = None
+        if active_symbol_rows is None:
+            prices = self._daily_price_rows_for_fallback(
+                market_date_iso=market_date,
+                markets=sorted(SECTOR_SUPPORTED_MARKETS),
+                symbol_filter=set(),
+            )
+            if _verified_daily_membership(market_date, rows, prices):
+                verified_prices = prices
+            active_symbol_rows = verified_prices or []
+        expected_symbol_count = len(normalized_symbols) if normalized_symbols else len(active_symbol_rows)
+        requested_markets = normalized_markets or sorted(
+            {_row_market(row) for row in active_symbol_rows if row.get('market')}
+        )
+        expected_market_count = len(requested_markets)
 
         fresh_sector_rows = [
             item
@@ -3091,10 +3189,13 @@ class PykrxEnrichmentService:
             exact_fresh_stock_symbols = (
                 fresh_stock_symbols & exact_collection_stock_symbols
             )
-            price_rows = self._daily_price_rows_for_fallback(
-                market_date_iso=market_date,
-                markets=normalized_markets,
-                symbol_filter=exact_fresh_stock_symbols,
+            price_rows = (
+                active_symbol_rows if verify_legacy_scope
+                else self._daily_price_rows_for_fallback(
+                    market_date_iso=market_date,
+                    markets=normalized_markets,
+                    symbol_filter=exact_fresh_stock_symbols,
+                )
             )
             price_row_symbols = {
                 str(item.get('symbol') or '').strip().upper()
@@ -3238,7 +3339,7 @@ class PykrxEnrichmentService:
                     else:
                         expected_rows = len(expected_scope_keys)
                         expected_universe_source = (
-                            'validated_eod_run_market_membership'
+                            CROSS_CHECKED_MEMBERSHIP if verified_prices else 'validated_eod_run_market_membership'
                         )
                 elif category in TIME_SENSITIVE_NO_CARRY_FORWARD_CATEGORIES:
                     if not fresh_stock_universe_available:
@@ -3255,7 +3356,10 @@ class PykrxEnrichmentService:
                     elif category == 'investor_flow_symbol':
                         expected_scope_keys = positive_volume_stock_symbols
                         expected_rows = len(expected_scope_keys)
-                        expected_universe_source = 'fresh_pykrx_sector_positive_volume'
+                        expected_universe_source = (
+                            f'{CROSS_CHECKED_MEMBERSHIP}_positive_volume'
+                            if verified_prices else 'fresh_pykrx_sector_positive_volume'
+                        )
                     else:
                         expected_scope_keys = fresh_stock_symbols
                         expected_rows = len(expected_scope_keys)
@@ -3453,7 +3557,8 @@ class PykrxEnrichmentService:
         market_date: str,
         markets: Sequence[str],
         symbols: Sequence[str],
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, Any]] | None:
+        """None requests a separate check of old mixed runs, [] has no proven scope."""
         if symbols:
             return load_symbols(
                 is_active=True,
@@ -3469,6 +3574,7 @@ class PykrxEnrichmentService:
             limit=PYKRX_COVERAGE_RUN_CANDIDATE_LIMIT,
             statement_timeout_ms=PYKRX_ENRICHMENT_READ_TIMEOUT_MS,
         )
+        found_exact_run = False
         for candidate_run in candidate_runs:
             membership_by_market = _exact_eod_membership_by_market(
                 candidate_run,
@@ -3477,6 +3583,7 @@ class PykrxEnrichmentService:
             )
             if membership_by_market is None:
                 continue
+            found_exact_run = True
             requested_markets = set(_normalize_markets(markets))
             exact_symbols = sorted(
                 {
@@ -3500,6 +3607,13 @@ class PykrxEnrichmentService:
             }
             if loaded_symbols == set(exact_symbols):
                 return symbol_rows
+
+        if (
+            not found_exact_run
+            and (not markets or set(markets) == SECTOR_SUPPORTED_MARKETS)
+            and any(_substituted_daily_scope(run, market_date) for run in candidate_runs)
+        ):
+            return None
 
         # A price table can contain a later subset backfill. Without an exact
         # full-market membership proof, using those rows as the denominator

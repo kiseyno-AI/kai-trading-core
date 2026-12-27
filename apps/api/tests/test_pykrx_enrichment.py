@@ -21,7 +21,10 @@ from app.eod.pykrx_enrichment import (
     _resolve_short_balance_as_of_date,
     is_complete_pykrx_enrichment_row,
 )
-from app.eod.pykrx_enrichment_gate import build_pykrx_enrichment_preflight
+from app.eod.pykrx_enrichment_gate import (
+    build_pykrx_enrichment_preflight,
+    inspect_pykrx_enrichment_preflight,
+)
 from app.market.session import (
     previous_krx_trading_date as actual_previous_krx_trading_date,
 )
@@ -411,6 +414,7 @@ class PykrxEnrichmentServiceTests(unittest.TestCase):
             standard_code='KR7000660001',
         )
         bar = SimpleNamespace(
+            trade_date=date(2026, 9, 18),
             open_price=1,
             high_price=2,
             low_price=1,
@@ -4361,6 +4365,132 @@ class PykrxEnrichmentServiceTests(unittest.TestCase):
             )
 
         self.assertEqual(result, [])
+
+
+class SubstitutedDailyCoverageTests(unittest.TestCase):
+    day = '2026-12-24'
+
+    def setUp(self):
+        # The substituted KIS list missed one new issue and retained an obsolete one.
+        self.run = _exact_membership_run(
+            run_id=632, market_date=self.day,
+            symbols_by_market={'KOSPI': ['005930'], 'KOSDAQ': ['000660', '111111']},
+        )
+        self.run.update(status='completed_with_errors', trigger='auto_close_scheduler')
+        metadata = self.run['run_metadata']
+        metadata['point_in_time_recovery'] = False
+        metadata['universe_snapshot']['universe_source'] = 'pykrx_market_ohlcv_with_master_fallback'
+        self.rows = []
+        self.bars = []
+        for market, codes in {'KOSPI': ['005930'], 'KOSDAQ': ['000660', '0158J0']}.items():
+            reference = {
+                **_universe_reference_payload(codes), 'market': market,
+                'universe_market_complete': True, 'universe_market_row_count': len(codes),
+            }
+            for code in codes:
+                common = {'market': market, 'symbol': code, 'source': 'pykrx'}
+                self.bars.append({**common, 'trade_date': self.day, 'volume': 0 if code == '000660' else 10})
+                payloads = {
+                    'sector_classification': {**reference, 'sector_name': '반도체'},
+                    'short_selling': {**reference, 'short_volume': {
+                        'short_volume': 1, 'total_volume': 10, 'short_volume_ratio_pct': 10.0,
+                    }},
+                    'valuation_snapshot': {'market_cap': 1000, 'per': 8},
+                    'investor_flow_symbol': {'investor_groups': _complete_investor_groups()},
+                }
+                for category, payload in payloads.items():
+                    self.rows.append({
+                        **common, 'market_date': self.day, 'scope_type': 'symbol',
+                        'scope_key': code, 'category': category, 'payload': payload,
+                    })
+
+        self.runs = self.enterContext(patch(
+            'app.eod.pykrx_enrichment.list_eod_collection_runs', return_value=[self.run],
+        ))
+        self.prices = self.enterContext(patch.object(
+            PykrxEnrichmentService, '_daily_price_rows_for_fallback', return_value=self.bars,
+        ))
+        self.lookup = self.enterContext(patch('app.eod.pykrx_enrichment.load_symbols', return_value=[]))
+        self.enterContext(patch(
+            'app.eod.pykrx_enrichment.load_daily_pykrx_enrichment_rows',
+            side_effect=lambda **kw: [r for r in self.rows if r['category'] in kw['categories']],
+        ))
+
+    def test_preflight_cross_checks_stored_proofs_without_using_substituted_codes(self):
+        result = inspect_pykrx_enrichment_preflight(market_date=self.day)
+        self.assertTrue(result['allowed'], result['failed_categories'])
+        self.assertEqual(result['requested_symbol_count'], 3)
+        self.assertEqual(result['category_row_counts']['investor_flow_symbol'], 2)
+        self.assertEqual(result['category_row_counts']['valuation_snapshot'], 3)
+        self.lookup.assert_not_called()
+        self.runs.assert_called_once()
+        self.prices.assert_called_once()
+        self.assertEqual(self.prices.call_args.kwargs['symbol_filter'], set())
+        valuation = PykrxEnrichmentService().inspect(
+            market_date=self.day, markets=['KOSPI', 'KOSDAQ'], categories=['valuation_snapshot'],
+        )['coverage']['categories']['valuation_snapshot']
+        self.assertEqual(valuation['expected_scope_keys'], ['000660', '005930', '0158J0'])
+        self.assertEqual(valuation['expected_universe_source'], 'verified_pykrx_sector_short_and_daily_bars')
+
+
+    def test_requires_the_original_unscoped_completed_close(self):
+        metadata = self.run['run_metadata']
+        snapshot = metadata['universe_snapshot']
+        for target, bad_fields in (
+            (self.run, {'trigger': 'repair', 'status': 'running', 'trade_date': '2026-12-23'}),
+            (metadata, {'retry': {}, 'point_in_time_recovery': True, 'symbol': '005930',
+                        'limited_run': True, 'markets': ['KOSPI']}),
+            (snapshot, {'complete': False, 'latest_trade_date': '2026-12-23',
+                        'universe_source': 'point_in_time_retry_scope', 'unavailable_markets': ['KOSDAQ']}),
+        ):
+            for field, invalid in bad_fields.items():
+                with self.subTest(field=field), patch.dict(target, {field: invalid}):
+                    self.assertFalse(inspect_pykrx_enrichment_preflight(market_date=self.day)['allowed'])
+        self.prices.assert_not_called()
+        self.assertFalse(inspect_pykrx_enrichment_preflight(
+            market_date=self.day, markets=['KOSPI'], categories=['valuation_snapshot'],
+        )['allowed'])
+        self.prices.assert_not_called()
+
+    def test_rejects_partial_mismatched_duplicate_or_stale_proofs(self):
+        for category in ('sector_classification', 'short_selling'):
+            row = next(item for item in self.rows if item['category'] == category)
+            for target, bad_fields in (
+                (row, {'market_date': '2026-12-23', 'source': 'kis_open_api',
+                       'market': 'KOSDAQ', 'scope_key': '111111', 'scope_type': 'market'}),
+                (row['payload'], {'universe_reference_count': True, 'universe_reference_sha256': '0' * 64,
+                                  'universe_reference_source': 'kis_master', 'universe_market_complete': False,
+                                  'universe_market_row_count': 99, 'market': 'KOSDAQ'}),
+            ):
+                for field, invalid in bad_fields.items():
+                    with self.subTest(category=category, field=field), patch.dict(target, {field: invalid}):
+                        self.assertFalse(inspect_pykrx_enrichment_preflight(market_date=self.day)['allowed'])
+            self.rows.append(row)
+            self.assertFalse(inspect_pykrx_enrichment_preflight(market_date=self.day)['allowed'])
+            self.rows.pop()
+        for invalid in (
+            self.bars[:-1], self.bars[1:], self.bars + self.bars[:1],
+            *([*self.bars[:-1], {**self.bars[-1], **changes}] for changes in (
+                {'source': 'kis'}, {'market': 'KOSPI'}, {'trade_date': '2026-12-23'}, {'symbol': '111111'},
+            )),
+        ):
+            with self.subTest(bars=invalid):
+                self.prices.return_value = invalid
+                self.assertFalse(inspect_pykrx_enrichment_preflight(market_date=self.day)['allowed'])
+
+    def test_valid_eod_has_priority_and_failed_identity_lookup_cannot_be_bypassed(self):
+        self.runs.return_value.append(_exact_membership_run(
+            run_id=633, market_date=self.day, symbols_by_market={'KOSPI': ['005930'], 'KOSDAQ': ['0158J0']},
+        ))
+        for symbols in ([], [self.bars[0], self.bars[2]]):
+            self.lookup.return_value = symbols
+            valuation = PykrxEnrichmentService().inspect(
+                market_date=self.day, categories=['valuation_snapshot'],
+            )['coverage']['categories']['valuation_snapshot']
+            self.assertEqual(valuation['expected_rows'], 2 if symbols else None)
+            if symbols:
+                self.assertEqual(valuation['expected_universe_source'], 'validated_eod_run_market_membership')
+        self.prices.assert_not_called()
 
 
 class KisCandidateFallbackTests(unittest.TestCase):
