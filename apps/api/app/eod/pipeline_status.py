@@ -65,7 +65,7 @@ from app.eod.daily_pipeline_outcomes import (
 from app.eod.daily_pipeline_state import daily_pipeline_run_state_service
 from app.eod.pykrx_backfill import DEFAULT_MARKETS
 from app.eod.pykrx_enrichment import DEFAULT_PYKRX_ENRICHMENT_CATEGORIES, pykrx_enrichment_service
-from app.eod.market_membership import validate_market_membership_snapshot
+from app.eod.market_membership import has_master_fallback, validate_market_membership_snapshot
 from app.eod.pipeline_status_support import (
     PYKRX_STAGE_ORDER,
     STAGE_LABELS,
@@ -1399,6 +1399,8 @@ def _resolve_exact_run_universe_symbols(
         if isinstance(metadata.get('universe_snapshot'), dict)
         else {}
     )
+    if has_master_fallback(universe_snapshot or {}):
+        return []
     requested_symbols = EODPipelineStatusService._normalize_symbol_list(
         metadata.get('requested_symbols')
     )
