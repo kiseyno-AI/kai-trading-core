@@ -265,6 +265,7 @@ def _normalize_ohlcv_fields(
     symbol: str,
     context: str,
     require_turnover: bool,
+    allow_reference_close: bool = False,
 ) -> dict[str, int | None]:
     values: dict[str, int | None] = {
         field: _coerce_nonnegative_integer(
@@ -310,6 +311,10 @@ def _normalize_ohlcv_fields(
             raise ValueError(
                 f'{context} zero-volume row has non-zero turnover for {symbol}'
             )
+        # KRX retains a reference close for suspended market members.
+        # This proves membership only and must never authorize an insert.
+        if allow_reference_close and ohlc[:3] == (0, 0, 0) and ohlc[3] > 0:
+            return values
         if any(ohlc) and any(value <= 0 for value in ohlc):
             raise ValueError(
                 f'{context} zero-volume row has incomplete halted OHLC for '
@@ -390,6 +395,7 @@ def _extract_market_membership(
     frame: object,
     *,
     market: str,
+    requested_symbols: Sequence[str] = (),
 ) -> tuple[dict[str, dict[str, int | None]], list[str]]:
     columns = set(getattr(frame, 'columns', ()))
     missing_columns = sorted(set(MARKET_OHLCV_COLUMNS).difference(columns))
@@ -421,6 +427,7 @@ def _extract_market_membership(
             symbol=symbol,
             context=f'{market} exact market',
             require_turnover=True,
+            allow_reference_close=bool(requested_symbols) and symbol not in requested_symbols,
         )
         values['unpaired_volume'] = unpaired_market_volume(values, row.get('시가총액'), row.get('등락률'))
         members[symbol] = values
@@ -725,6 +732,7 @@ class SymbolHistoryRepairService:
         *,
         compact_date: str,
         market: str,
+        requested_symbols: Sequence[str],
     ) -> _ExactMarketLoadResult:
         attempts: list[dict[str, Any]] = []
         for attempt in range(1, EXACT_MARKET_LOAD_ATTEMPTS + 1):
@@ -754,6 +762,7 @@ class SymbolHistoryRepairService:
                 members, skipped_codes = _extract_market_membership(
                     frame,
                     market=market,
+                    requested_symbols=requested_symbols,
                 )
             except Exception as exc:  # noqa: BLE001
                 attempts.append(
@@ -1002,6 +1011,7 @@ class SymbolHistoryRepairService:
                     load_result = self._load_exact_market_membership(
                         compact_date=compact_date,
                         market=market,
+                        requested_symbols=normalized_symbols,
                     )
                     load_results[market] = load_result
                     retry_count = max(0, len(load_result.attempts) - 1)

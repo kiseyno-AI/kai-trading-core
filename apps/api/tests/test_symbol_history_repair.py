@@ -18,6 +18,7 @@ from app.eod.symbol_history_repair import (
     MAX_REPAIR_SYMBOLS,
     SymbolHistoryBar,
     SymbolHistoryRepairService,
+    _extract_market_membership,
     _normalize_date_bounds,
     _normalize_symbols,
     main,
@@ -418,6 +419,46 @@ class SymbolHistoryRepairServiceTests(unittest.TestCase):
             market_loader_calls,
             [('20260923', 'KOSPI'), ('20260923', 'KOSDAQ')],
         )
+
+    def test_reference_close_remains_invalid_without_a_repair_scope(self):
+        frame = _FakeFrame({'000300': _market_row(
+            open_price=0, high_price=0, low_price=0,
+            close_price=4200, volume=0, turnover=0,
+        )})
+        with self.assertRaisesRegex(ValueError, 'incomplete halted OHLC'):
+            _extract_market_membership(frame, market='KOSPI')
+
+    def test_only_unrequested_halts_can_supply_just_a_reference_close(self):
+        day = date(2026, 9, 23)
+        for target, opening, expected in (
+            ('005930', 0, 'ready'),
+            ('000300', 0, 'blocked'),
+            ('005930', 100, 'blocked'),
+        ):
+            with self.subTest(target=target, opening=opening):
+                calls = []
+                service = self._service(
+                    symbol_range_loader=lambda *_: _FakeFrame({day: _range_row()}),
+                    market_ohlcv_loader=lambda _, market: _FakeFrame(
+                        {
+                            '005930': _market_row(),
+                            '000300': _market_row(
+                                open_price=opening, high_price=0, low_price=0,
+                                close_price=4200, volume=0, turnover=0,
+                            ),
+                        } if market == 'KOSPI' else {'035720': _market_row()}
+                    ),
+                    database_repairer=lambda **kw: calls.append(kw['bars']) or {'status': 'ready'},
+                    minimum_market_membership={'KOSPI': 2, 'KOSDAQ': 1},
+                )
+                result = service.repair_range(symbols=[target], start_date=day, end_date=day)
+                self.assertEqual(result['status'], expected)
+                if expected == 'ready':
+                    self.assertEqual(calls, [[_bar('005930', day)]])
+                    self.assertEqual(result['exact_market_retry_count'], 0)
+                else:
+                    self.assertEqual(result['reason'], 'invalid_exact_market_payload')
+                    self.assertEqual(calls, [])
 
     def test_positive_volume_without_raw_turnover_blocks(self):
         def market_loader(_trade_date: str, market: str):
