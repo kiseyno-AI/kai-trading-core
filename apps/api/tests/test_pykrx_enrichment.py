@@ -4432,7 +4432,6 @@ class SubstitutedDailyCoverageTests(unittest.TestCase):
         self.assertEqual(valuation['expected_scope_keys'], ['000660', '005930', '0158J0'])
         self.assertEqual(valuation['expected_universe_source'], 'verified_pykrx_sector_short_and_daily_bars')
 
-
     def test_requires_the_original_unscoped_completed_close(self):
         metadata = self.run['run_metadata']
         snapshot = metadata['universe_snapshot']
@@ -4472,11 +4471,24 @@ class SubstitutedDailyCoverageTests(unittest.TestCase):
             self.bars[:-1], self.bars[1:], self.bars + self.bars[:1],
             *([*self.bars[:-1], {**self.bars[-1], **changes}] for changes in (
                 {'source': 'kis'}, {'market': 'KOSPI'}, {'trade_date': '2026-12-23'}, {'symbol': '111111'},
+                {'market': ['KOSDAQ']}, {'symbol': 111111}, {'symbol': ' 0158J0 '},
             )),
         ):
             with self.subTest(bars=invalid):
                 self.prices.return_value = invalid
                 self.assertFalse(inspect_pykrx_enrichment_preflight(market_date=self.day)['allowed'])
+
+    def test_each_exchange_requires_real_volume_and_no_extra_daily_bar(self):
+        row = next(item for item in self.rows
+                   if item['category'] == 'short_selling' and item['market'] == 'KOSPI')
+        volume = row['payload']['short_volume']
+        with patch.dict(volume, {'total_volume': 0}):
+            self.assertFalse(inspect_pykrx_enrichment_preflight(market_date=self.day)['allowed'])
+        with patch.dict(volume):
+            del volume['total_volume']
+            self.assertFalse(inspect_pykrx_enrichment_preflight(market_date=self.day)['allowed'])
+        self.prices.return_value = self.bars + [{**self.bars[0], 'symbol': '111111', 'is_active': False}]
+        self.assertFalse(inspect_pykrx_enrichment_preflight(market_date=self.day)['allowed'])
 
     def test_valid_eod_has_priority_and_failed_identity_lookup_cannot_be_bypassed(self):
         self.runs.return_value.append(_exact_membership_run(

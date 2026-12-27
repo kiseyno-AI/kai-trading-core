@@ -583,7 +583,9 @@ def _verified_daily_membership(
         market, symbol = price.get('market'), price.get('symbol')
         if (
             price.get('trade_date') != market_date or price.get('source') != 'pykrx'
-            or market not in codes or not is_canonical_krx_short_code(symbol)
+            or not isinstance(market, str) or market not in codes
+            or not isinstance(symbol, str) or symbol != symbol.strip()
+            or not is_canonical_krx_short_code(symbol)
             or symbol in codes[market]
         ):
             return False
@@ -603,11 +605,13 @@ def _verified_daily_membership(
                 if (
                     item.get('market_date') != market_date or item.get('source') != 'pykrx'
                     or item.get('scope_type') != 'symbol' or item.get('scope_key') != symbol
-                    or symbol not in symbols or symbol in seen or not isinstance(payload, dict)
+                    or not isinstance(symbol, str) or symbol not in symbols or symbol in seen
+                    or not isinstance(payload, dict)
                     or payload.get('market') != market
                     or payload.get('universe_market_complete') is not True
                     or payload.get('universe_reference_source') != 'pykrx_market_ticker_list'
                     or payload.get('universe_reference_sha256') != digest
+                    or (category == 'short_selling' and not isinstance(payload.get('short_volume'), dict))
                     or any(
                         type(payload.get(key)) is not int or payload[key] != len(symbols)
                         for key in ('universe_reference_count', 'universe_market_row_count')
@@ -616,8 +620,10 @@ def _verified_daily_membership(
                 ):
                     return False
                 seen.add(symbol)
-                if category == 'short_selling' and (_to_int(payload['short_volume']['total_volume']) or 0) > 0:
-                    has_activity = True
+                if category == 'short_selling':
+                    volume = payload.get('short_volume') or {}
+                    if (_to_int(volume.get('total_volume')) or 0) > 0:
+                        has_activity = True
             if seen != symbols or (category == 'short_selling' and not has_activity):
                 return False
     return True
@@ -3608,6 +3614,8 @@ class PykrxEnrichmentService:
             if loaded_symbols == set(exact_symbols):
                 return symbol_rows
 
+        # A later scoped retry cannot replace the original full-market request.
+        # Only its date and exchanges matter here. Recheck every code separately.
         if (
             not found_exact_run
             and (not markets or set(markets) == SECTOR_SUPPORTED_MARKETS)
