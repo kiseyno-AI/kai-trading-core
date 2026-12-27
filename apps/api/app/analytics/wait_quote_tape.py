@@ -1,10 +1,14 @@
 """Read paired KRX quotes from the local research tape in receipt order."""
 
+import json
 import sqlite3
-from collections.abc import Iterator
+from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from heapq import merge
+from operator import itemgetter
 from pathlib import Path
 
 from app.krx_archive.execution_evidence import MAX_BOOK_AGE, read_closed_tape
@@ -21,6 +25,7 @@ class Book:
     bid_size: int
     ask_size: int
     pressure: bool | None = None
+    source: str = 'H0STCNT0'
 
 
 def _pressure(history, second):
@@ -63,33 +68,87 @@ def _reader(path: Path) -> Iterator[sqlite3.Connection | None]:
         yield db
 
 
-def books(root: Path, session: str, symbols: set[str], *, as_of: datetime, with_pressure=False) -> Iterator[Book]:
-    """Stream only what was observable by the cutoff, including committed WAL rows."""
+def _events(row):
+    channels = row.get('channel_events')
+    if isinstance(channels, dict):
+        yield from channels.values()
+    for event in row.get('events') or []:
+        if isinstance(event, dict):
+            yield event
+            updates = event.get('updates')
+            if isinstance(updates, dict) and isinstance(updates.get('channel_events'), dict):
+                yield from updates['channel_events'].values()
+
+
+def _ledger_rows(ledger: Path, session: str, symbols: set[str]):
+    # Pending plans retain asks, open plans retain bids (including prior days'
+    # positions). Only the exact same confirmed REST response can join them.
+    pairs: dict[tuple[str, str, str], dict[str, set[tuple[int, int]]]] = defaultdict(
+        lambda: {'ask': set(), 'bid': set()}
+    )
+    for path in ledger.glob('????-??-??/*.json'):
+        if path.parent.name > session or path.parent.is_symlink() or path.is_symlink():
+            continue
+        raw = path.read_bytes()
+        if session.encode() not in raw or b'kis_orderbook_rest_confirmed' not in raw:
+            continue
+        row = json.loads(raw)
+        if not isinstance(row, dict) or row.get('market_date') != path.parent.name:
+            continue
+        symbol = row.get('symbol')
+        if not isinstance(symbol, str) or symbol not in symbols:
+            continue
+        for event in _events(row):
+            if not isinstance(event, dict) or event.get('source') != 'kis_orderbook_rest_confirmed':
+                continue
+            kind, price, size = event.get('kind'), event.get('price'), event.get('size')
+            at, seen = event.get('price_as_of'), event.get('price_received_at')
+            if (
+                kind in ('ask', 'bid') and isinstance(at, str) and at.startswith(session)
+                and isinstance(seen, str) and seen.startswith(session)
+                and isinstance(price, str) and len(price) <= 19 and price.isascii() and price.isdecimal()
+                and type(size) is int and size > 0
+            ):
+                pairs[seen, symbol, at][kind].add((int(price), size))
+    for (seen, symbol, at), sides in sorted(pairs.items()):
+        if len(sides['ask']) == len(sides['bid']) == 1:
+            ask, ask_size = next(iter(sides['ask']))
+            bid, bid_size = next(iter(sides['bid']))
+            if 0 < bid < ask:
+                yield symbol, at, seen, bid, ask, bid_size, ask_size, 'ledger_rest_book'
+
+
+def books(
+    root: Path, session: str, symbols: set[str], *, as_of: datetime, with_pressure=False, ledger: Path | None = None,
+) -> Iterator[Book]:
+    """Replay WS quotes by receipt. Pass the paper-ledger root to include confirmed REST books."""
     if date.fromisoformat(session).isoformat() != session or as_of.utcoffset() is None:
         raise ValueError('expected a session date and timezone-aware cutoff')
     path = root / f'krx-{session}.sqlite3'
-    if root.is_symlink() or path.is_symlink():
+    if root.is_symlink() or path.is_symlink() or (ledger is not None and ledger.is_symlink()):
         raise ValueError('expected a local KRX tape')
-    if not symbols or not path.is_file():
+    if not symbols or (not path.is_file() and ledger is None):
         return
     opened = KRX_EXCHANGE_CALENDAR.session_open(session).to_pydatetime()
     auction = KRX_EXCHANGE_CALENDAR.session_close(session).to_pydatetime() - timedelta(minutes=10)
     with _reader(path) as db:
-        if db is None:
-            return
         placeholders = ','.join('?' for _ in symbols)
         history: dict[str, dict[int, tuple]] = {}
         last_time: dict[str, datetime] = {}
-        for symbol, observed, received, *values in db.execute(
+        rows: Iterable[tuple] = () if db is None else db.execute(
             f"""SELECT symbol, observed_at, received_at, bid, ask, bid_size, ask_size,
                        source, buy_volume, sell_volume, cumulative_volume, turnover
                 FROM observations WHERE symbol IN ({placeholders})
-                AND source IN ('H0STASP0', 'H0STCNT0')
-                  AND (halted = 0 OR (source='H0STASP0' AND halted IS NULL))
+                  AND (source IN ('H0STASP0', 'H0STCNT0') OR (? AND source='rest_book'))
+                  AND (halted = 0 OR (source IN ('H0STASP0', 'rest_book') AND halted IS NULL))
                   AND bid > 0 AND ask > bid AND bid_size > 0 AND ask_size > 0
-                ORDER BY received_at, rowid""",
-            tuple(symbols),
-        ):
+                ORDER BY received_at, source='rest_book', rowid""",
+            (*symbols, ledger is not None),
+        )
+        latest_receipt: dict[str, tuple[datetime, datetime]] = {}
+        if ledger is not None:
+            rows = merge(rows, _ledger_rows(ledger, session, symbols), key=itemgetter(2))
+        for symbol, observed, received, *values in rows:
             try:
                 at = datetime.fromisoformat(observed)
                 seen = datetime.fromisoformat(received)
@@ -105,6 +164,12 @@ def books(root: Path, session: str, symbols: set[str], *, as_of: datetime, with_
                 and seen - at <= MAX_BOOK_AGE
                 and all(type(n) is int for n in levels)
             ):
+                source = values[4]
+                if ledger is not None:
+                    # At equal receipt times prefer WS, then the tape, then the ledger.
+                    if source in ('rest_book', 'ledger_rest_book') and latest_receipt.get(symbol) == (at, seen):
+                        continue
+                    latest_receipt[symbol] = (at, seen)
                 pressure = None
                 if with_pressure and at >= last_time.get(symbol, at):
                     last_time[symbol] = at
@@ -113,6 +178,6 @@ def books(root: Path, session: str, symbols: set[str], *, as_of: datetime, with_
                     while recent and next(iter(recent)) < sec - 125:
                         del recent[next(iter(recent))]
                     pressure = _pressure(recent, sec)
-                    if values[4] == 'H0STCNT0' and all(type(n) is int and n >= 0 for n in values[5:]):
+                    if source == 'H0STCNT0' and all(type(n) is int and n >= 0 for n in values[5:]):
                         recent[sec] = (*values[5:], *levels[2:])
-                yield Book(symbol, at, seen, levels[0], levels[1], levels[2], levels[3], pressure)
+                yield Book(symbol, at, seen, levels[0], levels[1], levels[2], levels[3], pressure, source)

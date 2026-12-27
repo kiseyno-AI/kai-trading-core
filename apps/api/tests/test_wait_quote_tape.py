@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 
@@ -44,9 +45,102 @@ def test_tape_replays_paired_books_in_receipt_order_with_a_strict_cutoff(tmp_pat
     )
     assert list(books(tmp_path, DAY, {'005930'}, as_of=later)) == [
         Book('005930', AT, AT, 10000, 10030, 4, 7),
-        Book('005930', AT, AT, 10000, 10010, 4, 7),
+        Book('005930', AT, AT, 10000, 10010, 4, 7, source='H0STASP0'),
         Book('005930', AT, later, 10000, 10010, 4, 7),
     ]
+
+
+def rest_event(kind, **changes):
+    return {
+        'kind': kind,
+        'price': str(QUOTE[kind]),
+        'size': QUOTE[f'{kind}_size'],
+        'price_as_of': AT.isoformat(),
+        'price_received_at': AT.isoformat(),
+        'source': 'kis_orderbook_rest_confirmed',
+    } | changes
+
+
+def write_ledger(ledger, day, uid, events, symbol='005930'):
+    folder = ledger / day
+    folder.mkdir(parents=True, exist_ok=True)
+    row = {'market_date': day, 'symbol': symbol, 'events': events}
+    (folder / f'{uid}.json').write_text(json.dumps(row))
+
+
+def test_same_response_can_span_pending_and_open_ledgers_and_is_counted_once(tmp_path):
+    from app.analytics.wait_quote_tape import Book, books
+
+    later = AT + timedelta(seconds=1)
+    record(tmp_path, {'source': 'rest'}, {'received_at': later})
+    ledger = tmp_path / 'paper-ledger'
+    write_ledger(ledger, DAY, 1, [rest_event('ask')])
+    write_ledger(ledger, DAY, 2, [rest_event('ask')])
+    write_ledger(ledger, '2026-12-23', 3, [{'updates': {'channel_events': {'bid': rest_event('bid')}}}])
+    assert [b.received for b in books(tmp_path, DAY, {'005930'}, as_of=later)] == [later]
+    assert list(books(tmp_path, DAY, {'005930'}, ledger=ledger, as_of=later)) == [
+        Book('005930', AT, AT, 10000, 10010, 4, 7, source='ledger_rest_book'),
+        Book('005930', AT, later, 10000, 10010, 4, 7),
+    ]
+
+
+def test_confirmed_rest_tape_is_opt_in_and_supersedes_its_ledger_copy(tmp_path):
+    from app.analytics.wait_quote_tape import books
+
+    path = record(tmp_path, {}, {}, {'halted': True}, {'received_at': AT + timedelta(seconds=4)}, {'source': 'rest'})
+    # Historical producer versions cannot emit rest_book. Exercise the same v1 schema.
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE observations SET source='rest_book', halted=NULLIF(halted,0) WHERE source='H0STCNT0'")
+    ledger = tmp_path / 'paper-ledger'
+    write_ledger(ledger, DAY, 1, [rest_event('ask'), rest_event('bid')])
+    cutoff = AT + timedelta(seconds=4)
+    assert not list(books(tmp_path, DAY, {'005930'}, as_of=cutoff))
+    result = list(books(tmp_path, DAY, {'005930'}, as_of=cutoff, ledger=ledger, with_pressure=True))
+    assert [(b.source, b.pressure) for b in result] == [('rest_book', None)]
+
+
+def test_matching_ws_and_ledger_book_keeps_ws_evidence(tmp_path):
+    from app.analytics.wait_quote_tape import books
+
+    record(tmp_path, {})
+    ledger = tmp_path / 'paper-ledger'
+    write_ledger(ledger, DAY, 1, [rest_event('ask'), rest_event('bid')])
+    assert [b.source for b in books(tmp_path, DAY, {'005930'}, as_of=AT, ledger=ledger)] == ['H0STCNT0']
+
+
+def test_ledger_never_infers_pair_across_symbols_sources_stamps_or_conflicting_copies(tmp_path):
+    from app.analytics.wait_quote_tape import books
+
+    ledger = tmp_path / 'paper-ledger'
+    earlier = (AT - timedelta(microseconds=1)).isoformat()
+    write_ledger(ledger, DAY, 1, [
+        rest_event('ask'), rest_event('bid', source='rest'), rest_event('bid', size=True),
+        rest_event('bid', price_as_of=earlier), rest_event('bid', price_received_at=earlier),
+    ])
+    write_ledger(ledger, DAY, 2, [rest_event('bid')], symbol='000660')
+    symbols = {'005930', '000660'}
+    assert not list(books(tmp_path, DAY, symbols, as_of=AT, ledger=ledger))
+    write_ledger(ledger, DAY, 3, [rest_event('bid'), rest_event('bid', price='9990')])
+    assert not list(books(tmp_path, DAY, symbols, as_of=AT, ledger=ledger))
+
+
+def test_ledger_only_quotes_obey_the_same_cutoff_age_and_session(tmp_path):
+    from app.analytics.wait_quote_tape import books
+
+    ledger = tmp_path / 'paper-ledger'
+    cutoff = AT + timedelta(seconds=3)
+    auction = AT.replace(hour=6, minute=20, second=0)
+    events = [
+        rest_event(kind, price_as_of=at.isoformat(), price_received_at=seen.isoformat())
+        for at, seen in [
+            (AT, cutoff), (AT, cutoff + timedelta(microseconds=1)), (auction, auction),
+            (AT, AT - timedelta(microseconds=1)),
+        ]
+        for kind in ('ask', 'bid')
+    ]
+    write_ledger(ledger, DAY, 1, events)
+    assert not list(books(tmp_path, DAY, {'005930'}, as_of=AT, ledger=ledger))
+    assert [b.received for b in books(tmp_path, DAY, {'005930'}, as_of=auction, ledger=ledger)] == [cutoff]
 
 
 def test_only_fresh_strictly_uncrossed_continuous_session_quotes_survive(tmp_path):

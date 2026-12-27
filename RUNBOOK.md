@@ -238,6 +238,27 @@ python -B -m app.analytics.wait_reach_replay --as-of 2026-12-27T14:00:00+09:00 \
   unmodeled decisions and respect displayed size. `combined` uses the range
   filter and probability sizing, adding flow only where tape is available.
 
+Run the isolated short breakout study from `apps/api` with the same
+ledger and tape paths. It reads archived inputs without invoking agents.
+
+```bash
+python -B -m app.analytics.short_breakout --as-of 2026-12-28T04:00:00+09:00 \
+  --lookback-days 180 --ledger var/decider-evaluation-refresh/watch-audit/paper-ledger \
+  --tape /path/to/krx-research/tape
+```
+
+Three-session breakout estimates match target and stop distances in
+ATR units. They exclude incomplete prior sessions, require five entered
+dates and shrink toward zero gross return with ten neutral dates. The
+replay accepts fresh stream quotes and timed REST confirmations, including
+exact bid and ask matches across prior ledgers. A second book after one
+to five seconds must still support the trigger without a higher ask. A
+third tests delay. No observed fill is assumed between quotes. Compare
+`fixed_reservation_pct` with `return_pct` to isolate concentration from
+eligibility. The former reserves for every original WAIT. The latter
+allocates across the selected shortlist. Inspect open positions, missing
+books and adverse daily-bar ambiguity before interpreting a difference.
+
 Run the independent stop and entry replay with the same inputs. This
 read-only comparison does not update agent decisions or live plans.
 
