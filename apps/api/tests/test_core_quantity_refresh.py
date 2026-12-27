@@ -1670,7 +1670,8 @@ def test_floor_change_after_failed_dispatch_requires_definitive_nonacceptance(mo
         assert row.submission_payload['exec_dispatch']['plan_id'] == 'old-attempt'
 
 
-def test_frozen_rebound_must_match_initial_current_and_pending_quantity_evidence(persisted_runtime, monkeypatch):
+@pytest.mark.parametrize('change', ['none', 'raise_floor', 'raise_cost', 'disable_admission', 'score_floor'])
+def test_frozen_rebound_must_match_initial_current_and_pending_quantity_evidence(persisted_runtime, monkeypatch, change):
     integration, accounts, accept = persisted_runtime
     service = CoreQuantityRefreshService(integration, accounts)
     now = accounts.now = NOW.replace(month=12, day=21)
@@ -1698,6 +1699,9 @@ def test_frozen_rebound_must_match_initial_current_and_pending_quantity_evidence
             'source_day': '2026-12-18', 'entry_session': '2026-12-21',
         },
     }
+    if change == 'score_floor':
+        source.confidence_score_10 = 7
+        policy = {'model': 'signal_rebound_v1', 'atr': '8.0', 'reason': 'score'}
     with core_quantity_refresh.session_scope() as db:
         row = db.get(SignalDeciderExecutionPlanItem, 1)
         row.target_trade_date = now.date()
@@ -1713,12 +1717,21 @@ def test_frozen_rebound_must_match_initial_current_and_pending_quantity_evidence
     assert initial['target_quantity'] > 0
     assert initial['sizing_inputs']['signal_rebound'] == policy
     accept()
+    if change in {'raise_floor', 'score_floor'}:
+        monkeypatch.setattr(core_quantity_refresh.settings, 'signal_decider_next_open_min_confidence_score_10', 8)
+    if change == 'raise_cost':
+        monkeypatch.setattr(core_quantity_refresh.settings, 'signal_decider_next_open_non_spread_round_trip_cost_bps', 60)
+    if change == 'disable_admission':
+        monkeypatch.setattr(core_quantity_refresh.settings, 'signal_rebound_enabled', False)
     accounts.now = now + timedelta(hours=2)
     result = asyncio.run(service.refresh_if_due(now.date(), now=accounts.now))
     assert result['updated_count'] == 1
     request = integration.client.calls[0]['items'][0]
     assert request['revision'] == 2
     assert request['sizing_inputs']['signal_rebound'] == policy
+    if change in {'raise_floor', 'raise_cost', 'score_floor'}:
+        # This fixture already filled 20. A revision can withdraw the remainder only.
+        assert request['target_quantity'] == 20
     row = integration._load_next_open_rows(target_trade_date=now.date())[0]
     state = row.submission_payload['core_quantity_sizing']
     state['pending_request'] = copy.deepcopy(request)

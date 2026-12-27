@@ -7,7 +7,6 @@ from app.core.numbers import finite_float
 from app.core.settings import settings
 from app.orders.entry_expectancy_observations import holding_horizon_sessions
 from app.orders.entry_pattern_entry_score import (
-    resolve_snapshot_entry_selection,
     uses_individual_wait_score,
 )
 
@@ -36,14 +35,16 @@ def valid_edge(edge, *, snapshot_id, score, symbol, trigger, chase_limit, target
     )
 
 
-def signal_policy(snapshot: Any, selection: dict, *, target_date: date, edge: dict | None) -> dict | None:
+def signal_policy(
+    snapshot: Any, selection: dict, *, target_date: date, edge: dict | None, admitted: dict | None = None,
+) -> dict | None:
     from app.orders.next_open_execution import (
         _is_krx_next_open_snapshot,
         _uses_exec_agent_sizing_for_dispatch,
     )
 
     if not (
-        settings.signal_rebound_enabled
+        (admitted is not None or settings.signal_rebound_enabled)
         and snapshot.agent_name == 'signal-decider'
         and _uses_exec_agent_sizing_for_dispatch(snapshot.agent_name)
         and _is_krx_next_open_snapshot(snapshot)
@@ -61,7 +62,10 @@ def signal_policy(snapshot: Any, selection: dict, *, target_date: date, edge: di
         return None
     atr = finite_float(tech.get('atr_14'))
     score = finite_float(selection.get('entry_score_10'))
-    floor = finite_float(settings.signal_decider_next_open_min_confidence_score_10)
+    floor = finite_float(settings.signal_decider_next_open_min_confidence_score_10
+                         if admitted is None else admitted.get('min_entry_score_10'))
+    cost = (settings.signal_decider_next_open_non_spread_round_trip_cost_bps
+            if admitted is None else admitted.get('round_trip_cost_bps'))
     if atr is None or atr <= 0 or score is None or floor is None or not 0 < score <= 10:
         return None
     policy = {'model': MODEL, 'atr': str(atr)}
@@ -81,7 +85,7 @@ def signal_policy(snapshot: Any, selection: dict, *, target_date: date, edge: di
             chase_limit=levels['chase_limit_price'],
             target=levels['target_price'],
             stop=levels['stop_loss_price'],
-            cost_bps=settings.signal_decider_next_open_non_spread_round_trip_cost_bps,
+            cost_bps=cost,
         )
         and edge.get('entry_session') == target_date.isoformat()
         and (edge.get('source_day') == snapshot.market_date.isoformat() and edge.get('holding_sessions') == 5)
@@ -90,7 +94,16 @@ def signal_policy(snapshot: Any, selection: dict, *, target_date: date, edge: di
     return None
 
 
-def rebuild_policy(row: Any, snapshot: Any) -> dict | None:
+def admission_inputs(row: Any) -> dict | None:
+    """Only already delegated authority uses the original thresholds for source verification."""
+    payload = row.submission_payload or {}
+    if (payload.get('exec_dispatch') or {}).get('dispatch_status') not in {'accepted', 'pending_remote_ack'}:
+        return None
+    initial = (payload.get('core_quantity_sizing') or {}).get('initial_policy') or {}
+    return initial.get('sizing_inputs') or {}
+
+
+def rebuild_policy(row: Any, snapshot: Any, selection: dict) -> dict | None:
     """Revalidate the stored evidence at sizing time without observing a later outcome."""
     original = (row.validation_payload or {}).get('signal_rebound')
     if not isinstance(original, dict) or (
@@ -100,10 +113,24 @@ def rebuild_policy(row: Any, snapshot: Any) -> dict | None:
         or row.source_market_date != snapshot.market_date
     ):
         return None
+    admitted = admission_inputs(row)
     expected = signal_policy(
         snapshot,
-        resolve_snapshot_entry_selection(snapshot),
+        selection,
+        admitted=admitted,
         target_date=row.target_trade_date,
         edge=original.get('edge'),
     )
     return expected if original == expected else None
+
+
+def signal_close_exit_at(entry_date: date) -> str:
+    """Request an executable bid in the last full minute before the closing auction."""
+    from datetime import timedelta
+
+    from app.market.clock import KST
+    from app.market.session import KRX_EXCHANGE_CALENDAR
+
+    last = KRX_EXCHANGE_CALENDAR.session_offset(entry_date.isoformat(), 4)
+    close = KRX_EXCHANGE_CALENDAR.session_close(last).to_pydatetime().astimezone(KST)
+    return (close - timedelta(minutes=11)).isoformat()

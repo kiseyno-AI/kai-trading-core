@@ -250,13 +250,17 @@ class CoreQuantityRefreshService:
         request = _object(getattr(snapshot, 'request_payload', None))
         technical = _object(_object(request.get('symbol_day_context')).get('technical_snapshot'))
         execution = execution or {}
-        entry_selection = resolve_snapshot_entry_selection(snapshot)
         rebound = {}
         if 'signal_rebound' in validation:
-            from app.orders.signal_entry_policy import rebuild_policy
+            from app.orders.signal_entry_policy import admission_inputs, rebuild_policy
 
-            verified = rebuild_policy(row, snapshot)
-            rebound['signal_rebound'] = verified if verified == validation['signal_rebound'] else None
+            admitted = admission_inputs(row)
+            entry_selection = resolve_snapshot_entry_selection(
+                snapshot, frozen_cost_bps=(admitted or {}).get('round_trip_cost_bps'),
+            )
+            rebound['signal_rebound'] = rebuild_policy(row, snapshot, entry_selection)
+        else:
+            entry_selection = resolve_snapshot_entry_selection(snapshot)
         return {
             'core_plan_item_id': row.id, 'symbol': row.symbol, 'decision_agent_name': row.decision_agent_name,
             'decision_snapshot_id': row.decision_snapshot_id, **rebound,
@@ -931,6 +935,8 @@ class CoreQuantityRefreshService:
                         inputs.get('portfolio_accounting_version') != PORTFOLIO_ACCOUNTING_VERSION
                         or inputs.get('allocation_policy_version', LEGACY_ALLOCATION_VERSION) != _allocation_version()
                         or not _score_floor_matches(inputs)
+                        or ('signal_rebound' in inputs and _decimal(inputs.get('round_trip_cost_bps'))
+                            != _decimal(settings.signal_decider_next_open_non_spread_round_trip_cost_bps))
                         or settings.core_quantity_stock_strength_enabled
                         and inputs.get('stock_strength_evidence_version') != STOCK_STRENGTH_VERSION
                     )

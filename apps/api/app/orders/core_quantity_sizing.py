@@ -54,7 +54,7 @@ def _expectancy_adjustment(row: Mapping[str, Any], cost_bps: Decimal) -> tuple[D
     return multiplier, dict(evidence)
 
 
-def _verified_rebound(row: Mapping[str, Any], cost_bps: Decimal) -> dict | None:
+def _verified_rebound(row: Mapping[str, Any]) -> dict | None:
     from app.orders.signal_entry_policy import MODEL, valid_edge
 
     policy = row.get('signal_rebound')
@@ -72,7 +72,7 @@ def _verified_rebound(row: Mapping[str, Any], cost_bps: Decimal) -> dict | None:
             policy.get('edge'), snapshot_id=row.get('decision_snapshot_id'), score=_decimal(row.get('entry_score_10')),
             symbol=row.get('symbol'), trigger=_decimal(row.get('trigger_price')),
             chase_limit=_decimal(row.get('chase_limit_price')), target=_decimal(row.get('target_price')),
-            stop=_decimal(row.get('stop_loss_price')), cost_bps=cost_bps,
+            stop=_decimal(row.get('stop_loss_price')), cost_bps=50,
         )
     ):
         return policy
@@ -196,9 +196,13 @@ def calculate_core_quantity_targets(
             reasons.append('invalid_price_contract')
         rebound = None
         if 'signal_rebound' in row:
-            rebound = _verified_rebound(row, round_trip_cost_bps)
+            rebound = _verified_rebound(row)
             if rebound is None:
                 reasons.append('invalid_signal_rebound')
+            elif (rebound['reason'] == 'positive_net'
+                  and Decimal(str(rebound['edge']['cost_bps'])) < round_trip_cost_bps):
+                # Keep the signed rule on a filled-only revision when current costs rise.
+                reasons.append('signal_rebound_cost_increased')
         positive_net = (
             rebound is not None and rebound['reason'] == 'positive_net' and score_floor == LEGACY_MIN_ENTRY_SCORE_10
         )

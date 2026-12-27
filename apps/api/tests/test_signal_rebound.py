@@ -166,3 +166,21 @@ def test_execution_coefficients_reconstruct_original_net_and_keep_timeout_gains_
     assert edge['gain_pct'] == pytest.approx(2.5 / 13)
     gross = edge['target_weight'] * 0.10 + edge['gain_pct'] / 100 - edge['loss_units'] * 0.05
     assert 100 * ((1 + gross) * (1 - edge['cost_bps'] / 10_000) - 1) == pytest.approx(edge['net_pct'])
+
+
+def test_fifth_session_exit_skips_year_end_and_uses_the_exchange_close():
+    from app.orders.signal_entry_policy import signal_close_exit_at
+
+    assert signal_close_exit_at(date(2026, 12, 28)) == '2027-01-05T15:19:00+09:00'
+
+
+def test_missing_maturity_invalidates_only_the_matching_band(stored, monkeypatch):
+    original = signal_rebound.load_entry_expectancy_observations
+
+    def incomplete(**kwargs):
+        data = original(**kwargs)
+        data['observations'][0]['horizon_end_at'] = None
+        return data
+
+    monkeypatch.setattr(signal_rebound, 'load_entry_expectancy_observations', incomplete)
+    assert load() == {}

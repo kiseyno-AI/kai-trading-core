@@ -53,13 +53,18 @@ def _edge(
     risk = 1 - stop / trigger
     daily: dict[str, list[tuple[float, bool, float]]] = defaultdict(list)
     for old in history:
-        if not start <= old['source_day'] < row['source_day'] or _moment(old['horizon_end_at']) > cutoff:
+        if not start <= old['source_day'] < row['source_day']:
+            continue
+        maturity = _moment(old.get('horizon_end_at'))
+        if maturity is not None and maturity > cutoff:
             continue
         earlier_score = scores[old['source_snapshot_id']]
         if earlier_score is None or not 0 <= earlier_score <= 10:
             return None
         if int(earlier_score) != int(score):
             continue
+        if maturity is None:
+            return None  # Never drop an unknown outcome from a matching cohort.
         published = _moment(old['source_created_at'])
         if published is None or published.date().isoformat() < old['source_day'] or published > cutoff:
             return None
