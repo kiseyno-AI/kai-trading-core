@@ -253,7 +253,9 @@ dates and shrink toward zero gross return with ten neutral dates. The
 replay accepts fresh stream quotes and timed REST confirmations, including
 exact bid and ask matches across prior ledgers. A second book after one
 to five seconds must still support the trigger without a higher ask. A
-third tests delay. No observed fill is assumed between quotes. Compare
+third tests delay. A halt, stale or incomplete book interrupts confirmation.
+Sessions with matched ledger quotes but no recording file are compared
+separately under `ledger_only`. No fill is assumed between quotes. Compare
 `fixed_reservation_pct` with `return_pct` to isolate concentration from
 eligibility. The former reserves for every original WAIT. The latter
 allocates across the selected shortlist. Inspect open positions, missing

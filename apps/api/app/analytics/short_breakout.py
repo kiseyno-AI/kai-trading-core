@@ -137,6 +137,8 @@ def replay(rows, path, *, confirmations):
                 previous.pop(symbol, None)
                 continue
             latest[symbol] = b.as_of
+            if b.interrupted:
+                previous.pop(symbol, None)
             # See every valid quote, including a lost level or a jump above the cap.
             if (
                 not in_band(r, b.ask)
@@ -241,12 +243,16 @@ def study(as_of, ledger, tape, lookback_days):
     if not rows:
         raise ValueError("no three-session breakout plans")
     paths = {}
+    ledger_only = {}
     coverage = {}
     for day in sessions:
         names = {r["symbol"] for r in rows if r["entry_session"] == day}
-        if not names or not (tape / f"krx-{day}.sqlite3").is_file():
+        if not names:
             continue
+        has_tape = (tape / f"krx-{day}.sqlite3").is_file()
         path = list(books(tape, day, names, as_of=as_of, ledger=ledger))
+        if not has_tape and not path:
+            continue
         ws = {b.symbol for b in path if b.source.startswith("H0")}
         all_names = {b.symbol for b in path}
         coverage[day] = {
@@ -257,9 +263,12 @@ def study(as_of, ledger, tape, lookback_days):
             "ws": len(ws),
             "additional": len(all_names - ws),
         }
-        paths[day] = path
-    if not paths:
-        raise ValueError("no tape dates")
+        if has_tape:
+            paths[day] = path
+        else:
+            ledger_only[day] = path
+    if not paths and not ledger_only:
+        raise ValueError("no quote dates")
     return {
         "coverage": coverage,
         "next_source_closes": Counter(
@@ -267,7 +276,10 @@ def study(as_of, ledger, tape, lookback_days):
             for r in rows
             if r["entry_session"] > sessions[-1]
         ),
-        **compare(rows, sessions, bars, atr, paths),
+        "ledger_only": compare(rows, sessions, bars, atr, ledger_only)
+        if ledger_only
+        else None,
+        **(compare(rows, sessions, bars, atr, paths) if paths else {}),
     }
 
 

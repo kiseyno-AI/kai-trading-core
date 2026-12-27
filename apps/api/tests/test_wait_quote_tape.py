@@ -245,3 +245,39 @@ def test_rest_pair_order_across_equivalent_offsets_and_nonconsecutive_duplicates
     assert [b.source for b in path] == ['ledger_rest_book', 'H0STCNT0', 'H0STCNT0']
     assert [b.received for b in path] == [AT, later, later]
     assert 'skipped 1' in caplog.text
+
+
+@pytest.mark.parametrize('interruption', [{'halted': True}, {'bid_size': 0}, {'bid': 10010}])
+def test_intervening_invalid_tape_book_breaks_support_even_if_neither_price_is_tradable(tmp_path, interruption):
+    from app.analytics.short_breakout import replay
+    from app.analytics.wait_quote_tape import books
+
+    later = AT + timedelta(seconds=1)
+    last = AT + timedelta(seconds=2)
+    record(tmp_path, {}, dict(interruption, observed_at=later, received_at=later),
+           {'observed_at': last, 'received_at': last})
+    path = list(books(tmp_path, DAY, {'005930'}, ledger=tmp_path / 'ledger', as_of=last))
+    row = {'symbol': '005930', 'source_snapshot_id': 1, 'decision_agent_name': 'short-term-decider',
+           'holding_horizon_sessions': 3, 'buy_direction': 'at_or_above', 'trigger_price': 10000,
+           'chase_limit_price': 10100, 'target_price': 12000, 'stop_loss_price': 9700}
+    assert len(path) == 2
+    assert not replay([row], path, confirmations=1)
+    assert replay([row], path, confirmations=0)[1].quantity == 7
+
+
+def test_breakout_study_separates_dates_with_only_ledger_evidence(monkeypatch, tmp_path):
+    from app.analytics import short_breakout
+
+    ledger = tmp_path / 'ledger'
+    write_ledger(ledger, DAY, 1, [rest_event('ask'), rest_event('bid')])
+    row = {'symbol': '005930', 'source_snapshot_id': 1, 'decision_agent_name': 'short-term-decider',
+           'holding_horizon_sessions': 3, 'buy_direction': 'at_or_above', 'entry_session': DAY,
+           'source_day': '2026-12-23'}
+    groups = {'short-term-decider': [row]}
+    monkeypatch.setattr(short_breakout, 'load_panel', lambda *a: (groups, [DAY], {}, {}, None, []))
+    monkeypatch.setattr(short_breakout, '_inputs', lambda *a: ({1: {'close': 10000}}, {}))
+    monkeypatch.setattr(short_breakout, 'compare', lambda *a: {'dates': sorted(a[-1])})
+    result = short_breakout.study(AT, ledger, tmp_path, 30)
+    assert result['ledger_only']['dates'] == [DAY]
+    assert result['coverage'][DAY]['additional'] == 1
+    assert 'dates' not in result

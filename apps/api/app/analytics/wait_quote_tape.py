@@ -27,6 +27,7 @@ class Book:
     ask_size: int
     pressure: bool | None = None
     source: str = 'H0STCNT0'
+    interrupted: bool = False
 
 
 def _pressure(history, second):
@@ -136,7 +137,7 @@ def _ledger_rows(ledger: Path, session: str, symbols: set[str]):
             ask, ask_size = next(iter(sides['ask']))
             bid, bid_size = next(iter(sides['bid']))
             if 0 < bid < ask:
-                yield symbol, at, seen, bid, ask, bid_size, ask_size, 'ledger_rest_book'
+                yield symbol, at, seen, True, bid, ask, bid_size, ask_size, 'ledger_rest_book'
 
 
 def books(
@@ -157,12 +158,11 @@ def books(
         history: dict[str, dict[int, tuple]] = {}
         last_time: dict[str, datetime] = {}
         rows: Iterable[tuple] = () if db is None else db.execute(
-            f"""SELECT symbol, observed_at, received_at, bid, ask, bid_size, ask_size,
-                       source, buy_volume, sell_volume, cumulative_volume, turnover
+            f"""SELECT symbol, observed_at, received_at,
+                       (halted = 0 OR (source IN ('H0STASP0', 'rest_book') AND halted IS NULL)),
+                       bid, ask, bid_size, ask_size, source, buy_volume, sell_volume, cumulative_volume, turnover
                 FROM observations WHERE symbol IN ({placeholders})
                   AND (source IN ('H0STASP0', 'H0STCNT0') OR (? AND source='rest_book'))
-                  AND (halted = 0 OR (source IN ('H0STASP0', 'rest_book') AND halted IS NULL))
-                  AND bid > 0 AND ask > bid AND bid_size > 0 AND ask_size > 0
                 ORDER BY received_at, source='rest_book', rowid""",
             (*symbols, ledger is not None),
         )
@@ -170,7 +170,8 @@ def books(
         at_receipt: set[tuple[str, datetime]] = set()
         if ledger is not None:
             rows = merge(rows, _ledger_rows(ledger, session, symbols), key=itemgetter(2))
-        for symbol, observed, received, *values in rows:
+        interrupted: set[str] = set()
+        for symbol, observed, received, active, *values in rows:
             try:
                 at = datetime.fromisoformat(observed)
                 seen = datetime.fromisoformat(received)
@@ -180,29 +181,32 @@ def books(
             # ResearchTape writes both stamps in UTC so receipt order is lexical.
             if at.utcoffset() != timedelta(0) or seen.utcoffset() != timedelta(0):
                 continue
-            if (
-                opened <= at <= seen < auction
-                and seen <= as_of
-                and seen - at <= MAX_BOOK_AGE
-                and all(type(n) is int for n in levels)
-            ):
-                source = values[4]
-                if ledger is not None:
-                    # At equal receipt times prefer WS, then the tape, then the ledger.
-                    if receipt != seen:
-                        receipt = seen
-                        at_receipt.clear()
-                    if source in ('rest_book', 'ledger_rest_book') and (symbol, at) in at_receipt:
-                        continue
-                    at_receipt.add((symbol, at))
-                pressure = None
-                if with_pressure and at >= last_time.get(symbol, at):
-                    last_time[symbol] = at
-                    recent = history.setdefault(symbol, {})
-                    sec = int(seen.timestamp())
-                    while recent and next(iter(recent)) < sec - 125:
-                        del recent[next(iter(recent))]
-                    pressure = _pressure(recent, sec)
-                    if source == 'H0STCNT0' and all(type(n) is int and n >= 0 for n in values[5:]):
-                        recent[sec] = (*values[5:], *levels[2:])
-                yield Book(symbol, at, seen, levels[0], levels[1], levels[2], levels[3], pressure, source)
+            if not (opened <= seen < auction and seen <= as_of):
+                continue
+            if not (active and opened <= at <= seen and seen - at <= MAX_BOOK_AGE
+                    and all(type(n) is int and n > 0 for n in levels) and levels[0] < levels[1]):
+                # Non-tradable observations break persistence but cannot provide a fill price.
+                interrupted.add(symbol)
+                continue
+            source = values[4]
+            if ledger is not None:
+                # At equal receipt times prefer WS, then the tape, then the ledger.
+                if receipt != seen:
+                    receipt = seen
+                    at_receipt.clear()
+                if source in ('rest_book', 'ledger_rest_book') and (symbol, at) in at_receipt:
+                    continue
+                at_receipt.add((symbol, at))
+            pressure = None
+            if with_pressure and at >= last_time.get(symbol, at):
+                last_time[symbol] = at
+                recent = history.setdefault(symbol, {})
+                sec = int(seen.timestamp())
+                while recent and next(iter(recent)) < sec - 125:
+                    del recent[next(iter(recent))]
+                pressure = _pressure(recent, sec)
+                if source == 'H0STCNT0' and all(type(n) is int and n >= 0 for n in values[5:]):
+                    recent[sec] = (*values[5:], *levels[2:])
+            yield Book(symbol, at, seen, levels[0], levels[1], levels[2], levels[3],
+                       pressure, source, ledger is not None and symbol in interrupted)
+            interrupted.discard(symbol)
