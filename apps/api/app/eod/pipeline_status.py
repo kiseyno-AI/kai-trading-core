@@ -726,8 +726,8 @@ def _load_external_news_counts(*, market_date: str) -> dict[str, Any]:
                 ExternalNewsItemSymbol,
                 ExternalNewsItemSymbol.external_news_item_id == ExternalNewsItem.id,
             )
-            # A late source observation cannot attest to a daily pipeline run.
-            .where(ExternalNewsItem.source != STOCK_NEWS_OBSERVATION)
+            # A shared article can be linked to another symbol by a different job.
+            .where(func.coalesce(ExternalNewsItemSymbol.source, ExternalNewsItem.source) != STOCK_NEWS_OBSERVATION)
             .where(ExternalNewsItemSymbol.associated_at >= start)
             .where(ExternalNewsItemSymbol.associated_at < end)
         ).all()

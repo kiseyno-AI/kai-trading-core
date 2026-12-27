@@ -250,6 +250,7 @@ def _persist_external_news_symbol_association(
     external_news_item_id: int,
     symbol_id: int,
     associated_at: datetime,
+    source: str,
     dialect_name: str,
 ) -> None:
     session.execute(
@@ -258,6 +259,7 @@ def _persist_external_news_symbol_association(
                 'external_news_item_id': external_news_item_id,
                 'symbol_id': symbol_id,
                 'associated_at': associated_at,
+                'source': source,
             },
             dialect_name=dialect_name,
         )
@@ -376,6 +378,7 @@ def persist_external_news_items(*, symbol: str, items: Sequence[ProviderNewsItem
                 external_news_item_id=news_item_id,
                 symbol_id=int(symbol_row.id),
                 associated_at=now,
+                source=source or item.provider,
                 dialect_name=dialect_name,
             )
     return {'inserted': inserted, 'updated': updated, 'skipped': skipped}
