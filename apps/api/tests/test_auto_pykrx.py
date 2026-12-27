@@ -23893,6 +23893,41 @@ class PykrxBackfillServiceTests(TestCase):
                         )
                     start.assert_not_called()
 
+    def test_active_roster_cannot_hide_verified_listings_or_a_whole_market(self):
+        from app.eod.pykrx_import import PykrxMarketUnavailable
+
+        service = PykrxBackfillService()
+        kospi = PykrxSymbol('005930', 'KOSPI', 'A')
+        stale = PykrxSymbol('080420', 'KOSDAQ', 'Master only')
+        row = {'시가': 100, '고가': 110, '저가': 90, '종가': 105, '거래량': 10, '거래대금': 1020}
+
+        def prices(_day, market):
+            return pd.DataFrame([row], index=['005930' if market == 'KOSPI' else '0158J0'])
+
+        for mode in ('daily_auto', 'daily_stage_run'):
+            with (
+                self.subTest(mode=mode),
+                patch.object(service, 'resolve_latest_trade_date', return_value='2026-12-24'),
+                patch.object(service, 'load_active_universe') as active,
+                patch.object(service, 'fetch_recent_universe_snapshot') as refresh,
+                patch('app.eod.pykrx_backfill._get_market_ohlcv_by_ticker', side_effect=prices),
+                patch('app.eod.pykrx_backfill.create_eod_collection_run',
+                      side_effect=AssertionError('reached writer')) as start,
+            ):
+                args = dict(
+                    start_date='20261224', end_date='20261224', markets=('KOSPI', 'KOSDAQ'),
+                    trigger='auto_close_scheduler', refresh_universe=False, mode=mode,
+                    selected_stages=('price_collection',), chain_fundamentals_followup=False,
+                )
+                for roster in ([kospi, stale], [kospi], []):
+                    active.return_value = roster
+                    with self.assertRaisesRegex(PykrxMarketUnavailable, 'membership'):
+                        service._run_market_data_pipeline(**args)
+                start.assert_not_called()
+                with self.assertRaisesRegex(AssertionError, 'reached writer'):
+                    service._run_market_data_pipeline(**args, symbols_override=[kospi])
+                refresh.assert_not_called()
+
     def test_price_preflight_never_burns_a_first_run_or_discards_a_healthy_market(self):
         from app.eod.pykrx_import import PykrxMarketUnavailable, PykrxSessionUnavailable
 

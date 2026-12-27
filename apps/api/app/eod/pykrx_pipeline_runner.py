@@ -3661,14 +3661,14 @@ def run_market_data_pipeline(
             raise ValueError(f'No KRX session on the requested price date {requested_day}')
         raise RuntimeError('Resolved KRX session differs from the requested price date')
 
-    # Historical runs must always derive membership from the requested end date.
-    # ``refresh_universe=False`` is safe for current daily jobs, but loading the
-    # active table here would introduce survivorship bias into a backfill.
+    # Historical runs must derive membership from the requested end date.
+    # A current run can read the active roster without refreshing it, but
+    # still needs to check that roster against the verified prices.
     effective_refresh_universe = (
         (refresh_universe or point_in_time_scope) and symbols_override is None
     )
     full_daily_membership = (
-        effective_refresh_universe and not point_in_time_scope
+        symbols_override is None and not point_in_time_scope
         and mode in {'daily_auto', 'daily_stage_run'} and not symbol and limit is None
     )
     if symbols_override is not None:
@@ -3763,6 +3763,10 @@ def run_market_data_pipeline(
             matched = service.find_symbol(symbol, markets=markets)
             if matched is not None:
                 symbols = [matched]
+    if full_daily_membership and requested_day >= KRX_AFTER_MARKET_START:
+        missing_markets = set(markets).difference(item.market for item in symbols)
+        if missing_markets:
+            raise PykrxMarketUnavailable(f'Missing KRX membership for {",".join(sorted(missing_markets))}')
     if not symbols:
         raise RuntimeError('No active pykrx symbols are available for backfill.')
 
