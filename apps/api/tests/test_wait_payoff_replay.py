@@ -206,13 +206,13 @@ def test_ask_requires_matching_identity_time_direction_and_positive_quantity():
         {'retrospective': True},
     ):
         assert quoted_entry(plan(), record | change, bar) is None
-    for change in (
+    for quote_change in (
         {'quantity': 5.9},
         {'size': 0},
         {'price': 99},
         {'price_received_at': '2026-12-28T09:10:00+09:00'},
     ):
-        assert quoted_entry(plan(), record | {'entry': entry | change}, bar) is None
+        assert quoted_entry(plan(), record | {'entry': entry | quote_change}, bar) is None
     assert quoted_entry(plan(), record | {'decision_agent_name': 'signal-decider'}, bar) is None
     assert quoted_entry(plan(), record | {'exit': bid | {'size': 3}}, bar).same_day_exit is None
 
@@ -252,3 +252,73 @@ def test_late_miss_and_late_fill_are_indistinguishable_before_the_bar_arrives():
     after = forecast(plan(), history()[:-1] + [unknown | {'entry_price': 95.05}])
     assert before == after
     assert before['net_pct'] is None and before['band_net_pct'] is None
+
+
+def test_observed_exit_matches_held_size_and_never_replays_the_entry_bid_on_later_days():
+    from app.analytics.wait_payoff_replay import QuoteEntry, observed_exit
+
+    entry_day, later, last = '2026-12-28', '2026-12-29', '2026-12-30'
+    prices = (100, 112, 93, 104)
+    book = QuoteEntry(100, 8, exit_bids=((4, 111, 'target_first'),))
+    assert observed_exit(plan(), prices, 100, entry_day, book, 4) == ((111, 'target_first'), False)
+    assert observed_exit(plan(), prices, 100, entry_day, book, 5) == (None, True)
+    assert observed_exit(plan(), prices, 100, entry_day, book, 5, adverse=True) == ((95, 'stop_first'), True)
+    assert observed_exit(plan(), prices, 100, entry_day, None, 4) == ((95, 'stop_first'), False)
+    assert observed_exit(plan(), (100, 112, 91, 92), 100, entry_day, book, 5) == ((92, 'stop_first'), False)
+    assert observed_exit(plan(), (92, 111, 90, 94), 100, later, book, 4) == ((92, 'stop_first'), False)
+    assert observed_exit(plan(), (99, 105, 96, 103), 100, last, book, 4) == ((103, 'timeout'), False)
+
+
+def test_panel_exposes_only_usable_bar_capture_instants_without_changing_output(tmp_path, monkeypatch):
+    from datetime import date, datetime
+    from types import SimpleNamespace
+
+    from app.analytics.wait_payoff_replay import load_panel
+    from app.market.clock import KST
+
+    day = date(2026, 11, 9)
+    monkeypatch.setattr('app.orders.entry_expectancy_observations.settings.agent_generation_start_date', day)
+    snapshot = SimpleNamespace(
+        id=999,
+        agent_name='short-term-decider',
+        symbol='005930',
+        market_date=day,
+        next_day_open_action='wait',
+        decision_action='wait',
+        entry_price_basis='trigger_limit',
+        created_at=datetime(2026, 11, 9, 20, tzinfo=KST),
+        feedback_received_at=None,
+        target_price=110,
+        stop_loss_price=95,
+        suggested_holding_period='3 trading days',
+        request_payload={'symbol_day_context': {'market': 'KOSPI'}},
+        response_payload={
+            'tactical_action': 'watch_for_trigger',
+            'trigger_price': 100,
+            'chase_limit_price': 100,
+            'confidence_score_10': 4.4,
+        },
+    )
+    captured = datetime(2026, 11, 11, 6, tzinfo=KST)
+    bars = [
+        SimpleNamespace(
+            symbol='005930',
+            trade_date=date(2026, 11, day_no),
+            open_price=100,
+            high_price=111,
+            low_price=99,
+            close_price=110,
+            volume=300,
+            captured_at=stamp,
+        )
+        for day_no, stamp in [(10, captured), (11, captured), (12, datetime(2026, 11, 14, 19, tzinfo=KST))]
+    ]
+    monkeypatch.setattr(
+        'app.analytics.wait_payoff_replay._load_inputs',
+        lambda **_: {'snapshots': [snapshot], 'bars': bars},
+    )
+    cutoff = datetime(2026, 11, 13, 18, tzinfo=KST)
+    capture_times: dict[tuple[str, str], datetime] = {}
+    result = load_panel(cutoff, tmp_path, 6, capture_times=capture_times)
+    assert result == load_panel(cutoff, tmp_path, 6)
+    assert capture_times == {('005930', '2026-11-10'): captured}

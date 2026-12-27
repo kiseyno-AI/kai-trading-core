@@ -148,6 +148,9 @@ def exit_price(row, bar, entry, day):
     opened, high, low, close = bar
     stop, target = row['stop_loss_price'], row['target_price']
     later = day > row['entry_session']
+    if later and opened >= target:
+        # The opening print resolves the order. Do not credit improvement on the limit.
+        return target, 'target_first'
     if low <= stop:
         return (min(opened, stop) if later else stop), 'stop_first'
     if high >= target and (later or opened <= entry or close >= target):
@@ -172,6 +175,22 @@ class QuoteEntry:
             if size >= quantity:
                 return price, reason
         return self.same_day_exit if quantity <= (self.bid_size or self.quantity) else None
+
+
+def observed_exit(row, prices, entry, day, quote, qty, *, adverse=False):
+    """Resolve a first exit and flag an entry-day extreme that may predate the ask."""
+    if quote is not None and day == row['entry_session']:
+        timed = quote.exit_for(qty)
+        if timed:
+            return timed, False
+        _, high, low, close = prices
+        if close <= row['stop_loss_price']:
+            return (close, 'stop_first'), False
+        if low <= row['stop_loss_price'] or high >= row['target_price']:
+            if adverse and low <= row['stop_loss_price']:
+                return (row['stop_loss_price'], 'stop_first'), True
+            return exit_price(row, (close,) * 4, entry, day), True
+    return exit_price(row, prices, entry, day), False
 
 
 def portfolio(
@@ -259,22 +278,12 @@ def portfolio(
             proxy = None
             if quote_stage != 'observed' and day == row['entry_session']:
                 proxy = entry_price(row, prices)
-            exit_event = exit_price(row, prices, proxy if proxy is not None else entry, day)
-            if asks is not None and quote_stage == 'observed' and day == row['entry_session']:
-                # A daily extreme may have preceded this ask. Prefer a later executable bid.
-                quote = asks[row['source_snapshot_id']]
-                timed = quote.exit_for(qty)
-                close = prices[3]
-                if timed:
-                    exit_event = timed
-                elif close <= row['stop_loss_price']:
-                    exit_event = (close, 'stop_first')
-                elif prices[2] <= row['stop_loss_price'] or prices[1] >= row['target_price']:
-                    counts['ambiguous'] += 1
-                    if adverse and prices[2] <= row['stop_loss_price']:
-                        exit_event = (row['stop_loss_price'], 'stop_first')
-                    else:
-                        exit_event = exit_price(row, (close,) * 4, entry, day)
+            quote = asks[row['source_snapshot_id']] if asks is not None and quote_stage == 'observed' else None
+            exit_event, ambiguous = observed_exit(
+                row, prices, proxy if proxy is not None else entry, day, quote, qty, adverse=adverse
+            )
+            if ambiguous:
+                counts['ambiguous'] += 1
             if exit_event is None:
                 marked += prices[3] * received * qty
             else:
@@ -409,7 +418,7 @@ def verify_miss(row, bar, captured):
     return row
 
 
-def load_panel(as_of: datetime, ledger: Path, lookback_days: int):
+def load_panel(as_of: datetime, ledger: Path, lookback_days: int, *, capture_times=None):
     """Load the same dated population used by Core, independently of live allocation."""
     if as_of.utcoffset() is None:
         raise ValueError('provide a timezone-aware cutoff')
@@ -447,6 +456,8 @@ def load_panel(as_of: datetime, ledger: Path, lookback_days: int):
                 if quote:
                     asks[uid] = quote
         groups[row['decision_agent_name']].append(row)
+    if capture_times is not None:
+        capture_times.update((k, bar.captured_at) for k, bar in raw.items())
     return groups, sessions, bars, asks, result['audit'], source['snapshots']
 
 

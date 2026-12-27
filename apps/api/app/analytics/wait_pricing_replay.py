@@ -20,7 +20,7 @@ def _current(row, bid, ask):
     return (row['target_price'] - ask - cost) >= float(MIN_RATIO) * (ask - row['stop_loss_price'] + cost)
 
 
-def paired_entries(rows, plans, path, *, first_only=False):
+def paired_entries(rows, plans, path, *, first_only=False, allow_entry=None):
     """One lane and session. No fill accumulation across repeated level-one updates."""
     pending = {r['symbol']: r for r in rows}
     if len(pending) != len(rows):
@@ -57,7 +57,7 @@ def paired_entries(rows, plans, path, *, first_only=False):
             eligible = _current(row, book.bid, book.ask)
         else:
             eligible = plans[uid].quote(bid=book.bid, ask=book.ask, depth=book.ask_size).eligible
-        if eligible:
+        if eligible and (allow_entry is None or allow_entry(row, book.ask)):
             arrived[uid] = book.received
             entries[uid] = QuoteEntry(book.ask, book.ask_size, ask_size=book.ask_size)
         elif first_only:
@@ -136,10 +136,13 @@ def compare(rows, sessions, bars, atr, asks, records, paths, *, recent):
     return results
 
 
-def study(as_of, ledger, tape, lookback_days, recent):
-    groups, sessions, bars, strict, _, snapshots = load_panel(as_of, ledger, lookback_days)
-    if recent > sessions[-1]:
-        raise ValueError('no closed sessions in recent window')
+def pricing_panel(as_of, ledger, lookback_days, *, capture_times=None):
+    groups, sessions, bars, strict, _, snapshots = load_panel(
+        as_of,
+        ledger,
+        lookback_days,
+        capture_times=capture_times,
+    )
     meta, atr = _inputs(snapshots)
     rows = [r for group in groups.values() for r in group if r['entry_session'] <= sessions[-1]]
     _, linked, quotes = align(rows, meta, ledger, bars, strict)
@@ -151,6 +154,13 @@ def study(as_of, ledger, tape, lookback_days, recent):
         if r['source_snapshot_id'] in linked
     }
     asks, history = supplemental_asks(rows, bars, ledger, linked, quotes, records)
+    return groups, sessions, bars, atr, asks, history, len(asks) - len(quotes)
+
+
+def study(as_of, ledger, tape, lookback_days, recent):
+    groups, sessions, bars, atr, asks, history, supplemental = pricing_panel(as_of, ledger, lookback_days)
+    if recent > sessions[-1]:
+        raise ValueError('no closed sessions in recent window')
     results = {}
     for role, group in groups.items():
         eligible = [r for r in group if r['source_snapshot_id'] in atr]
@@ -181,7 +191,7 @@ def study(as_of, ledger, tape, lookback_days, recent):
         'from': sessions[0],
         'through': sessions[-1],
         'recent': recent,
-        'supplemental': len(asks) - len(quotes),
+        'supplemental': supplemental,
         'costs': PaperCosts().describe(),
         'roles': results,
     }

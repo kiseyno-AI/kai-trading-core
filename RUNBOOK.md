@@ -177,6 +177,30 @@ book. Neither run reconstructs real account approvals or guarantees execution.
 Open positions are marked net at the last close. A missing tape means no
 paired evidence. The strategy comparisons are exploratory and share history.
 
+Run the read-only WAIT first-hit model from the same directory. The command
+uses the local ledger and tape, prints JSON and cannot submit or change orders.
+
+```bash
+python -B -m app.analytics.wait_first_hit_replay --as-of 2026-12-27T14:00:00+09:00 \
+  --lookback-days 48 --ledger var/decider-evaluation-refresh/watch-audit/paper-ledger \
+  --tape /path/to/krx-research/tape
+```
+
+Each role and holding period needs at least 30 resolved asks over eight
+entry dates. Only complete windows with all bars available by the prediction
+cutoff enter the fit. The three outcomes are target first, stop first and
+expiry. The label uses one sellable share. The account checks funded size.
+After the entry session use daily bars, resolving opening gaps before
+ambiguous intraday crossings. The latter count as stops. The conditional
+net estimate includes observed stop overruns, expiry returns and paper costs.
+
+Compare `supported` with `positive` for sessions with a trained model.
+Compare `baseline` with `fallback` for the entire history, retaining the
+existing rule where training was insufficient. The paired replay retests
+the net estimate at each eligible ask. Selection diagnostics use first
+asks with a one-tick spread assumption, before account limits. Upcoming
+forecasts assume entry at the trigger and convey no buy authorization.
+
 ## Goal
 Run `kai-trading-core` as a 24/7 local service.
 
