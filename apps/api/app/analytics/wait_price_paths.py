@@ -78,11 +78,13 @@ def _inputs(snapshots):
     for s in snapshots:
         feedback, values = fields[s.id]
         payload = s.response_payload
-        if values.get('symbol') == s.symbol and values.get('market_date') == s.market_date.isoformat():
+        matched = values.get('symbol') == s.symbol and values.get('market_date') == s.market_date.isoformat()
+        if matched:
             value = float(values.get('atr_14') or 0)
             if isfinite(value) and value > 0:
                 atr[s.id] = value
         meta[s.id] = {
+            'close': values.get('close_price') if matched else None,
             'feedback': feedback,
             'day': s.market_date.isoformat(),
             'role': s.agent_name,
