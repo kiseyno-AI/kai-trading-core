@@ -7868,10 +7868,11 @@ class SignalDeciderExecIntegrationService:
                 return
             observations = await self._read_passive_wait_observations(target_trade_date)
             watches = [WaitPriceWatch(**row) for row in observations]
+            shadow_atr: dict[int, Decimal] = {}
             try:
                 watches = await asyncio.to_thread(
                     hydrate_wait_paper_watches, target_trade_date, watches,
-                    now=_utcnow(), allow_reference_quantity=True,
+                    now=_utcnow(), allow_reference_quantity=True, shadow_atr=shadow_atr,
                 )
             except Exception:
                 logger.warning('Could not load stored WAIT paper sizing', exc_info=True)
@@ -7879,7 +7880,7 @@ class SignalDeciderExecIntegrationService:
                 wait_price_observations.configure,
                 target_trade_date,
                 watches,
-                now=_utcnow(),
+                now=_utcnow(), shadow_atr=shadow_atr,
             )
             saved = self._wait_view_rows.get(target_trade_date)
             if (saved is not None and self._wait_view_state.get(target_trade_date, (None, False))[1]

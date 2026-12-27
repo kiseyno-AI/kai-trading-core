@@ -9,6 +9,7 @@ import os
 import tempfile
 import threading
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
@@ -22,6 +23,7 @@ from app.market.symbol_codes import is_canonical_krx_short_code
 
 if TYPE_CHECKING:
     from app.db_models import SignalDeciderDecisionSnapshot
+    from app.orders.wait_pricing import WaitPricing
     from app.quotes.kis_realtime_prices import KISRealtimePriceTick
 
 logger = logging.getLogger(__name__)
@@ -213,7 +215,7 @@ def watch_with_paper_plan(
 
 def hydrate_wait_paper_watches(
     day: date, watches: list[WaitPriceWatch], *, now: datetime | None = None, session=None,
-    allow_reference_quantity: bool = False,
+    allow_reference_quantity: bool = False, shadow_atr: dict[int, Decimal] | None = None,
 ) -> list[WaitPriceWatch]:
     """Batch-load snapshot exits and stored plan sizing once, never on price ticks."""
     if not watches:
@@ -230,6 +232,7 @@ def hydrate_wait_paper_watches(
             read_session.execute(text('SET TRANSACTION READ ONLY'))
             return hydrate_wait_paper_watches(
                 day, watches, now=now, session=read_session, allow_reference_quantity=allow_reference_quantity,
+                shadow_atr=shadow_atr,
             )
     known_at = now or datetime.now(timezone.utc)
     ids = [watch.decision_snapshot_id for watch in watches]
@@ -256,6 +259,19 @@ def hydrate_wait_paper_watches(
                 stop_loss_price=watch.stop_loss_price or current.stop_loss_price,
                 confidence_score_10=watch.confidence_score_10 or current.confidence_score_10,
             )
+            # Keep pricing inputs out of the frozen watch, its hash and the existing ledger.
+            if shadow_atr is not None and snapshot is not None and (
+                watch.symbol == current.symbol and watch.source_market_date == current.source_market_date
+                and watch.decision_agent_name == current.decision_agent_name
+            ):
+                request = snapshot.request_payload
+                context = request.get('symbol_day_context') if isinstance(request, dict) else None
+                tech = context.get('technical_snapshot') if isinstance(context, dict) else None
+                if (isinstance(tech, dict) and tech.get('symbol') == watch.symbol
+                        and tech.get('market_date') == watch.source_market_date):
+                    atr = _paper_number(tech.get('atr_14'))
+                    if atr is not None and atr > 0:
+                        shadow_atr[watch.decision_snapshot_id] = atr
         result.append(watch_with_paper_plan(
             watch, by_id[watch.decision_snapshot_id], known_at=known_at,
             fallback_cost_bps=settings.signal_decider_next_open_non_spread_round_trip_cost_bps,
@@ -285,14 +301,83 @@ def _write_once(path: Path, payload: dict) -> None:
         Path(name).unlink()
 
 
+def _write_shadow(path, evidence):
+    try:
+        _write_once(path, evidence)
+    except OSError:
+        logger.exception('Could not save WAIT paper pricing evidence')
+
+
+@dataclass
+class _ShadowWatch:
+    plan: WaitPricing
+    quantity: int
+    path: Path
+    earliest: datetime
+    auction: datetime
+    last_received: datetime | None = None
+
+    @classmethod
+    def prepare(cls, watch: WaitPriceWatch, atr: Decimal, day: date, start: datetime, root: Path):
+        from app.market.session import KRX_EXCHANGE_CALENDAR
+        from app.orders.wait_pricing import pricing_plan
+
+        path = root / day.isoformat() / 'pricing' / f'{watch.decision_snapshot_id}.json'
+        frozen = _paper_number(watch.quantity)
+        if not frozen or frozen <= 0 or frozen != frozen.to_integral_value():
+            return None
+        plan = pricing_plan(vars(watch), atr, cost_bps=watch.round_trip_cost_bps)
+        # Preserve the original paper cash and loss budgets even when the new limit is lower.
+        paid = plan.ceiling * (1 + plan.cost)
+        quantity = min(int(frozen), plan.quantity(cash=paid * frozen, risk=(paid - plan.stop) * frozen))
+        if quantity <= 0 or path.is_file():
+            return None
+        opened = KRX_EXCHANGE_CALENDAR.session_open(day.isoformat()).to_pydatetime()
+        closing = KRX_EXCHANGE_CALENDAR.session_close(day.isoformat()).to_pydatetime()
+        return cls(plan, quantity, path, max(start, opened), closing - timedelta(minutes=10))
+
+    def observe(self, watch, bid, bid_size, ask, size, at, received, source, writer):
+        if (
+            type(bid_size) is not int or bid_size <= 0 or bid is None or at is None
+            or not self.earliest <= at <= received < self.auction or received - at > timedelta(seconds=3)
+            or (self.last_received is not None and received < self.last_received)
+        ):
+            return False
+        try:
+            decision = self.plan.quote(bid=bid, ask=ask, depth=size)
+        except ValueError:
+            return False
+        self.last_received = received
+        self.earliest = at
+        # Only a validated book may invalidate a setup. Never use the ATR risk floor as a stop.
+        if not decision.eligible and bid > self.plan.stop:
+            return False
+        evidence = {
+            'decision_snapshot_id': watch.decision_snapshot_id, 'decision_agent_name': watch.decision_agent_name,
+            'symbol': watch.symbol, 'source': source,
+            'price_as_of': at.isoformat(), 'price_received_at': received.isoformat(),
+            'status': 'paper_eligible' if decision.eligible else 'invalidated',
+            'bid': str(bid), 'ask': str(ask), 'bid_size': bid_size, 'ask_size': size,
+            'quantity': min(self.quantity, size) if decision.eligible else 0,
+            'limit': decision.limit, 'ratio': str(decision.ratio),
+            'stop': str(self.plan.stop), 'risk_stop': str(self.plan.risk_stop), 'target': str(self.plan.target),
+        }
+        if writer is None:
+            _write_shadow(self.path, evidence)
+        else:
+            writer.submit(_write_shadow, self.path, evidence)
+        return True
+
+
 class WaitPriceObservations:
-    def __init__(self, root: Path | None = None, *, paper_ledger=None) -> None:
+    def __init__(self, root: Path | None = None, *, paper_ledger=None, shadow_writer=None) -> None:
         from app.agent_context.wait_paper_ledger import WaitPaperLedger, wait_paper_ledger
 
         self.root = root or default_marker_dir() / 'watch-audit' / 'price-observations'
         self.paper_ledger = paper_ledger if paper_ledger is not None else (
             WaitPaperLedger(root / 'paper-ledger') if root is not None else wait_paper_ledger
         )
+        self._shadow_writer = shadow_writer
         self.paper_recording_error: str | None = None
         self._lock = threading.Lock()
         self._day: date | None = None
@@ -302,6 +387,7 @@ class WaitPriceObservations:
         self._touched: set[int] = set()
         self._ask_touched: set[int] = set()
         self._ask_entries: set[int] = set()
+        self._shadow: dict[int, _ShadowWatch | None] = {}
 
     def _record_paper(self, method: str, *args, **kwargs):
         try:
@@ -326,7 +412,10 @@ class WaitPriceObservations:
                 asdict(watch),
             )
 
-    def configure(self, day: date, watches: list[WaitPriceWatch], *, now: datetime) -> None:
+    def configure(
+        self, day: date, watches: list[WaitPriceWatch], *, now: datetime,
+        shadow_atr: dict[int, Decimal] | None = None,
+    ) -> None:
         with self._lock:
             if self._day is not None and day < self._day:
                 return
@@ -368,6 +457,20 @@ class WaitPriceObservations:
             self._ask_entries = ask_entries
             self._day = day
             self._watches = grouped
+            if not same_day:
+                self._shadow.clear()
+            for watch in watches:
+                key = watch.decision_snapshot_id
+                if not shadow_atr or key not in shadow_atr or key in self._shadow or key not in active_ids:
+                    continue
+                try:
+                    state = _ShadowWatch.prepare(watch, shadow_atr[key], day, max(now, self._started[key]), self.root)
+                    if state is not None:
+                        self._shadow[key] = state
+                except (ValueError, ArithmeticError):
+                    continue
+                except Exception:
+                    logger.exception('Could not prepare shadow WAIT pricing for %s', key)
 
     def symbols(self, day: date) -> tuple[str, ...]:
         with self._lock:
@@ -427,6 +530,8 @@ class WaitPriceObservations:
         price_as_of: datetime | None,
         received_at: datetime,
         source: str,
+        bid: Decimal | None = None,
+        bid_size: int | None = None,
     ) -> bool:
         if ask is None or not ask.is_finite() or ask <= 0 or size is None or size <= 0:
             return False
@@ -449,6 +554,16 @@ class WaitPriceObservations:
                 return confirm
             for watch in self._watches.get(symbol, []):
                 key = watch.decision_snapshot_id
+                shadow = self._shadow.get(key)
+                if shadow is not None and observed_at >= self._started[key]:
+                    try:
+                        if shadow.observe(
+                            watch, bid, bid_size, ask, size, price_as_of, received_at, source, self._shadow_writer,
+                        ):
+                            self._shadow[key] = None
+                    except Exception:
+                        self._shadow[key] = None
+                        logger.exception('Could not evaluate shadow WAIT pricing for %s', key)
                 if key in self._ask_entries or observed_at < self._started[key]:
                     continue
                 direction = watch.buy_direction
@@ -516,7 +631,10 @@ class WaitPriceObservations:
         return [results[key] for key in sorted(results)]
 
 
-wait_price_observations = WaitPriceObservations()
+# At most one small terminal record per watch. No additional fsync on the quote thread.
+wait_price_observations = WaitPriceObservations(
+    shadow_writer=ThreadPoolExecutor(max_workers=1, thread_name_prefix='wait-pricing'),
+)
 
 
 def main() -> None:

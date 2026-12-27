@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -595,3 +595,146 @@ def test_rest_sampling_skips_only_fresh_subscribed_display_ticks(monkeypatch):
     monkeypatch.setattr(prices.asyncio, 'sleep', finish)
     asyncio.run(service._run_wait_orderbooks())
     assert batches == [symbols[1:]]  # WAIT still sampled even with a new trade.
+
+
+@pytest.mark.parametrize(('symbol', 'day', 'value', 'available'), [
+    ('005930', '2026-11-09', '690', True),
+    ('005930', '2026-11-10', '690', False),
+    ('000660', '2026-11-09', '690', False),
+    ('005930', '2026-11-09', 'NaN', False),
+])
+def test_wait_pricing_binds_atr_to_snapshot_without_changing_the_watch(symbol, day, value, available):
+    from unittest.mock import MagicMock
+
+    opened = datetime(2026, 11, 10, 0, tzinfo=UTC)
+    snapshot = SimpleNamespace(
+        id=91, symbol='005930', agent_name='signal-decider',
+        market_date=date(2026, 11, 9), decision_action='wait', next_day_open_action='wait',
+        feedback_received_at=opened - timedelta(hours=12), created_at=opened - timedelta(hours=12),
+        target_price=Decimal(6880), stop_loss_price=Decimal(5740), confidence_score_10=Decimal(4),
+        request_payload={'symbol_day_context': {'company': {'market': 'KOSPI'}, 'technical_snapshot': {
+            'market_date': day, 'symbol': symbol, 'atr_14': value,
+        }}},
+        response_payload={'trigger_price': '6210', 'chase_limit_price': '6300'},
+    )
+    watch = watch_from_snapshot(snapshot, market_date=opened.date())
+    session = MagicMock()
+    session.scalars.return_value.all.side_effect = [[snapshot], []]
+    atr: dict[int, Decimal] = {}
+    result = wait_price_observations.hydrate_wait_paper_watches(
+        opened.date(), [watch], session=session, now=opened, shadow_atr=atr,
+    )
+    assert result == [watch]
+    assert atr == ({91: Decimal(690)} if available else {})
+
+
+def _pricing_watch(opened):
+    return wait_price_observations.WaitPriceWatch(
+        91, 'signal-decider', '005930', '2026-11-09', opened.isoformat(), '6210',
+        buy_direction='at_or_below', chase_limit_price='6300', target_price='6880', stop_loss_price='5740',
+        quantity='10', quantity_source='stored_planned_quantity', round_trip_cost_bps='50',
+    )
+
+
+def test_paired_tick_reprices_after_archived_ask_and_keeps_each_lane_independent(tmp_path, monkeypatch):
+    import json
+
+    opened = datetime(2026, 11, 10, 0, tzinfo=UTC)
+    signal = _pricing_watch(opened)
+    short = replace(signal, decision_snapshot_id=92, decision_agent_name='short-term-decider',
+                    buy_direction='at_or_above', target_price='8000')
+    observer = WaitPriceObservations(tmp_path)
+    monkeypatch.setattr(wait_price_observations, 'wait_price_observations', observer)
+    observer.configure(opened.date(), [signal, short], now=opened, shadow_atr={91: 690, 92: 690})
+    prices = KISRealtimePriceService()
+
+    def ingest(second, bid, ask):
+        fields = {
+            'MKSC_SHRN_ISCD': '005930', 'STCK_PRPR': ask, 'BSOP_DATE': '20261110',
+            'STCK_CNTG_HOUR': f'09000{second}', 'BIDP1': bid, 'ASKP1': ask,
+            'ASKP_RSQN1': '3', 'BIDP_RSQN1': '3',
+        }
+        message = '0|H0STCNT0|001|' + '^'.join(fields.get(key, '') for key in KIS_REALTIME_PRICE_COLUMNS)
+        prices.ingest_price_message(message, received_at=opened + timedelta(seconds=second))
+
+    folder = tmp_path / '2026-11-10'
+    path = folder / 'pricing' / '91.json'
+    ingest(1, '6200', '6210')
+    assert not path.exists()
+    assert json.loads((folder / 'pricing' / '92.json').read_text())['ask'] == '6210'
+    raw = (folder / '91.ask-entry.json').read_bytes()
+    ingest(2, '5760', '5770')
+    eligible = path.read_bytes()
+    proof = json.loads(eligible)
+    assert proof['status'] == 'paper_eligible' and proof['ask'] == '5770'
+    assert proof['quantity'] == 3 and Decimal(proof['ratio']) > Decimal('1.8')
+    assert (folder / '91.ask-entry.json').read_bytes() == raw
+    assert not any('atr' in k for k in json.loads((folder / '91.watch.json').read_text()))
+    ingest(3, '5730', '5740')
+    assert path.read_bytes() == eligible
+
+
+def test_shadow_stop_is_terminal_across_restart_only_for_valid_paired_books(tmp_path):
+    import json
+
+    opened = datetime(2026, 11, 10, 0, tzinfo=UTC)
+    watch = _pricing_watch(opened)
+    path = tmp_path / '2026-11-10' / 'pricing' / '91.json'
+    observer = WaitPriceObservations(tmp_path)
+    observer.configure(opened.date(), [watch], now=opened, shadow_atr={91: 690})
+    book = {
+        'price_as_of': opened, 'received_at': opened, 'source': 'kis_orderbook_websocket',
+        'bid': Decimal(5740), 'bid_size': 5,
+    }
+    for bad in ({'price_as_of': None}, {'bid': Decimal(5741)}, {'bid_size': 0},
+                {'received_at': opened + timedelta(seconds=4)}, {'bid': Decimal(5750)}):
+        observer.observe_ask('005930', Decimal(5750), 5, **(book | bad))
+        assert not path.exists()
+    observer.observe_ask('005930', Decimal(5750), 5, **book)
+    assert json.loads(path.read_bytes())['status'] == 'invalidated'
+    observer = WaitPriceObservations(tmp_path)
+    observer.configure(opened.date(), [watch], now=opened, shadow_atr={91: 690})
+    observer.observe_ask('005930', Decimal(5770), 5, **(book | {'bid': Decimal(5760)}))
+    assert json.loads(path.read_bytes())['status'] == 'invalidated'
+
+
+def test_shadow_storage_failure_cannot_consume_the_legacy_ask(tmp_path, monkeypatch):
+    opened = datetime(2026, 11, 10, 0, tzinfo=UTC)
+    watch = _pricing_watch(opened)
+    observer = WaitPriceObservations(tmp_path)
+    observer.configure(opened.date(), [watch], now=opened, shadow_atr={91: 690})
+    write_once = wait_price_observations._write_once
+
+    def fail_pricing(path, payload):
+        if path.parent.name == 'pricing':
+            raise OSError('unavailable')
+        write_once(path, payload)
+
+    monkeypatch.setattr(wait_price_observations, '_write_once', fail_pricing)
+    observer.observe_ask(
+        watch.symbol, Decimal(5770), 10, price_as_of=opened, received_at=opened,
+        source='kis_orderbook_websocket', bid=Decimal(5760), bid_size=10,
+    )
+    assert (tmp_path / '2026-11-10' / '91.ask-entry.json').is_file()
+    assert observer.paper_ledger.history(opened.date())[0]['entry']['price'] == '5770'
+
+
+def test_shadow_evidence_can_be_queued_off_the_feed_without_deferring_original_entry(tmp_path):
+    from unittest.mock import Mock
+
+    executor = Mock()
+    opened = datetime(2026, 11, 10, 0, tzinfo=UTC)
+    watch = _pricing_watch(opened)
+    observer = WaitPriceObservations(tmp_path, shadow_writer=executor)
+    observer.configure(opened.date(), [watch], now=opened, shadow_atr={91: 690})
+    for _ in range(2):
+        observer.observe_ask(
+            watch.symbol, Decimal(5770), 10, price_as_of=opened, received_at=opened,
+            source='kis_orderbook_websocket', bid=Decimal(5760), bid_size=10,
+        )
+    executor.submit.assert_called_once()
+    job, path, payload = executor.submit.call_args.args
+    assert (tmp_path / '2026-11-10' / '91.ask-entry.json').is_file()
+    assert not path.exists()
+    job(path, payload)
+    assert path.is_file()

@@ -1549,16 +1549,20 @@ class KISRealtimePriceService:
             or ask is None or bid is None or not 0 < bid <= ask
         ):
             return
+        bid_size_text = _normalize_text(book.get('bidp_rsqn1'))
+        bid_size = (
+            _parse_positive_int(bid_size_text, default=0)
+            if bid_size_text.isascii() and bid_size_text.isdecimal() else None
+        )
         await asyncio.to_thread(
             wait_price_observations.observe_ask,
             symbol, ask, int(size_text), price_as_of=as_of, received_at=received_at,
-            source='kis_orderbook_rest_confirmed',
+            source='kis_orderbook_rest_confirmed', bid=bid, bid_size=bid_size,
         )
-        bid_size_text = _normalize_text(book.get('bidp_rsqn1'))
-        if bid_size_text.isascii() and bid_size_text.isdecimal():
+        if bid_size is not None:
             await asyncio.to_thread(
                 wait_price_observations.observe_bid,
-                symbol, bid, int(bid_size_text), price_as_of=as_of, received_at=received_at,
+                symbol, bid, bid_size, price_as_of=as_of, received_at=received_at,
                 source='kis_orderbook_rest_confirmed',
             )
 
@@ -2054,7 +2058,7 @@ class KISRealtimePriceService:
         for symbol, book in live_books:
             wait_price_observations.observe_ask(
                 symbol, book.ask, book.ask_size, price_as_of=book.as_of, received_at=book.received_at,
-                source='kis_orderbook_websocket',
+                source='kis_orderbook_websocket', bid=book.bid, bid_size=book.bid_size,
             )
             wait_price_observations.observe_bid(
                 symbol, book.bid, book.bid_size, price_as_of=book.as_of, received_at=book.received_at,
@@ -2155,14 +2159,18 @@ class KISRealtimePriceService:
                 and 0 < tick.bid_price <= tick.ask_price
                 and tick.raw_fields.get('STCK_CNTG_HOUR') == tick.price_as_of.astimezone(KST).strftime('%H%M%S')
             ):
+                bid_text = tick.raw_fields.get('BIDP_RSQN1', '')
+                bid_size = (
+                    _parse_positive_int(bid_text, default=0)
+                    if bid_text.isascii() and bid_text.isdecimal() else None
+                )
                 wait_price_observations.observe_ask(
                     tick.symbol, tick.ask_price, int(size), price_as_of=tick.price_as_of,
-                    received_at=tick.received_at, source='kis_trade_packet_ask',
+                    received_at=tick.received_at, source='kis_trade_packet_ask', bid=tick.bid_price, bid_size=bid_size,
                 )
-                bid_size = tick.raw_fields.get('BIDP_RSQN1', '')
-                if bid_size.isascii() and bid_size.isdecimal():
+                if bid_size is not None:
                     wait_price_observations.observe_bid(
-                        tick.symbol, tick.bid_price, int(bid_size), price_as_of=tick.price_as_of,
+                        tick.symbol, tick.bid_price, bid_size, price_as_of=tick.price_as_of,
                         received_at=tick.received_at, source='kis_trade_packet_bid',
                     )
             wait_price_observations.observe(tick)
