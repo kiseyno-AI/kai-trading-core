@@ -91,12 +91,19 @@ def capture_stock_news(day: date, *, directory: Path = DIRECTORY) -> dict:
             raise ValueError('Stock news checkpoint date mismatch')
         current = all(stages.get(stage) == 'completed' for stage in PREREQUISITES)
         scope = 'session_candidates' if current else 'previous_candidates'
+        if receipt.get('scope') == 'session_candidates' and not current:
+            return {'status': 'waiting', 'scope': 'session_candidates'}
         if receipt.get('scope') != scope:
             targets = (load_agent_feedback_eligible_symbols(market_date=day)
                        if current else _previous_targets(day))
             if not targets:
                 return {'status': 'no_targets', 'scope': scope}
-            receipt.update(date=day.isoformat(), scope=scope, targets=list(dict.fromkeys(targets)))
+            # Same-day successful observations survive the provisional pass.
+            # Failures there must not exhaust the confirmed session's budget.
+            receipt.update(
+                date=day.isoformat(), scope=scope, targets=list(dict.fromkeys(targets)),
+                attempts={}, circuit_failures=0,
+            )
             write_checkpoint(path, receipt)
         done = set(receipt.get('observed', []))
         attempts = receipt.setdefault('attempts', {})

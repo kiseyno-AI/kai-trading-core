@@ -160,3 +160,27 @@ def test_persist_failure_does_not_repeat_prior_symbols_or_retry_forever(tmp_path
             capture.capture_stock_news(DAY, directory=tmp_path)
     assert capture.capture_stock_news(DAY, directory=tmp_path)['status'] == 'exhausted'
     assert calls == ['000001', '000002', '000002', '000002']
+
+
+def test_confirmed_candidates_get_new_retry_budget_but_keep_successes(tmp_path, monkeypatch):
+    capture.write_checkpoint(tmp_path / f'{DAY}.json', {
+        'date': DAY.isoformat(), 'scope': 'previous_candidates',
+        'targets': ['000001', '000002'], 'observed': ['000001'],
+        'attempts': {'000002': capture.MAX_ATTEMPTS}, 'circuit_failures': capture.MAX_ATTEMPTS,
+    })
+    state = dict.fromkeys(capture.PREREQUISITES, 'completed')
+    monkeypatch.setattr(capture, '_stage_state', lambda _: state)
+    monkeypatch.setattr(capture, 'load_agent_feedback_eligible_symbols',
+                        lambda **_: ['000001', '000002'])
+    fetch = AsyncMock(return_value={'items': [{'symbol': '000002', 'status': 'ok'}]})
+    monkeypatch.setattr(capture, 'external_news_service', SimpleNamespace(
+        provider_status=lambda: {'enabled': True}, collect_for_symbols=fetch,
+    ))
+    assert capture.capture_stock_news(DAY, directory=tmp_path)['remaining'] == 0
+    assert fetch.await_args.kwargs['symbols'] == ['000002']
+    state.clear()
+    previous = Mock()
+    monkeypatch.setattr(capture, '_previous_targets', previous)
+    capture.capture_stock_news(DAY, directory=tmp_path)
+    previous.assert_not_called()
+    fetch.assert_awaited_once()
