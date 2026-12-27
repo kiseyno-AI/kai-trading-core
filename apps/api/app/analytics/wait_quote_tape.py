@@ -20,6 +20,30 @@ class Book:
     ask: int
     bid_size: int
     ask_size: int
+    pressure: bool | None = None
+
+
+def _pressure(history, second):
+    """Three strictly prior receipt snapshots, with no more than five seconds of staleness."""
+
+    def prior(end):
+        for s in range(end - 1, end - 6, -1):
+            if s in history:
+                return s, history[s]
+        return None
+
+    a, b, c = (prior(second - offset) for offset in (120, 60, 0))
+    if not a or not b or not c:
+        return None
+    start, mid, last = a[1], b[1], c[1]
+    for left, right in ((start, mid), (mid, last)):
+        buys, sells, volume, value = (right[i] - left[i] for i in range(4))
+        if min(buys, sells) < 0 or min(volume, value) <= 0 or buys + sells != volume:
+            return None
+    active_buying = last[0] - mid[0] > last[1] - mid[1]
+    turnover_rising = (last[3] - mid[3]) * (b[0] - a[0]) > (mid[3] - start[3]) * (c[0] - b[0])
+    depth_improving = last[4] * mid[5] > mid[4] * last[5]
+    return active_buying and (turnover_rising or depth_improving)
 
 
 @contextmanager
@@ -39,7 +63,7 @@ def _reader(path: Path) -> Iterator[sqlite3.Connection | None]:
         yield db
 
 
-def books(root: Path, session: str, symbols: set[str], *, as_of: datetime) -> Iterator[Book]:
+def books(root: Path, session: str, symbols: set[str], *, as_of: datetime, with_pressure=False) -> Iterator[Book]:
     """Stream only what was observable by the cutoff, including committed WAL rows."""
     if date.fromisoformat(session).isoformat() != session or as_of.utcoffset() is None:
         raise ValueError('expected a session date and timezone-aware cutoff')
@@ -54,8 +78,11 @@ def books(root: Path, session: str, symbols: set[str], *, as_of: datetime) -> It
         if db is None:
             return
         placeholders = ','.join('?' for _ in symbols)
-        for symbol, observed, received, *levels in db.execute(
-            f"""SELECT symbol, observed_at, received_at, bid, ask, bid_size, ask_size
+        history: dict[str, dict[int, tuple]] = {}
+        last_time: dict[str, datetime] = {}
+        for symbol, observed, received, *values in db.execute(
+            f"""SELECT symbol, observed_at, received_at, bid, ask, bid_size, ask_size,
+                       source, buy_volume, sell_volume, cumulative_volume, turnover
                 FROM observations WHERE symbol IN ({placeholders})
                 AND source IN ('H0STASP0', 'H0STCNT0')
                   AND (halted = 0 OR (source='H0STASP0' AND halted IS NULL))
@@ -68,6 +95,7 @@ def books(root: Path, session: str, symbols: set[str], *, as_of: datetime) -> It
                 seen = datetime.fromisoformat(received)
             except (ValueError, TypeError):
                 continue
+            levels = values[:4]
             # ResearchTape writes both stamps in UTC so receipt order is lexical.
             if at.utcoffset() != timedelta(0) or seen.utcoffset() != timedelta(0):
                 continue
@@ -77,4 +105,14 @@ def books(root: Path, session: str, symbols: set[str], *, as_of: datetime) -> It
                 and seen - at <= MAX_BOOK_AGE
                 and all(type(n) is int for n in levels)
             ):
-                yield Book(symbol, at, seen, *levels)
+                pressure = None
+                if with_pressure and at >= last_time.get(symbol, at):
+                    last_time[symbol] = at
+                    recent = history.setdefault(symbol, {})
+                    sec = int(seen.timestamp())
+                    while recent and next(iter(recent)) < sec - 125:
+                        del recent[next(iter(recent))]
+                    pressure = _pressure(recent, sec)
+                    if values[4] == 'H0STCNT0' and all(type(n) is int and n >= 0 for n in values[5:]):
+                        recent[sec] = (*values[5:], *levels[2:])
+                yield Book(symbol, at, seen, levels[0], levels[1], levels[2], levels[3], pressure)

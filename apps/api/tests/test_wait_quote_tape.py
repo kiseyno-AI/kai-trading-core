@@ -101,3 +101,33 @@ def test_missing_tape_is_empty_and_dates_and_cutoffs_are_checked(tmp_path):
     (tmp_path / f'krx-{DAY}.sqlite3').symlink_to(tmp_path / 'other')
     with pytest.raises(ValueError):
         list(books(tmp_path, DAY, {'005930'}, as_of=AT))
+
+
+def test_pressure_uses_completed_seconds_and_coherent_trading_counters(tmp_path):
+    from app.analytics.wait_quote_tape import books
+
+    def sample(sec, buys, sells, cash, *, extra=0):
+        t = AT + timedelta(seconds=sec)
+        return {
+            'observed_at': t,
+            'received_at': t,
+            'buy_volume': buys,
+            'sell_volume': sells,
+            'cumulative_volume': buys + sells + extra,
+            'turnover': cash,
+            'price': 10010,
+            'volume': 1,
+        }
+
+    record(
+        tmp_path,
+        sample(0, 10, 10, 200000),
+        sample(60, 15, 15, 300000),
+        sample(120, 45, 20, 650000),
+        sample(121, 45, 150, 1950000),
+        sample(121, 45, 160, 2050000),
+        sample(122, 50, 165, 2150000, extra=5),
+        sample(123, 51, 165, 2160000),
+    )
+    path = list(books(tmp_path, DAY, {'005930'}, as_of=AT + timedelta(seconds=123), with_pressure=True))
+    assert [b.pressure for b in path] == [None, None, None, True, True, False, None]

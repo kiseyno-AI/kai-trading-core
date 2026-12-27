@@ -205,6 +205,7 @@ def portfolio(
     fill_ids=None,
     quote_stage='observed',
     pricing=None,
+    size_weights=None,
 ):
     """One role per account. Reserve cash and stop risk before learning who actually enters."""
     if quote_stage not in ('price', 'quantity', 'observed'):
@@ -249,6 +250,11 @@ def portfolio(
             qty = int(min(per_order / cap, risk / (cap - row['stop_loss_price'] * received)))
             if plan is not None:
                 qty = min(qty, plan.quantity(cash=per_order, risk=risk))
+            if size_weights is not None:
+                fraction = size_weights.get(row['source_snapshot_id'], 1)
+                if not 0 <= fraction <= 1:
+                    raise ValueError('paper sizing cannot expand a reservation')
+                qty = int(qty * fraction)
             # Attribution filters are known only after sizing. Never redistribute missed reservations.
             if qty <= 0 or (fill_ids is not None and row['source_snapshot_id'] not in fill_ids):
                 continue

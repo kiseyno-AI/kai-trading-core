@@ -201,6 +201,43 @@ the net estimate at each eligible ask. Selection diagnostics use first
 asks with a one-tick spread assumption, before account limits. Upcoming
 forecasts assume entry at the trigger and convey no buy authorization.
 
+Use the same ledger, cutoff and tape for the independent target and sizing
+sensitivity check. This command only reads local data and prints JSON.
+
+```bash
+python -B -m app.analytics.wait_reach_replay --as-of 2026-12-27T14:00:00+09:00 \
+  --lookback-days 48 --ledger var/decider-evaluation-refresh/watch-audit/paper-ledger \
+  --tape /path/to/krx-research/tape
+```
+
+* `band` preserves the prior shortlist. `all_wait` checks sensitivity to
+  selection. Both use independent paper balances per role. Neither checks
+  live authorization. The one-tick trigger check assumes the existing spread
+  and cost hurdle. The account charges actual modeled costs once.
+* `pressure_required` needs positive net buying over the last minute plus
+  faster turnover or improving relative bid depth. Counters use completed
+  receipt seconds near the start, midpoint and end of two minutes. Missing
+  or inconsistent evidence stays unknown. `pressure_if_known` admits unknowns.
+* For each stock, compare the proposed move with nonoverlapping windows
+  of the same holding length in the preceding 252 sessions. Use only bars
+  published by the decision, with prior ATR14 relative to price between
+  two thirds and 1.5 times the decision ratio. Open-to-high excursions
+  ignore the entry condition and stop. They measure potential range, not
+  a probability of a profitable fill. Require 12 windows for a historical
+  cap or rare flag. Never infer a recovery within the same bar as a stop.
+* `q50` and `q75` cap the target at the corresponding historical move
+  where compatible with the chase limit. Exit-only runs preserve entry
+  rules. Repriced runs recheck the 1.8 net reward/risk hurdle. Original
+  ledger bids can miss crossings of a revised target between observations.
+  The paired tape replays entry-day depth. Later days use daily bars.
+* `within_atr` tests the first eligible ask only. `plan_atr` uses the
+  frozen trigger. Widths of 0.8 and 1.2 test sensitivity. Early and late
+  accounts start flat. Issuer omissions keep the same pre-open budgets.
+* `probability_size` halves the risk-limited quantity at nonpositive net
+  expectancy. `half_control` halves every modeled reservation. Both preserve
+  unmodeled decisions and respect displayed size. `combined` uses the range
+  filter and probability sizing, adding flow only where tape is available.
+
 ## Goal
 Run `kai-trading-core` as a 24/7 local service.
 

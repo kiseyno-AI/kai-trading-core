@@ -20,7 +20,7 @@ def _current(row, bid, ask):
     return (row['target_price'] - ask - cost) >= float(MIN_RATIO) * (ask - row['stop_loss_price'] + cost)
 
 
-def paired_entries(rows, plans, path, *, first_only=False, allow_entry=None):
+def paired_entries(rows, plans, path, *, first_only=False, allow_entry=None, allow_book=None, exit_targets=None):
     """One lane and session. No fill accumulation across repeated level-one updates."""
     pending = {r['symbol']: r for r in rows}
     if len(pending) != len(rows):
@@ -38,7 +38,8 @@ def paired_entries(rows, plans, path, *, first_only=False, allow_entry=None):
             continue
         latest[uid] = book.as_of
         if uid in entries:
-            if book.as_of <= arrived[uid] or row['stop_loss_price'] < book.bid < row['target_price']:
+            target = row['target_price'] if exit_targets is None else exit_targets[uid]
+            if book.as_of <= arrived[uid] or row['stop_loss_price'] < book.bid < target:
                 continue
             # Only larger sizes can affect the first executable exit for a funded position.
             if exits[uid] and book.bid_size <= exits[uid][-1][0]:
@@ -57,7 +58,11 @@ def paired_entries(rows, plans, path, *, first_only=False, allow_entry=None):
             eligible = _current(row, book.bid, book.ask)
         else:
             eligible = plans[uid].quote(bid=book.bid, ask=book.ask, depth=book.ask_size).eligible
-        if eligible and (allow_entry is None or allow_entry(row, book.ask)):
+        if (
+            eligible
+            and (allow_entry is None or allow_entry(row, book.ask))
+            and (allow_book is None or allow_book(row, book))
+        ):
             arrived[uid] = book.received
             entries[uid] = QuoteEntry(book.ask, book.ask_size, ask_size=book.ask_size)
         elif first_only:
