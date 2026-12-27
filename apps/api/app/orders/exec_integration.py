@@ -6895,7 +6895,10 @@ class SignalDeciderExecIntegrationService:
                         and symbol not in critical_symbols
                     ),
                     *cached_symbols,
-                    *wait_price_observations.symbols(resolved_market_date),
+                    *sorted(
+                        wait_price_observations.symbols(resolved_market_date),
+                        key=lambda s: self._passive_wait_key(resolved_market_date, s),
+                    ),
                 ]
             )
         )
@@ -8168,7 +8171,9 @@ class SignalDeciderExecIntegrationService:
             for symbol, grouped_items in grouped.items()
             if self._should_include_monitored_symbol_group(grouped_items)
         }
-        realtime_symbols = self._prioritized_runtime_symbols_for_realtime(included_groups)
+        realtime_symbols = self._prioritized_runtime_symbols_for_realtime(
+            included_groups, market_date=resolved_market_date,
+        )
         display_symbols = set(included_groups) | direct_membership_symbols | passive_signal_wait_by_symbol.keys()
         with display_price_batch(display_symbols, market_date=resolved_market_date):
             items = [
@@ -8245,7 +8250,7 @@ class SignalDeciderExecIntegrationService:
                 *ranking_groups[symbol], {'passive_wait_observation': True},
             ]
         realtime_symbols = self._prioritized_runtime_symbols_for_realtime(
-            ranking_groups
+            ranking_groups, market_date=resolved_market_date,
         )
         items = [item_by_symbol[symbol] for symbol in realtime_symbols]
         for item in items:
@@ -16608,22 +16613,24 @@ class SignalDeciderExecIntegrationService:
                 return True
         return False
 
+    @staticmethod
+    def _passive_wait_key(market_date: date, symbol: str) -> str:
+        # Distribute scarce stream slots without changing subscriptions on every refresh.
+        return hashlib.sha256(f'{market_date}:{symbol}'.encode()).hexdigest()
+
     @classmethod
     def _prioritized_runtime_symbols_for_realtime(
         cls,
         grouped: dict[str, Sequence[dict[str, Any]]],
+        *,
+        market_date: date,
     ) -> list[str]:
-        ranked = [
-            (
-                -cls._runtime_symbol_realtime_priority(items),
-                symbol,
-            )
-            for symbol, items in grouped.items()
-        ]
-        return [
-            symbol
-            for _, symbol in sorted(ranked)
-        ]
+        def rank(symbol: str) -> tuple[int, str, str]:
+            priority = cls._runtime_symbol_realtime_priority(grouped[symbol])
+            tie = cls._passive_wait_key(market_date, symbol) if priority == 150 else symbol
+            return -priority, tie, symbol
+
+        return sorted(grouped, key=rank)
 
     @classmethod
     def _runtime_symbol_realtime_priority(cls, items: Sequence[dict[str, Any]]) -> int:

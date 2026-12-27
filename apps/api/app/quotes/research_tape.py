@@ -19,6 +19,8 @@ _LOG = logging.getLogger(__name__)
 _KST = timezone(timedelta(hours=9))
 _TRADE = 'H0STCNT0'
 _BOOK = 'H0STASP0'
+_BOOK_SOURCES = (_BOOK, 'rest_book')
+_SOURCES = (_TRADE, *_BOOK_SOURCES, 'rest')
 MAX_EXCHANGE_LEAD = timedelta(seconds=3)
 _MAX_EXCHANGE_AGE = timedelta(seconds=30)
 _BATCH = 512
@@ -84,7 +86,7 @@ def _timestamp(value: Any) -> datetime:
 
 def _row(event: dict[str, Any]) -> tuple[str, tuple[Any, ...]]:
     source, symbol = event['source'], event['symbol']
-    if source not in (_TRADE, _BOOK, 'rest') or not re.fullmatch('[0-9A-Z]{6}', symbol):
+    if source not in _SOURCES or not re.fullmatch('[0-9A-Z]{6}', symbol):
         raise ValueError('unsupported observation')
     received = _timestamp(event['received_at'])
     session = received.astimezone(_KST).date()
@@ -97,14 +99,14 @@ def _row(event: dict[str, Any]) -> tuple[str, tuple[Any, ...]]:
         minute = local.replace(second=0, microsecond=0).isoformat()
 
     trade = event if source == _TRADE else {}
-    price = _number(event.get('price')) if source != _BOOK else None
+    price = _number(event.get('price')) if source not in _BOOK_SOURCES else None
     bid, ask = _number(event.get('bid')), _number(event.get('ask'))
     if bid and ask and bid > ask:
         bid = ask = None
     auction = _number(event.get('auction_price')) if source == _BOOK else None
     if not (price or bid or ask or auction or trade.get('halted') is True):
         raise ValueError('empty observation')
-    depth = event.get('depth') if source == _BOOK else None
+    depth = event.get('depth') if source in _BOOK_SOURCES else None
     levels = None
     if isinstance(depth, (tuple, list)) and 1 <= len(depth) <= 10 and all(
         isinstance(row, (tuple, list)) and len(row) == 4 for row in depth

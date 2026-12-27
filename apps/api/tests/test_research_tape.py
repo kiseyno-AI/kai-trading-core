@@ -51,6 +51,8 @@ def test_invalid_timestamps_are_skipped_and_trades_never_invented(tmp_path):
     for event in (
         trade(source='other'), trade(symbol='123'), trade(observed_at=AT.replace(tzinfo=None)),
         trade(observed_at=AT + timedelta(seconds=4)), trade(observed_at=AT - timedelta(seconds=31)),
+        trade(source='rest_book', bid=10, ask=11, observed_at=None),
+        trade(source='rest_book', bid=10, ask=11, observed_at=AT - timedelta(seconds=31)),
         trade(critical='ignore', observed_at=AT - timedelta(hours=9, seconds=2),
               received_at=AT - timedelta(hours=9)),
         trade(price=Decimal('NaN')), trade(price='garbage'), trade(received_at=None),
@@ -66,7 +68,7 @@ def test_invalid_timestamps_are_skipped_and_trades_never_invented(tmp_path):
     ))
     tape.offer(trade(source='rest', account='secret'))
     tape.stop()
-    assert tape.stats()['invalid'] == 9
+    assert tape.stats()['invalid'] == 11
     with closing(sqlite3.connect(tmp_path / 'krx-2026-12-18.sqlite3')) as db:
         assert db.execute('SELECT count(*) FROM minute_bars').fetchone() == (0,)
         assert db.execute("""
@@ -76,6 +78,34 @@ def test_invalid_timestamps_are_skipped_and_trades_never_invented(tmp_path):
             SELECT bid_size, ask_size, auction_price, depth FROM observations WHERE source = 'H0STASP0'
         """).fetchone() == (None, None, 5, '[[2,1,null,0],[null,null,3,4]]')
         assert 'secret' not in str(db.execute('SELECT * FROM observations').fetchall())
+
+
+def test_rest_quotes_survive_without_prints_and_never_borrow_other_sizes(tmp_path):
+    from app.quotes import kis_realtime_prices as prices
+
+    tape = ResearchTape(str(tmp_path))
+    service = prices.KISRealtimePriceService(research_tape=tape)
+    row = {
+        'inter_shrn_iscd': '005930', 'inter2_bidp': '99', 'inter2_askp': '100',
+        'seln_rsqn': '3', 'shnu_rsqn': '4', 'total_askp_rsqn': '999', 'total_bidp_rsqn': '999',
+    }
+    tape.start()
+    try:
+        service._record_wait_ask_samples(['005930'], [
+            row, dict(row, shnu_rsqn=''), dict(row, seln_rsqn='0'),
+            dict(row, inter2_bidp='101', inter2_prpr='100'), dict(row, inter_shrn_iscd='999999'),
+        ], AT)
+    finally:
+        tape.stop()
+    assert not service._prices and not service._orderbooks
+    with closing(sqlite3.connect(tmp_path / 'krx-2026-12-18.sqlite3')) as db:
+        assert db.execute("""
+            SELECT price, bid, ask, bid_size, ask_size, observed_at
+            FROM observations ORDER BY rowid
+        """).fetchall() == [
+            (None, 99, 100, 4, 3, None), (None, 99, 100, None, 3, None),
+            (None, 99, 100, 4, None, None), (100, None, None, None, None, None),
+        ]
 
 
 def test_minute_session_and_symbol_boundaries(tmp_path):

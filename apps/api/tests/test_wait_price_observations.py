@@ -330,8 +330,12 @@ def test_ask_touch_and_entry_band_are_independent_of_trade_history(tmp_path):
 @pytest.mark.parametrize(('symbol_count', 'batch_sizes'), [(35, [30, 5]), (100, [30, 30, 30, 10])])
 def test_orderbook_sampling_covers_more_than_one_kis_batch(tmp_path, monkeypatch, symbol_count, batch_sizes):
     import asyncio
+    import json
+    import sqlite3
+    from contextlib import closing
 
     from app.quotes import kis_realtime_prices
+    from app.quotes.research_tape import ResearchTape
 
     async def check():
         now = datetime(2026, 11, 10, 4, 0, tzinfo=timezone.utc)
@@ -347,6 +351,7 @@ def test_orderbook_sampling_covers_more_than_one_kis_batch(tmp_path, monkeypatch
             for index, symbol in enumerate(symbols, 1)
         ], now=now)
         batches = []
+        confirmations = []
 
         class Client:
             def _environment(self):
@@ -370,9 +375,11 @@ def test_orderbook_sampling_covers_more_than_one_kis_batch(tmp_path, monkeypatch
                 ]
 
             async def fetch_domestic_orderbook(self, symbol):
-                assert symbol == symbols[0]
+                confirmations.append(symbol)
                 return {'output1': {
-                    'askp1': '99', 'bidp1': '98', 'askp_rsqn1': '3', 'aspr_acpt_hour': '130000',
+                    'askp1': '99', 'bidp1': '98', 'askp_rsqn1': '5', 'bidp_rsqn1': '6',
+                    'askp10': '108', 'bidp10': '89', 'askp_rsqn10': '1', 'bidp_rsqn10': '2',
+                    'aspr_acpt_hour': '130000',
                 }}
 
         async def skip_trade_socket():
@@ -381,7 +388,9 @@ def test_orderbook_sampling_covers_more_than_one_kis_batch(tmp_path, monkeypatch
         monkeypatch.setattr(wait_price_observations, 'wait_price_observations', observer)
         monkeypatch.setattr(kis_realtime_prices, '_utc_now', lambda: sample_clock)
         monkeypatch.setattr(kis_realtime_prices.settings, 'kis_realtime_price_enabled', True)
-        prices = KISRealtimePriceService(client=Client())
+        tape = ResearchTape(str(tmp_path))
+        tape.start()
+        prices = KISRealtimePriceService(client=Client(), research_tape=tape)
         monkeypatch.setattr(prices, '_is_configured', lambda: (True, None))
         monkeypatch.setattr(prices, '_recorded_market_session_is_active', lambda: True)
         monkeypatch.setattr(prices, '_run', skip_trade_socket)
@@ -395,6 +404,7 @@ def test_orderbook_sampling_covers_more_than_one_kis_batch(tmp_path, monkeypatch
             await asyncio.wait_for(wait_for_round(), 2)
             assert [len(batch) for batch in batches] == batch_sizes
             assert [symbol for batch in batches for symbol in batch] == symbols
+            assert confirmations == [symbols[0]]
             assert prices.health_snapshot()['wait_orderbook_observation']['sampled_count'] == symbol_count
             quotes = prices.monitored_snapshot()['items']
             assert len(quotes) == symbol_count
@@ -439,6 +449,24 @@ def test_orderbook_sampling_covers_more_than_one_kis_batch(tmp_path, monkeypatch
             assert expired_price['current_price'] is None
         finally:
             await prices.stop()
+        with closing(sqlite3.connect(tmp_path / 'krx-2026-11-10.sqlite3')) as db:
+            assert db.execute("""
+                SELECT symbol, bid, ask, bid_size, ask_size, observed_at, received_at
+                FROM observations WHERE source = 'rest' ORDER BY symbol
+            """).fetchall() == [
+                (symbol, 98, 99, 4, 3, None, (now + timedelta(seconds=i // 30)).isoformat())
+                for i, symbol in enumerate(symbols)
+            ]
+            assert db.execute("""
+                SELECT symbol, bid, ask, bid_size, ask_size, observed_at, received_at
+                FROM observations WHERE source = 'rest_book'
+            """).fetchall() == [
+                (symbols[0], 98, 99, 6, 5, now.isoformat(), (now + timedelta(seconds=len(batches) - 1)).isoformat())
+            ]
+            depth = json.loads(db.execute("SELECT depth FROM observations WHERE source = 'rest_book'").fetchone()[0])
+            assert len(depth) == 10
+            assert depth[0] == [99, 98, 5, 6] and depth[9] == [108, 89, 1, 2]
+            assert db.execute('SELECT count(*) FROM minute_bars').fetchone() == (0,)
 
     asyncio.run(check())
 

@@ -33,7 +33,7 @@ def audit(tape: Path, day: date) -> dict:
         for source, symbol, observed, received, minute, *book in db.execute("""
                 SELECT source, symbol, observed_at, received_at, minute_kst, bid, ask, bid_size, ask_size
                 FROM observations"""):
-            if source not in ('rest', 'H0STASP0', 'H0STCNT0') or not is_canonical_krx_short_code(symbol):
+            if source not in ('rest', 'rest_book', 'H0STASP0', 'H0STCNT0') or not is_canonical_krx_short_code(symbol):
                 raise ValueError('unsupported observation')
             sources[source] += 1
             seen = source_time(received)

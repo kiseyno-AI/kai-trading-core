@@ -1533,8 +1533,14 @@ for write errors, rejected rows, duplicates and drops. Archive closed files
 offline according to available space. Unset the path and restart when idle to disable.
 
 Read `observations` offline using read-only SQLite. Compare both exchange
-and receipt timestamps against the decision cutoff. A REST sample has no
-exchange time. Depth is ten ordered arrays of ask, bid, ask size, bid size.
+and receipt timestamps against the decision cutoff. Multi-symbol `rest` records keep available displayed quantities with receipt
+time only. An existing single-symbol confirmation (`rest_book`) also records
+exchange time and available depth. Neither source is broker fill evidence or
+a trade for the minute bars. Depth is up to ten ordered arrays of ask, bid,
+ask size, bid size. Equal-priority passive WAIT symbols use a stable daily
+ordering to distribute limited stream slots across codes. Holdings and active
+execution retain priority. Sparse confirmations cannot prove an uninterrupted
+price path.
 Auction and VI reference prices in existing packets are indicative only.
 No preopen subscription or inferred VI event is created. The `minute_bars`
 view computes observed OHLCV and volume-weighted prices from confirmed trades.
