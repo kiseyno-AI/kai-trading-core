@@ -3,6 +3,7 @@
 from dataclasses import replace
 from datetime import date
 import json
+from math import isfinite
 
 from app.agent_context.financial_context import without_financial_context
 from app.agent_context.orchestrator import (
@@ -134,6 +135,24 @@ def _restore_technical_evidence(prepared, item, symbol, day):
             prepared.setdefault('technical_snapshot', {}).setdefault('signal_payload', {}).update(levels)
 
 
+def _restore_decider_technical_evidence(prepared, item, symbol, day):
+    """Restore only dated price levels. ATR and volume survive in the compressed fields."""
+    signal = (item.get('technical_snapshot') or {}).get('signal_payload') or {}
+    if signal.get('symbol', symbol) != symbol or signal.get('market_date', day) != day:
+        raise ValueError('Mismatched technical signal')
+    if 'symbol' not in signal or 'market_date' not in signal:
+        return
+    technical = prepared.setdefault('technical_snapshot', {})
+    for group, keys in (('range', ('prior_20d_high', 'prior_20d_low')),
+                        ('moving_averages', ('ma_10', 'ma_20', 'ma_50'))):
+        raw = signal.get(group)
+        if isinstance(raw, dict):
+            prices = {k: v for k, v in raw.items()
+                      if k in keys and type(v) in (int, float) and isfinite(v) and v > 0}
+            if prices:
+                technical.setdefault('signal_payload', {})[group] = prices
+
+
 def build_market_prompt(role: str, market_date: date, payload: dict) -> str:
     if (role not in SUMMARIZER_AGENT_NAMES or payload.get('role') != role
             or payload.get('trade_date') != market_date.isoformat()):
@@ -199,6 +218,10 @@ def build_prompt(role: str, market_date: date, symbol: str, context: dict) -> st
             )
         if role == 'technical-summarizer':
             _restore_technical_evidence(prepared, item, symbol, market_date.isoformat())
+        elif role in DECISION_SUPPORT_AGENT_NAMES and 'symbol_day_context' in item:
+            _restore_decider_technical_evidence(
+                prepared['symbol_day_context'], item['symbol_day_context'], symbol, market_date.isoformat(),
+            )
         if role == 'fundamental-summarizer' or role in DECISION_SUPPORT_AGENT_NAMES:
             # _public_evidence excludes account_id everywhere, including public taxonomy identifiers.
             restore_earnings_basis(prepared, context, nested=role in DECISION_SUPPORT_AGENT_NAMES)

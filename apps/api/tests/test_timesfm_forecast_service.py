@@ -72,6 +72,10 @@ def test_disabled_never_reads_prices_or_runs_model(configured, monkeypatch):
 
 def test_sorted_price_window_quantiles_percent_units_and_cache(configured):
     instance, _, _, worker = configured
+    result = worker_response({'series': [{'symbol': '005930'}]})
+    result['items'][0]['quantiles'][2] = [90, 91, 92, 93, 94, 95, 96, 97, 98]
+    worker.side_effect = None
+    worker.return_value = result
     evidence = build(instance)['005930']
     assert evidence['status'] == 'available'
     assert evidence['context_points'] == 128
@@ -79,13 +83,20 @@ def test_sorted_price_window_quantiles_percent_units_and_cache(configured):
     assert evidence['calibration_status'] == 'not_evaluated'
     assert evidence['adjustment_status'] == 'not_verified'
     assert 'confidence' not in evidence
-    assert [row['trading_bars'] for row in evidence['horizons']] == [1, 5, 20]
+    assert [row['trading_bars'] for row in evidence['horizons']] == [1, 3, 5, 20]
     for horizon in evidence['horizons']:
+        if horizon['trading_bars'] == 3:
+            assert horizon['price_q50'] == 94
+            assert horizon['return_q10_pct'] == pytest.approx(-10)
+            assert horizon['median_return_pct'] == pytest.approx(-6)
+            assert horizon['return_q90_pct'] == pytest.approx(-2)
+            continue
         assert horizon['return_q10_pct'] == pytest.approx(-2)
         assert horizon['median_return_pct'] == pytest.approx(1)
         assert horizon['return_q90_pct'] == pytest.approx(4)
     assert build(instance)['005930'] == evidence
     worker.assert_called_once()
+    assert worker.call_args.args[0]['horizon'] == 20
     assert len(worker.call_args.args[0]['series'][0]['values']) == 128
 
 
@@ -255,6 +266,22 @@ def test_batch_failure_does_not_hide_valid_other_symbol(configured):
     assert result['005930']['status'] == 'available'
     assert result['000660']['status'] == 'unavailable'
     assert [row['symbol'] for row in worker.call_args.args[0]['series']] == ['005930']
+
+
+def test_legacy_evidence_revalidates_and_same_cache_supplies_third_close(configured, monkeypatch):
+    instance, _, _, worker = configured
+    with monkeypatch.context() as before:
+        before.setattr(service, 'HORIZONS', (1, 5, 20))
+        legacy = build(instance)
+    current = build(instance)
+    assert [row['trading_bars'] for row in legacy['005930']['horizons']] == [1, 5, 20]
+    assert [row['trading_bars'] for row in current['005930']['horizons']] == [1, 3, 5, 20]
+    assert legacy['005930']['input_fingerprint'] == current['005930']['input_fingerprint']
+    assert legacy['005930']['evidence_fingerprint'] != current['005930']['evidence_fingerprint']
+    assert instance.validate_evidence(
+        market_date=MARKET_DATE, evidence_by_symbol=legacy, knowledge_cutoff_at=CUTOFF,
+    ) == {}
+    worker.assert_called_once()
 
 
 def test_source_revalidation_never_infers_and_catches_historical_revision(configured):

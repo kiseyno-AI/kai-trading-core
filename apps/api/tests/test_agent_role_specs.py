@@ -271,3 +271,28 @@ def test_wait_confidence_is_conditional_on_executable_entry(agent: str) -> None:
     assert "conditional on an executable entry" in section
     assert "trigger probability" in section
     assert "0–100" in section
+    assert "target before the stop" in section
+    assert "profitable timeout" in section
+    assert "entry session counts as day one" in section
+    assert "never force score dispersion" in section
+    if agent == "short-term-decider":
+        assert "expected_holding_period" in section and "three-session" in section
+        assert "automatic liquidation" in section
+    else:
+        assert "suggested_holding_period" in section and "five-session" in section
+        assert "existing positions" in section
+
+
+@pytest.mark.parametrize("agent", DECIDERS)
+def test_trigger_geometry_stresses_both_price_bounds_after_costs(agent: str) -> None:
+    planning = _section(_read(agent), "Advisory planning stage")
+    assert "trigger_price" in planning and "chase_limit_price" in planning
+    assert "net reward" in planning and "net loss" in planning
+    assert "invalidation" in planning
+
+
+def test_short_term_compares_breakout_and_reclaim_without_a_close_price_bias() -> None:
+    pattern = _section(_read("short-term-decider"), "Approved entry-pattern planning")
+    assert "breakout continuation" in pattern and "pullback reclaim" in pattern
+    assert "prior_20d_high" in pattern and "one tick" in pattern
+    assert "Prefer a supported matching setup" not in pattern
