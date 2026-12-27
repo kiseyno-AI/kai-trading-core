@@ -121,3 +121,12 @@ def test_release_needs_only_codex_tree_for_daily_and_side_contracts(tmp_path, mo
             assert verify(snapshot(name, prompt, options), snapshot(name, prompt, options))['verified']
     for name in client.SIDE_AGENT_NAMES:
         assert client.analyst_contract(name) == (root / 'v1' / name / 'AGENTS.md').read_bytes()
+
+
+@pytest.mark.parametrize('role, period', [(TACTICAL, 'expected_holding_period'), (SIGNAL, 'suggested_holding_period')])
+def test_trigger_wait_confidence_has_one_scored_event_and_a_role_specific_deadline(role, period):
+    instructions, _ = shadow.profile(role)
+    assert 'target before the stop' in instructions
+    assert f'upper bound of `{period}`' in instructions
+    assert 'profitable timeout' in instructions
+    assert 'break-even' in instructions
