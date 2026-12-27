@@ -4298,7 +4298,14 @@ class PykrxEnrichmentServiceTests(unittest.TestCase):
             }
         )
 
+        fallback = _exact_membership_run(
+            run_id=45,
+            market_date='2026-04-21',
+            symbols_by_market={'KOSPI': ['005930']},
+        )
+        fallback['run_metadata']['universe_snapshot']['universe_source'] = 'kis_master_fallback'
         for case_name, candidate in (
+            ('master_fallback', fallback),
             ('symbol_subset', symbol_subset),
             ('retry_subset', retry_subset),
             ('self_consistent_retry_scope_subset', retry_scope_subset),

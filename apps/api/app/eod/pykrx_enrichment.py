@@ -19,7 +19,7 @@ from app.brokers.kis.provider import kis_real_client
 from app.db import session_scope
 from app.db_models import DailyPriceBar, DailyPykrxEnrichmentRow, Symbol
 from app.eod.finality import validate_finalized_krx_write_date
-from app.eod.market_membership import validate_market_membership_snapshot
+from app.eod.market_membership import has_master_fallback, validate_market_membership_snapshot
 from app.eod.pykrx_import import (
     PykrxSessionUnavailable,
     import_pykrx_stock,
@@ -519,6 +519,7 @@ def _exact_eod_membership_by_market(
         and required_markets.issubset(metadata_markets)
         and universe.get('complete') is True
         and universe.get('source') == 'pykrx'
+        and not has_master_fallback(universe or {})
         and universe.get('universe_source') != 'point_in_time_retry_scope'
         and universe.get('membership_basis') == 'end_date_snapshot'
         and not raw_unavailable_markets

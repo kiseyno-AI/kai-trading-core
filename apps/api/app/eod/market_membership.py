@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 
@@ -11,6 +11,20 @@ MARKET_MEMBERSHIP_BASIS = 'end_date_snapshot'
 
 def _normalized_text(value: Any) -> str:
     return str(value or '').strip().upper()
+
+
+def has_master_fallback(snapshot: Mapping[str, Any]) -> bool:
+    """Mixed daily snapshots can say source=pykrx while including KIS listings."""
+    statuses = snapshot.get('market_status')
+    sources = [snapshot.get('universe_source')]
+    if isinstance(statuses, Mapping):
+        sources.extend(statuses.values())
+    return any(
+        _normalized_text(source) in {
+            'KIS_MASTER', 'KIS_MASTER_FALLBACK', 'PYKRX_MARKET_OHLCV_WITH_MASTER_FALLBACK',
+        }
+        for source in sources
+    )
 
 
 def market_membership_sha256(symbols: Sequence[str]) -> str:

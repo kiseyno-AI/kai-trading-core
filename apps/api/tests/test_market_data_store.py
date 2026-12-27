@@ -2632,8 +2632,8 @@ class FactorBatchPersistenceTests(unittest.TestCase):
         self.assertEqual(result['KOSPI']['turnover_krw'], 5_000)
         self.assertEqual(result['KOSDAQ']['turnover_krw'], 3_000)
 
-    def test_prior_turnover_rejects_legacy_run_without_market_membership_proof(self) -> None:
-        run_metadata = {
+    def test_prior_turnover_rejects_missing_or_master_backed_membership(self) -> None:
+        run_metadata: dict = {
             'markets': ['KOSPI'],
             'symbol': None,
             'limited_run': False,
@@ -2690,6 +2690,16 @@ class FactorBatchPersistenceTests(unittest.TestCase):
 
         self.assertEqual(result, {})
         self.assertEqual(fake_session.execute_count, 1)
+
+        run_metadata['universe_snapshot'].update(
+            market_membership=_market_membership({'KOSPI': ['005930']}),
+            market_status={'KOSPI': 'kis_master_fallback'},
+        )
+        with patch('app.market_data_store.session_scope', fake_session_scope):
+            self.assertEqual(load_prior_market_turnover_baselines(
+                market_date=date(2026, 4, 8), markets=['KOSPI'],
+            ), {})
+        self.assertEqual(fake_session.execute_count, 2)
 
     def test_incomplete_eod_universe_is_rejected_before_bar_read(self) -> None:
         candidate = SimpleNamespace(

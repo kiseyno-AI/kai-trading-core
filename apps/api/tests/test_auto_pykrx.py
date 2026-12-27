@@ -4621,6 +4621,40 @@ class PykrxBackfillServiceTests(TestCase):
         )
         fallback_universe.assert_called_once_with(markets=('KOSPI',), limit=None)
 
+    def test_full_daily_prices_defer_invalid_membership_before_writes(self) -> None:
+        from app.eod.pykrx_import import PykrxMarketUnavailable
+
+        service = PykrxBackfillService()
+        service.name_pause_seconds = 0
+        for mode, trigger in (('daily_auto', 'auto_close_scheduler'), ('daily_stage_run', 'stage_orchestrator')):
+            for response in (
+                KeyError('시가'), pd.DataFrame(),
+                pd.DataFrame({'종가': [1, 2]}, index=['005930', '5930']),
+                pd.DataFrame({'종가': [1, 2]}, index=['0158J0', None]),
+            ):
+                with (
+                    self.subTest(mode=mode, response=repr(response)),
+                    patch.object(service, 'resolve_latest_trade_date', return_value='2026-12-24'),
+                    patch('app.eod.pykrx_backfill._call_pykrx', side_effect=[response]),
+                    patch.object(service, '_fetch_master_fallback_universe', return_value=[
+                        PykrxSymbol('080420', 'KOSDAQ', 'Master only'),
+                    ]) as master,
+                    patch('app.eod.pykrx_backfill._get_market_ohlcv_by_ticker', return_value=None) as price,
+                    patch.object(service, '_persist_universe') as persist,
+                    patch('app.eod.pykrx_backfill.create_eod_collection_run') as start,
+                    patch('app.eod.pykrx_pipeline_runner.time.sleep'),
+                ):
+                    with self.assertRaisesRegex(PykrxMarketUnavailable, 'membership'):
+                        service._run_market_data_pipeline(
+                            start_date='20261224', end_date='20261224', markets=('KOSDAQ',),
+                            trigger=trigger, refresh_universe=True, mode=mode,
+                            selected_stages=('price_collection',), chain_fundamentals_followup=False,
+                        )
+                    master.assert_not_called()
+                    price.assert_not_called()
+                    persist.assert_not_called()
+                    start.assert_not_called()
+
     def test_historical_universe_uses_requested_end_date_and_never_current_master_fallback(self) -> None:
         service = PykrxBackfillService()
         service.name_pause_seconds = 0
@@ -6784,6 +6818,41 @@ class PykrxBackfillServiceTests(TestCase):
         self.assertTrue(
             resume_stages.call_args.kwargs['point_in_time_recovery']
         )
+
+    def test_kis_master_is_never_promoted_to_exact_krx_membership(self):
+        service = PykrxBackfillService()
+        other = PykrxSymbol('005930', 'KOSPI', 'Common')
+        stale = PykrxSymbol('080420', 'KOSDAQ', 'Master only')
+        listing = PykrxSymbol('0158J0', 'KOSDAQ', 'New listing')
+        markets = ('KOSPI', 'KOSDAQ')
+        for marker in (
+            {'universe_source': 'kis_master_fallback'},
+            {'universe_source': 'pykrx_market_ohlcv_with_master_fallback'},
+            {'market_status': {'KOSPI': 'pykrx_market_ohlcv', 'KOSDAQ': 'kis_master_fallback'}},
+        ):
+            for historical in (False, True):
+                snapshot = {
+                    **_stored_daily_universe_snapshot([other, stale]),
+                    **marker,
+                    'point_in_time': historical,
+                }
+                with (
+                    self.subTest(marker=marker, historical=historical),
+                    patch.object(service, 'fetch_recent_universe_snapshot', return_value=(
+                        _point_in_time_universe_snapshot([other, listing])
+                    )) as refetch,
+                ):
+                    membership, _ = service._resolve_point_in_time_followup_membership(
+                        market_date='2026-04-03', markets=markets,
+                        metadata={'universe_snapshot': snapshot, 'requested_symbols': [other.symbol]},
+                    )
+                    self.assertEqual(membership, {'005930', '0158J0'})
+                    refetch.assert_called_once_with(
+                        markets=tuple(snapshot['markets']), limit=None, end_date='20260403', allow_master_fallback=False,
+                    )
+                    self.assertIsNone(_validated_exact_piotroski_membership_symbols(
+                        universe_snapshot=snapshot, market_date='2026-04-03', markets=markets,
+                    ))
 
     def test_retry_lineage_snapshot_cannot_omit_latest_admitted_scope(
         self,
@@ -23794,6 +23863,35 @@ class PykrxBackfillServiceTests(TestCase):
                     refresh_universe=False, mode='daily_auto', selected_stages=('price_collection',),
                     chain_fundamentals_followup=False,
                 )
+
+    def test_daily_preflight_rejects_missing_verified_price_members_before_persisting(self):
+        from app.eod.pykrx_import import PykrxMarketUnavailable
+
+        service = PykrxBackfillService()
+        frame = pd.DataFrame(
+            [{'시가': 100, '고가': 110, '저가': 90, '종가': 105, '거래량': 10, '거래대금': 1020}] * 2,
+            index=['0158J0', '247540'],
+        )
+        for symbols in (['247540'], ['080420', '247540']):
+            snapshot = _point_in_time_universe_snapshot(
+                [PykrxSymbol(code, 'KOSDAQ', code) for code in symbols], market_date='2026-12-24',
+            )
+            for mode in ('daily_auto', 'daily_stage_run'):
+                with (
+                    self.subTest(symbols=symbols, mode=mode),
+                    patch.object(service, 'resolve_latest_trade_date', return_value='2026-12-24'),
+                    patch.object(service, 'fetch_recent_universe_snapshot', return_value=snapshot),
+                    patch('app.eod.pykrx_backfill._get_market_ohlcv_by_ticker', return_value=frame),
+                    patch.object(service, '_persist_universe', side_effect=AssertionError('premature write')),
+                    patch('app.eod.pykrx_backfill.create_eod_collection_run') as start,
+                ):
+                    with self.assertRaisesRegex(PykrxMarketUnavailable, 'membership'):
+                        service._run_market_data_pipeline(
+                            start_date='20261224', end_date='20261224', markets=('KOSDAQ',),
+                            trigger='auto_close_scheduler', refresh_universe=True, mode=mode,
+                            selected_stages=('price_collection',), chain_fundamentals_followup=False,
+                        )
+                    start.assert_not_called()
 
     def test_price_preflight_never_burns_a_first_run_or_discards_a_healthy_market(self):
         from app.eod.pykrx_import import PykrxMarketUnavailable, PykrxSessionUnavailable

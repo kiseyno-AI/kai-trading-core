@@ -45,6 +45,7 @@ from app.eod.master import get_master_symbols
 from app.eod.finality import validate_finalized_krx_write_date
 from app.eod.market_membership import (
     build_market_membership_snapshot,
+    has_master_fallback,
     market_membership_sha256,
     validate_market_membership_snapshot,
 )
@@ -2127,6 +2128,7 @@ def _validate_point_in_time_universe_snapshot(
         return None
     if (
         snapshot_date != expected_date
+        or has_master_fallback(universe_snapshot)
         or universe_snapshot.get('point_in_time') is not True
         or str(universe_snapshot.get('source') or '').strip().lower()
         != 'pykrx'
@@ -2173,6 +2175,7 @@ def _build_point_in_time_universe_snapshot(
         return None
     if (
         not provider_snapshot.get('complete', True)
+        or has_master_fallback(provider_snapshot)
         or snapshot_date != expected_date
     ):
         return None
@@ -7230,6 +7233,13 @@ class PykrxBackfillService:
                     break
                 continue
             tickers = self._extract_market_universe_tickers(frame)
+            if not allow_master_fallback and tickers and (
+                len(tickers) != len(frame.index)
+                or len(set(tickers)) != len(tickers)
+                or set(tickers).intersection(item.symbol for item in items)
+            ):
+                # A partial index cannot establish exact membership.
+                tickers = []
             if not tickers:
                 logger.warning('pykrx market universe returned no usable tickers for %s on %s', market, as_of_date)
                 _log_pykrx_fetch(
@@ -7318,8 +7328,8 @@ class PykrxBackfillService:
         raw_tickers = index.tolist() if hasattr(index, 'tolist') else list(index)
         items: list[str] = []
         for ticker in raw_tickers:
-            normalized = normalize_krx_short_code(ticker)
-            if normalized is None:
+            normalized = normalize_krx_short_code(str(ticker))
+            if normalized in (None, '000000'):
                 continue
             items.append(normalized)
         return items
@@ -12821,7 +12831,7 @@ class PykrxBackfillService:
                     end_date=normalized_market_date,
                     allow_master_fallback=False,
                 )
-                if not snapshot.get('complete', True):
+                if not snapshot.get('complete', True) or has_master_fallback(snapshot):
                     unavailable_markets = ','.join(
                         snapshot.get('unavailable_markets') or []
                     )
