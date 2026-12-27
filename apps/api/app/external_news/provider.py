@@ -14,6 +14,7 @@ from app.core.audit_logging import exception_message, log_fetch_event, request_r
 from app.core.settings import settings
 
 NAVER_NEWS_PROVIDER = 'naver_news_search'
+STOCK_NEWS_OBSERVATION = 'stock_news_observation'
 NAVER_NEWS_BASE_URL = 'https://openapi.naver.com/v1/search/news.json'
 _TAG_RE = re.compile(r'<[^>]+>')
 

@@ -11,7 +11,7 @@ import httpx
 from app.agent_context.eligibility import load_agent_feedback_eligible_symbols
 from app.core.audit_logging import exception_message
 from app.core.settings import settings
-from app.external_news.provider import ExternalNewsProvider, NaverNewsSearchProvider
+from app.external_news.provider import STOCK_NEWS_OBSERVATION, ExternalNewsProvider, NaverNewsSearchProvider
 from app.external_news.store import enrich_recent_external_news_classification, list_external_news_items, persist_external_news_items
 from app.market_data_store import load_symbols
 from app.market.symbol_codes import split_symbol_list as _normalize_symbols
@@ -135,6 +135,8 @@ class ExternalNewsService:
         freshness_cutoff: datetime | None = None,
         freshness_published_before: datetime | None = None,
         freshness_lookback_days: int | None = None,
+        published_on: date | None = None,
+        checkpoint: Callable[..., None] | None = None,
         progress_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         requested_symbols = _normalize_symbols(symbols)
@@ -219,6 +221,8 @@ class ExternalNewsService:
                         'current_step': 'collect_symbol_news',
                     }
                 )
+            if checkpoint and not provider_circuit_open:
+                checkpoint(symbol, observed=False)
             row = symbol_map.get(symbol)
             if row is None:
                 summary['items_skipped'] += 1
@@ -279,12 +283,21 @@ class ExternalNewsService:
                 continue
 
             consecutive_provider_failures = 0
+            if published_on is not None:
+                fetched = [
+                    item for item in fetched
+                    if item.published_at is not None and item.published_at.tzinfo is not None
+                    and item.published_at.astimezone(SEOUL_TZ).date() == published_on
+                    and item.published_at < resolved_freshness_published_before
+                ]
             persist_result = persist_external_news_items(
                 symbol=symbol,
                 items=fetched,
-                source=self.provider.provider_name,
+                source=STOCK_NEWS_OBSERVATION if published_on is not None else self.provider.provider_name,
             )
 
+            if checkpoint:
+                checkpoint(symbol, observed=True)
             summary['collected_symbol_count'] += 1
             summary['items_fetched'] += len(fetched)
             summary['items_inserted'] += int(persist_result.get('inserted', 0))

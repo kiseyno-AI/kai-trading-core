@@ -23,6 +23,7 @@ from app.orders.portfolio_equity_history import capture_daily_equity
 from app.orders.portfolio_summary_service import portfolio_summary_service
 from app.orders.reconciliation import trading_order_reconciliation_service
 from app.market_news.service import market_news_service
+from app.external_news.session_capture import capture_day, capture_stock_news
 from app.signals.overtime_ranking_capture import capture_overtime_rankings_if_due
 
 logger = logging.getLogger(__name__)
@@ -113,6 +114,7 @@ class EODBackgroundRunner:
         self._last_agent_improvement_check_at: datetime | None = None
         self._last_monitor_learning_check_at: datetime | None = None
         self._last_portfolio_equity_date: str | None = None
+        self._last_stock_news_check: datetime | None = None
 
     def snapshot(self, *, now: datetime | None = None) -> dict:
         current = now or datetime.now(timezone.utc)
@@ -823,6 +825,21 @@ class EODBackgroundRunner:
                 exc,
             )
 
+    def _start_stock_news_if_due(self, market: object, *, now: datetime | None = None) -> None:
+        if not settings.eod_auto_pykrx_enabled or not settings.external_news_context_enabled:
+            return
+        current = now or datetime.now(timezone.utc)
+        if self._last_stock_news_check and current - self._last_stock_news_check < timedelta(minutes=3):
+            return
+        try:
+            day = capture_day(market, current)
+        except Exception as exc:
+            logger.warning('Stock news calendar unavailable: %s', type(exc).__name__)
+            return
+        if day is not None:
+            self._last_stock_news_check = current
+            self._start_background_thread_step('stock_news_capture', lambda: capture_stock_news(day))
+
     def _start_market_news_collect_if_due(self) -> None:
         # Context only: started in the background so a ~20 s collection never
         # delays a tick's trading steps; one collection in flight at a time.
@@ -916,6 +933,7 @@ class EODBackgroundRunner:
                 await self._run_pending_session_cleanup()
                 self._start_overtime_ranking_capture_if_due(market)
                 self._start_market_news_collect_if_due()
+                self._start_stock_news_if_due(market)
                 pipeline_active = auto_pykrx_eod_scheduler.state.active_task
                 if pipeline_active and market.state not in {'PREOPEN', 'OPEN'}:
                     await asyncio.sleep(self.interval_seconds)

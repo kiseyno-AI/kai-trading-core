@@ -87,6 +87,7 @@ from app.eod.run_stage_support import (
 from app.eod.summary_cutoff_contract import (
     summary_cutoff_proof_from_stage,
 )
+from app.external_news.provider import STOCK_NEWS_OBSERVATION
 from app.external_news.classifier import (
     CLASSIFIER_VERSION,
     external_news_classification_has_schema_contract,
@@ -725,6 +726,8 @@ def _load_external_news_counts(*, market_date: str) -> dict[str, Any]:
                 ExternalNewsItemSymbol,
                 ExternalNewsItemSymbol.external_news_item_id == ExternalNewsItem.id,
             )
+            # A late source observation cannot attest to a daily pipeline run.
+            .where(ExternalNewsItem.source != STOCK_NEWS_OBSERVATION)
             .where(ExternalNewsItemSymbol.associated_at >= start)
             .where(ExternalNewsItemSymbol.associated_at < end)
         ).all()
