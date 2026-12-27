@@ -238,6 +238,41 @@ python -B -m app.analytics.wait_reach_replay --as-of 2026-12-27T14:00:00+09:00 \
   unmodeled decisions and respect displayed size. `combined` uses the range
   filter and probability sizing, adding flow only where tape is available.
 
+Run the independent stop and entry replay with the same inputs. This
+read-only comparison does not update agent decisions or live plans.
+
+```bash
+python -B -m app.analytics.wait_stop_replay --as-of 2026-12-27T14:00:00+09:00 \
+  --lookback-days 48 --ledger var/decider-evaluation-refresh/watch-audit/paper-ledger \
+  --tape /path/to/krx-research/tape
+```
+
+* For complete three-session short and five-session signal windows,
+  `reached` needs a high at or above target on a day strictly after a stop.
+  `below` ends below the original stop without such a recovery. Its
+  `persistent_subset` never trades back to entry on subsequent days and
+  closes below the stop each day. Do not add this subset to the total.
+  `other` and `last` separate the remaining paths and final-day stops.
+  The one-share path diagnostic is independent of funding. Stored bids
+  can end at the old stop. Inspect adverse entry-day ambiguity as well.
+* `band` uses the prior shortlist and `all_wait` includes all horizons.
+  With first asks, 5 and 15 skip initial observations during the specified
+  opening minutes. With paired books, later offers can qualify. Short
+  confirmation waits at least three seconds for an equally good or better
+  book. Signal confirmation requires a dip then a fresh one-tick rebound
+  at or below the initial ask. Original stops always invalidate pending
+  entries. The delay check requires a new qualifying offer no worse than
+  the signal price, at least one second later and within five seconds.
+* `wide` isolates exit changes at the original entry threshold. It tests
+  minimum distances of 0.5 and 0.75 ATR14 respectively. `strict` requires
+  the full width and net reward/risk of 1.8. `bounded` limits widening
+  to preserve that hurdle. Stops never tighten and targets stay fixed.
+  The risk comparison uses the original quantity affordable at the same
+  quote after depth, including both sides of costs. Round down, skip zero
+  and retain the 1.5% portfolio loss budget. Gaps can exceed planned loss.
+  `size_only` keeps original exits using the revised sizing rule.
+  `paired_depth_cap` also limits later offers to initial displayed size.
+
 ## Goal
 Run `kai-trading-core` as a 24/7 local service.
 

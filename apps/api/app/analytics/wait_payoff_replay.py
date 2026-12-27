@@ -206,6 +206,9 @@ def portfolio(
     quote_stage='observed',
     pricing=None,
     size_weights=None,
+    reference_stops=None,
+    original_exits=False,
+    funded_ids=None,
 ):
     """One role per account. Reserve cash and stop risk before learning who actually enters."""
     if quote_stage not in ('price', 'quantity', 'observed'):
@@ -215,6 +218,13 @@ def portfolio(
     extra = ADDITIONAL_STRESS_BPS if stress else 0
     paid = (1 + (_COSTS.buy_slippage_bps + extra) / 10000) * (1 + BUY_COMMISSION_PCT / 100)
     received = paid * _COSTS.multiplier(extra)
+    if reference_stops is not None and (
+        asks is None or quote_stage != 'observed' or pricing is not None or size_weights is not None
+    ):
+        raise ValueError('stop comparison requires plain observed entries')
+    if original_exits and reference_stops is None:
+        raise ValueError('original exits need reference stops')
+    max_fraction = 0.0
     initial = cash = nav = peak = 10_000_000.0
     drawdown = 0.0
     holdings: dict[str, tuple[dict, float, int]] = {}
@@ -247,7 +257,12 @@ def portfolio(
             if not ceiling:
                 continue
             cap = ceiling * paid
-            qty = int(min(per_order / cap, risk / (cap - row['stop_loss_price'] * received)))
+            sizing_stop = (
+                row['stop_loss_price'] if reference_stops is None else reference_stops[row['source_snapshot_id']]
+            )
+            if reference_stops is not None and not 0 < row['stop_loss_price'] <= sizing_stop < ceiling:
+                raise ValueError('invalid reference stop')
+            qty = int(min(per_order / cap, risk / (cap - sizing_stop * received)))
             if plan is not None:
                 qty = min(qty, plan.quantity(cash=per_order, risk=risk))
             if size_weights is not None:
@@ -272,6 +287,27 @@ def portfolio(
                     raise ValueError('fill outside pricing plan')
                 if quote_stage != 'price':
                     qty = min(qty, quote.ask_size if displayed and quote.ask_size else quote.quantity)
+            if reference_stops is not None:
+                # Compare to what could have been funded at this same book, including limited depth.
+                if not sizing_stop < entry <= ceiling:
+                    raise ValueError('invalid reference ask')
+                original = qty
+                stop = row['stop_loss_price']
+                baseline_loss = qty * (entry * paid - sizing_stop * received)
+                unit_loss = entry * paid - stop * received
+                if stop < sizing_stop:
+                    qty = int(min(baseline_loss / unit_loss, risk / (cap - stop * received)))
+                if not qty:
+                    counts['zero_after_resize'] += 1
+                    continue
+                if qty > original or qty * unit_loss > min(baseline_loss, risk) + 1e-6:
+                    raise ValueError('stop risk increased')
+                max_fraction = max(max_fraction, qty * unit_loss / baseline_loss)
+                counts['downsized'] += int(qty < original)
+            if original_exits:
+                row = row | {'stop_loss_price': sizing_stop}
+            if funded_ids is not None:
+                funded_ids.add(row['source_snapshot_id'])
             holdings[symbol] = (row, entry, qty)
             counts['entries'] += 1
             cash -= entry * paid * qty
@@ -307,6 +343,17 @@ def portfolio(
         'without_ask': counts['without_ask'],
         'return_pct': (nav / initial - 1) * 100,
         'max_drawdown_pct': drawdown * 100,
+        **(
+            {
+                'risk': {
+                    'max_fraction': max_fraction,
+                    'downsized': counts['downsized'],
+                    'zero': counts['zero_after_resize'],
+                }
+            }
+            if reference_stops is not None
+            else {}
+        ),
     }
 
 
