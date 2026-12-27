@@ -2,7 +2,6 @@
 
 import argparse
 import json
-from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import replace
 from datetime import date, datetime
@@ -21,6 +20,7 @@ from app.analytics.wait_payoff_replay import (
 from app.analytics.weekly_portfolio_replay import _quote
 from app.market.clock import KST
 from app.orders.entry_expectancy_observations import holding_horizon_sessions
+from app.orders.wait_pricing import tick
 
 
 def bridge(rows, sessions, bars, asks, registered):
@@ -151,11 +151,6 @@ def align(rows, meta, ledger, bars, asks):
         if quote:
             prices[uid] = quote
     return registered, linked, prices
-
-
-def tick(price):
-    """KRX ordinary shares, KRW. Do not apply this schedule to ETF prices."""
-    return (1, 5, 10, 50, 100, 500, 1000)[bisect_right((2000, 5000, 20000, 50000, 200000, 500000), price)]
 
 
 def net_ratio(row, price, ticks):

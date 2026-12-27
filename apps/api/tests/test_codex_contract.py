@@ -130,3 +130,14 @@ def test_trigger_wait_confidence_has_one_scored_event_and_a_role_specific_deadli
     assert f'upper bound of `{period}`' in instructions
     assert 'profitable timeout' in instructions
     assert 'break-even' in instructions
+
+
+@pytest.mark.parametrize('role, setup', [(TACTICAL, 'breakout'), (SIGNAL, 'pullback')])
+def test_wait_deciders_explain_invalidation_and_leave_executable_pricing_to_core(role, setup):
+    instructions, _ = shadow.profile(role)
+    assert 'Core computes a separate paper entry limit and quantity' in instructions
+    assert 'ATR' in instructions and 'net reward/risk' in instructions
+    assert 'structural bounds' in instructions
+    assert 'hard invalidation' in instructions and 'invalidation_conditions' in instructions
+    assert 'target_price' in instructions and 'supporting_evidence' in instructions
+    assert setup in instructions
