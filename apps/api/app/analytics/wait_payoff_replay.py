@@ -164,10 +164,31 @@ class QuoteEntry:
     same_day_exit: tuple[float, str] | None = None
     ask_size: int | None = None
     bid_size: int | None = None
+    exit_bids: tuple[tuple[int, float, str], ...] = ()
+
+    def exit_for(self, quantity):
+        """Use the first sufficient bid for the holding actually funded."""
+        for size, price, reason in self.exit_bids:
+            if size >= quantity:
+                return price, reason
+        return self.same_day_exit if quantity <= (self.bid_size or self.quantity) else None
 
 
-def portfolio(accepted, sessions, bars, *, stress=False, asks=None, adverse=False, displayed=False):
+def portfolio(
+    accepted,
+    sessions,
+    bars,
+    *,
+    stress=False,
+    asks=None,
+    adverse=False,
+    displayed=False,
+    fill_ids=None,
+    quote_stage='observed',
+):
     """One role per account. Reserve cash and stop risk before learning who actually enters."""
+    if quote_stage not in ('price', 'quantity', 'observed'):
+        raise ValueError('invalid quote stage')
     extra = ADDITIONAL_STRESS_BPS if stress else 0
     paid = (1 + (_COSTS.buy_slippage_bps + extra) / 10000) * (1 + BUY_COMMISSION_PCT / 100)
     received = paid * _COSTS.multiplier(extra)
@@ -193,7 +214,8 @@ def portfolio(accepted, sessions, bars, *, stress=False, asks=None, adverse=Fals
             symbol = row['symbol']
             cap = _worst_entry(row) * paid
             qty = int(min(per_order / cap, risk / (cap - row['stop_loss_price'] * received)))
-            if qty <= 0:
+            # Attribution filters are known only after sizing. Never redistribute missed reservations.
+            if qty <= 0 or (fill_ids is not None and row['source_snapshot_id'] not in fill_ids):
                 continue
             if asks is None:
                 entry = entry_price(row, bar(symbol, day))
@@ -205,7 +227,8 @@ def portfolio(accepted, sessions, bars, *, stress=False, asks=None, adverse=Fals
                     counts['without_ask'] += 1
                     continue
                 entry = quote.price
-                qty = min(qty, quote.ask_size if displayed and quote.ask_size else quote.quantity)
+                if quote_stage != 'price':
+                    qty = min(qty, quote.ask_size if displayed and quote.ask_size else quote.quantity)
             holdings[symbol] = (row, entry, qty)
             counts['entries'] += 1
             cash -= entry * paid * qty
@@ -214,11 +237,15 @@ def portfolio(accepted, sessions, bars, *, stress=False, asks=None, adverse=Fals
         marked = 0
         for symbol, (row, entry, qty) in list(holdings.items()):
             prices = bar(symbol, day)
-            exit_event = exit_price(row, prices, entry, day)
-            if asks is not None and day == row['entry_session']:
+            # Hold daily chronology fixed when isolating the effects of ask price and size.
+            proxy = None
+            if quote_stage != 'observed' and day == row['entry_session']:
+                proxy = entry_price(row, prices)
+            exit_event = exit_price(row, prices, proxy if proxy is not None else entry, day)
+            if asks is not None and quote_stage == 'observed' and day == row['entry_session']:
                 # A daily extreme may have preceded this ask. Prefer a later executable bid.
                 quote = asks[row['source_snapshot_id']]
-                timed = quote.same_day_exit if qty <= (quote.bid_size or quote.quantity) else None
+                timed = quote.exit_for(qty)
                 close = prices[3]
                 if timed:
                     exit_event = timed
@@ -364,7 +391,7 @@ def verify_miss(row, bar, captured):
     return row
 
 
-def replay(as_of: datetime, ledger: Path, lookback_days: int):
+def load_panel(as_of: datetime, ledger: Path, lookback_days: int):
     """Load the same dated population used by Core, independently of live allocation."""
     if as_of.utcoffset() is None:
         raise ValueError('provide a timezone-aware cutoff')
@@ -402,12 +429,17 @@ def replay(as_of: datetime, ledger: Path, lookback_days: int):
                 if quote:
                     asks[uid] = quote
         groups[row['decision_agent_name']].append(row)
+    return groups, sessions, bars, asks, result['audit'], source['snapshots']
+
+
+def replay(as_of: datetime, ledger: Path, lookback_days: int):
+    groups, sessions, bars, asks, audit, _ = load_panel(as_of, ledger, lookback_days)
     return {
         'start': sessions[0],
         'through': sessions[-1],
         'costs': _COSTS.describe(),
         'eligible_ask_records': len(asks),
-        'late_exclusions': result['audit']['late_publication_excluded_count'],
+        'late_exclusions': audit['late_publication_excluded_count'],
         'roles': {
             role: {
                 'candidates': len(rows),

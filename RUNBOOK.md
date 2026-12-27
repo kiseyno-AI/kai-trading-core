@@ -112,6 +112,31 @@ missing observations. `displayed` permits full displayed depth, `mature` limits
 entry cohorts to elapsed horizons, `adverse` gives ambiguous stops priority and
 `stress` adds 50 bps per side. No scenario asserts actual fills.
 
+To isolate entry evidence, quantities and price levels on the same roll-forward
+shortlist, run this separate read-only diagnostic from `apps/api`.
+
+```bash
+python -B -m app.analytics.wait_price_paths --as-of 2026-12-27T14:00:00+09:00 \
+  --lookback-days 48 --ledger var/decider-evaluation-refresh/watch-audit/paper-ledger \
+  --recent-from 2026-12-14
+```
+
+`strict_ids` uses the original ledger ID. `verified_revisions` also admits a
+unique pre-open copy of identical feedback and price terms. Its stages first
+restrict daily touches to documented asks, then change price, add ask-only
+entries, cap sizes and apply timed exits. `resized_bids` checks the first
+sufficient recorded bid for the funded quantity. The ledger is sampled, checks
+quotes against the daily range and stops tracking at the original exit.
+
+`variants` holds the positive historical band shortlist fixed and tests only
+its first documented entry per decision. `all_wait_control` removes that shortlist
+filter. The 1.8 reward/risk screen assumes a 50 bp budget plus a spread of
+zero to two ticks. This is a gate only. The P&L applies paper costs once.
+`without_qualifying_ask` includes rule rejections and missing evidence.
+`also_passes_at_trigger` keeps reservations fixed and requires the same net
+ratio at both the planned trigger and the recorded ask. The recent window is
+a sensitivity check on the same history.
+
 ## Goal
 Run `kai-trading-core` as a 24/7 local service.
 
