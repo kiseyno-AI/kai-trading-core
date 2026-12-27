@@ -10615,6 +10615,24 @@ class SignalDeciderExecIntegrationService:
                 quantity_policy = CoreQuantityPolicy.model_validate(
                     quantity_state['initial_policy'],
                 ).model_dump(mode='json')
+            if 'signal_rebound' in validation:
+                from app.market.clock import KST
+                from app.market.session import KRX_EXCHANGE_CALENDAR
+
+                rebound = (quantity_policy.get('sizing_inputs') or {}).get('signal_rebound')
+                if (quantity_policy.get('type') != 'core_sized' or not isinstance(rebound, dict)
+                        or row_decision_agent_name != SIGNAL_DECIDER_AGENT_NAME
+                        or rebound != validation['signal_rebound']):
+                    raise SignalDeciderExecPayloadContractError('signal_rebound_quantity_required')
+                # The broker requires a fresh executable bid. Use the last full minute
+                # of continuous trading, before the ten-minute closing auction.
+                last = KRX_EXCHANGE_CALENDAR.session_offset(row.target_trade_date.isoformat(), 4)
+                deadline = KRX_EXCHANGE_CALENDAR.session_close(last).to_pydatetime().astimezone(KST)
+                entry_common_risk_context['max_holding_close_policy'] = {
+                    'enabled': True, 'type': 'signal_rebound_v1', 'intent': 'max_holding_close_sell',
+                    'max_holding_trading_sessions': 5,
+                    'close_exit_at': (deadline - timedelta(minutes=11)).isoformat(),
+                }
             entry_risk_context = _bounded_dispatch_object(
                 {
                     **entry_common_risk_context,
@@ -10665,6 +10683,7 @@ class SignalDeciderExecIntegrationService:
                     'entry_execution_mode',
                     'trigger_direction',
                     'entry_selection',
+                    'max_holding_close_policy',
                     'delegated_gate_codes',
                     'delegated_gate_confirmation_required',
                     'delegated_gates',
@@ -10694,6 +10713,7 @@ class SignalDeciderExecIntegrationService:
                 ),
                 preserve_bounded_keys=(
                     'entry_selection',
+                    'max_holding_close_policy',
                     'flow_short_sector_context',
                     'data_quality_warnings',
                 ),

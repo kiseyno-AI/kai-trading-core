@@ -1668,3 +1668,63 @@ def test_floor_change_after_failed_dispatch_requires_definitive_nonacceptance(mo
         assert updated['initial_policy']['target_quantity'] > 0
         assert updated['retired_initial_policies']
         assert row.submission_payload['exec_dispatch']['plan_id'] == 'old-attempt'
+
+
+def test_frozen_rebound_must_match_initial_current_and_pending_quantity_evidence(persisted_runtime, monkeypatch):
+    integration, accounts, accept = persisted_runtime
+    service = CoreQuantityRefreshService(integration, accounts)
+    now = accounts.now = NOW.replace(month=12, day=21)
+    source = snapshot()
+    source.symbol = '005930'
+    source.market_date = date(2026, 12, 18)
+    source.decision_action = source.next_day_open_action = 'wait'
+    source.entry_price_basis = 'trigger_limit'
+    source.confidence_score_10 = 4.5
+    source.suggested_holding_period = '5 trading days'
+    source.request_payload = {'symbol_day_context': {
+        'market': 'KOSPI',
+        'price_context': {'trade_date': '2026-12-18', 'open_price': 97, 'close_price': 101},
+        'technical_snapshot': {'symbol': '005930', 'market_date': '2026-12-18', 'atr_14': 8},
+    }}
+    monkeypatch.setattr(core_quantity_refresh.settings, 'signal_rebound_enabled', True)
+    monkeypatch.setattr(core_quantity_refresh.settings, 'signal_decider_exec_integration_mode', 'dispatch')
+    monkeypatch.setattr(integration, '_load_snapshots', lambda rows: {1: source})
+    policy = {
+        'model': 'signal_rebound_v1', 'atr': '8.0', 'reason': 'positive_net',
+        'edge': {
+            'snapshot_id': source.id, 'score': 4.5, 'symbol': source.symbol,
+            'trigger': 100, 'chase_limit': 100, 'stop': 95, 'target': 130,
+            'net_pct': 0.3, 'cost_bps': 51, 'source_dates': 5, 'holding_sessions': 5,
+            'source_day': '2026-12-18', 'entry_session': '2026-12-21',
+        },
+    }
+    with core_quantity_refresh.session_scope() as db:
+        row = db.get(SignalDeciderExecutionPlanItem, 1)
+        row.target_trade_date = now.date()
+        row.source_market_date = source.market_date
+        row.validation_payload = {
+            'entry_selection': core_quantity_refresh.resolve_snapshot_entry_selection(source),
+            'signal_rebound': copy.deepcopy(policy),
+        }
+    rows = integration._load_next_open_rows(target_trade_date=now.date())
+    result = asyncio.run(service.prepare_initial(rows, {1: source}, now=now))
+    assert result['prepared_count'] == 1
+    initial = rows[0].submission_payload['core_quantity_sizing']['initial_policy']
+    assert initial['target_quantity'] > 0
+    assert initial['sizing_inputs']['signal_rebound'] == policy
+    accept()
+    accounts.now = now + timedelta(hours=2)
+    result = asyncio.run(service.refresh_if_due(now.date(), now=accounts.now))
+    assert result['updated_count'] == 1
+    request = integration.client.calls[0]['items'][0]
+    assert request['revision'] == 2
+    assert request['sizing_inputs']['signal_rebound'] == policy
+    row = integration._load_next_open_rows(target_trade_date=now.date())[0]
+    state = row.submission_payload['core_quantity_sizing']
+    state['pending_request'] = copy.deepcopy(request)
+    for key in ('initial_policy', 'policy', 'pending_request'):
+        with patch.dict(state[key]['sizing_inputs'], signal_rebound=None):
+            assert not service.policy_matches_source(row, source)
+    assert service.policy_matches_source(row, source)
+    source.request_payload['symbol_day_context']['technical_snapshot']['atr_14'] = 9
+    assert not service.policy_matches_source(row, source)

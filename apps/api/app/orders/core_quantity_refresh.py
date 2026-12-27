@@ -251,8 +251,15 @@ class CoreQuantityRefreshService:
         technical = _object(_object(request.get('symbol_day_context')).get('technical_snapshot'))
         execution = execution or {}
         entry_selection = resolve_snapshot_entry_selection(snapshot)
+        rebound = {}
+        if 'signal_rebound' in validation:
+            from app.orders.signal_entry_policy import rebuild_policy
+
+            verified = rebuild_policy(row, snapshot)
+            rebound['signal_rebound'] = verified if verified == validation['signal_rebound'] else None
         return {
             'core_plan_item_id': row.id, 'symbol': row.symbol, 'decision_agent_name': row.decision_agent_name,
+            'decision_snapshot_id': row.decision_snapshot_id, **rebound,
             **values, 'price_contract_digest': digest,
             'entry_score_10': entry_selection.get('entry_score_10'),
             'entry_selection': entry_selection,
@@ -341,6 +348,14 @@ class CoreQuantityRefreshService:
         if (state.get('source_binding') != _authority(row)
                 or inputs.get('price_contract_digest') != candidate['price_contract_digest']):
             return False
+        # Every acknowledged or in-flight revision must retain the same frozen entry rule.
+        if 'signal_rebound' in candidate and candidate['signal_rebound'] is None:
+            return False
+        for key in ('initial_policy', 'policy', 'pending_request'):
+            if state.get(key) is not None:
+                evidence = _object(_object(state[key]).get('sizing_inputs'))
+                if evidence.get('signal_rebound') != candidate.get('signal_rebound'):
+                    return False
         dispatch = _object((row.submission_payload or {}).get('exec_dispatch')).get('dispatch_status')
         # Preserve the exact request while remote acceptance or a revision ACK is unresolved.
         if dispatch == 'pending_remote_ack' or (dispatch == 'accepted' and state.get('pending_request')):
@@ -719,8 +734,13 @@ class CoreQuantityRefreshService:
                     and not self.integration._accepted_execution_plan_id_for_rows([row])
                     and (row.submission_payload or {}).get('exec_dispatch', {}).get('dispatch_status') != 'pending_remote_ack'
                 ):
-                    selection = resolve_snapshot_entry_selection(snapshots[row.decision_snapshot_id])
-                    if not _selection_matches_plan(row, selection):
+                    candidate = self._candidate(row, snapshots[row.decision_snapshot_id])
+                    if 'signal_rebound' in candidate and candidate['signal_rebound'] is None:
+                        summary['failed_count'] += 1
+                        summary['items'].append({'core_plan_item_id': row.id, 'status': 'blocked',
+                                                 'reason_code': 'quantity_signal_rebound_changed'})
+                        continue
+                    if not _selection_matches_plan(row, candidate['entry_selection']):
                         summary['failed_count'] += 1
                         summary['items'].append({'core_plan_item_id': row.id, 'status': 'blocked',
                                                  'reason_code': 'quantity_entry_selection_changed'})
@@ -814,6 +834,8 @@ class CoreQuantityRefreshService:
         old_policy = previous['policy']
         if item['audit']['price_contract_digest'] != previous['initial_policy']['sizing_inputs']['price_contract_digest']:
             raise ValueError('quantity_price_contract_changed')
+        if item['audit'].get('signal_rebound') != previous['initial_policy']['sizing_inputs'].get('signal_rebound'):
+            raise ValueError('quantity_signal_rebound_changed')
         if execution['revision'] != old_policy['revision']:
             raise ValueError('quantity_revision_drift')
         target = item['target_quantity']

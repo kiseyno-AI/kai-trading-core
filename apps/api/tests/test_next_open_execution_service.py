@@ -7017,7 +7017,29 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('confidence_below_threshold', codes)
         self.assertNotIn('performance_adjusted_confidence_below_threshold', codes)
 
-    def _prepare_watch(self, source, model, opening):
+    async def test_signal_net_edge_allows_only_the_bound_watch_without_raising_its_score(self):
+        def edge_for(snapshot_id):
+            return {
+                'net_pct': 0.15, 'cost_bps': 51, 'source_dates': 12, 'snapshot_id': snapshot_id,
+                'entry_session': '2026-12-21', 'source_day': '2026-12-18', 'symbol': '016090',
+                'score': 4.5, 'trigger': 1610, 'chase_limit': 1620, 'target': 1750, 'stop': 1576,
+                'holding_sessions': 5,
+            }
+
+        with patch.object(settings, 'signal_rebound_enabled', True), patch(
+            'app.orders.next_open_execution.load_signal_edges'
+        ) as load:
+            load.return_value.get.side_effect = edge_for
+            item, snapshot_id, _ = await self._check_watch_handoff(
+                date(2026, 12, 18), 4.5, 1650, 4.5, signal_inputs=True,
+            )
+        load.assert_called_once()
+        self.assertEqual(item['validation']['blocking_reasons'], [])
+        self.assertTrue(item['handoff_active'])
+        self.assertEqual(item['entry_score_10'], 4.5)
+        self.assertEqual(item['validation']['signal_rebound']['edge'], edge_for(snapshot_id))
+
+    def _prepare_watch(self, source, model, opening, *, signal_inputs=False):
         settings.signal_decider_exec_integration_mode = 'dispatch'
         settings.signal_decider_next_open_non_spread_round_trip_cost_bps = 50.0
         self.market_date = source
@@ -7034,6 +7056,11 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
             stored = session.get(SignalDeciderDecisionSnapshot, snapshot_id)
             stored.confidence_score_10 = Decimal(str(model))
             request = copy.deepcopy(stored.request_payload)
+            if signal_inputs:
+                request['symbol_day_context']['technical_snapshot'] = {
+                    'symbol': stored.symbol, 'market_date': source.isoformat(), 'atr_14': 57,
+                }
+                stored.response_payload = {**stored.response_payload, 'suggested_holding_period': '5거래일'}
             request['symbol_day_context']['price_context'] = {
                 'trade_date': source.isoformat(), 'open_price': opening, 'close_price': 1685,
             }
@@ -7045,10 +7072,10 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
         item = next(row for row in result['items'] if row['decision_snapshot_id'] == snapshot_id)
         return item, snapshot_id, service
 
-    async def _check_watch_handoff(self, source, model, opening, expected_score) -> None:
+    async def _check_watch_handoff(self, source, model, opening, expected_score, *, signal_inputs=False):
         from app.orders.core_quantity_refresh import CoreQuantityRefreshService
 
-        item, snapshot_id, service = self._prepare_watch(source, model, opening)
+        item, snapshot_id, service = self._prepare_watch(source, model, opening, signal_inputs=signal_inputs)
         self.assertNotIn('confidence_below_threshold', {r['code'] for r in item['validation']['blocking_reasons']})
         self.assertEqual(item['eligibility_status'], ELIGIBILITY_MONITOR_CANDIDATE)
         self.assertEqual(item['entry_score_10'], pytest.approx(expected_score))
@@ -7137,6 +7164,13 @@ class NextOpenExecutionServiceTests(unittest.IsolatedAsyncioTestCase):
             stored = session.get(SignalDeciderDecisionSnapshot, snapshot_id)
             self.assertEqual(stored.confidence_score_10, Decimal(str(model)))
             self.assertIsNone(stored.expected_return_pct)
+        if signal_inputs:
+            self.assertEqual(risk['max_holding_close_policy']['max_holding_trading_sessions'], 5)
+            self.assertTrue(risk['max_holding_close_policy']['enabled'])
+            self.assertEqual(risk['max_holding_close_policy']['close_exit_at'], '2026-12-28T15:19:00+09:00')
+            self.assertEqual(entry['quantity_policy']['sizing_inputs']['signal_rebound'],
+                             item['validation']['signal_rebound'])
+        return item, snapshot_id, service
 
     def test_complete_signal_wait_is_delegated_as_direct_exec_watch(self) -> None:
         settings.signal_decider_exec_integration_mode = 'dispatch'

@@ -170,6 +170,7 @@ class Settings(BaseSettings):
     signal_decider_next_open_dry_run: bool = True
     signal_decider_next_open_account_targets: str = ''
     core_quantity_sizing_enabled: bool = True
+    signal_rebound_enabled: bool = False
     core_quantity_expectancy_enabled: bool = False
     core_quantity_stock_strength_enabled: bool = False
     core_quantity_refresh_seconds: int = Field(default=7200, ge=60, le=86400)
