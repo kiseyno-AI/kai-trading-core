@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 from contextlib import closing
 from datetime import date, datetime, timedelta
 from hashlib import sha256
@@ -17,11 +18,17 @@ from .filing_documents import material_events
 
 
 def _read(path: Path, limit: int) -> bytes:
-    info = path.stat()
-    if (not path.is_file() or path.resolve() != path.absolute() or info.st_uid != os.getuid()
-            or info.st_mode & 0o077 or info.st_size > limit):
-        raise ValueError('expected a bounded private file')
-    return path.read_bytes()
+    if path.resolve() != path.absolute():
+        raise ValueError('unexpected archive link')
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as handle:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_size > limit):
+            raise ValueError('expected a bounded private file')
+        data = handle.read(limit + 1)
+        if len(data) != info.st_size:
+            raise ValueError('archive changed during read')
+        return data
 
 
 def _stamp(value: str) -> datetime:
