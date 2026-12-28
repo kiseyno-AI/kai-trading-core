@@ -114,7 +114,7 @@ def _decision(row):
         action = row.decision_action
     if action in ('avoid_chase', 'reject'):
         return -1.0
-    if action in ('wait', 'watch_for_trigger') and row.confidence_score_10 is not None:
+    if action in ('wait', 'watch_for_trigger', 'buy', 'scalp_buy_candidate') and row.confidence_score_10 is not None:
         score = float(row.confidence_score_10)
         return score if 0 <= score <= 10 else None
     return None

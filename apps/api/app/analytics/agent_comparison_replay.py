@@ -82,7 +82,24 @@ def _books(root: Path, day: date, symbols: set[str], as_of: datetime) -> tuple[d
     return entries, marks
 
 
-def replay(signals: list[Signal], tape: Path, as_of: datetime) -> dict:
+def session_books(
+    tape: Path, day: date, symbols: set[str], as_of: datetime, *, supplement: Path | None,
+) -> tuple[dict, dict]:
+    entries, marks = _books(tape, day, symbols, as_of)
+    if supplement is not None:
+        from app.analytics.agent_book_capture import captured_books
+
+        for slot, target in (('entry', entries), ('mark', marks)):
+            for code, book in captured_books(supplement, day, slot, as_of).items():
+                if code in symbols and (code not in target or book.received < target[code].received):
+                    target[code] = book
+    return entries, marks
+
+
+def replay(
+    signals: list[Signal], tape: Path, as_of: datetime, *,
+    supplement: Path | None = None, offsets: dict[date, int] | None = None,
+) -> dict:
     if as_of.utcoffset() is None or tape.is_symlink() or not tape.is_dir():
         raise ValueError('expected an aware cutoff and local tape directory')
     required: dict[date, set[str]] = defaultdict(set)
@@ -96,7 +113,8 @@ def replay(signals: list[Signal], tape: Path, as_of: datetime) -> dict:
                 break
             required[day].add(signal.symbol)
 
-    books = {day: _books(tape, day, symbols, as_of) for day, symbols in sorted(required.items())}
+    books = {day: session_books(tape, day, symbols, as_of, supplement=supplement)
+             for day, symbols in sorted(required.items())}
     entries = {(day, code): book for day, (opening, _) in books.items() for code, book in opening.items()}
     marks = {(day, code): book for day, (_, closing) in books.items() for code, book in closing.items()}
     results = {}
@@ -111,10 +129,22 @@ def replay(signals: list[Signal], tape: Path, as_of: datetime) -> dict:
                 Candidate(s.symbol, s.session, s.decision_at, s.numeric, s.eod, s.technical, s.fundamental,
                           s.decider, entries.get((s.session, s.symbol)),
                           tuple(marks.get((d, s.symbol)) for d in sessions_for(s.session, horizon)))
-                for s in pool
+                for s in pool if offsets is None or offsets[s.session] % horizon == 0
             ]
             results[f'{role}/{horizon}'] = compare(candidates, role=role, horizon=horizon, as_of=as_of)
     return {'mode': 'paper_only', 'coverage': coverage, 'comparisons': results}
+
+
+def snapshot_signals(first: date, last: date, diagnostics: dict[str, int]) -> list[Signal]:
+    from app.db import isolated_engine
+
+    with isolated_engine.begin() as conn:
+        conn.exec_driver_sql('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+        conn.exec_driver_sql("SET LOCAL statement_timeout='5s'")
+        conn.exec_driver_sql("SET LOCAL lock_timeout='500ms'")
+        if conn.exec_driver_sql('SHOW transaction_read_only').scalar_one() != 'on':
+            raise ValueError('source is writable')
+        return load_signals(conn, first=first, last=last, diagnostics=diagnostics)
 
 
 def main() -> None:
@@ -131,16 +161,8 @@ def main() -> None:
     if not 0 <= (args.last - args.first).days <= 365:
         parser.error('expected at most one year of entry sessions')
 
-    from app.db import isolated_engine
-
     diagnostics: dict[str, int] = {}
-    with isolated_engine.begin() as conn:
-        conn.exec_driver_sql('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
-        conn.exec_driver_sql("SET LOCAL statement_timeout='5s'")
-        conn.exec_driver_sql("SET LOCAL lock_timeout='500ms'")
-        if conn.exec_driver_sql('SHOW transaction_read_only').scalar_one() != 'on':
-            raise ValueError('source is writable')
-        signals = load_signals(conn, first=args.first, last=args.last, diagnostics=diagnostics)
+    signals = snapshot_signals(args.first, args.last, diagnostics)
     result = replay(signals, args.tape, cutoff)
     result['input_diagnostics'] = diagnostics
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))

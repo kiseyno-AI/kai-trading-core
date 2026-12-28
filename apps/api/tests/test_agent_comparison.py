@@ -161,3 +161,14 @@ def test_entry_diagnostics_are_independent_of_later_mark_gaps_and_timestamps_are
     assert complete['excluded'] == partial['excluded']
     assert complete['fills'][0]['entry_at'] == names[0].entry.received.isoformat()
     assert complete['fills'][0]['exit_at'] == names[0].marks[-1].received.isoformat()
+
+
+@pytest.mark.parametrize('value', [None, 1.0])
+def test_absent_or_constant_advice_cannot_get_credit_for_equal_weighting(value):
+    a = replace(candidate(), eod=value, decider=value)
+    b = replace(candidate('000660', bids=(9000, 8000, 8000)), numeric=0, eod=value, decider=value)
+    result = run(a, b)
+    assert result['arms']['N'] != result['arms']['EQ']
+    assert result['arms']['NE'] == result['arms']['N'] == result['arms']['ND']
+    assert result['varying_cohorts']['decider'] == 0
+    assert result['varying_cohorts']['numeric'] == 1

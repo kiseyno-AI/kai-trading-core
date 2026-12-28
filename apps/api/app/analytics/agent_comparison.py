@@ -75,25 +75,29 @@ _ARMS = {
 _FIELDS = {'N': 'numeric', 'E': 'eod', 'T': 'technical', 'F': 'fundamental', 'D': 'decider'}
 
 
-def _weights(rows: list[Candidate], missing: Counter) -> dict[str, dict[str, float]]:
+def _weights(rows: list[Candidate], missing: Counter) -> tuple[dict[str, dict[str, float]], set[str]]:
     ranks: dict[str, dict[str, float]] = {}
     for code, name in _FIELDS.items():
         values = {r.symbol: getattr(r, name) for r in rows}
         known = sorted(v for v in values.values() if v is not None)
         if len(known) < len(rows):
             missing[name] += len(rows) - len(known)
+        # A constant or absent factor must not silently pull a comparison back toward equal weight.
+        if len(known) < 2 or known[0] == known[-1]:
+            continue
         ranks[code] = {
-            symbol: 0.5 if v is None or len(known) < 2 else
+            symbol: 0.5 if v is None else
             (bisect_left(known, v) + bisect_right(known, v) - 1) / (2 * (len(known) - 1))
             for symbol, v in values.items()
         }
+    active = {arm: [c for c in keys if c in ranks] for arm, keys in _ARMS.items()}
     # Half to one and a half equal slots. Average ties and neutral missing values preserve gross budget.
     return {
         r.symbol: {
             arm: (0.5 + sum(ranks[k][r.symbol] for k in keys) / len(keys) if keys else 1) / len(rows)
-            for arm, keys in _ARMS.items()
+            for arm, keys in active.items()
         } for r in rows
-    }
+    }, {_FIELDS[k] for k in ranks}
 
 
 def _aware(t: datetime) -> bool:
@@ -154,6 +158,7 @@ def compare(
     pending = []
     reserved_through = date.min
     missing: Counter = Counter()
+    variation: Counter = Counter(dict.fromkeys(_FIELDS.values(), 0))
     fills: list[dict] = []
     completed = 0
     ordered = sorted(rows, key=lambda r: (r.session, r.symbol))
@@ -171,7 +176,7 @@ def compare(
         if as_of < KRX.session_close(days[-1].isoformat()).to_pydatetime():
             pending.append({'session': str(session), 'reason': 'immature', 'rows': len(cohort)})
             continue
-        weights = _weights(cohort, missing)
+        weights, varying = _weights(cohort, missing)
         eligible: list[tuple[Candidate, Book, dict[str, int]]] = []
         budget = min(values[-1] for values in paths.values()) * 0.9
         for row in cohort:
@@ -207,6 +212,7 @@ def compare(
             })
         if not matched or len(matched) != len(eligible):
             continue
+        variation.update(varying)
         fills.extend(matched)
         for arm, path in paths.items():
             opening = path[-1]
@@ -231,5 +237,9 @@ def compare(
         'role': role, 'horizon': horizon, 'as_of': as_of.isoformat(), 'capital_krw': capital_krw,
         'costs': costs.describe(), 'arms': arms, 'missing': dict(missing), 'pending': pending,
         'excluded': dict(excluded), 'fills': fills, 'completed_cohorts': completed, 'causal': False,
-        'interpretation': 'Fully observed cohorts only. The decider already saw summaries. Marks are net best bids.',
+        'varying_cohorts': dict(variation),
+        'interpretation': (
+            'Fully observed cohorts only. The decider already saw summaries. Marks are net best bids. '
+            'Price returns exclude corporate actions and distributions. Verify them before drawing conclusions.'
+        ),
     }

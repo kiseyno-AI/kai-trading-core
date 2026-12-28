@@ -9,8 +9,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from time import sleep
 
-from app.analytics.agent_comparison import Book, entry_window, mark_window
-from app.analytics.agent_comparison import _valid as valid_book
+from app.analytics.agent_comparison import Book, entry_window, mark_window, valid_book
 from app.internal.exact_repair_manifest import (
     canonical_json_sha256,
     checkpoint_file_lock,

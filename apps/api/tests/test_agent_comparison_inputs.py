@@ -136,3 +136,12 @@ def test_late_or_mismatched_source_cannot_improve_the_newest_snapshot(conn):
     assert [(r.symbol, r.numeric, r.decider) for r in rows] == [('000005', 0.5, None)]
     with pytest.raises(ValueError, match='reversed'):
         load_signals(conn, first=TARGET, last=SOURCE)
+
+
+def test_buy_action_cannot_be_ranked_as_missing_data(conn):
+    conn.execute(SNAPSHOTS.insert(), [
+        dict(snapshot(role=SIGNAL, action='buy', score=8), decision_action='buy'),
+        snapshot(role=SHORT, action='scalp_buy_candidate', score=7),
+    ])
+    rows = load_signals(conn, first=TARGET, last=TARGET)
+    assert {row.role: row.decider for row in rows} == {SIGNAL: 8, SHORT: 7}
