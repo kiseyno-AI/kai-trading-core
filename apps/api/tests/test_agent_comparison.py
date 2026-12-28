@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
 import pytest
 
@@ -34,7 +35,7 @@ def candidate(symbol='005930', session=D, bids=(9000, 8000, 11000)):
 
 
 def run(*rows, **options):
-    defaults = {'role': 'short-term-decider', 'horizon': 3, 'as_of': datetime(2026, 12, 29, 7, tzinfo=UTC)}
+    defaults: dict[str, Any] = {'role': 'short-term-decider', 'horizon': 3, 'as_of': datetime(2026, 12, 29, 7, tzinfo=UTC)}
     return compare(rows, **(defaults | options))
 
 

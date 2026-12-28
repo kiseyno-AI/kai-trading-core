@@ -17,6 +17,7 @@ from app.market.session import KRX_EXCHANGE_CALENDAR as KRX
 from app.market.symbol_codes import KRX_SHORT_CODE_PATTERN
 
 _DEFAULT_COSTS = PaperCosts()
+HORIZONS = {'short-term-decider': (3,), 'signal-decider': (5, 20, 60)}
 MAX_DELAY = timedelta(seconds=3)
 
 
@@ -104,7 +105,7 @@ def _on_tick(price: int) -> bool:
     return price % (1, 5, 10, 50, 100, 500, 1000)[tier] == 0
 
 
-def _valid(book: Book | None, symbol: str, window: tuple[datetime, datetime]) -> TypeGuard[Book]:
+def valid_book(book: Book | None, symbol: str, window: tuple[datetime, datetime]) -> TypeGuard[Book]:
     start, end = window
     return (
         book is not None
@@ -141,8 +142,7 @@ def compare(
     capital_krw: int = 10_000_000, costs: PaperCosts = _DEFAULT_COSTS,
 ) -> dict:
     """Compare identical books on independent non-overlapping windows, never placing orders."""
-    horizons = {'short-term-decider': (3,), 'signal-decider': (5, 20, 60)}
-    if type(horizon) is not int or horizon not in horizons.get(role, ()):
+    if type(horizon) is not int or horizon not in HORIZONS.get(role, ()):
         raise ValueError('Unsupported decider horizon')
     if type(capital_krw) is not int or capital_krw <= 0 or not _aware(as_of):
         raise ValueError('Expected positive KRW capital and a timezone-aware cutoff')
@@ -176,7 +176,7 @@ def compare(
         budget = min(values[-1] for values in paths.values()) * 0.9
         for row in cohort:
             entry = row.entry
-            if not _valid(entry, row.symbol, entry_window(session)):
+            if not valid_book(entry, row.symbol, entry_window(session)):
                 excluded['invalid_entry'] += 1
                 continue
             paid = entry.ask * pay
@@ -190,7 +190,7 @@ def compare(
         delta = {arm: [0.0] * horizon for arm in _ARMS}
         matched: list[dict] = []
         for row, buy, qty in eligible:
-            marks = [book for day, book in zip(days, row.marks) if _valid(book, row.symbol, mark_window(day))]
+            marks = [book for day, book in zip(days, row.marks) if valid_book(book, row.symbol, mark_window(day))]
             if len(row.marks) != horizon or len(marks) != horizon:
                 pending.append({'session': str(session), 'reason': 'incomplete_marks', 'rows': len(eligible)})
                 break
