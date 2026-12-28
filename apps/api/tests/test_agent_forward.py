@@ -121,3 +121,19 @@ def test_evaluation_quarantines_only_the_corrupt_role_and_checks_the_whole_unive
     assert result['coverage']['signal-decider']['signals'] == 10
     assert result['coverage']['short-term-decider']['signals'] == 0
     assert result['missing_panels'] == []
+
+
+def test_damaged_role_cannot_suppress_or_supply_another_roles_supplement(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    current = entry_window(FIRST)[0] - timedelta(minutes=8)
+    monkeypatch.setattr(forward.access, 'now', lambda: current)
+    monkeypatch.setattr(forward, 'snapshot_signals', lambda *a: signals(FIRST))
+    forward.freeze(root)
+    valid = {s.symbol for s in forward.read_plan(root, FIRST) if s.role == 'signal-decider'}
+    (root / f'{FIRST}.short-term-decider.json').write_text('{')
+    current = entry_window(FIRST)[0] + timedelta(minutes=1)
+    sample = Mock(return_value={'status': 'offline'})
+    result = forward.supplement_missing(root, root, online=False, capture=sample)
+    sample.assert_called_once_with(root, FIRST, 'entry', valid, online=False)
+    assert result['invalid_panels'] == [{'session': str(FIRST), 'role': 'short-term-decider'}]

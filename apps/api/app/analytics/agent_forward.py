@@ -134,6 +134,16 @@ def read_plan(root: Path, day: date) -> list[Signal]:
     return [s for role in HORIZONS for s in _read_role(root, day, offset, role)]
 
 
+def _checked_role(
+    root: Path, day: date, offset: int, role: str, invalid: list[dict],
+) -> list[Signal] | None:
+    try:
+        return _read_role(root, day, offset, role)
+    except (ValueError, TypeError, OSError, KeyError, OverflowError):
+        invalid.append({'session': str(day), 'role': role})
+        return None
+
+
 def supplement_missing(root: Path, tape: Path, *, online: bool, capture: Callable) -> dict:
     _private(root)
     now = access.now().astimezone(access.KST)
@@ -146,24 +156,27 @@ def supplement_missing(root: Path, tape: Path, *, online: bool, capture: Callabl
         return {'status': 'outside_slot'}
     days = _days(root, day)
     offset = len(days) - 1
-    if slot == 'entry':
-        wanted = {s.symbol for s in read_plan(root, day)}
-    else:
-        # Continue following a held comparison group even after live monitoring rotates.
-        active = {(days[offset - offset % h], role) for role, horizons in HORIZONS.items() for h in horizons}
-        wanted = set()
-        for start_day in sorted({d for d, _ in active}):
-            codes = {s.symbol for s in read_plan(root, start_day) if (start_day, s.role) in active}
-            if codes:
-                entries, _ = session_books(tape, start_day, codes, now, supplement=root)
-                wanted.update(entries.keys() & codes)
+    # The same stock can be held by multiple comparisons. Resolve one tape per date.
+    active = {(offset - offset % h, role) for role, hs in HORIZONS.items() for h in hs
+              if slot == 'mark' or offset % h == 0}
+    invalid: list[dict] = []
+    wanted = set()
+    for start in sorted({i for i, _ in active}):
+        codes = {s.symbol for i, role in sorted(active) if i == start
+                 for s in (_checked_role(root, days[i], i, role, invalid) or [])}
+        if not codes:
+            continue
+        if slot == 'mark':
+            entries, _ = session_books(tape, days[start], codes, now, supplement=root)
+            codes.intersection_update(entries)
+        wanted.update(codes)
     if not wanted:
-        return {'status': 'no_positions'}
-    entries, marks = session_books(tape, day, wanted, now, supplement=root)
-    missing = wanted.difference(entries if slot == 'entry' else marks)
-    if not missing:
-        return {'status': 'covered'}
-    return capture(root, day, slot, missing, online=online)
+        result = {'status': 'no_positions'}
+    else:
+        entries, marks = session_books(tape, day, wanted, now, supplement=root)
+        missing = wanted.difference(entries if slot == 'entry' else marks)
+        result = capture(root, day, slot, missing, online=online) if missing else {'status': 'covered'}
+    return {**result, 'invalid_panels': invalid} if invalid else result
 
 
 def evaluate(root: Path, tape: Path) -> dict:
@@ -171,7 +184,8 @@ def evaluate(root: Path, tape: Path) -> dict:
     now = access.now().astimezone(access.KST)
     days = _days(root, now.date())
     offsets = {day: i for i, day in enumerate(days)}
-    missing, invalid, signals = [], [], []
+    invalid: list[dict] = []
+    missing, signals = [], []
     for day, offset in offsets.items():
         if CALENDAR.session_open(str(day)) > now:
             continue
@@ -179,10 +193,8 @@ def evaluate(root: Path, tape: Path) -> dict:
             horizons = [h for h in hs if offset % h == 0]
             if not horizons:
                 continue
-            try:
-                rows = _read_role(root, day, offset, role)
-            except (ValueError, TypeError, OSError, KeyError, OverflowError):
-                invalid.append({'session': str(day), 'role': role})
+            rows = _checked_role(root, day, offset, role, invalid)
+            if rows is None:
                 continue
             if not rows:
                 missing.append({'session': str(day), 'role': role, 'horizons': horizons})
