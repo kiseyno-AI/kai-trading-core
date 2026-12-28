@@ -171,7 +171,7 @@ class ExternalNewsService:
         resolved_freshness_published_before = (
             resolved_freshness_published_before.astimezone(timezone.utc)
         )
-        summary = {
+        summary: dict[str, Any] = {
             'requested_symbol_count': len(requested_symbols),
             'matched_symbol_count': 0,
             'collected_symbol_count': 0,

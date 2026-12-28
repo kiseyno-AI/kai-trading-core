@@ -4191,10 +4191,10 @@ class AgentFeedbackOrchestrator:
             dispatched_policy = source_item.get('signal_decider_policy')
             refreshed_policy_context = dict(refreshed_policy_context)
             # Freeze optional advice at dispatch, including absence on legacy requests.
-            for key in ('financial_context', 'market_analyst'):
-                refreshed_policy_context.pop(key, None)
-                if isinstance(dispatched_policy, dict) and isinstance(dispatched_policy.get(key), dict):
-                    refreshed_policy_context[key] = dispatched_policy[key]
+            for advice_key in ('financial_context', 'market_analyst'):
+                refreshed_policy_context.pop(advice_key, None)
+                if isinstance(dispatched_policy, dict) and isinstance(dispatched_policy.get(advice_key), dict):
+                    refreshed_policy_context[advice_key] = dispatched_policy[advice_key]
             refreshed_policy_context.pop('entry_pattern_policy', None)
             if isinstance(dispatched_policy, dict) and 'entry_pattern_policy' in dispatched_policy:
                 # Bind new planning evidence without retroactively changing legacy requests.
