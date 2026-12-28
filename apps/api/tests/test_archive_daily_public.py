@@ -118,3 +118,19 @@ def test_empty_ownership_section_preserves_general_clocks_only_on_explicit_zero(
     empty = empty.replace('value="0"', 'value="4"')
     with pytest.raises(ValueError):
         daily_public.collect_dart(tmp_path, DAY, get)
+
+
+def test_material_receipts_keep_only_approved_titles_with_the_original_identity(tmp_path):
+    def get(url):
+        return (_page(url).decode()
+                .replace('000001">보고서', '000001">[기재정정] 단일판매ㆍ공급계약체결')
+                .replace('000002">보고서', '000002">주요사항보고서(유상증자결정)')
+                .replace('000003">보고서', '000003">단일판매ㆍ공급계약체결설에대한조회공시').encode())
+
+    daily_public.collect_dart(tmp_path, DAY, get)
+    data = json.loads((tmp_path / 'clock.json').read_bytes())
+    assert [(row['receipt_no'], row['report_name']) for row in data['clocks'] if 'report_name' in row] == [
+        ('20251218000001', '[기재정정]단일판매ㆍ공급계약체결'),
+        ('20251218000002', '주요사항보고서(유상증자결정)'),
+    ]
+    assert not data['spac_receipts']

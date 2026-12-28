@@ -273,3 +273,123 @@ def test_empty_schedule_rechecks_once_without_delaying_other_feeds(session, monk
         assert daily.run(live, root, jobs)['status'] == 'completed'
     assert json.loads(path.read_bytes())['rows'] == second_count
     assert fetch.call_count == 2 and ready.call_count == 1
+
+
+def _material_jobs(session, monkeypatch, clocks, xml='', number='20261218000001'):
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    live, root, _ = session
+
+    def dart(directory, day, get):
+        (directory / 'clock.json').write_text(json.dumps({'clocks': clocks, 'spac_receipts': []}))
+        return {'pages': 1}
+
+    raw = BytesIO()
+    with ZipFile(raw, 'w') as archive:
+        archive.writestr(f'{number}.xml', xml.encode())
+    fetch = Mock(return_value=raw.getvalue())
+    monkeypatch.setattr(daily.Requests, '_fetch', fetch)
+    monkeypatch.setattr(daily, 'collect_kind', Mock(return_value={}))
+    monkeypatch.setattr(daily, 'collect_dart', dart)
+    monkeypatch.setattr(daily, 'collect_industry', Mock(return_value={}))
+    monkeypatch.setenv('DART_API_KEY', 'private-token')
+    return fetch, ['--live', str(live), '--archive', str(root)]
+
+
+_EVENT = {'receipt_no': '20261218000001', 'corp_code': '00126380',
+          'displayed_minute_kst': '2026-12-18T16:09+09:00', 'report_name': '[기재정정]단일판매ㆍ공급계약체결'}
+_DOCUMENT = ('<DOCUMENT><COMPANY-NAME AREGCIK="00126380">회사</COMPANY-NAME>'
+             '<TABLE><TR><TD>계약금액</TD><TD>1,245,000 원</TD></TR></TABLE></DOCUMENT>')
+
+
+def test_material_archive_uses_publication_and_observation_clocks_and_never_replays(session, monkeypatch):
+    from hashlib import sha256
+
+    _, root, now = session
+    fetch, args = _material_jobs(session, monkeypatch, [_EVENT, {'receipt_no': '20261218000002'}], _DOCUMENT)
+    monkeypatch.delenv('DART_API_KEY')
+    assert daily.main(args) == 0
+    fetch.assert_not_called()
+    monkeypatch.setenv('DART_API_KEY', 'private-token')
+    assert daily.main(args) == daily.main(args) == 0
+    fetch.assert_called_once_with('documents', 'https://opendart.fss.or.kr/api/document.xml',
+                                  {'rcept_no': _EVENT['receipt_no'], 'crtfc_key': 'private-token'})
+    saved = root / '2026-12-18/material-20261218000001'
+    document = (saved / 'document.json').read_bytes()
+    digest = sha256(fetch.return_value).hexdigest()
+    assert json.loads(document) == dict(_EVENT, correction=True, kind='contract', sha256=digest,
+                                         text='회사\n계약금액\n1,245,000 원')
+    receipt = json.loads((saved / 'receipt.json').read_bytes())
+    assert receipt['observed_at'] == now.isoformat() and receipt['session'] == '2026-12-18'
+    assert receipt['sha256'] == digest and receipt['document_sha256'] == sha256(document).hexdigest()
+    assert not any(b'private-token' in p.read_bytes() for p in root.rglob('*.json'))
+
+
+@pytest.mark.parametrize('bad', [
+    {'receipt_no': '../not-ours'}, {'receipt_no': '20261217000001'}, {'corp_code': '001'},
+    {'displayed_minute_kst': '2026-12-17T16:09+09:00'}, {'report_name': 'https://example.org/'},
+])
+def test_material_clock_mismatch_never_requests_or_blocks_existing_jobs(session, monkeypatch, bad):
+    fetch, args = _material_jobs(session, monkeypatch, [dict(_EVENT, **bad)])
+    assert daily.main(args) == 1
+    daily.collect_industry.assert_called_once()
+    fetch.assert_not_called()
+
+
+@pytest.mark.parametrize(('xml', 'number'), [
+    (_DOCUMENT, '20261218000002'),
+    (_DOCUMENT.replace('00126380', '00126381'), _EVENT['receipt_no']),
+    (_DOCUMENT.replace('계약금액', 'private-token'), _EVENT['receipt_no']),
+    ('<!DOCTYPE doc [<!ENTITY x "external">]>' + _DOCUMENT, _EVENT['receipt_no']),
+    ('<DOCUMENT></DOCUMENT>', _EVENT['receipt_no']),
+])
+def test_material_document_mismatch_never_publishes(session, monkeypatch, xml, number):
+    _, root, _ = session
+    fetch, args = _material_jobs(session, monkeypatch, [_EVENT], xml, number)
+    assert daily.main(args) == 1
+    fetch.assert_called_once()
+    assert not (root / '2026-12-18/material-20261218000001').exists()
+    assert not any(b'private-token' in p.read_bytes() for p in root.rglob('*.json'))
+
+
+def test_material_collection_is_last_bounded_and_respects_documents_pause(session, monkeypatch):
+    live, root, now = session
+    day = now.date() - timedelta(days=1)
+    clocks = [dict(_EVENT, receipt_no=f'20261218{n:06}') for n in range(1, 26)]
+    fetch, args = _material_jobs(session, monkeypatch, clocks)
+    folder = root / str(day)
+    folder.mkdir()
+    (folder / 'status.json').write_text(json.dumps({'paused': {'documents': now.timestamp() + 1}}))
+    assert daily.main(args) == 0
+    fetch.assert_not_called()
+    names = [name for name, _ in daily.collectors(folder, day, live=live, symbols=['005930'], fsc_credentials='x')]
+    assert names[-21].startswith('fsc-')
+    assert len({name for name in names if name.startswith('material-')}) == 20
+
+
+def test_material_sampling_deduplicates_without_choosing_a_conflicting_revision(session):
+    day = session[2].date() - timedelta(days=1)
+    clocks = [dict(_EVENT, receipt_no=f'20261218{n:06}') for n in range(1, 26)]
+    sample = daily.material_events(clocks, day, set())
+    assert sample == daily.material_events([_EVENT, *reversed(clocks)], day, set())
+    with pytest.raises(ValueError):
+        daily.material_events([*clocks, dict(_EVENT, corp_code='00126381')], day, set())
+    with pytest.raises(ValueError):
+        daily.material_events(clocks, day, {_EVENT['receipt_no']})
+
+
+def test_material_original_and_correction_are_distinct_and_quota_is_shared(session, monkeypatch):
+    live, root, now = session
+    day = now.date() - timedelta(days=1)
+    original = dict(_EVENT, report_name='단일판매ㆍ공급계약체결', receipt_no='20261218000000')
+    events = daily.material_events([original, _EVENT], day, set())
+    assert {e['receipt_no']: e['correction'] for e in events} == {
+        original['receipt_no']: False, _EVENT['receipt_no']: True,
+    }
+    monkeypatch.setenv('DART_API_KEY', 'private-token')
+    monkeypatch.setitem(daily.LIMITS, 'documents', 1)
+    client = daily.Requests(live, root, day)
+    client.guard('documents')
+    with pytest.raises(RuntimeError, match='collection limit'):
+        client.material(root, day, events[0])
