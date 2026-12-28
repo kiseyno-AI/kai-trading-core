@@ -43,13 +43,17 @@ def _days(root: Path, day: date) -> list[date]:
     return [d.date() for d in CALENDAR.sessions_in_range(str(first), str(day))]
 
 
+def _rank(day: date, code: str) -> bytes:
+    return sha256(f'{day}/{code}'.encode()).digest()
+
+
 def select_sample(rows: list[Signal], offset: int) -> list[Signal]:
     """Precommit up to ten names per role before any entry prices are known."""
     chosen = []
     for role, horizons in HORIZONS.items():
         if any(offset % horizon == 0 for horizon in horizons):
             pool = (r for r in rows if r.role == role)
-            chosen.extend(sorted(pool, key=lambda r: sha256(f'{r.session}/{r.symbol}'.encode()).digest())[:10])
+            chosen.extend(sorted(pool, key=lambda r: _rank(r.session, r.symbol))[:10])
     return chosen
 
 
@@ -76,7 +80,8 @@ def freeze(root: Path) -> dict:
         if not missing:
             return {'status': 'unchanged'}
         diagnostics: dict[str, int] = {}
-        rows = select_sample(snapshot_signals(day, day, diagnostics), offset)
+        universe = snapshot_signals(day, day, diagnostics)
+        rows = select_sample(universe, offset)
         frozen = access.now()
         if not now <= frozen < opening or any(row.decision_at > frozen for row in rows):
             return {'status': 'late'}
@@ -85,40 +90,48 @@ def freeze(root: Path) -> dict:
                         for row in rows if row.role == role]
             if selected:
                 packet = {'session': str(day), 'frozen': frozen.isoformat(), 'offset': offset,
+                          'pool': sorted(r.symbol for r in universe if r.role == role),
                           'input': diagnostics, 'rows': selected}
                 write_checkpoint(root / f'{day}.{role}.json', {'panel': packet, 'digest': canonical_json_sha256(packet)})
                 missing.remove(role)
         return {'status': 'partial' if missing else 'frozen', 'missing': sorted(missing)}
 
 
+def _read_role(root: Path, day: date, offset: int, role: str) -> list[Signal]:
+    target = root / f'{day}.{role}.json'
+    if not target.exists():
+        return []
+    _private(target)
+    saved = json.loads(target.read_bytes())
+    packet = saved['panel']
+    frozen = datetime.fromisoformat(packet['frozen'])
+    opening = CALENDAR.session_open(str(day)).to_pydatetime()
+    if (canonical_json_sha256(packet) != saved['digest'] or packet['session'] != str(day)
+            or not opening - timedelta(minutes=10) <= frozen < opening or packet['offset'] != offset
+            or all(offset % h for h in HORIZONS[role])):
+        raise ValueError('unverified pre-open panel')
+    pool = packet['pool']
+    if (not pool or pool != sorted(set(pool))
+            or any(not is_canonical_krx_short_code(code) for code in pool)):
+        raise ValueError('invalid frozen pool')
+    signals = []
+    for raw in packet['rows']:
+        raw['session'] = date.fromisoformat(raw['session'])
+        raw['decision_at'] = datetime.fromisoformat(raw['decision_at'])
+        row = Signal(**raw)
+        if row.session != day or row.decision_at > frozen or row.role != role:
+            raise ValueError('invalid frozen decision')
+        signals.append(row)
+    if [s.symbol for s in signals] != sorted(pool, key=lambda code: _rank(day, code))[:10]:
+        raise ValueError('invalid sample')
+    return signals
+
+
 def read_plan(root: Path, day: date) -> list[Signal]:
     if not CALENDAR.is_session(str(day)):
         raise ValueError('invalid session')
     offset = len(_days(root, day)) - 1
-    opening = CALENDAR.session_open(str(day)).to_pydatetime()
-    signals = []
-    for role in HORIZONS:
-        target = root / f'{day}.{role}.json'
-        if not target.exists():
-            continue
-        _private(target)
-        saved = json.loads(target.read_bytes())
-        packet = saved['panel']
-        frozen = datetime.fromisoformat(packet['frozen'])
-        if (canonical_json_sha256(packet) != saved['digest'] or packet['session'] != str(day)
-                or not opening - timedelta(minutes=10) <= frozen < opening or packet['offset'] != offset):
-            raise ValueError('unverified pre-open panel')
-        for raw in packet['rows']:
-            raw['session'] = date.fromisoformat(raw['session'])
-            raw['decision_at'] = datetime.fromisoformat(raw['decision_at'])
-            row = Signal(**raw)
-            if (row.session != day or row.decision_at > frozen or row.role != role
-                    or not is_canonical_krx_short_code(row.symbol)):
-                raise ValueError('invalid frozen decision')
-            signals.append(row)
-    if signals != select_sample(signals, offset) or len({(r.role, r.symbol) for r in signals}) != len(signals):
-        raise ValueError('invalid sample')
-    return signals
+    return [s for role in HORIZONS for s in _read_role(root, day, offset, role)]
 
 
 def supplement_missing(root: Path, tape: Path, *, online: bool, capture: Callable) -> dict:
@@ -158,21 +171,30 @@ def evaluate(root: Path, tape: Path) -> dict:
     now = access.now().astimezone(access.KST)
     days = _days(root, now.date())
     offsets = {day: i for i, day in enumerate(days)}
-    due = [day for day, i in offsets.items() if any(i % h == 0 for hs in HORIZONS.values() for h in hs)
-           and CALENDAR.session_open(str(day)) <= now]
-    panels = {day: read_plan(root, day) for day in due}
-    result = replay([s for rows in panels.values() for s in rows], tape, now, supplement=root, offsets=offsets)
-    result['missing_panels'] = [
-        {'session': str(d), 'role': role, 'horizons': horizons}
-        for d in due for role, hs in HORIZONS.items()
-        if (horizons := [h for h in hs if offsets[d] % h == 0]) and not any(s.role == role for s in panels[d])
-    ]
+    missing, invalid, signals = [], [], []
+    for day, offset in offsets.items():
+        if CALENDAR.session_open(str(day)) > now:
+            continue
+        for role, hs in HORIZONS.items():
+            horizons = [h for h in hs if offset % h == 0]
+            if not horizons:
+                continue
+            try:
+                rows = _read_role(root, day, offset, role)
+            except (ValueError, TypeError, OSError, KeyError, OverflowError):
+                invalid.append({'session': str(day), 'role': role})
+                continue
+            if not rows:
+                missing.append({'session': str(day), 'role': role, 'horizons': horizons})
+            signals.extend(rows)
+    result = replay(signals, tape, now, supplement=root, offsets=offsets)
+    result.update(missing_panels=missing, invalid_panels=invalid)
     return result
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('freeze', 'sample', 'evaluate'))
+    parser.add_argument('action', choices=('freeze', 'supplement', 'evaluate'))
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--tape', type=Path)
     parser.add_argument('--online', action='store_true')

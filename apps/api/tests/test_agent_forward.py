@@ -100,3 +100,24 @@ def test_absent_signal_keeps_its_own_unfilled_horizons(tmp_path, monkeypatch):
     current += timedelta(minutes=10)
     missing = forward.evaluate(root, root)['missing_panels']
     assert missing == [{'session': str(FIRST), 'role': 'signal-decider', 'horizons': [5, 20, 60]}]
+
+
+def test_evaluation_quarantines_only_the_corrupt_role_and_checks_the_whole_universe(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    current = entry_window(FIRST)[0] - timedelta(minutes=8)
+    monkeypatch.setattr(forward.access, 'now', lambda: current)
+    monkeypatch.setattr(forward, 'snapshot_signals', lambda *a: signals(FIRST))
+    forward.freeze(root)
+    current += timedelta(minutes=10)
+    target = root / f'{FIRST}.short-term-decider.json'
+    saved = forward.json.loads(target.read_bytes())
+    assert len(saved['panel']['pool']) == 24
+    saved['panel']['rows'].pop()
+    saved['digest'] = forward.canonical_json_sha256(saved['panel'])
+    forward.write_checkpoint(target, saved)
+    result = forward.evaluate(root, root)
+    assert result['invalid_panels'] == [{'session': str(FIRST), 'role': 'short-term-decider'}]
+    assert result['coverage']['signal-decider']['signals'] == 10
+    assert result['coverage']['short-term-decider']['signals'] == 0
+    assert result['missing_panels'] == []

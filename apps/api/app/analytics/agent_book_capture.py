@@ -7,6 +7,7 @@ import os
 import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import sleep
 
 from app.analytics.agent_comparison import Book, entry_window, mark_window, valid_book
@@ -37,10 +38,16 @@ def _path(root: Path, day: date, slot: str) -> Path:
 
 
 def _save(path: Path, state: dict) -> None:
-    # Reserve the checkpoint writer's temporary path exclusively and privately.
-    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
-    os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    write_checkpoint(path, {'state': state, 'digest': canonical_json_sha256(state)})
+    # A crashed process may leave a staging file behind. Never reuse its name.
+    with TemporaryDirectory(dir=path.parent) as directory:
+        stage = Path(directory) / path.name
+        write_checkpoint(stage, {'state': state, 'digest': canonical_json_sha256(state)})
+        os.replace(stage, path)
+        parent = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
 
 
 def _load(path: Path, day: date, slot: str) -> dict:

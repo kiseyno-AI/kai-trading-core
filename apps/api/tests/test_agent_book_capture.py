@@ -226,3 +226,10 @@ def test_real_archive_adapter_uses_only_cached_access_shared_slot_and_one_get(la
     assert req.method == 'GET' and req.headers['tr_id'] == 'FHKST01010200'
     assert req.url.params['FID_INPUT_ISCD'] == CODE and req.url.params['FID_COND_MRKT_DIV_CODE'] == 'J'
     assert 'stub-' not in (lab.root / '2026-12-24-entry.json').read_text()
+
+
+def test_stale_temporary_path_cannot_break_a_new_slot(lab):
+    old = lab.root / f'.{DAY}-entry.json.{cap.os.getpid()}.tmp'
+    old.write_text('stale')
+    assert collect(lab)['captured'] == 1
+    assert old.read_text() == 'stale'

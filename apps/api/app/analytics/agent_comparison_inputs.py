@@ -182,7 +182,15 @@ def _session_signals(rows, target, counts):
     for (role, _), (known, _, row) in sorted(latest.items()):
         factors = _numeric(row, known)
         if factors is None:
-            counts['missing_numeric'] += 1
+            quality = row.quality if role != SHORT_TERM_DECIDER_AGENT_NAME and isinstance(row.quality, dict) else {}
+            statuses = quality.get('component_statuses')
+            if quality.get('status') == 'not_applicable':
+                counts['quality_not_applicable'] += 1
+            elif (isinstance(statuses, dict) and statuses
+                  and all(v == 'missing_fundamentals_snapshot' for v in statuses.values())):
+                counts['unavailable_fundamentals'] += 1
+            else:
+                counts['missing_numeric'] += 1
             continue
         pools[role].append((known, row, factors))
     for role, pool in pools.items():

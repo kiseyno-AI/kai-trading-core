@@ -145,3 +145,17 @@ def test_buy_action_cannot_be_ranked_as_missing_data(conn):
     ])
     rows = load_signals(conn, first=TARGET, last=TARGET)
     assert {row.role: row.decider for row in rows} == {SIGNAL: 8, SHORT: 7}
+
+
+def test_quality_inapplicability_is_not_an_unexplained_numeric_gap(conn):
+    rows = [snapshot(code, SIGNAL) for code in ('004105', '094800')]
+    rows[0]['request_payload']['scores']['quality'] = {
+        'status': 'not_applicable', 'reason': 'preferred_share_not_applicable',
+    }
+    rows[1]['request_payload']['scores']['quality'] = {
+        'status': 'partial', 'score': None, 'component_statuses': {'roe': 'missing_fundamentals_snapshot'},
+    }
+    conn.execute(SNAPSHOTS.insert(), rows)
+    diagnostics: dict[str, int] = {}
+    assert load_signals(conn, first=TARGET, last=TARGET, diagnostics=diagnostics) == []
+    assert diagnostics == {'quality_not_applicable': 1, 'unavailable_fundamentals': 1}
