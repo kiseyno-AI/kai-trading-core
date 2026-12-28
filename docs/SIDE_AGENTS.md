@@ -77,3 +77,10 @@ decision, completion, disposal or cancellation. An application alone does
 not establish execution. Storage failures retain retry eligibility. A
 returning article gets an append-only classification of the original text.
 Closed-day v1 coverage is counted separately from current classification.
+
+Preserve original modification times and the integrity of the scheduler's
+private output directory. The invocation stamp alone cannot prove when a
+result became available. A copied or touched file can be ineligible, and
+backdating restored files makes availability untrustworthy. Restore into an
+isolated directory for analysis. When changing the classifier version, review
+`HISTORICAL_CLASSIFIERS` explicitly before retiring an earlier contract.

@@ -90,6 +90,7 @@ from app.eod.summary_cutoff_contract import (
 from app.external_news.provider import STOCK_NEWS_OBSERVATION
 from app.external_news.classifier import (
     CLASSIFIER_VERSION,
+    HISTORICAL_CLASSIFIERS,
     external_news_classification_has_schema_contract,
 )
 from app.macro_context.service import macro_context_service
@@ -793,8 +794,7 @@ def _load_external_news_counts(*, market_date: str) -> dict[str, Any]:
             # A version rollout cannot undo a completed historical observation.
             # Embedded labels or a v1 result received after that day don't count.
             if (
-                closed and CLASSIFIER_VERSION == 'rule_based_external_news_contract_v2'
-                and row.classifier_version == 'rule_based_external_news_contract_v1'
+                closed and row.classifier_version in HISTORICAL_CLASSIFIERS
                 and classification.get('classifier') == row.classifier_version
                 and external_news_classification_has_schema_contract(classification)
                 and row.classified_at is not None

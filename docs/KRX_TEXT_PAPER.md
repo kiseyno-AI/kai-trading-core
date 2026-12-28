@@ -115,3 +115,10 @@ and URL hash with the stock association available at the same cutoff before
 attributing an article. The full text stays private and untrusted. The
 industry series continues to deduplicate across topics and retain corrections.
 Neither the presence nor the absence of an original creates a trading signal.
+
+Use the physical private root path without symlinks. Check the daily
+`YYYY-MM-DD/status.json` failures for `material-index` if the filing index
+cannot be validated. A conflicting receipt prevents that material batch
+from publishing. Existing collectors run first. Check the text capture's
+`licensed` field and the paper packet's `documents.invalid` counter before
+interpreting coverage. An invalid file or a missing provider is a data gap.

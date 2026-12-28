@@ -6,6 +6,8 @@ from urllib.parse import urlparse
 from typing import Any
 
 CLASSIFIER_VERSION = 'rule_based_external_news_contract_v2'
+# Retain only explicitly approved, timestamped versions when the active classifier changes.
+HISTORICAL_CLASSIFIERS = frozenset({'rule_based_external_news_contract_v1'})
 MATERIALITY_VALUES = {'material', 'noise', 'unknown'}
 ACCESS_STATUS_VALUES = {'full_text', 'headline_only', 'paywalled', 'fetch_failed'}
 
@@ -78,10 +80,10 @@ _TREASURY_ACTION = re.compile(
     r'(?:자사주|자기주식)(?:을|를|의)?'
     r'(?:[0-9.,조억만천백십주원%]{1,20}(?:규모|어치|상당)?(?:을|를|의)?)?'
     r'(?:전량|일부|직접|장내)?(?P<action>매수|매입|취득|소각|처분|매각|매도)'
-    r'(?:하기로|을|를)?(?P<stage>신청|결정|완료|했다|했습니다)?'
+    r'(?:하기로|을|를|이|가)?(?P<stage>신청|결정|완료(?:됐다|했다)?|마쳤다|했다|했습니다)?'
 )
 _UNCONFIRMED_STAGE = re.compile(
-    r'(?:을|를|은|는|이|가)?(?:철회|취소|예정|예상|전망|가능성|검토|사실무근|부인|하지않|되지않|한바없|설|루머|소문|[?？])'
+    r'(?:을|를|은|는|이|가)?(?:철회|취소|예정|예상|전망|가능성|검토|사실무근|부인|하지않|되지않|한바없|설(?!비)|루머|소문|[?？])'
 )
 _INSIDER = re.compile(r'(?:대표이사|대표|임원|직원|경영진|회장|사장|최대주주|CEO)(?:이|가|은|는|의|들|,|직접|장내){0,3}$')
 
@@ -101,7 +103,7 @@ def _treasury_share_event(*fields: str | None) -> tuple[str, str] | None:
                 event = 'treasury_share_disposal'
             elif stage == '신청' and action != '소각':
                 event = 'buyback_application'
-            elif stage in ('결정', '완료', '했다', '했습니다'):
+            elif stage in ('결정', '완료', '완료됐다', '완료했다', '마쳤다', '했다', '했습니다'):
                 kind = 'treasury_share_cancellation' if action == '소각' else 'buyback'
                 event = kind + ('_decision' if stage == '결정' else '_completed')
         return event, match.group()
