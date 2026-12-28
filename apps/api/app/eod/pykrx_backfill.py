@@ -11,6 +11,8 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Iterable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from app.agent_context.derived_contexts import daily_price_context_service
 from app.agent_context.roles import (
     DECISION_SUPPORT_AGENT_NAMES,
@@ -100,7 +102,14 @@ from app.eod.daily_pipeline_state import (
 )
 from app.eod.pykrx_enrichment import pykrx_enrichment_service
 from app.eod.action_summaries import daily_action_summary_service
+from app.eod.pykrx_enrichment_gate import (
+    REQUIRED_EXEC_DECIDER_PYKRX_ENRICHMENT_CATEGORIES,
+    build_pykrx_enrichment_preflight,
+)
+from app.repositories.split_price_publications import split_price_publications_match
 from app.eod.pykrx_pipeline_runner import (
+    _build_pykrx_invocation_scope_proof,
+    _build_pykrx_enrichment_symbol_scope_outcome,
     AUTO_DAILY_FOLLOWUP_STAGE_ORDER,
     AUTO_DAILY_TRACKED_STAGE_ORDER,
     AUTO_NUMERIC_RECOVERY_STAGES,
@@ -604,6 +613,8 @@ def _get_market_ohlcv_by_ticker(trade_date: str, market: str):
     MDCSTAT015 can display an after-market price in the current day's close
     column. Never splice a computed price into a candle with unverified fields.
     """
+    from collections import Counter
+
     from app.eod.finality import current_krx_datetime
 
     day = date.fromisoformat(trade_date)
@@ -617,17 +628,31 @@ def _get_market_ohlcv_by_ticker(trade_date: str, market: str):
     caps = _call_pykrx(stock.get_market_cap_by_ticker, trade_date, market)
     if not frame.index.is_unique or not caps.index.is_unique:
         raise PykrxMarketUnavailable('Ambiguous KRX market frame')
+    matched = frame.index.intersection(caps.index)
+    rejected: Counter[str] = Counter()
+    if len(frame) > len(matched):
+        rejected['missing_cap'] = len(frame) - len(matched)
+    fields = {'종가': 'close', '시가총액': 'capitalization', '거래량': 'volume', '거래대금': 'turnover'}
     verified = []
-    for symbol in frame.index.intersection(caps.index):
+    for symbol in matched:
         price = verified_cap_close(caps.at[symbol, '종가'], caps.at[symbol, '상장주식수'], caps.at[symbol, '시가총액'])
         if price is None:
+            rejected['invalid_cap_close'] += 1
             continue
         try:
-            if all(daily_bar_integer(frame.at[symbol, key]) == daily_bar_integer(caps.at[symbol, key])
-                   for key in ('종가', '시가총액', '거래량', '거래대금')):
+            for key, label in fields.items():
+                if daily_bar_integer(frame.at[symbol, key]) != daily_bar_integer(caps.at[symbol, key]):
+                    rejected[f'{label}_mismatch'] += 1
+                    break
+            else:
                 verified.append(symbol)
         except ValueError:
-            continue
+            rejected['invalid_value'] += 1
+    if rejected:
+        _log_pykrx_fetch(
+            'verify_market_ohlcv', 'partial', trade_date=trade_date, market=market,
+            received=len(frame), verified=len(verified), rejections=dict(rejected),
+        )
     return frame.loc[verified]
 
 
@@ -4621,18 +4646,56 @@ def _resolve_followup_recovery_stages(
     ]
 
 
+_NUMERIC_SUFFIX = [s for s in AUTO_DAILY_FOLLOWUP_STAGE_ORDER if s in AUTO_NUMERIC_RECOVERY_STAGES]
+
+
+def _linked_split_suffix(
+    pipeline: Any, eod: Mapping[str, Any], *, market_date: str, symbols: Sequence[str],
+) -> bool:
+    """Bind a complete numeric-only suffix to its inherited price debt, including after restart."""
+    if not isinstance(pipeline, Mapping) or pipeline.get('trigger') != AUTO_FOLLOWUP_RECOVERY_TRIGGER:
+        return False
+    meta = pipeline.get('run_metadata')
+    original = eod.get('run_metadata')
+    if not isinstance(meta, Mapping) or not isinstance(original, Mapping):
+        return False
+    admission = _validated_followup_admission_partition(original)
+    return bool(
+        pipeline.get('market_date') == market_date == eod.get('trade_date')
+        and meta.get('reused_eod_collection_run_id') == eod.get('id')
+        and meta.get('resolved_stages') == _NUMERIC_SUFFIX
+        and meta.get('symbols') == sorted(symbols)
+        and original.get('inherited_downstream_retry_symbols')
+        and original.get('downstream_retry_resume_from_stage') == 'pykrx_enrichment'
+        and admission and set(admission['retry_debt_stock_codes']) == set(symbols)
+        and set(admission['selected_stock_codes']) == set(symbols)
+    )
+
+
 def _proven_followup_recovery_symbols(
     *, stages: Mapping[str, Any], stage_ids: Sequence[str],
     symbols: Sequence[str], market_date: str,
     market_risk_admission: Mapping[str, Any] | None = None,
+    split_suffix: bool = False,
 ) -> list[str]:
     """A requested scope is not evidence that its rows were repaired."""
 
+    if split_suffix and (list(stage_ids) != _NUMERIC_SUFFIX or set(stages) != set(stage_ids)):
+        return []
     proven = set(symbols)
     for stage_id in stage_ids:
         stage = stages.get(stage_id)
         if not isinstance(stage, Mapping):
             return []
+        if split_suffix and stage_id in ('macro_context_refresh', 'intraday_snapshots'):
+            # These two publish session-level outcomes, not symbol partitions.
+            receipt = stage.get('result') or _stage_result_summary(stage)
+            if (
+                not isinstance(receipt, Mapping) or receipt.get('market_date') != market_date
+                or not daily_pipeline_outcome_is_satisfied(stage)
+            ):
+                return []
+            continue
         result = _followup_exact_result_authority(stage_id=stage_id, stage=stage)
         if result is None:
             return []
@@ -4644,10 +4707,21 @@ def _proven_followup_recovery_symbols(
             invocation_symbols=selected,
             status=str(result.get('status') or stage.get('status') or ''),
             expected_market_date=market_date,
-            publication_symbols=selected,
+            publication_symbols=symbols if split_suffix else selected,
         )
         if partition is None:
             return []
+        if split_suffix:
+            # The debt is the original price admission. Require the complete first
+            # DART publication, plus finalized receipts for every applicable subset.
+            selected_set = set(partition['selected_stock_codes'])
+            if (
+                not selected_set or not selected_set <= proven or partition['retry_debt_stock_codes']
+                or (stage_id == 'fundamentals_daily_refresh' and selected_set != proven)
+                or not daily_pipeline_outcome_is_satisfied(stage)
+            ):
+                return []
+            continue
         admission = (
             _validated_followup_admission_partition({
                 'followup_admission_scope_outcome': market_risk_admission,
@@ -5436,6 +5510,150 @@ def _resolve_followup_stage_debt_state(
         'state': state,
         'source': 'exact_stage_manifests',
     }
+
+
+def _untouched_numeric_suffix(
+    progress: Mapping[str, Any], *, market_date: str, reason: str,
+) -> bool:
+    for stage in AUTO_DAILY_FOLLOWUP_STAGE_ORDER:
+        if stage not in AUTO_NUMERIC_RECOVERY_STAGES:
+            continue
+        row = progress[stage]
+        summary = row.get('result_summary') or _stage_result_summary(row)
+        if (
+            row['status'] != 'blocked'
+            or any(row.get(k) != 0 for k in ('total', 'processed', 'succeeded', 'failed'))
+            # record_factor_followup_result copies the blocked group receipt to each factor.
+            or (summary.get('stage') != stage and not (
+                stage in FACTOR_FOLLOWUP_STAGE_ORDER and summary.get('stage') == 'momentum_factors'
+            ))
+            or summary.get('market_date') != market_date or summary.get('status') != 'blocked'
+            or summary.get('triggered') is not False or summary.get('reason') != reason
+            or _followup_exact_evidence_present(row)
+        ):
+            return False
+    return True
+
+
+def _verified_split_numeric_scope(
+    *, market_date: str, markets: Sequence[str], pipeline: Mapping[str, Any],
+    child: Mapping[str, Any], stages: Sequence[str],
+) -> list[str]:
+    """Recheck a complete first price retry before the *first* numeric DART attempt.
+
+    An incomplete price set cannot define the positive-volume flow universe.
+    The original admission manifest must remain immutable, including its debt.
+    """
+    if list(stages) != _NUMERIC_SUFFIX or not isinstance(child.get('run_metadata'), Mapping):
+        return []
+    try:
+        meta = child['run_metadata']
+        if not meta.get('inherited_downstream_retry_symbols'):
+            return []
+        retry = meta['retry']
+        parent_id = retry['baseline_run_id']
+        rows = pipeline['stages']
+        expected = ['price_collection', *(s for s in AUTO_DAILY_TRACKED_STAGE_ORDER if s in AUTO_NUMERIC_RECOVERY_STAGES)]
+        if (
+            type(parent_id) is not int or not 0 < parent_id < child['id']
+            or retry['attempt'] != 2 or retry['retry_of_run_id'] != parent_id
+            or retry['inherited_downstream_retry_resume_from_stage'] != 'pykrx_enrichment'
+            or pipeline['market_date'] != market_date or pipeline['trigger'] != 'auto_close_scheduler'
+            or pipeline['status'] != 'partial' or pipeline['id'] != meta['daily_pipeline_run_id']
+            or meta.get(FOLLOWUP_STAGE_DEBT_METADATA_KEY) or pipeline['run_metadata'].get('symbols')
+            or pipeline['run_metadata']['eod_collection_run_id'] != child['id']
+            or pipeline['run_metadata']['entrypoint'] != AUTO_EOD_PIPELINE_ENTRYPOINT
+            or pipeline['run_metadata']['resolved_stages'] != expected or set(rows) != set(expected)
+            or not _untouched_numeric_suffix(
+                rows, market_date=market_date, reason='inherited_downstream_recovery_pending',
+            )
+        ):
+            return []
+        for stage, row in rows.items():
+            if (
+                row['stage_id'] != stage or row['pipeline_run_id'] != pipeline['id']
+                or row['market_date'] != market_date or row['source_run_ids']['eod_run_id'] != child['id']
+            ):
+                return []
+            if stage not in _NUMERIC_SUFFIX and not (
+                row['status'] == 'completed' and row['failed'] == 0
+                and row['processed'] == row['succeeded'] == row['total'] > 0
+            ):
+                return []
+
+        parent = load_automatic_daily_eod_collection_run_by_id(eod_run_id=parent_id, trade_date=market_date)
+        if not parent or parent['id'] != parent_id:
+            return []
+        baseline = parent['run_metadata']
+        enrichment = baseline['stage_progress']['pykrx_enrichment']
+        if (
+            baseline.get('retry') or enrichment['status'] != 'partial'
+            or enrichment['failed_categories'] != ['investor_flow_symbol']
+            or enrichment.get('provider_error_categories') or enrichment.get('component_retry_debt')
+            or enrichment['downstream_preflight_status'] != 'waiting'
+            or baseline['universe_snapshot']['market_membership'] != meta['universe_snapshot']['market_membership']
+        ):
+            return []
+        full = set(baseline['requested_symbols'])
+        repaired = set(meta['requested_symbols'])
+        inherited = full - repaired
+        if not repaired or not repaired < full or any(
+            sorted(symbols) != sorted(inherited) for symbols in (
+                meta['inherited_downstream_retry_symbols'], retry['inherited_downstream_retry_symbols'],
+            )
+        ) or meta['inherited_downstream_retry_symbols_count'] != len(inherited):
+            return []
+        for run, failed, reason in (
+            (parent, repaired, 'downstream_recovery_pending'),
+            (child, set(), 'inherited_downstream_recovery_pending'),
+        ):
+            data = run['run_metadata']
+            requested = data['requested_symbols']
+            frozen = _validated_frozen_daily_membership_evidence(
+                data, markets=markets, expected_market_date=market_date,
+            )
+            partition = _validated_followup_admission_partition(data)
+            proof = _build_pykrx_invocation_scope_proof(requested)
+            if (
+                run['market'] != 'KRX' or run['trade_date'] != market_date or run['source'] != 'pykrx'
+                or run['trigger'] != 'auto_close_scheduler' or run['status'] != 'completed_with_errors'
+                or data['mode'] != 'daily_auto' or data['limited_run'] is not False
+                or data.get('unattempted_symbols') or data.get('unattempted_symbols_count')
+                or data.get('turnover_invalid_by_date') or data.get(FOLLOWUP_STAGE_DEBT_METADATA_KEY)
+                or not frozen or frozen[0] != full or not partition
+                or set(partition['retry_debt_stock_codes']) != full
+                or set(partition['selected_stock_codes']) != full
+                or any(data.get(k) != v for k, v in proof.items())
+                or run['symbols_total'] != len(requested) or run['symbols_succeeded'] != len(requested) - len(failed)
+                or run['symbols_failed'] != len(failed) or data['failed_symbols_count'] != len(failed)
+                or sorted(data['failed_symbols']) != sorted(failed)
+                or data['downstream_retry_resume_from_stage'] != 'pykrx_enrichment'
+                or sorted(data['downstream_retry_symbols']) != sorted(full)
+                or data['downstream_retry_symbols_count'] != len(full)
+                or not _untouched_numeric_suffix(data['stage_progress'], market_date=market_date, reason=reason)
+            ):
+                return []
+
+        coverage = pykrx_enrichment_service.inspect(market_date=market_date, markets=markets, limit=1)['coverage']
+        categories = coverage['categories']
+        _, gaps = _build_pykrx_enrichment_symbol_scope_outcome(
+            selected_symbols=sorted(full), coverage_categories=categories,
+        )
+        if gaps or not build_pykrx_enrichment_preflight(market_date=market_date, coverage=coverage)['allowed']:
+            return []
+        for name in REQUIRED_EXEC_DECIDER_PYKRX_ENRICHMENT_CATEGORIES:
+            if name != 'investor_flow_symbol' and set(categories[name]['expected_scope_keys']) != full:
+                return []
+        owners = {code: child['id'] if code in repaired else parent_id for code in full}
+        if split_price_publications_match(
+            market_date=market_date, owners=owners,
+            positive_volume=set(categories['investor_flow_symbol']['expected_scope_keys']),
+        ):
+            return sorted(full)
+    except (AttributeError, KeyError, TypeError, ValueError, RuntimeError, TimeoutError, SQLAlchemyError) as exc:
+        # A missing receipt or failed read cannot expand a retry. Keep the original blocker.
+        logger.warning('Split KRX publication proof unavailable for %s (%s)', market_date, type(exc).__name__)
+    return []
 
 
 def _resolve_dart_followup_recovery_scope(
@@ -9161,6 +9379,10 @@ class PykrxBackfillService:
                 proven_symbols = _proven_followup_recovery_symbols(
                     stages=stage_rows, stage_ids=recovery_scope,
                     symbols=downstream_retry_symbols, market_date=market_date,
+                    split_suffix=numeric_only and _linked_split_suffix(
+                        pipeline_run, latest_eod_run, market_date=market_date,
+                        symbols=downstream_retry_symbols,
+                    ),
                     market_risk_admission=latest_eod_metadata.get(
                         'followup_admission_scope_outcome'
                     ),
@@ -9265,6 +9487,10 @@ class PykrxBackfillService:
                             stages=stage_rows, stage_ids=recovery_scope,
                             symbols=persisted_recovery_symbols,
                             market_date=market_date,
+                            split_suffix=numeric_only and _linked_split_suffix(
+                                pipeline_run, latest_eod_run, market_date=market_date,
+                                symbols=persisted_recovery_symbols,
+                            ),
                             market_risk_admission=latest_eod_metadata.get(
                                 'followup_admission_scope_outcome'
                             ),
@@ -9407,6 +9633,27 @@ class PykrxBackfillService:
                 run_metadata=run_metadata,
                 latest_eod_metadata=latest_eod_metadata,
             )
+        if (
+            numeric_only and stage_debt_request is None and not price_retry_symbols
+            and dart_recovery_scope.get('reason') == 'dart_recovery_exact_manifest_unavailable'
+        ):
+            first_scope = _verified_split_numeric_scope(
+                market_date=market_date, markets=markets, pipeline=pipeline_run,
+                child=latest_eod_run, stages=recovery_stages,
+            )
+            if first_scope:
+                dart_recovery_scope = {
+                    'required': True, 'ready': True, 'symbols': first_scope, 'source': 'verified_split_prices',
+                }
+                if point_in_time_recovery:
+                    point_in_time_membership_symbols = set(first_scope)
+                    latest_eod_metadata = {
+                        **latest_eod_metadata,
+                        'followup_admission_scope_outcome': build_exact_symbol_scope_outcome(
+                            manifest_version='auto_eod_followup_admission_scope_outcomes_v1',
+                            selected_symbols=first_scope, successful_symbols=first_scope, retry_debt_symbols=[],
+                        ),
+                    }
         if (
             dart_recovery_scope.get('required') is True
             and dart_recovery_scope.get('ready') is not True
@@ -10707,8 +10954,10 @@ class PykrxBackfillService:
             not recovery_stages or not AUTO_NUMERIC_RECOVERY_STAGES.issuperset(recovery_stages)
         ):
             raise ValueError('Automatic recovery requires an explicit numeric stage scope')
-        if numeric_only and preopen_rebuild_stages and should_skip_point_in_time_current_only_stage(
-            stage_id=preopen_rebuild_stages[0], market_date=market_date,
+        split_preopen = point_in_time_recovery and dart_recovery_scope.get('source') == 'verified_split_prices'
+        if numeric_only and (preopen_rebuild_stages or split_preopen) and should_skip_point_in_time_current_only_stage(
+            stage_id='fundamentals_daily_refresh' if split_preopen else preopen_rebuild_stages[0],
+            market_date=market_date,
             closed_session_recovery=numeric_only and provider_admission_fence_owned,
         ):
             # Retry/admission checks can span the opening bell.
@@ -10888,6 +11137,10 @@ class PykrxBackfillService:
                         else recovery_symbols
                     ),
                     market_date=market_date,
+                    split_suffix=numeric_only and _linked_split_suffix(
+                        recovery_result.get('pipeline_run'), latest_eod_run, market_date=market_date,
+                        symbols=recovery_symbols,
+                    ),
                     market_risk_admission=latest_eod_metadata.get(
                         'followup_admission_scope_outcome'
                     ),

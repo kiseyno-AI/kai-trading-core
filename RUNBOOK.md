@@ -414,6 +414,22 @@ receipt window, original summary, role assignments and input mode.
 A missing receipt cannot be replaced by the snapshot creation time.
 Check each role and symbol before counting the outstanding work.
 
+For a full same-day stock collection, Core checks the usable regular-session
+candles before writing the first EOD attempt. If every requested market is
+unavailable or has at least two missing candles at or above the blocking
+ratio, wait for the scheduler's existing retry. Check the market preflight
+and cap verification counters. A healthy market, a targeted retry, and a
+historical backfill retain their existing behavior.
+
+A first price retry can finish the original membership while the original
+flow check still has no verified positive-volume universe. Numeric recovery
+can start the untouched DART suffix only after matching both memberships,
+the exact failed and inherited sets, the saved publication chain and current
+category coverage. Missing or conflicting receipts keep recovery blocked.
+The original admission receipt stays unchanged. A completed numeric recovery
+identifies its own pipeline in `downstream_recovery_pipeline_run_id`.
+This does not certify any agent result or next-open plan.
+
 `EOD_AUTO_PYKRX_EXPIRED_CURRENT_ONLY_ADMISSION_ENABLED` defaults to `false` and
 requires product approval before enablement. When enabled, only the live
 PREOPEN/OPEN recovery admission read may classify a closed historical model

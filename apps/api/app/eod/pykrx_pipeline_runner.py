@@ -3775,8 +3775,13 @@ def run_market_data_pipeline(
     # A retry run intentionally cannot launch the original agent chain.
     market_turnover_cache: dict[tuple[str, str], Any] = {}
     turnover_coverage_counters: dict[str, int] = {}
-    unavailable_markets: list[str] = []
+    missing_price_frames: list[str] = []
+    thin_markets: list[str] = []
+    checked_candles: dict[tuple[str, str], dict[str, Any] | None] = {}
     if mode in {'daily_auto', 'daily_stage_run'} and requested_day >= KRX_AFTER_MARKET_START:
+        from app.eod.finality import current_krx_datetime
+
+        check_current_coverage = full_daily_membership and requested_day == current_krx_datetime().date()
         price_markets = dict.fromkeys(item.market for item in symbols)
         for market in price_markets:
             if market not in ('KOSPI', 'KOSDAQ'):
@@ -3791,7 +3796,7 @@ def run_market_data_pipeline(
             except Exception as exc:
                 if not (_is_pykrx_provider_failure(exc) or isinstance(exc, KeyError)):
                     raise
-                unavailable_markets.append(market)
+                missing_price_frames.append(market)
                 continue
             if full_daily_membership and verified_prices is not None:
                 # Cap validation may exclude a price, but a verified listing
@@ -3800,8 +3805,28 @@ def run_market_data_pipeline(
                 listed = {item.symbol for item in symbols if item.market == market}
                 if len(verified_codes) != len(verified_prices.index) or not verified_codes <= listed:
                     raise PykrxMarketUnavailable(f'Inconsistent KRX membership for {market}')
-        if len(unavailable_markets) == len(price_markets):
-            raise PykrxMarketUnavailable(f'KRX market prices unavailable for {",".join(unavailable_markets)}')
+                # A nonempty frame can still be a market-wide outage after close verification.
+                # Keep isolated bad rows local and never discard a healthy sibling market.
+                if not check_current_coverage:
+                    continue
+                missing = 0
+                for code in listed:
+                    checked_candles[market, code] = _bar_from_exact_market_frame(
+                        verified_prices, symbol=code, market_date=latest_trade_date,
+                    )
+                    if checked_candles[market, code] is None:
+                        missing += 1
+                if missing > 1 and not _is_non_blocking_gap(
+                    failed=missing, total=len(listed),
+                ):
+                    dependencies.log_fetch(
+                        'preflight_market_ohlcv', 'partial', trade_date=latest_trade_date, market=market,
+                        expected=len(listed), verified=len(listed) - missing,
+                    )
+                    thin_markets.append(market)
+        deferred_price_markets = missing_price_frames + thin_markets
+        if len(deferred_price_markets) == len(price_markets):
+            raise PykrxMarketUnavailable(f'KRX market prices unavailable for {",".join(deferred_price_markets)}')
     if effective_refresh_universe and not point_in_time_scope:
         universe_snapshot['persisted_count'] = service._persist_universe(
             snapshot['symbols'], deactivate_missing=deactivate_missing,
@@ -4242,9 +4267,12 @@ def run_market_data_pipeline(
                             latest_trade_date, item.market, dependencies, market_turnover_cache,
                             turnover_coverage_counters, run_id, required=True,
                         )
-                        candle = _bar_from_exact_market_frame(
-                            market_frame, symbol=item.symbol, market_date=latest_trade_date,
-                        )
+                        if (item.market, item.symbol) in checked_candles:
+                            candle = checked_candles.pop((item.market, item.symbol))
+                        else:
+                            candle = _bar_from_exact_market_frame(
+                                market_frame, symbol=item.symbol, market_date=latest_trade_date,
+                            )
                         if candle is None:
                             raise RuntimeError(
                                 f'KRX regular-session prices unavailable for {item.symbol} on {latest_trade_date}'
@@ -4410,7 +4438,9 @@ def run_market_data_pipeline(
                     provider_failure_count += 1
                 # Market failures already have one audit event. Retain exact
                 # symbol debt without pretending each symbol made a request.
-                if item.market in unavailable_markets:
+                if item.market in missing_price_frames or (
+                    item.market in thin_markets and item.symbol in price_recovery['attempted_symbols']
+                ):
                     # Checkpoint the unavailable cohort once, at its boundary.
                     if index + 1 < len(symbols) and symbols[index + 1].market == item.market:
                         continue
