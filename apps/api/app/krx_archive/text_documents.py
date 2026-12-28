@@ -99,7 +99,8 @@ def capture_bodies(root: Path, day: date) -> dict:
     return result
 
 
-def _filing(folder: Path, day: date) -> dict:
+def read_filing(folder: Path, day: date) -> tuple[dict, dict]:
+    """Return the verified reference and its exact private document from the same read."""
     receipt = json.loads(_read(folder / 'receipt.json', 65536))
     raw = _read(folder / 'document.json', 8 << 20)
     doc = json.loads(raw)
@@ -112,8 +113,8 @@ def _filing(folder: Path, day: date) -> dict:
         raise ValueError('invalid filing receipt')
     # DART displays minutes, so the first safe instant is the next minute.
     known = max(_stamp(receipt['observed_at']), _stamp(event['displayed_minute_kst']) + timedelta(minutes=1))
-    return dict(receipt_no=event['receipt_no'], corp_code=event['corp_code'], correction=event['correction'],
-                kind=event['kind'], sha256=digest, known_at=known.isoformat())
+    return {'receipt_no': event['receipt_no'], 'corp_code': event['corp_code'], 'correction': event['correction'],
+                'kind': event['kind'], 'sha256': digest, 'known_at': known.isoformat()}, doc
 
 
 def document_index(root: Path, cutoff: datetime) -> dict:
@@ -141,7 +142,7 @@ def document_index(root: Path, cutoff: datetime) -> dict:
                 invalid += 1
         for folder in sorted((root.parent / 'daily' / str(day)).glob('material-*')):
             try:
-                record = _filing(folder, day)
+                record, _ = read_filing(folder, day)
                 if _stamp(record['known_at']) < cutoff:
                     filings.append(record)
             except (OSError, ValueError, KeyError, TypeError, OverflowError):
