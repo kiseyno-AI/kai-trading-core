@@ -378,6 +378,23 @@ class ExternalNewsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['summary']['requested_symbol_count'], 1)
         self.assertEqual(result['summary']['items_fetched'], 0)
 
+    async def test_persistence_rejection_cannot_set_a_successful_observation(self):
+        service = ExternalNewsService(provider=FakeExternalNewsProvider(enabled=True))
+        checkpoints = []
+        with (
+            patch('app.external_news.service.load_symbols', return_value=[{'symbol': '005930'}]),
+            patch('app.external_news.service.persist_external_news_items',
+                  return_value={'reason': 'symbol_not_found', 'skipped': 1}),
+        ):
+            result = await service.collect_for_symbols(
+                symbols='005930', checkpoint=lambda code, observed: checkpoints.append((code, observed)),
+            )
+        self.assertEqual(checkpoints, [('005930', False)])
+        self.assertEqual(result['status'], 'partial')
+        self.assertEqual(result['summary']['failed_symbol_count'], 1)
+        self.assertEqual(result['summary']['collected_symbol_count'], 0)
+        self.assertEqual(result['items'][0]['reason'], 'symbol_not_found')
+
     async def test_collect_builds_symbol_query_and_persists_normalized_items(self) -> None:
         provider = FakeExternalNewsProvider(enabled=True)
         service = ExternalNewsService(provider=provider)

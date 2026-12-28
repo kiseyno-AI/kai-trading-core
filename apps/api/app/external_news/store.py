@@ -322,6 +322,17 @@ def _load_latest_external_news_classifications(
     return latest
 
 
+def _classification_for_observation(row: ExternalNewsItem) -> dict[str, Any]:
+    payload = dict(row.payload) if isinstance(row.payload, dict) else {}
+    embedded = _classification_from_payload(payload)
+    if external_news_classification_has_contract(embedded):
+        return embedded
+    return classify_external_news_item(
+        title=row.title, description=row.description, payload=payload,
+        url=row.url, source_url=row.source_url, published_at=row.published_at,
+    )
+
+
 def persist_external_news_items(*, symbol: str, items: Sequence[ProviderNewsItem], source: str | None = None) -> dict[str, Any]:
     now = _utcnow()
     inserted = 0
@@ -369,6 +380,15 @@ def persist_external_news_items(*, symbol: str, items: Sequence[ProviderNewsItem
                 if existing is None:
                     raise RuntimeError('External news conflict row could not be reloaded after idempotent insert.')
                 news_item_id = int(existing.id)
+                # Do not use a rewritten provider title to label a stored article.
+                # The unique (article, version) key preserves first observation.
+                embedded = _classification_from_payload(existing.payload)
+                if embedded and not external_news_classification_has_contract(embedded):
+                    _persist_external_news_classification(
+                        session, external_news_item_id=news_item_id,
+                        classification=_classification_for_observation(existing),
+                        classified_at=now, dialect_name=dialect_name,
+                    )
                 skipped += 1
             # A later symbol search creates only a timestamped attribution.
             # Replaying the same article/symbol pair leaves its first-known
@@ -584,21 +604,8 @@ def enrich_recent_external_news_classification(
         dialect_name = _session_dialect_name(session)
         for row in rows:
             inspected += 1
-            payload = dict(row.payload) if isinstance(row.payload, dict) else {}
-            existing = payload.get('classification') if isinstance(payload.get('classification'), dict) else None
             try:
-                classification = (
-                    dict(existing)
-                    if external_news_classification_has_contract(existing)
-                    else classify_external_news_item(
-                        title=row.title,
-                        description=row.description,
-                        payload=payload,
-                        url=row.url,
-                        source_url=row.source_url,
-                        published_at=row.published_at,
-                    )
-                )
+                classification = _classification_for_observation(row)
                 inserted_versions += int(
                     _persist_external_news_classification(
                         session,
