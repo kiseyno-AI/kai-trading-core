@@ -16,6 +16,7 @@ from app.internal.exact_repair_manifest import checkpoint_file_lock, write_check
 from . import access
 from .openapi import idle_snapshot
 from .sessions import trading_days
+from .text_documents import capture_bodies, document_index
 from .text_events import normalize_title
 from .text_global import read_gpr, refresh_gpr
 from .text_industry import industry_features
@@ -101,6 +102,7 @@ def export_packet(root, session, now):
         packet = research_packet(session, cutoff, rows('stock', 35), rows('market', 35),
                                  read_gpr(root / 'gpr', before=cutoff), names['symbols'])
     packet['name_date'] = names['day']
+    packet['documents'] = document_index(root, cutoff)
     return packet
 
 
@@ -135,7 +137,12 @@ def run(root: Path, live: Path, *, online=False):
                     provider = 'checked'
                 except Exception as exc:  # noqa: BLE001 - keep credentials and provider data out of scheduler logs
                     provider = type(exc).__name__
-            write_checkpoint(receipt, {'added': counts, 'provider': provider, 'finished': access.now().isoformat()})
+            try:
+                bodies = capture_bodies(root, now.date())
+            except Exception as exc:  # Optional licensed delivery must not suppress headline evidence.
+                bodies = {'status': 'failed', 'error': type(exc).__name__}
+            write_checkpoint(receipt, {'added': counts, 'provider': provider, 'licensed': bodies,
+                                       'finished': access.now().isoformat()})
             return 'captured'
         completed = datetime.fromisoformat(json.loads(receipt.read_text())['finished'])
         if now - completed < timedelta(seconds=90):
