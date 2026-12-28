@@ -236,3 +236,24 @@ def test_updated_morning_title_cannot_change_an_earlier_review(tmp_path):
     assert ordinary == corrected
     assert ordinary['status'] == 'partial'
     assert ordinary['skipped']['vintage'] == 1
+
+
+def test_limited_document_slots_keep_a_broad_sample_then_cover_single_originals():
+    from app.krx_archive.filing_documents import material_events
+
+    receipts = sorted((f'20261224{i:06}' for i in range(32)), key=lambda n: sha256(n.encode()).digest())
+    clocks = [
+        {
+            'receipt_no': number, 'corp_code': f'{i % 10 if i < 20 else i:08}',
+            'displayed_minute_kst': '2026-12-24T11:00+09:00',
+            'report_name': '[기재정정]' + TITLE if i < 10 else TITLE,
+        }
+        for i, number in enumerate(receipts)
+    ]
+    # The second ten originals have a correction by the same issuer.
+    sample = material_events(clocks, DAY, set())
+    assert [e['receipt_no'] for e in sample] == receipts[:10] + receipts[20:30]
+    assert sample == material_events([clocks[20], *reversed(clocks)], DAY, set())
+    # Backfill unused priority slots without duplicates or extra requests.
+    sparse = material_events(clocks[:22], DAY, set())
+    assert [e['receipt_no'] for e in sparse] == receipts[:10] + receipts[20:22] + receipts[10:18]

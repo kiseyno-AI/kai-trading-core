@@ -1,6 +1,7 @@
 """Bounded, private evidence from OpenDART. Filing text is untrusted data."""
 
 import re
+from collections import Counter
 from datetime import date
 from hashlib import sha256
 from html.parser import HTMLParser
@@ -51,9 +52,15 @@ def material_events(clocks: list[dict], day: date, spac_receipts: set[str]) -> l
                      report_name=title, kind=kind, correction=title.startswith('['))
         if selected.setdefault(number, event) != event:
             raise ValueError('conflicting event receipts')
-    # A stable sample avoids favouring the last minutes of the session on busy days.
-    sample = sorted(selected, key=lambda number: sha256(number.encode()).digest())[:20]
-    return [selected[number] for number in sample]
+    # Keep a broad hash sample first. On busy days prefer single originals in
+    # the remaining slots, without using later price moves or adding requests.
+    ordered = sorted(selected.values(), key=lambda event: sha256(event['receipt_no'].encode()).digest())
+    if len(ordered) > 20:
+        counts = Counter(event['corp_code'] for event in ordered)
+        ordered[10:] = sorted(
+            ordered[10:], key=lambda event: event['correction'] or counts[event['corp_code']] != 1
+        )
+    return ordered[:20]
 
 
 class _Text(HTMLParser):
