@@ -65,10 +65,11 @@ def _rows(output: list, symbols: set[str], day: date) -> dict:
             continue
         seen.add(code)
         actions = ''.join(f"{row.get('mrkt_trtm_cls_name', '')} {row.get('hour_cls_code', '')}".split())
-        if (row.get('trht_yn', 'N') != 'N'
+        if (('trht_yn' in row and row['trht_yn'] != 'N')
                 or any(tag in actions for tag in ('정지', '정리매매', '단일가', '장종료', '시간외', '휴장'))):
             continue
-        if any(key in row and row[key] != day.strftime('%Y%m%d') for key in ('stck_bsop_date', 'bsop_date')):
+        supplied_dates = [row[k] for k in ('stck_bsop_date', 'bsop_date') if k in row]
+        if any(value != day.strftime('%Y%m%d') for value in supplied_dates):
             continue
         try:
             values = [_nonnegative(row[k]) for k in ('inter2_oprc', 'inter2_prpr', 'inter2_bidp', 'inter2_askp')]
@@ -76,7 +77,8 @@ def _rows(output: list, symbols: set[str], day: date) -> dict:
             if not all(map(_stock_price, values)) or values[2] >= values[3] or not volume:
                 continue
             prior = _nonnegative(row.get('inter2_prdy_clpr') or '0')
-            result[code] = [*values, prior if _stock_price(prior) else None, volume]
+            result[code] = [*values, prior if _stock_price(prior) else None, volume,
+                            'trht_yn' not in row, not supplied_dates]
         except (KeyError, TypeError, ValueError):
             continue
     return result
@@ -146,13 +148,15 @@ def load_sample(root: Path, session: date, symbols: set[str], cutoff: datetime) 
                 or not isinstance(rows, dict) or not rows.keys() <= symbols):
             return {}
         result = {}
-        for code, (opening, last, bid, ask, prior, volume) in rows.items():
+        for code, (opening, last, bid, ask, prior, volume, unknown_halt, unknown_day) in rows.items():
             if (not all(map(_stock_price, (opening, last, bid, ask))) or bid >= ask
                     or type(volume) is not int or volume <= 0
+                    or type(unknown_halt) is not bool or type(unknown_day) is not bool
                     or (prior is not None and not _stock_price(prior))):
                 return {}
             result[code] = {
                 'status': 'receipt_only', 'received_at': at.isoformat(),
+                'halt_status_unverified': unknown_halt, 'business_day_unverified': unknown_day,
                 'open_to_snapshot_bps': round((last - opening) * 10000 / opening, 4),
                 'quoted_spread_bps': round((ask - bid) * 20000 / (ask + bid), 4),
                 'gap_bps': round((opening - prior) * 10000 / prior, 4) if prior else None,

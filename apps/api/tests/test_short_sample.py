@@ -53,6 +53,7 @@ def test_batch_is_frozen_once_and_bound_to_requested_set(tmp_path, provider):
     assert set(result) == CODES
     assert result['000660'] == {
         'status': 'receipt_only', 'received_at': AT.isoformat(),
+        'halt_status_unverified': True, 'business_day_unverified': True,
         'open_to_snapshot_bps': 100, 'quoted_spread_bps': 20, 'gap_bps': 2500,
     }
 
@@ -171,3 +172,14 @@ def test_unverified_response_or_late_receipt_stays_consumed(tmp_path, provider, 
     assert capture_sample(tmp_path, SESSION, CODES)['status'] == 'unavailable'
     assert not load_sample(tmp_path, SESSION, CODES, LATER + timedelta(minutes=1))
     assert len(list(tmp_path.iterdir())) == 1
+
+
+def test_receipt_flags_distinguish_supplied_fields_from_an_unknown_status(tmp_path, provider):
+    _, rows = provider
+    rows[:] = [quote('005930', trht_yn='N', bsop_date='20261221'), quote('000660', trht_yn='N')]
+    capture_sample(tmp_path, SESSION, CODES)
+    result = load_sample(tmp_path, SESSION, CODES, LATER)
+    assert result['005930']['status'] == 'receipt_only'
+    assert result['005930']['halt_status_unverified'] is False
+    assert result['005930']['business_day_unverified'] is False
+    assert result['000660']['business_day_unverified'] is True

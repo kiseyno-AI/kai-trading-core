@@ -88,7 +88,7 @@ def _reactions(archive, root, session, panel, now):
         for symbol, row in supplemental.items():
             # Never override a halt, invalid timing, a volume gap or a verified book.
             if reactions[symbol].get('reason') in ('missing_tape', 'incomplete_window', 'missing_book'):
-                reactions[symbol] = row
+                reactions[symbol] = {**row, 'tape': reactions[symbol]}
     return reactions
 
 

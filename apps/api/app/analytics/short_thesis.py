@@ -29,7 +29,8 @@ Use unclear for unverified, contradictory, stale, unrelated or insufficient evid
 _DECIDER = """Evaluate the next three KRX sessions including this one. First reason about the
 economic mechanism. Then challenge it against the opening reaction and quoted spread. Explain why
 the information might be under- or over-reflected and give a distinct countercase. Movement is
-descriptive, not causal. A snapshot has no exchange timestamp and may be stale. Neither observation
+descriptive, not causal. A snapshot has no exchange timestamp and may be stale.
+Never assume the trading day or absence of a halt when the corresponding flag is unverified. Neither observation
 establishes an executable price, a cost-adjusted edge, or a probability. Choose abstain if unclear.
 Continuation means further movement in the observed direction, invalidated when half the move is
 retraced. Fade means movement against it, invalidated by an extension of half the move. Thresholds
@@ -72,7 +73,7 @@ def evaluate(packet: dict, answer: Callable) -> dict:
     observation_fields = (
         'status', 'first_at', 'last_at', 'first_price', 'last_price', 'observed_volume', 'print_count',
         'book_at', 'return_bps', 'spread_bps', 'received_at', 'gap_bps', 'open_to_snapshot_bps',
-        'quoted_spread_bps',
+        'quoted_spread_bps', 'halt_status_unverified', 'business_day_unverified',
     )
     reaction = {k: packet['reaction'][k] for k in observation_fields if k in packet['reaction']}
     quality = reaction['status']

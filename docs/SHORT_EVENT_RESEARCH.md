@@ -37,7 +37,9 @@ for all invocations. Do not launch multiple roots against the same account.
   per session and root between open +5 and +6 minutes. It uses cached access
   and the shared limiter. The claim survives failure. A receipt-only sample
   measures open to last reported price. Quote freshness and trading status
-  may be unknown. Keep this series separate from exchange observations.
+  may be unknown. Missing day and halt fields set explicit unverified
+  flags. The result retains partial tape evidence alongside this separate
+  series. Use neither a snapshot nor its flags to infer trading authority.
 * Review one frozen symbol during minutes +6 through +15. Prefer the first
   and last observed trades in the first five minutes, with contiguous volume
   between them and a fresh two-sided book. Missing coverage may use the
@@ -46,7 +48,10 @@ for all invocations. Do not launch multiple roots against the same account.
 * Review spends at most two isolated Codex calls per symbol and root.
   Ambiguous issuers, multiple events, revisions without a resolved comparison,
   missing documents, missing reactions and moves within one spread abstain
-  before either call. The first role sees an excerpt (up to 3,000 characters)
+  before either call. Both use the shared Codex runner's `ANALYST_MODEL`
+  and require matching session proof. An unsupported or changed model
+  identity can leave a review unverified.
+  The first role sees an excerpt (up to 3,000 characters)
   and must quote it. The second receives the verified summary and reaction.
   Only a single unambiguous contract-to-sales field is passed as a ratio.
   Exact quotation checks do not establish that the interpretation is correct.

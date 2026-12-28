@@ -106,6 +106,8 @@ def test_review_is_explicit_and_single_use_and_preserves_role_and_start_times(tm
         return {'000044': {'status': 'receipt_only', 'open_to_snapshot_bps': 150, 'quoted_spread_bps': 15}}
 
     monkeypatch.setattr(job, 'load_sample', sample)
+    monkeypatch.setattr(job, 'opening_reactions', lambda tape, day, symbols, cutoff: {
+        s: {'status': 'incomplete', 'reason': 'missing_book', 'observed_print_return_bps': 122} for s in symbols})
     models = []
 
     def respond(prompt, *, schema, expected_model, **kwargs):
@@ -124,6 +126,8 @@ def test_review_is_explicit_and_single_use_and_preserves_role_and_start_times(tm
     assert len(models) == 2
     result = json.loads((tmp_path / f'{DAY}-000044-review.json').read_bytes())
     assert result['result']['evidence_quality'] == 'receipt_only'
+    assert result['reaction']['tape']['observed_print_return_bps'] == 122
+    assert result['reaction']['open_to_snapshot_bps'] == 150
     assert result['completed_at'] == now[0].isoformat()
     assert [p['role'] for p in result['calls']] == ['event-summarizer', 'short-event-decider']
 
