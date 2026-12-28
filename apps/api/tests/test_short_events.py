@@ -83,7 +83,8 @@ def test_tampering_with_precommit_is_detected_before_provider_access(tmp_path, s
         job.run('sample', tmp_path, tmp_path, DAY)
 
 
-def test_review_is_explicit_and_single_use_and_preserves_role_and_start_times(tmp_path, sources, monkeypatch):
+@pytest.mark.parametrize('outcome', ['hypothesis', 'unverified', 'expired'])
+def test_review_is_explicit_and_single_use_and_preserves_role_and_start_times(tmp_path, sources, monkeypatch, outcome):
     now, _ = sources
     read = job.read_disclosures
 
@@ -116,11 +117,22 @@ def test_review_is_explicit_and_single_use_and_preserves_role_and_start_times(tm
         if 'quote' in schema['properties']:
             keys.update(quote='계약상대방은 미공개입니다.', qualification='Limited information')
         else:
+            if outcome == 'unverified':
+                raise job.AgentError('mock failure')
+            if outcome == 'expired':
+                now[0] = at(9, 15)
             keys.update(thesis='Demand visibility', countercase='Concentrated exposure')
         return keys, {'input_tokens': 100}, {'model': expected_model}
 
     monkeypatch.setattr(job, 'execute_observed', respond)
-    assert job.run('review', tmp_path, tmp_path, DAY, '000044')['status'] == 'hypothesis'
+    assert job.run('review', tmp_path, tmp_path, DAY, '000044')['status'] == outcome
+    stored = json.loads((tmp_path / f'{DAY}-000044-summary.json').read_bytes())
+    assert stored['summary']['quote'] == '계약상대방은 미공개입니다.'
+    assert stored['completed_at'] == at(9, 6).isoformat()
+    if outcome != 'hypothesis':
+        result = json.loads((tmp_path / f'{DAY}-000044-review.json').read_bytes())
+        assert result['result'] == {'status': outcome, 'advisory_only': True}
+        return
     assert '000044' in sampled
     assert job.run('review', tmp_path, tmp_path, DAY, '000044')['status'] == 'already_attempted'
     assert len(models) == 2

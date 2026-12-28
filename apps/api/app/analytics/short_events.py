@@ -112,8 +112,18 @@ def _review(root, panel, symbol, reaction, now, deadline):
         calls.append({'role': role, 'prompt_digest': digest(prompt), 'usage': usage, 'proof': proof})
         return output
 
+    def retain_summary(summary: dict) -> None:
+        completed = access.now()
+        if not now <= completed < deadline:
+            raise ValueError('expired summary')
+        publish(
+            root / f"{panel['session']}-{symbol}-summary.json",
+            {**claim, **identity, 'completed_at': completed.isoformat(), 'summary': summary,
+             'advisory_only': True, 'call': calls[0]},
+        )
+
     try:
-        result = evaluate(packet, respond)
+        result = evaluate(packet, respond, on_summary=retain_summary)
     except (ValueError, AgentError):
         result = {'status': 'unverified', 'advisory_only': True}
     finished = access.now()

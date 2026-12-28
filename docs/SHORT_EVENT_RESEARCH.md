@@ -52,7 +52,9 @@ for all invocations. Do not launch multiple roots against the same account.
   and require matching session proof. An unsupported or changed model
   identity can leave a review unverified.
   The first role sees an excerpt (up to 3,000 characters)
-  and must quote it. The second receives the verified summary and reaction.
+  and must quote it. The summary is saved separately after the quotation
+  check, before the second role receives it and the reaction. A failed or
+  late second call leaves the summary available for separate evaluation.
   Only a single unambiguous contract-to-sales field is passed as a ratio.
   Exact quotation checks do not establish that the interpretation is correct.
 * The three-session hypothesis includes the entry session and begins only

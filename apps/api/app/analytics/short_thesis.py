@@ -56,7 +56,7 @@ def _ask(role, instructions, payload, choices, explanations, answer):
     return reply
 
 
-def evaluate(packet: dict, answer: Callable) -> dict:
+def evaluate(packet: dict, answer: Callable, *, on_summary: Callable[[dict], None] | None = None) -> dict:
     """The caller supplies an isolated, single-turn responder per role."""
     identity = {k: packet[k] for k in ('session', 'symbol', 'cutoff')}
     base = dict(**identity, advisory_only=True, horizon_sessions=3, status='abstain')
@@ -99,6 +99,8 @@ def evaluate(packet: dict, answer: Callable) -> dict:
     )
     if len(summary['quote'].strip()) < 4 or summary['quote'] not in event['excerpt']:
         raise ValueError('unsupported filing quote')
+    if on_summary is not None:
+        on_summary(summary)
     base.update(summary=summary, evidence_quality=quality)
     if summary['mechanism'] == 'unclear':
         return dict(base, reason='unclear')

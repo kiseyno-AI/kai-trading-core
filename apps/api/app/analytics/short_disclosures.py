@@ -107,15 +107,23 @@ def disclosure_panel(
         created, updated = row['created_at'], row['updated_at']
         if isinstance(created, datetime) and created.utcoffset() is not None and created >= cutoff:
             continue
-        title = row['report_nm']
-        kind = event_kind(title)
         if row['receipt_date'] is None:
             continue
+        # A later sync can change the title, including amendment markers.
+        if (
+            not all(isinstance(t, datetime) and t.utcoffset() is not None for t in (created, updated))
+            or not created <= updated < cutoff
+        ):
+            if day <= row['receipt_date'] <= session:
+                skipped['vintage'] += 1
+                if row['rcept_no'] in clocks:
+                    conflicts.add(clocks[row['rcept_no']]['corp_code'])
+            continue
+        title = row['report_nm']
+        kind = event_kind(title)
         if start <= row['receipt_date'] < day:
             if (kind and not title.startswith('[')
-                    and re.fullmatch(row['receipt_date'].strftime('%Y%m%d') + '[0-9]{6}', row['rcept_no'])
-                    and all(isinstance(t, datetime) and t.utcoffset() is not None for t in (created, updated))
-                    and created <= updated < cutoff):
+                    and re.fullmatch(row['receipt_date'].strftime('%Y%m%d') + '[0-9]{6}', row['rcept_no'])):
                 key = row['corp_code'], row['stock_code'], kind
                 history[key].add((row['receipt_date'], row['rcept_no']))
             continue
@@ -145,11 +153,7 @@ def disclosure_panel(
             skipped['release'] += 1
             continue
         released = source_time(stamp)
-        if (
-            not all(isinstance(t, datetime) and t.utcoffset() is not None for t in (created, updated))
-            or not released <= created <= updated < cutoff
-            or released >= observed
-        ):
+        if released > created or released >= observed:
             conflicts.add(corp)
             skipped['vintage'] += 1
             continue

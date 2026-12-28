@@ -110,9 +110,13 @@ def test_inconsistent_replies_fail_closed(first, second):
 
 def test_snapshot_fade_retains_receipt_only_label_and_signed_invalidation():
     reaction = {'status': 'receipt_only', 'open_to_snapshot_bps': -50, 'quoted_spread_bps': 15, 'gap_bps': -12}
+    reaction.update(halt_status_unverified=True, business_day_unverified=True)
+    prompts: list = []
     result = evaluate(
-        packet(reaction=reaction), responses([], second={'view': 'fade', 'invalidation': 'half_move_extended'})
+        packet(reaction=reaction), responses(prompts, second={'view': 'fade', 'invalidation': 'half_move_extended'})
     )
+    assert prompts[1][1]['reaction']['business_day_unverified'] is True
+    assert prompts[1][1]['reaction']['halt_status_unverified'] is True
     assert result['evidence_quality'] == 'receipt_only'
     assert result['direction'] == 'higher' and result['invalidate_at_bps'] == -75
 

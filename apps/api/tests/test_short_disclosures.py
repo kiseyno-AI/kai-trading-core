@@ -226,3 +226,13 @@ def test_repeat_context_uses_only_known_same_issuer_and_same_channel_originals(t
             'observed': 1, 'last_date': '2026-12-23', 'last_receipt': '20261223000001'}
     panel = disclosure_panel(tmp_path, SESSION, BEFORE, [record()])
     assert panel['symbols']['005930'][0]['prior_same_kind_20'] is None
+
+
+def test_updated_morning_title_cannot_change_an_earlier_review(tmp_path):
+    clocks(tmp_path)
+    morning = record(receipt_date=SESSION, rcept_no='20261228000001', updated_at=BEFORE)
+    ordinary = disclosure_panel(tmp_path, SESSION, BEFORE, [record(), {**morning, 'report_nm': '기타안내'}])
+    corrected = disclosure_panel(tmp_path, SESSION, BEFORE, [record(), {**morning, 'report_nm': '[정정]' + TITLE}])
+    assert ordinary == corrected
+    assert ordinary['status'] == 'partial'
+    assert ordinary['skipped']['vintage'] == 1
