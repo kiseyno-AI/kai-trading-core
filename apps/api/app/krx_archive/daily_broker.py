@@ -18,6 +18,7 @@ from .access import now
 _PAGE_LIMIT = 100
 _HOST = 'https://openapi.koreainvestment.com:9443'
 _APIS = {
+    'intstock-multprice': ('quotations', 'FHKST11300006'),
     'inquire-asking-price-exp-ccn': ('quotations', 'FHKST01010200'),
     'merger-split': ('ksdinfo', 'HHKDB669104C0'),
     'invest-opinion': ('quotations', 'FHKST663300C0'),

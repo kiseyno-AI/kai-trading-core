@@ -89,8 +89,12 @@ See [the independent daily KODEX 200 comparison](KRX_FORWARD_ETF.md) for the for
 The private daily archive retains eligible same-session material filing names
 and downloads up to 20 main documents per session after existing jobs.
 These share the 60-request document budget with distribution lookups.
-The sample is deterministic by receipt hash. Amendments retain separate
-receipt numbers. The text export checks the receipt and document digest,
+When more than 20 receipts qualify, the first ten slots follow receipt hash
+order across all eligible filings. The next ten prefer original filings
+with only one eligible receipt for that issuer. Ties and unused slots follow
+the same hash order. This second group is selective and must not be used to
+estimate the prevalence of events. Amendments retain separate receipt numbers.
+The text export checks the receipt and document digest,
 then uses the later of the observation and the end of the displayed minute.
 It exposes the 8-digit issuer code to prevent guessing a listed symbol.
 A missing document does not mean the issuer made no disclosure.
