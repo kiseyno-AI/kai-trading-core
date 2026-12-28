@@ -46,6 +46,11 @@ from app.agent_context.financial_context import (
     financial_context_guidance,
     without_financial_context,
 )
+from app.agent_context.market_analyst_context import (
+    load_market_analyst_context,
+    market_analyst_guidance,
+    without_market_analyst,
+)
 from app.agent_context.feedback_failure_service import agent_context_feedback_failure_service
 from app.agent_context.feedback_failure_taxonomy import (
     FeedbackFailureKind,
@@ -2316,6 +2321,7 @@ class OpenClawAgentClient:
         return (
             f"Role: {spec.role}\n"
             f"Instruction: {spec.instruction}\n"
+            f"{market_analyst_guidance(spec.role, [payload])}"
             f"{financial_context_guidance(spec.role, [payload])}"
             f"{build_contract_prompt_suffix(role=spec.role)}\n\n"
             f"Payload:\n{json.dumps(payload, ensure_ascii=False)}"
@@ -2504,6 +2510,7 @@ class OpenClawAgentClient:
                     restore_financial_evidence(row, original, nested=decider)
             return rows
 
+        analyst_guidance = market_analyst_guidance(spec.role, batch_items)
         financial_guidance = financial_context_guidance(spec.role, batch_items)
         # Compress the example before reducing evidence when adding optional context.
         example_separators = (',', ':') if financial_guidance else None
@@ -2529,6 +2536,7 @@ class OpenClawAgentClient:
             f"Request marker: {request_marker}\n"
             f"Role: {spec.role}\n"
             f"Instruction: {spec.instruction}\n"
+            f"{analyst_guidance}"
             f"{financial_guidance}"
             f"Assigned symbols (exact authoritative strings): {assigned_symbols_json}\n"
             "Analyze each assigned symbol directly using only the supplied payload.\n"
@@ -2572,6 +2580,7 @@ class OpenClawAgentClient:
             f"Request marker: {request_marker}\n"
             f"Role: {spec.role}\n"
             f"Instruction: {spec.instruction}\n"
+            f"{analyst_guidance}"
             f"{financial_guidance}"
             f"Assigned symbols (exact authoritative strings): {assigned_symbols_json}\n"
             "Analyze every assigned symbol directly and return one aggregated JSON object.\n"
@@ -2596,6 +2605,11 @@ class OpenClawAgentClient:
         compact_message = compact_header + json.dumps(compressed_items, ensure_ascii=False, separators=(',', ':'))
         if len(compact_message) <= max_chars:
             return compact_message
+        if analyst_guidance:
+            return self._build_batch_message(
+                spec=spec, market_date=market_date, request_marker=request_marker,
+                batch_items=[without_market_analyst(item) for item in batch_items],
+            )
         if financial_guidance:
             # Never trade an existing decision input or an assigned symbol for optional financial context.
             return self._build_batch_message(
@@ -2840,6 +2854,7 @@ class OpenClawAgentClient:
             f"Read and follow /Users/shawn/.openclaw/agents/{spec.agent_name}/agent/SUBAGENT_WORKER.md exactly.\n"
             f"Role: {spec.role}\n"
             f"Instruction: {spec.instruction}\n"
+            f"{market_analyst_guidance(spec.role, [task_payload])}"
             f"{financial_context_guidance(spec.role, [task_payload])}"
             "You are a leaf worker, not a conversational assistant.\n"
             "Analyze exactly one assigned symbol. Do not spawn children.\n"
@@ -4175,10 +4190,11 @@ class AgentFeedbackOrchestrator:
             refreshed_policy_context = refreshed_policy_by_role.get(decision_role, {})
             dispatched_policy = source_item.get('signal_decider_policy')
             refreshed_policy_context = dict(refreshed_policy_context)
-            # Freeze optional advice at dispatch. A later disclosure must not revoke an earlier request.
-            refreshed_policy_context.pop('financial_context', None)
-            if isinstance(dispatched_policy, dict) and isinstance(dispatched_policy.get('financial_context'), dict):
-                refreshed_policy_context['financial_context'] = dispatched_policy['financial_context']
+            # Freeze optional advice at dispatch, including absence on legacy requests.
+            for key in ('financial_context', 'market_analyst'):
+                refreshed_policy_context.pop(key, None)
+                if isinstance(dispatched_policy, dict) and isinstance(dispatched_policy.get(key), dict):
+                    refreshed_policy_context[key] = dispatched_policy[key]
             refreshed_policy_context.pop('entry_pattern_policy', None)
             if isinstance(dispatched_policy, dict) and 'entry_pattern_policy' in dispatched_policy:
                 # Bind new planning evidence without retroactively changing legacy requests.
@@ -5265,6 +5281,13 @@ class AgentFeedbackOrchestrator:
                     expected_weekly_policy_binding
                 ),
             )
+            active_signal_decider_policy = dict(active_signal_decider_policy or {})
+            active_signal_decider_policy.pop('market_analyst', None)
+            analyst = load_market_analyst_context(
+                market_date=market_date, knowledge_cutoff_at=source_knowledge_cutoff_at,
+            )
+            if analyst:
+                active_signal_decider_policy['market_analyst'] = analyst
             financial_contexts = build_financial_contexts(
                 symbol_context_items, market_date=market_date, knowledge_cutoff_at=source_knowledge_cutoff_at,
             )
