@@ -4685,6 +4685,7 @@ def _proven_followup_recovery_symbols(
     if split_suffix and (tuple(stage_ids) != AUTO_NUMERIC_FOLLOWUP_STAGE_ORDER or set(stages) != set(stage_ids)):
         return []
     proven = set(symbols)
+    preferred: set[str] = set()
     for stage_id in stage_ids:
         stage = stages.get(stage_id)
         if not isinstance(stage, Mapping):
@@ -4692,10 +4693,16 @@ def _proven_followup_recovery_symbols(
         if split_suffix and stage_id in ('macro_context_refresh', 'intraday_snapshots'):
             # These two publish session-level outcomes, not symbol partitions.
             receipt = stage.get('result') or _stage_result_summary(stage)
-            if (
-                not isinstance(receipt, Mapping) or receipt.get('market_date') != market_date
-                or not daily_pipeline_outcome_is_satisfied(stage)
-            ):
+            if not isinstance(receipt, Mapping) or not daily_pipeline_outcome_is_satisfied(stage):
+                return []
+            receipt_date = receipt.get('market_date')
+            if stage_id == 'macro_context_refresh' and isinstance(receipt.get('context'), Mapping):
+                context_day = receipt['context'].get('as_of_date')
+                if context_day is not None and context_day != market_date:
+                    return []
+                if receipt_date is None:
+                    receipt_date = context_day
+            if receipt_date != market_date or receipt.get('stage', stage_id) != stage_id:
                 return []
             continue
         result = _followup_exact_result_authority(stage_id=stage_id, stage=stage)
@@ -4714,12 +4721,24 @@ def _proven_followup_recovery_symbols(
         if partition is None:
             return []
         if split_suffix:
-            # Each receipt must account for the full roster, including terminal exemptions.
+            # DART-dependent factors alone omit verified preferred shares.
+            # Their atomic publication hash above still covers the whole roster.
+            expected = proven
+            if stage_id in FACTOR_FOLLOWUP_STAGE_ORDER and stage_id not in NON_DART_FACTOR_FOLLOWUP_STAGE_IDS:
+                expected = proven - preferred
             if (
-                set(partition['selected_stock_codes']) != proven or partition['retry_debt_stock_codes']
+                set(partition['selected_stock_codes']) != expected or partition['retry_debt_stock_codes']
                 or not daily_pipeline_outcome_is_satisfied(stage)
             ):
                 return []
+            terminal = set(partition['terminal_not_applicable_stock_codes'])
+            if stage_id == 'fundamentals_daily_refresh':
+                claim = result.get('preferred_not_applicable_stock_codes', [])
+                if not isinstance(claim, list) or claim != _dedupe_symbol_codes(claim) or not set(claim) <= terminal:
+                    return []
+                preferred = set(claim)
+            elif stage_id == 'piotroski_filter':
+                preferred.intersection_update(terminal)
             continue
         admission = (
             _validated_followup_admission_partition({

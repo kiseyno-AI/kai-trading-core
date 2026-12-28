@@ -331,3 +331,43 @@ def test_stage_service_records_source_only_for_the_fenced_exact_suffix(split, po
     with pytest.raises(ValueError, match='fenced numeric suffix'):
         isolated.run(**{**args, 'provider_admission_fence_owned': False})
     state.start_run.assert_called_once()
+
+
+def test_preferred_exemption_requires_both_receipts_and_only_covers_dart_factors():
+    published = numeric_result()
+    stages = published['stages']
+    supported = CODES[:2]
+    for stage in SUFFIX:
+        if stage in backfill.NON_DART_FACTOR_FOLLOWUP_STAGE_IDS or stage not in (
+            'fundamentals_daily_refresh', 'piotroski_filter', *backfill.FACTOR_FOLLOWUP_STAGE_ORDER,
+        ):
+            continue
+        result = stages[stage]['result']
+        is_factor = stage in backfill.FACTOR_FOLLOWUP_STAGE_ORDER
+        result.update(build_exact_symbol_scope_outcome(
+            manifest_version=result['scope_outcome_manifest_version'],
+            selected_symbols=supported if is_factor else CODES, successful_symbols=supported,
+            terminal_not_applicable_symbols=[] if is_factor else CODES[2:], retry_debt_symbols=[],
+        ))
+        result['scope_finalization'].update(successful_membership_sha256=market_membership_sha256(supported),
+                                            successful_symbol_count=2)
+    dart = stages['fundamentals_daily_refresh']['result']
+    dart['preferred_not_applicable_stock_codes'] = CODES[2:]
+    args = {'stages': stages, 'stage_ids': SUFFIX, 'market_date': DAY, 'symbols': CODES, 'split_suffix': True}
+    assert backfill._proven_followup_recovery_symbols(**args) == CODES
+    dart['preferred_not_applicable_stock_codes'] = []
+    assert not backfill._proven_followup_recovery_symbols(**args)
+    dart['preferred_not_applicable_stock_codes'] = CODES[2:]
+    stages['piotroski_filter'] = numeric_result()['stages']['piotroski_filter']
+    assert not backfill._proven_followup_recovery_symbols(**args)
+
+
+def test_macro_uses_its_context_date_when_same_evening_refresh_has_no_market_date():
+    stages = numeric_result()['stages']
+    stages['macro_context_refresh']['result'] = {
+        'status': 'completed', 'context': {'as_of_date': DAY}, 'fetched_at': DAY + 'T12:00:00Z',
+    }
+    args = {'stages': stages, 'stage_ids': SUFFIX, 'market_date': DAY, 'symbols': CODES, 'split_suffix': True}
+    assert backfill._proven_followup_recovery_symbols(**args) == CODES
+    stages['macro_context_refresh']['result']['context']['as_of_date'] = '2026-12-24'
+    assert not backfill._proven_followup_recovery_symbols(**args)
