@@ -428,7 +428,12 @@ the exact failed and inherited sets, the saved publication chain and current
 category coverage. Missing or conflicting receipts keep recovery blocked.
 The original admission receipt stays unchanged. A completed numeric recovery
 identifies its own pipeline in `downstream_recovery_pipeline_run_id`.
-This does not certify any agent result or next-open plan.
+Only the linked numeric run with the recorded baseline ID and roster digest
+can resolve this debt. This does not certify any agent result or next-open
+plan. If any later publication fails, retain the successful receipts. Use the
+existing stage-specific retry manifest for the affected symbols. If there is
+no validated manifest, leave the debt open and inspect that stage rather
+than relaunching the entire suffix.
 
 `EOD_AUTO_PYKRX_EXPIRED_CURRENT_ONLY_ADMISSION_ENABLED` defaults to `false` and
 requires product approval before enablement. When enabled, only the live

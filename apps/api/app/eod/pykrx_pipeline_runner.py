@@ -190,6 +190,9 @@ AUTO_DAILY_FOLLOWUP_STAGE_ORDER: tuple[str, ...] = (
     'signal_decider',
     'next_open_execution_plan',
 )
+AUTO_NUMERIC_FOLLOWUP_STAGE_ORDER = tuple(
+    stage for stage in AUTO_DAILY_FOLLOWUP_STAGE_ORDER if stage in AUTO_NUMERIC_RECOVERY_STAGES
+)
 AUTO_DAILY_TRACKED_STAGE_ORDER: tuple[str, ...] = (
     'price_collection',
     'pykrx_enrichment',

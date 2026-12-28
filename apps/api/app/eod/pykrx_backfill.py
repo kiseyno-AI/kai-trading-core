@@ -112,6 +112,7 @@ from app.eod.pykrx_pipeline_runner import (
     _build_pykrx_enrichment_symbol_scope_outcome,
     AUTO_DAILY_FOLLOWUP_STAGE_ORDER,
     AUTO_DAILY_TRACKED_STAGE_ORDER,
+    AUTO_NUMERIC_FOLLOWUP_STAGE_ORDER,
     AUTO_NUMERIC_RECOVERY_STAGES,
     FACTOR_FOLLOWUP_STAGE_DEPENDENCIES,
     FACTOR_FOLLOWUP_STAGE_ORDER,
@@ -4646,9 +4647,6 @@ def _resolve_followup_recovery_stages(
     ]
 
 
-_NUMERIC_SUFFIX = [s for s in AUTO_DAILY_FOLLOWUP_STAGE_ORDER if s in AUTO_NUMERIC_RECOVERY_STAGES]
-
-
 def _linked_split_suffix(
     pipeline: Any, eod: Mapping[str, Any], *, market_date: str, symbols: Sequence[str],
 ) -> bool:
@@ -4663,7 +4661,11 @@ def _linked_split_suffix(
     return bool(
         pipeline.get('market_date') == market_date == eod.get('trade_date')
         and meta.get('reused_eod_collection_run_id') == eod.get('id')
-        and meta.get('resolved_stages') == _NUMERIC_SUFFIX
+        and meta.get('resolved_stages') == list(AUTO_NUMERIC_FOLLOWUP_STAGE_ORDER)
+        and isinstance(original.get('retry'), Mapping)
+        and type(meta.get('verified_split_price_baseline_id')) is int
+        and meta.get('verified_split_price_baseline_id') == original['retry'].get('baseline_run_id')
+        and meta.get('split_price_membership_sha256') == market_membership_sha256(symbols)
         and meta.get('symbols') == sorted(symbols)
         and original.get('inherited_downstream_retry_symbols')
         and original.get('downstream_retry_resume_from_stage') == 'pykrx_enrichment'
@@ -4680,7 +4682,7 @@ def _proven_followup_recovery_symbols(
 ) -> list[str]:
     """A requested scope is not evidence that its rows were repaired."""
 
-    if split_suffix and (list(stage_ids) != _NUMERIC_SUFFIX or set(stages) != set(stage_ids)):
+    if split_suffix and (tuple(stage_ids) != AUTO_NUMERIC_FOLLOWUP_STAGE_ORDER or set(stages) != set(stage_ids)):
         return []
     proven = set(symbols)
     for stage_id in stage_ids:
@@ -4712,12 +4714,9 @@ def _proven_followup_recovery_symbols(
         if partition is None:
             return []
         if split_suffix:
-            # The debt is the original price admission. Require the complete first
-            # DART publication, plus finalized receipts for every applicable subset.
-            selected_set = set(partition['selected_stock_codes'])
+            # Each receipt must account for the full roster, including terminal exemptions.
             if (
-                not selected_set or not selected_set <= proven or partition['retry_debt_stock_codes']
-                or (stage_id == 'fundamentals_daily_refresh' and selected_set != proven)
+                set(partition['selected_stock_codes']) != proven or partition['retry_debt_stock_codes']
                 or not daily_pipeline_outcome_is_satisfied(stage)
             ):
                 return []
@@ -5544,7 +5543,7 @@ def _verified_split_numeric_scope(
     An incomplete price set cannot define the positive-volume flow universe.
     The original admission manifest must remain immutable, including its debt.
     """
-    if list(stages) != _NUMERIC_SUFFIX or not isinstance(child.get('run_metadata'), Mapping):
+    if tuple(stages) != AUTO_NUMERIC_FOLLOWUP_STAGE_ORDER or not isinstance(child.get('run_metadata'), Mapping):
         return []
     try:
         meta = child['run_metadata']
@@ -5575,7 +5574,7 @@ def _verified_split_numeric_scope(
                 or row['market_date'] != market_date or row['source_run_ids']['eod_run_id'] != child['id']
             ):
                 return []
-            if stage not in _NUMERIC_SUFFIX and not (
+            if stage not in AUTO_NUMERIC_FOLLOWUP_STAGE_ORDER and not (
                 row['status'] == 'completed' and row['failed'] == 0
                 and row['processed'] == row['succeeded'] == row['total'] > 0
             ):
@@ -9634,7 +9633,8 @@ class PykrxBackfillService:
                 latest_eod_metadata=latest_eod_metadata,
             )
         if (
-            numeric_only and stage_debt_request is None and not price_retry_symbols
+            numeric_only and provider_admission_fence_owned
+            and stage_debt_request is None and not price_retry_symbols
             and dart_recovery_scope.get('reason') == 'dart_recovery_exact_manifest_unavailable'
         ):
             first_scope = _verified_split_numeric_scope(
@@ -10950,6 +10950,8 @@ class PykrxBackfillService:
                     'resume_from_stage': incomplete_stages[0],
                 }
                 return result
+        if dart_recovery_scope.get('source') == 'verified_split_prices':
+            recovery_kwargs['verified_split_price_baseline_id'] = latest_eod_metadata['retry']['baseline_run_id']
         if numeric_only and (
             not recovery_stages or not AUTO_NUMERIC_RECOVERY_STAGES.issuperset(recovery_stages)
         ):

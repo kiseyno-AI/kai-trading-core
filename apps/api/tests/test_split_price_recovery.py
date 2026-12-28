@@ -5,7 +5,10 @@ import pytest
 
 from app.eod import pykrx_backfill as backfill
 from app.eod.daily_pipeline_stages import daily_pipeline_stage_service
-from app.eod.market_membership import build_market_membership_snapshot
+from app.eod.market_membership import (
+    build_market_membership_snapshot,
+    market_membership_sha256,
+)
 from app.eod.pykrx_enrichment_gate import (
     REQUIRED_EXEC_DECIDER_PYKRX_ENRICHMENT_CATEGORIES,
 )
@@ -115,7 +118,7 @@ def split(monkeypatch):
 def resume(child, *, point_in_time=True):
     return backfill.PykrxBackfillService()._resume_auto_daily_followups_if_due(
         market_date=DAY, latest_available_trade_date=DAY, latest_eod_run=child, markets=('KOSPI',),
-        point_in_time_recovery=point_in_time, numeric_only=True,
+        point_in_time_recovery=point_in_time, numeric_only=True, provider_admission_fence_owned=True,
     )
 
 
@@ -125,6 +128,7 @@ def test_recheck_stored_union_before_first_numeric_dart_dispatch(split):
         resume(child)
     proof.assert_called_once_with(market_date=DAY, positive_volume=set(CODES[1:]), owners={'000001': 7, '000002': 8, '000003': 8})
     kwargs = run.call_args.kwargs
+    assert kwargs['verified_split_price_baseline_id'] == 7
     assert kwargs['stages'] == SUFFIX
     assert kwargs['symbols'] == kwargs['exact_membership_symbols'] == CODES
     assert kwargs['recovery_parent_scope_outcome']['successful_stock_codes'] == CODES
@@ -139,9 +143,11 @@ def test_same_evening_uses_only_exact_numeric_suffix_and_preserves_debt(split):
     with pytest.raises(StopIteration):
         resume(child, point_in_time=False)
     kwargs = run.call_args.kwargs
+    assert kwargs['verified_split_price_baseline_id'] == 7
     assert kwargs['stages'] == SUFFIX
     assert kwargs['symbols'] == CODES
     assert 'exact_membership_symbols' not in kwargs
+    assert 'recovery_parent_scope_outcome' not in kwargs
     assert child['run_metadata']['followup_admission_scope_outcome']['retry_debt_stock_codes'] == CODES
 
 
@@ -193,7 +199,6 @@ def test_no_expansion_when_split_proof_is_ambiguous(split, fault):
 
 
 def numeric_result():
-    from app.eod.market_membership import market_membership_sha256
     from app.eod.scope_outcomes import STAGE_EXACT_SCOPE_OUTCOME_MANIFEST_VERSIONS
 
     stages = {}
@@ -219,7 +224,10 @@ def numeric_result():
         'pipeline_run_id': 93, 'status': 'completed', 'market_date': DAY, 'resolved_stages': SUFFIX,
         'pipeline_run': {
             'id': 93, 'market_date': DAY, 'trigger': backfill.AUTO_FOLLOWUP_RECOVERY_TRIGGER,
-            'run_metadata': {'reused_eod_collection_run_id': 8, 'symbols': CODES, 'resolved_stages': SUFFIX},
+            'run_metadata': {
+                'reused_eod_collection_run_id': 8, 'symbols': CODES, 'resolved_stages': SUFFIX,
+                'verified_split_price_baseline_id': 7, 'split_price_membership_sha256': market_membership_sha256(CODES),
+            },
         },
         'stages': stages,
     }
@@ -266,6 +274,10 @@ def test_numeric_restart_requires_linked_eod_and_does_not_waive_market_stage_evi
     published = numeric_result()
     pipeline = published['pipeline_run']
     assert backfill._linked_split_suffix(pipeline, child, market_date=DAY, symbols=CODES)
+    for key in ('verified_split_price_baseline_id', 'split_price_membership_sha256'):
+        value = pipeline['run_metadata'].pop(key)
+        assert not backfill._linked_split_suffix(pipeline, child, market_date=DAY, symbols=CODES)
+        pipeline['run_metadata'][key] = value
     pipeline['run_metadata']['reused_eod_collection_run_id'] = 7
     assert not backfill._linked_split_suffix(pipeline, child, market_date=DAY, symbols=CODES)
     args = {'stages': published['stages'], 'stage_ids': SUFFIX, 'market_date': DAY, 'symbols': CODES}
@@ -273,3 +285,49 @@ def test_numeric_restart_requires_linked_eod_and_does_not_waive_market_stage_evi
     assert not backfill._proven_followup_recovery_symbols(**args)
     published['stages']['intraday_snapshots']['result']['market_date'] = '2026-12-24'
     assert not backfill._proven_followup_recovery_symbols(**args, split_suffix=True)
+
+
+def test_cannot_admit_an_arbitrary_subset_even_with_full_publication_hash():
+    published = numeric_result()
+    value = published['stages']['value_factors']['result']
+    value.update(build_exact_symbol_scope_outcome(
+        manifest_version='factor_scope_outcomes_v1', selected_symbols=CODES[1:],
+        successful_symbols=CODES[1:], retry_debt_symbols=[],
+    ))
+    value['scope_finalization'].update(successful_membership_sha256=market_membership_sha256(CODES[1:]),
+                                       successful_symbol_count=2)
+    assert not backfill._proven_followup_recovery_symbols(
+        stages=published['stages'], stage_ids=SUFFIX, market_date=DAY, symbols=CODES, split_suffix=True,
+    )
+
+
+def test_split_retry_requires_the_numeric_provider_fence(split):
+    _, child, _, _, proof, run = split
+    backfill.PykrxBackfillService()._resume_auto_daily_followups_if_due(
+        market_date=DAY, latest_available_trade_date=DAY, latest_eod_run=child, markets=('KOSPI',),
+        numeric_only=True, provider_admission_fence_owned=False,
+    )
+    proof.assert_not_called()
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize('point_in_time', [True, False])
+def test_stage_service_records_source_only_for_the_fenced_exact_suffix(split, point_in_time, monkeypatch):
+    from app.eod import daily_pipeline_stages
+
+    _, child, _, _, _, run = split
+    with pytest.raises(StopIteration):
+        resume(child, point_in_time=point_in_time)
+    args = run.call_args.kwargs
+    state = Mock()
+    state.start_run.side_effect = StopIteration
+    isolated = daily_pipeline_stages.DailyPipelineStageService(run_state_service=state)
+    monkeypatch.setattr(daily_pipeline_stages, 'resolve_point_in_time_recovery', lambda **kw: point_in_time)
+    with pytest.raises(StopIteration):
+        isolated.run(**args)
+    saved = state.start_run.call_args.kwargs['run_metadata']
+    assert saved['verified_split_price_baseline_id'] == 7
+    assert saved['split_price_membership_sha256'] == market_membership_sha256(CODES)
+    with pytest.raises(ValueError, match='fenced numeric suffix'):
+        isolated.run(**{**args, 'provider_admission_fence_owned': False})
+    state.start_run.assert_called_once()
