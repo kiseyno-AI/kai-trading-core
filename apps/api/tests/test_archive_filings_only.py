@@ -159,3 +159,15 @@ def test_missing_document_credentials_never_claim_completed_fallback(archive, mo
     with pytest.raises(ValueError, match='document access'):
         daily.main([*args, '--filings-only'])
     assert not calls and not (root / DAY).exists()
+
+
+def test_explicit_fallback_never_downgrades_a_completed_archive(archive, capsys):
+    _, root, args, calls = archive
+    folder = root / DAY
+    folder.mkdir()
+    journal = folder / 'status.json'
+    original = json.dumps({'status': 'completed', 'session': DAY, 'completed': 10}).encode()
+    journal.write_bytes(original)
+    assert daily.main([*args, '--filings-only']) == 0
+    assert json.loads(capsys.readouterr().out)['status'] == 'full_archive_exists'
+    assert journal.read_bytes() == original and calls == []

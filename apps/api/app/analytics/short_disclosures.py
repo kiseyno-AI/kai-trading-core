@@ -18,6 +18,11 @@ from app.krx_archive.times import source_time
 from app.market.symbol_codes import is_canonical_krx_short_code
 
 
+def verified_issuer(event: dict) -> str | None:
+    code = event.get('corp_code')
+    return code if isinstance(code, str) and re.fullmatch('[0-9]{8}', code) else None
+
+
 def _clock(folder: Path, day: date, cutoff: datetime) -> tuple[datetime, dict]:
     receipt = strict_json(_read(folder / 'receipt.json', 65536))
     captured = source_time(receipt['observed_at'])

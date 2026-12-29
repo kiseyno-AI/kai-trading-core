@@ -21,7 +21,7 @@ from app.agent_cli.runner import (
 from app.agent_cli.shadow import digest, publish
 from app.analytics import preopen_news
 from app.analytics.naver_evidence import read_news
-from app.analytics.short_disclosures import disclosure_panel
+from app.analytics.short_disclosures import disclosure_panel, verified_issuer
 from app.analytics.short_reaction import opening_reactions
 from app.analytics.short_sample import capture_sample, load_sample
 from app.analytics.short_thesis import evaluate
@@ -82,8 +82,8 @@ def _stored_news(symbols, cutoff):
 
 def _add_context(panel, archive, root):
     cutoff = source_time(panel['cutoff'])
-    issuers = {s: panel['symbols'][s][0]['corp_code'] for s in panel['sample']}
-    errors = []
+    issuers = {s: code for s in panel['sample'] if (code := verified_issuer(panel['symbols'][s][0]))}
+    errors = [] if len(issuers) == len(panel['sample']) else ['missing_issuer']
     try:
         news = _stored_news(set(issuers), cutoff) if issuers else {}
     except SQLAlchemyError:
@@ -106,7 +106,7 @@ def _add_context(panel, archive, root):
             filings[symbol] = checked
     eligible = preopen_news.originals(panel).keys()
     panel.update(news=news, fundamentals=filings, coverage={
-        'sample_size': len(issuers), 'news_symbols': len(news), 'statements': len(filings),
+        'sample_size': len(panel['sample']), 'news_symbols': len(news), 'statements': len(filings),
         'estimate_revisions': sum('estimate_revision' not in r['missing'] for r in filings.values()),
         'original_documents': len(eligible), 'short_news_candidates': len(eligible & news.keys()),
         'signal_candidates': len(eligible & filings.keys()),

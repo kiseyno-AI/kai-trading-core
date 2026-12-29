@@ -81,7 +81,9 @@ of both strategies. No linked article or original news body is fetched.
   One reservation per root and session covers up to 10 names in fixed sample
   order. The existing client allows at most two HTTP attempts per name.
   Queries run sequentially with one second between names. A provider failure
-  ends the batch. A later freeze checks the exact event and observation time.
+  ends the batch. An interrupted process may leave only its reservation.
+  This still consumes the search allowance and does not block the baseline.
+  A later freeze checks the exact event and observation time.
 * Freeze the context more than 90 seconds after preparation. For each of the
   same 30 or fewer issuers, scan at most 256 recent stored associations.
   Retain up to three distinct titles and brief descriptions from 72 hours.
@@ -99,6 +101,8 @@ of both strategies. No linked article or original news body is fetched.
   sample. A revision requires comparable observations for the same issuer,
   fiscal year, consolidation, source and unit with a positive base. A missing
   estimate, unavailable amount or inapplicable ratio stays unknown.
+  The nearest available forecast year can differ from the reported period.
+  Never subtract quarterly or year-to-date results from the annual forecast.
 
 ## Comparing the two research roles
 
@@ -132,4 +136,5 @@ next-open plan. It shares the existing lock, receipt store, market exclusions,
 retry state and request budgets. It captures the release list and up to 20
 eligible material documents. It cannot recreate an earlier observation,
 repair a missing Core disclosure row or mark the daily process complete.
+It requires a DART key and leaves an existing completed archive untouched.
 Normal collection still requires a completed plan. No command installs a job.

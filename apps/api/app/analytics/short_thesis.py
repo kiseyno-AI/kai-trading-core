@@ -6,6 +6,7 @@ from collections.abc import Callable
 
 from app.agent_cli.shadow import digest
 from app.analytics.naver_evidence import safe_news
+from app.analytics.short_disclosures import verified_issuer
 from app.krx_archive.times import source_time
 
 _MECHANISMS = {
@@ -50,7 +51,9 @@ _SIGNAL_DECIDER = """Assess whether the stock will outperform or underperform KO
 over 20 KRX sessions including this one. Base the thesis on incremental value per share and
 how long it takes to materialize. Distinguish operating improvements from working capital or
 dilution. A dated sample estimate is not market consensus. Only an explicit revision compares
-expectations. A null revision cannot establish a surprise. Address the specific limitation
+expectations. A null revision cannot establish a surprise. The nearest annual forecast may
+be for a different year, scope or duration from the filing. Never compute a surprise or growth
+by subtracting the filing from the estimate. Address the specific limitation
 in the summary. Give a distinct countercase. An opening move is weak context only and cannot
 establish prior pricing, execution, or a forecast. Receipt-only observations may be stale or
 halted. Abstain when there is no incremental, testable effect. A material amendment or withdrawal
@@ -112,6 +115,8 @@ def evaluate(
         'excerpt', 'document_sha256', 'known_at', 'displayed_minute_kst', 'prior_same_kind_20', 'truncated',
     )
     event = {k: events[0][k] for k in event_fields if k in events[0]}
+    if not verified_issuer(event):
+        return dict(base, reason='missing_issuer')
     if event['basis'] != 'document':
         return dict(base, reason='title_only')
     observation_fields = (

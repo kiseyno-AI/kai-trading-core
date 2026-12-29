@@ -253,3 +253,27 @@ def test_search_cost_and_failure_isolation(tmp_path, monkeypatch, fail, expected
     assert result['queries'] == len(calls) == expected
     assert delays == [1] * (expected - 1)
     assert all(b'untrusted upstream' not in f.read_bytes() for f in tmp_path.iterdir())
+
+
+def test_missing_issuer_excludes_only_that_event_before_calls(tmp_path, monkeypatch):
+    event = EVENT.copy()
+    del event['corp_code']
+    panel = {
+        'symbols': {CODE: [event], '000660': [EVENT]},
+        'sample': [CODE, '000660'],
+        'session': str(DAY),
+        'cutoff': packet()['cutoff'],
+    }
+
+    def checked(symbols, cutoff):
+        assert symbols == {'000660'}
+        return {}
+
+    monkeypatch.setattr(job, '_stored_news', checked)
+    job._add_context(panel, tmp_path, tmp_path)
+    assert panel['coverage']['sample_size'] == 2
+    assert panel['coverage']['original_documents'] == 1
+    assert panel['coverage']['errors'] == ['missing_issuer']
+    for strategy in ('short', 'signal'):
+        result = evaluate(packet(events=[event]), lambda *_: pytest.fail('model called'), strategy=strategy)
+        assert result['reason'] == 'missing_issuer'

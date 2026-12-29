@@ -1605,6 +1605,12 @@ under a separate OS schedule. It consumes the terminal live-progress snapshot
 and writes to private research storage. A partial research receipt needs
 source-level inspection and cannot change daily completion, plans or orders.
 
+If Core is idle after a blocked or failed plan, the optional
+[filings-only command](docs/SHORT_EVENT_RESEARCH.md#independent-filing-capture-on-a-blocked-evening)
+uses the same DART budget and requires a private DART key. Check the returned
+scope. A completed full archive is left intact. This command does not repair
+production rows or initiate an agent review.
+
 For delayed [FSC research snapshots](docs/KRX_RESEARCH_ARCHIVE.md#optional-financial-services-commission-data),
 add the separate private key file with `--fsc-credentials`. Store the decoded
 portal key. HTTPX encodes the query parameter once. Check source_day,

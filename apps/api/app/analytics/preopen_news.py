@@ -9,6 +9,7 @@ from datetime import timedelta
 from app.agent_cli.runner import strict_json
 from app.agent_cli.shadow import digest, publish
 from app.analytics.naver_evidence import _LAG, _append, _evidence, safe_news
+from app.analytics.short_disclosures import verified_issuer
 from app.external_news.provider import NAVER_NEWS_BASE_URL, NaverNewsSearchProvider
 from app.krx_archive import access
 from app.krx_archive.text_documents import _read
@@ -20,6 +21,7 @@ def originals(panel):
         s: panel['symbols'][s][0]
         for s in panel['sample']
         if len(panel['symbols'][s]) == 1
+        and verified_issuer(panel['symbols'][s][0])
         and panel['symbols'][s][0]['basis'] == 'document'
         and not panel['symbols'][s][0]['correction']
     }

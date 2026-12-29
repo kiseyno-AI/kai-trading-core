@@ -103,6 +103,8 @@ def run(live: Path, root: Path, jobs, *, filings_only: bool = False) -> dict:
         folder.mkdir(mode=0o700, exist_ok=True)
         journal = folder / 'status.json'
         old = json.loads(journal.read_bytes()) if journal.exists() else {}
+        if filings_only and old.get('session') == str(day) and old.get('status') == 'completed':
+            return {'scope': 'filings_only', 'status': 'full_archive_exists', 'session': str(day)}
         failures = old.get('failures', {}).copy()
         completed = 0
         deferred = False
