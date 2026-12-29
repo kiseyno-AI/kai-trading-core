@@ -25,10 +25,13 @@ def _next(day):
     return xkrx().next_session(day).date()
 
 
-def _load(path, seed_sha):
+def _load(path, seed_sha, *, benchmarks_only=False):
+    selected = accounts()
+    if benchmarks_only:
+        selected = {k: selected[k] for k in ("hold", "hold5", "hold20")}
     if path.exists():
         book = json.loads(path.read_bytes())
-        if book['version'] != 1 or book['seed'] != seed_sha:
+        if book['version'] != 1 or book['seed'] != seed_sha or set(book['accounts']) != set(selected):
             raise ValueError('incompatible ledger')
         return book
     raw = path.with_name('seed.json').read_bytes()
@@ -37,7 +40,7 @@ def _load(path, seed_sha):
     seed = json.loads(raw)
     if not isinstance(seed, dict) or set(seed) != {'last', 'stocks', 'index', 'returns', 'history'}:
         raise ValueError('invalid seed fields')
-    return {**seed, 'version': 1, 'seed': seed_sha, 'accounts': accounts(), 'records': []}
+    return {**seed, 'version': 1, 'seed': seed_sha, 'accounts': selected, 'records': []}
 
 
 def _reserve(path, stamp):
@@ -93,6 +96,8 @@ def _publish(root, book):
         'as_of': book['last'], 'next': book['next'], 'timely': book['timely'],
         'signals': book['signals'], 'excluded': book['excluded'], 'accounts': latest, 'daily': rows,
     })
+    if 'breadth20' not in book['accounts']:
+        return
     lines = ['# KODEX 200 독립 가상계좌', '',
              f"종가 기준일 {book['last']} · 평가 {len(rows)}거래일 · 다음 시가 {book['next']}",
              '분할 계좌의 비중은 그날 교체할 한 묶음에만 적용한다. 분배금과 현금 이자는 제외했다.', '']
@@ -115,13 +120,13 @@ def _publish(root, book):
     temp.replace(root / 'latest.md')
 
 
-def run(root: Path, live: Path, archive: Path, seed_sha: str) -> str:
+def run(root: Path, live: Path, archive: Path, seed_sha: str, *, benchmarks_only=False) -> str:
     path = root / 'ledger.json'
     with checkpoint_file_lock(path) as acquired:
         if not acquired:
             return 'busy'
         stamp = now()
-        book = _load(path, seed_sha)
+        book = _load(path, seed_sha, benchmarks_only=benchmarks_only)
         day = _next(book['last'])
         if day > stamp.date() or (day == stamp.date() and stamp.hour < 19):
             if path.exists():
@@ -156,6 +161,7 @@ def main():
     for name in ('root', 'live', 'archive'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--seed-sha', required=True)
+    parser.add_argument('--benchmarks-only', action='store_true', help='Use a separate hold-only ledger')
     parser.add_argument('--prime', action='store_true', help='Prepare an empty ledger on a weekend')
     args = parser.parse_args()
     prime = vars(args).pop('prime')

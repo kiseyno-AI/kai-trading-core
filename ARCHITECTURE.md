@@ -42,6 +42,7 @@
 - **`app/analytics/`** — read-only signal evaluation and deterministic improvement findings; the opt-in weekly improvement script proposes bounded contract-note PRs or code issues, with merge and deployment remaining separate (see [signal lab](docs/architecture/README.md#signal-lab) and [improvement loop](docs/architecture/README.md#agent-improvement)).
 - **`app/analytics/monitor_learning.py`** — independent weekly stored WAIT analysis, role-specific advisory evidence in both decider inputs, and a descriptive adjacent-score shadow comparison. Existing execution gates remain authoritative. See [observed learning](docs/MONITOR_LEARNING.md).
 - **[Offline KRX archive](docs/KRX_RESEARCH_ARCHIVE.md)** — separate CLI for immutable backup projections, protected gap capture and descriptive comparisons. No daily pipeline or execution dependency.
+- **`app/krx_archive/dual_job.py`** — standalone paper-only ETF portfolios. Run `forward_job --benchmarks-only` then `guard_job --observations-only` in separate, seed-pinned directories for passive KODEX 200 controls and market inputs. Never switch an existing ledger in place. The dual job reads the latter ledger and freezes two equal starting budgets in five rotating lots before 08:00 KST. Missing flow evidence disables the leverage leg. Missing plans cannot be filled retroactively. No API startup, execution, or brokerage calls.
 - **[Numeric research](docs/WEEKLY_NUMERIC_REVIEW.md)** — offline KRX feature subsets, purged weekly comparisons, and sealed paper baskets independent of agent decisions.
 
 ## Documentation

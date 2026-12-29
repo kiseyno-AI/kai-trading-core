@@ -291,3 +291,21 @@ def test_incomplete_current_ledger_cannot_reseed_account(lab):
     with pytest.raises(ValueError, match="incompatible"):
         run()
     assert json.loads(path.read_bytes()) == saved
+
+
+def test_observations_only_keeps_market_inputs_without_running_legacy_orders(lab):
+    job, args, run, source, stamp = lab
+    args["observations_only"] = True
+    assert run() == "planned"
+    path = args["root"] / "ledger.json"
+    first = json.loads(path.read_bytes())
+    assert first["accounts"] == first["pending"]["orders"] == {}
+    assert first["observations"][-1]["stock_close"] == 30200.0
+    stamp[0] = datetime(2026, 12, 22, 22, tzinfo=job.KST)
+    source.update(last="2026-12-22", next="2026-12-23")
+    source["records"].append({"day": "2026-12-22", "signal_day": "2026-12-21", "open": 30300.0, "close": 30400.0})
+    assert run() == "marked"
+    assert json.loads(path.read_bytes())["records"][-1]["accounts"] == {}
+    args["observations_only"] = False
+    with pytest.raises(ValueError, match="incompatible"):
+        run()
