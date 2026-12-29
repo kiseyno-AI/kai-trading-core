@@ -1,0 +1,33 @@
+name: Recover a failed Codex review
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  retry:
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.comment.user.id == 199175422 &&
+      github.event.comment.user.login == 'chatgpt-codex-connector[bot]' &&
+      startsWith(github.event.comment.body, 'Codex Review: Something went wrong.') &&
+      contains(github.event.comment.body, 'An unknown error occurred')
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    concurrency:
+      group: codex-review-retry-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    steps:
+      # issue_comment uses the default branch. Never check out the PR.
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts
+      - run: sleep 30
+      - run: python3 scripts/codex_review_retry.py
+        env:
+          GH_TOKEN: ${{ github.token }}
