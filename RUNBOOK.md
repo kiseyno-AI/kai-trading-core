@@ -414,6 +414,33 @@ receipt window, original summary, role assignments and input mode.
 A missing receipt cannot be replaced by the snapshot creation time.
 Check each role and symbol before counting the outstanding work.
 
+For a full same-day stock collection, Core checks the usable regular-session
+candles before writing the first EOD attempt. If every requested market is
+unavailable or has at least two missing candles at or above the blocking
+ratio, wait for the scheduler's existing retry. Check the market preflight
+and cap verification counters. A healthy market, a targeted retry, and a
+historical backfill retain their existing behavior.
+
+A first price retry can finish the original membership while the original
+flow check still has no verified positive-volume universe. Numeric recovery
+can start the untouched DART suffix only after matching both memberships,
+the exact failed and inherited sets, the saved publication chain and current
+category coverage. Missing or conflicting receipts keep recovery blocked.
+The original admission receipt stays unchanged. A completed numeric recovery
+identifies its own pipeline in `downstream_recovery_pipeline_run_id`.
+Only the linked numeric run with the recorded baseline ID and roster digest
+can resolve this debt. After an interruption, verify the original split run
+before reading the stage receipts. A partial repair records its source in
+`split_price_recovery_pipeline_run_id` so a later retry of one stage can still
+verify the original roster. The stored EOD admission stays unchanged. A
+factor or signal cannot count an unpublished symbol as a completed row.
+Check the stored KIS quote and filter reasons against the snapshot evaluator.
+A genuine rejection counts as a published decision. This does not certify any agent result or next-open
+plan. If any later publication fails, retain the successful receipts. Use the
+existing stage-specific retry manifest for the affected symbols. If there is
+no validated manifest, leave the debt open and inspect that stage rather
+than relaunching the entire suffix.
+
 `EOD_AUTO_PYKRX_EXPIRED_CURRENT_ONLY_ADMISSION_ENABLED` defaults to `false` and
 requires product approval before enablement. When enabled, only the live
 PREOPEN/OPEN recovery admission read may classify a closed historical model

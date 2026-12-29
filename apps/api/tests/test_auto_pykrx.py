@@ -10,6 +10,7 @@ from pathlib import Path
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any
 from contextlib import ExitStack, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from unittest import IsolatedAsyncioTestCase, TestCase
@@ -23927,6 +23928,63 @@ class PykrxBackfillServiceTests(TestCase):
                 with self.assertRaisesRegex(AssertionError, 'reached writer'):
                     service._run_market_data_pipeline(**args, symbols_override=[kospi])
                 refresh.assert_not_called()
+
+    def test_price_preflight_waits_for_broad_cap_verification_before_any_daily_write(self):
+        from app.eod.pykrx_import import PykrxMarketUnavailable
+
+        self.market_turnover_patcher.stop()
+        service = PykrxBackfillService()
+        markets = ('KOSPI', 'KOSDAQ')
+        symbols = [PykrxSymbol(f'{i:06}', markets[i // 10], 'A') for i in range(20)]
+        row = {'시가': 100, '고가': 110, '저가': 90, '종가': 105, '거래량': 10,
+               '거래대금': 1020, '시가총액': 10500, '상장주식수': 100}
+        frames = {m: pd.DataFrame([row] * 10, index=[s.symbol for s in symbols if s.market == m])
+                  for m in markets}
+        for mode in ('daily_auto', 'daily_stage_run'):
+            caps = {m: frame.iloc[:-1].copy() for m, frame in frames.items()}
+            for cap in caps.values():
+                cap.loc[cap.index[2:7], '상장주식수'] = 99
+                cap.loc[cap.index[7:], '거래량'] = 11
+            with (
+                self.subTest(mode=mode),
+                patch('app.eod.finality.current_krx_datetime', return_value=datetime(2026, 12, 28, 20, 12, tzinfo=KST)),
+                patch.object(service, 'resolve_latest_trade_date', return_value='2026-12-28'),
+                patch.object(service, 'fetch_recent_universe_snapshot', return_value=_point_in_time_universe_snapshot(
+                    symbols, market_date='2026-12-28',
+                )),
+                patch('app.eod.pykrx_backfill.stock', MagicMock()) as stock,
+                patch('app.eod.pykrx_backfill._call_pykrx', side_effect=lambda fn, *a: fn(*a)),
+                patch('app.eod.pykrx_backfill._log_pykrx_fetch') as audit,
+                patch.object(service, '_persist_universe', side_effect=AssertionError('reached writer')) as persist,
+                patch('app.eod.pykrx_backfill.create_eod_collection_run') as start,
+            ):
+                stock.get_market_ohlcv_by_ticker.side_effect = lambda day, market: frames[market]
+                stock.get_market_cap_by_ticker.side_effect = lambda day, market, data=caps: data[market]
+                kwargs: dict[str, Any] = {
+                    'start_date': '20261228', 'end_date': '20261228', 'markets': markets, 'mode': mode,
+                    'trigger': 'auto_close_scheduler', 'refresh_universe': True, 'selected_stages': ('price_collection',),
+                    'chain_fundamentals_followup': False,
+                }
+                with self.assertRaises(PykrxMarketUnavailable):
+                    service._run_market_data_pipeline(**kwargs)
+                start.assert_not_called()
+                persist.assert_not_called()
+                self.assertEqual(stock.get_market_ohlcv_by_ticker.call_count, 2)
+                self.assertEqual(stock.get_market_cap_by_ticker.call_count, 2)
+                self.assertEqual(
+                    [c.kwargs['rejections'] for c in audit.call_args_list if 'rejections' in c.kwargs],
+                    [{'missing_cap': 1, 'invalid_cap_close': 5, 'volume_mismatch': 2}] * 2,
+                )
+                # An index entry with a verified close can still be an unusable candle.
+                caps['KOSPI'] = frames['KOSPI'].copy()
+                frames['KOSPI'].loc[:, '고가'] = 0
+                with self.assertRaises(PykrxMarketUnavailable):
+                    service._run_market_data_pipeline(**kwargs)
+                frames['KOSPI'].loc[:, '고가'] = 110
+                # One local gap on the recovered market must not suppress its healthy peers.
+                caps['KOSPI'] = frames['KOSPI'].iloc[:-1]
+                with self.assertRaisesRegex(AssertionError, 'reached writer'):
+                    service._run_market_data_pipeline(**kwargs)
 
     def test_price_preflight_never_burns_a_first_run_or_discards_a_healthy_market(self):
         from app.eod.pykrx_import import PykrxMarketUnavailable, PykrxSessionUnavailable

@@ -67,6 +67,7 @@ from app.eod.pykrx_enrichment_gate import (
 )
 from app.eod.pykrx_import import PykrxMarketUnavailable
 from app.eod.pykrx_pipeline_runner import (
+    AUTO_NUMERIC_FOLLOWUP_STAGE_ORDER,
     POINT_IN_TIME_RECOVERY_CURRENT_ONLY_STAGE_IDS,
     POINT_IN_TIME_RECOVERY_BOUNDARY_TRIGGERS,
     _build_pykrx_enrichment_symbol_scope_outcome,
@@ -1066,6 +1067,7 @@ class DailyPipelineStageService:
         same_day_intraday_watch_rearm_resume: bool = False,
         interrupted_decider_pipeline_run_id: int | None = None,
         preopen_continuation_source_pipeline_run_id: int | None = None,
+        verified_split_price_baseline_id: int | None = None,
     ) -> dict[str, Any]:
         normalized_market_date = self._normalize_market_date(market_date)
         point_in_time_recovery = resolve_point_in_time_recovery(
@@ -1094,6 +1096,20 @@ class DailyPipelineStageService:
         resolved_exact_membership_symbols = self._normalize_symbols(
             exact_membership_symbols
         )
+        split_receipt: dict[str, Any] = {}
+        if verified_split_price_baseline_id is not None:
+            if (
+                type(verified_split_price_baseline_id) is not int or type(reused_eod_collection_run_id) is not int
+                or not 0 < verified_split_price_baseline_id < reused_eod_collection_run_id
+                or trigger != 'auto_eod_followup_resume' or not provider_admission_fence_owned
+                or force or bypass_prerequisite_gate or existing_pipeline_run_id is not None
+                or not resolved_symbols or tuple(resolved_stages) != AUTO_NUMERIC_FOLLOWUP_STAGE_ORDER
+            ):
+                raise ValueError('Split price recovery requires the fenced numeric suffix')
+            split_receipt = {
+                'verified_split_price_baseline_id': verified_split_price_baseline_id,
+                'split_price_membership_sha256': market_membership_sha256(resolved_symbols),
+            }
         recovery_parent_partition: dict[str, Any] | None = None
         recovery_stage_partition: dict[str, Any] | None = None
         recovery_stage_id: str | None = None
@@ -2405,6 +2421,7 @@ class DailyPipelineStageService:
                 requested_stages=requested_stages,
                 resolved_stages=resolved_stages,
                 run_metadata={
+                    **split_receipt,
                     'entrypoint': 'daily_pipeline_stage_service.run',
                     **(
                         {'deferred_recovery_stage_outcomes': deferred_recovery_stage_outcomes}
