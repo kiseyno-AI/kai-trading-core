@@ -178,6 +178,8 @@ def disclosure_panel(
             'displayed_minute_kst': stamp,
             'known_at': known.astimezone(KST).isoformat(),
         }
+        if row.get('corp_name'):
+            event['issuer'] = row['corp_name']
         event.update(_terms(folder, item, title, cutoff, known))
         unmatched.pop(number, None)
         events[symbol].append(event)

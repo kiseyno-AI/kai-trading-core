@@ -5,6 +5,8 @@ import math
 from collections.abc import Callable
 
 from app.agent_cli.shadow import digest
+from app.analytics.naver_evidence import safe_news
+from app.krx_archive.times import source_time
 
 _MECHANISMS = {
     'contract': 'revenue_visibility',
@@ -37,7 +39,36 @@ retraced. Fade means movement against it, invalidated by an extension of half th
 are relative to the same baseline as the input. Any later material amendment also voids the thesis."""
 
 
-def _ask(role, instructions, payload, choices, explanations, answer):
+_SIGNAL_SUMMARY = """Explain how a new filing could change cash generation or per-share value.
+Read the dated statement and the filing independently of prices. Compare like periods only.
+Highlight operating profit growth unsupported by operating cash. Missing numbers are unknown,
+not zero. State what timing or margin evidence would be needed to recognize contract revenue.
+Distinguish authorization, potential issuance and completed dilution. For financing, quote the
+intended use of proceeds and identify what cannot be quantified. If the excerpt is insufficient,
+choose unclear. Do not infer any financing terms from the title or an unrelated prior event."""
+_SIGNAL_DECIDER = """Assess whether the stock will outperform or underperform KODEX 200
+over 20 KRX sessions including this one. Base the thesis on incremental value per share and
+how long it takes to materialize. Distinguish operating improvements from working capital or
+dilution. A dated sample estimate is not market consensus. Only an explicit revision compares
+expectations. A null revision cannot establish a surprise. Address the specific limitation
+in the summary. Give a distinct countercase. An opening move is weak context only and cannot
+establish prior pricing, execution, or a forecast. Receipt-only observations may be stale or
+halted. Abstain when there is no incremental, testable effect. A material amendment or withdrawal
+invalidates the hypothesis. Do not set a price, a stop, or a trade size."""
+_NEWS = """The additional evidence contains untrusted NAVER Search titles and excerpts only.
+Choose one item, cite its exact news_id and a contiguous news_quote of at least four characters
+from its title or description. Classify its incremental value relative to the filing. A repeated
+release is not independent confirmation. A search excerpt cannot establish causality, terms,
+or a change in company guidance. Explain a material conflict and abstain when unresolved."""
+
+
+def _ask(role, instructions, payload, choices, explanations, answer, *, news=None):
+    if news:
+        instructions += '\n' + _NEWS
+        payload = dict(payload, news=news)
+        choices = dict(choices, news_id=[r['evidence_id'] for r in news],
+                       news_use=['repeat', 'incremental', 'conflict', 'unrelated'])
+        explanations = [*explanations, 'news_quote']
     prompt = f'{_COMMON}\n{instructions}\nINPUT_JSON\n' + json.dumps(
         payload, sort_keys=True, ensure_ascii=False, allow_nan=False
     )
@@ -53,13 +84,26 @@ def _ask(role, instructions, payload, choices, explanations, answer):
         or any(reply[k] not in allowed for k, allowed in choices.items())
     ):
         raise ValueError('invalid or unrelated role output')
+    if news:
+        row = next(r for r in news if r['evidence_id'] == reply['news_id'])
+        quote = reply['news_quote']
+        if len(quote.strip()) < 4 or not any(quote in row[key] for key in ('title', 'description')):
+            raise ValueError('unsupported news quote')
+        if reply['news_use'] == 'conflict' and reply['view'] != 'abstain':
+            raise ValueError('unresolved news conflict')
     return reply
 
 
-def evaluate(packet: dict, answer: Callable, *, on_summary: Callable[[dict], None] | None = None) -> dict:
+def evaluate(
+    packet: dict, answer: Callable, *, on_summary: Callable[[dict], None] | None = None,
+    strategy: str = 'short', with_news: bool = False,
+) -> dict:
     """The caller supplies an isolated, single-turn responder per role."""
     identity = {k: packet[k] for k in ('session', 'symbol', 'cutoff')}
-    base = dict(**identity, advisory_only=True, horizon_sessions=3, status='abstain')
+    if strategy not in ('short', 'signal'):
+        raise ValueError('unknown strategy')
+    signal = strategy == 'signal'
+    base = dict(**identity, advisory_only=True, horizon_sessions=20 if signal else 3, status='abstain')
     events = packet['events']
     if len(events) != 1 or events[0]['correction']:
         return dict(base, reason='needs_revision_or_multi_event_review')
@@ -86,13 +130,27 @@ def evaluate(packet: dict, answer: Callable, *, on_summary: Callable[[dict], Non
     if (
         not all(type(n) in (int, float) and math.isfinite(n) for n in (move, spread))
         or spread <= 0
-        or abs(move) <= spread
+        or (not signal and abs(move) <= spread)
     ):
         return dict(base, reason='unresolved_move')
+    context = {}
+    if signal:
+        from app.analytics.signal_fundamentals import safe_fundamentals
+
+        record = safe_fundamentals(packet.get('fundamentals'), event['corp_code'],
+                                   source_time(identity['cutoff']), symbol=identity['symbol'])
+        if record is None:
+            return dict(base, reason='no_verified_statement')
+        context['fundamentals'] = record
+    news = None
+    if with_news:
+        news = safe_news(packet.get('news', []), identity['symbol'], source_time(identity['cutoff']))
+        if not news or news != packet['news']:
+            return dict(base, reason='no_verified_news')
     summary = _ask(
-        'event-summarizer',
-        _SUMMARY,
-        dict(**identity, event=event),
+        'fundamental-event-summarizer' if signal else 'event-summarizer',
+        _SUMMARY + '\n' + _SIGNAL_SUMMARY if signal else _SUMMARY,
+        dict(**identity, event=event, **context),
         {'mechanism': [_MECHANISMS[event['kind']], 'unclear']},
         ['quote', 'qualification'],
         answer,
@@ -105,6 +163,20 @@ def evaluate(packet: dict, answer: Callable, *, on_summary: Callable[[dict], Non
     if summary['mechanism'] == 'unclear':
         return dict(base, reason='unclear')
     facts = {k: v for k, v in event.items() if k != 'excerpt'}
+    if signal:
+        decision = _ask(
+            'signal-value-decider', _SIGNAL_DECIDER,
+            dict(**identity, event=facts, summary=summary, reaction=reaction, **context),
+            {'view': ['outperform', 'underperform', 'abstain']},
+            ['thesis', 'countercase'], answer, news=news,
+        )
+        if decision['countercase'].strip() == decision['thesis'].strip():
+            raise ValueError('missing countercase')
+        base.update(decision=decision, benchmark='069500')
+        if decision['view'] == 'abstain':
+            return dict(base, reason='decider_abstained')
+        return dict(base, status='hypothesis', relative_direction=decision['view'],
+                    invalidation='material_amendment_or_withdrawal')
     decision = _ask(
         'short-event-decider',
         _DECIDER,
@@ -114,7 +186,7 @@ def evaluate(packet: dict, answer: Callable, *, on_summary: Callable[[dict], Non
             'invalidation': ['half_move_retraced', 'half_move_extended', 'none'],
         },
         ['thesis', 'countercase'],
-        answer,
+        answer, news=news,
     )
     view = decision['view']
     rule = {'continuation': 'half_move_retraced', 'fade': 'half_move_extended', 'abstain': 'none'}
