@@ -429,7 +429,13 @@ category coverage. Missing or conflicting receipts keep recovery blocked.
 The original admission receipt stays unchanged. A completed numeric recovery
 identifies its own pipeline in `downstream_recovery_pipeline_run_id`.
 Only the linked numeric run with the recorded baseline ID and roster digest
-can resolve this debt. This does not certify any agent result or next-open
+can resolve this debt. After an interruption, verify the original split run
+before reading the stage receipts. A partial repair records its source in
+`split_price_recovery_pipeline_run_id` so a later retry of one stage can still
+verify the original roster. The stored EOD admission stays unchanged. A
+factor or signal cannot count an unpublished symbol as a completed row.
+Check the stored KIS quote and filter reasons against the snapshot evaluator.
+A genuine rejection counts as a published decision. This does not certify any agent result or next-open
 plan. If any later publication fails, retain the successful receipts. Use the
 existing stage-specific retry manifest for the affected symbols. If there is
 no validated manifest, leave the debt open and inspect that stage rather

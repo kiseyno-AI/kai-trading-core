@@ -371,3 +371,105 @@ def test_macro_uses_its_context_date_when_same_evening_refresh_has_no_market_dat
     assert backfill._proven_followup_recovery_symbols(**args) == CODES
     stages['macro_context_refresh']['result']['context']['as_of_date'] = '2026-12-24'
     assert not backfill._proven_followup_recovery_symbols(**args)
+
+
+@pytest.mark.parametrize('stage', ['value_factors', 'signal_features', 'piotroski_filter'])
+def test_split_completion_rejects_unsupported_terminal_exemption(stage):
+    stages = numeric_result()['stages']
+    result = stages[stage]['result']
+    result.update(build_exact_symbol_scope_outcome(
+        manifest_version=result['scope_outcome_manifest_version'], selected_symbols=CODES,
+        successful_symbols=CODES[:2], retry_debt_symbols=[], terminal_not_applicable_symbols=CODES[2:],
+    ))
+    result['scope_finalization'].update(successful_membership_sha256=market_membership_sha256(CODES[:2]),
+                                        successful_symbol_count=2)
+    assert not backfill._proven_followup_recovery_symbols(
+        stages=stages, stage_ids=SUFFIX, market_date=DAY, symbols=CODES, split_suffix=True,
+    )
+
+
+def persisted_recovery():
+    result = numeric_result()
+    pipeline = result['pipeline_run']
+    pipeline.update(status='completed', current_stage=SUFFIX[-1], updated_at=DAY + 'T22:00:00+09:00', stages={
+        stage: {
+            'stage_id': stage, 'market_date': DAY, 'pipeline_run_id': pipeline['id'], 'status': 'completed',
+            'processed': 3, 'total': 3, 'succeeded': 3, 'failed': 0,
+            'details': {'result_summary': row['result']},
+        }
+        for stage, row in result['stages'].items()
+    })
+    return pipeline
+
+
+def test_restart_after_numeric_completion_only_reconciles_the_original_receipt(split, monkeypatch):
+    _, child, _, _, _, run = split
+    pipeline = persisted_recovery()
+    state = backfill.daily_pipeline_run_state_service
+    monkeypatch.setattr(state, 'get_latest_run_for_context', lambda **kw: pipeline)
+    monkeypatch.setattr(state, 'converge_terminal_stages_run', lambda **kw: {'updated': True})
+    complete = Mock()
+    monkeypatch.setattr(backfill, 'complete_eod_collection_run', complete)
+    monkeypatch.setattr(backfill, 'count_eod_run_persisted_symbols', lambda *a, **kw: 2)
+    monkeypatch.setattr(backfill, 'load_eod_run_persisted_symbols', lambda *a, **kw: CODES[1:])
+    outcome = resume(child)
+    run.assert_not_called()
+    assert complete.call_count == 1, outcome.get('followup_recovery', {}).get('blocker')
+    metadata = complete.call_args.kwargs['run_metadata']
+    assert metadata['downstream_retry_symbols'] == metadata['inherited_downstream_retry_symbols'] == []
+    assert metadata['followup_admission_scope_outcome']['retry_debt_stock_codes'] == CODES
+    assert metadata['downstream_recovery_pipeline_run_id'] == pipeline['id']
+
+
+def test_partial_split_restart_keeps_only_the_failed_numeric_symbols(split, monkeypatch):
+    _, child, _, _, _, run = split
+    pipeline = persisted_recovery()
+    pipeline['status'] = 'partial'
+    stage = pipeline['stages']['fundamentals_daily_refresh']
+    stage.update(status='partial', succeeded=2, failed=1)
+    receipt = stage['details']['result_summary']
+    receipt.update(build_exact_symbol_scope_outcome(
+        manifest_version=receipt['scope_outcome_manifest_version'], selected_symbols=CODES,
+        successful_symbols=CODES[:2], retry_debt_symbols=CODES[2:],
+    ))
+    receipt.update(status='partial')
+    receipt['scope_finalization'].update(successful_membership_sha256=market_membership_sha256(CODES[:2]),
+                                        successful_symbol_count=2)
+    for name in SUFFIX[1:]:
+        pipeline['stages'][name].update(
+            status='blocked', processed=0, succeeded=0, total=0,
+            details={'result_summary': {'status': 'blocked', 'reason': 'declared_dependencies_incomplete'}},
+        )
+    state = backfill.daily_pipeline_run_state_service
+    monkeypatch.setattr(state, 'get_latest_run_for_context', lambda **kw: pipeline)
+    monkeypatch.setattr(state, 'get_run', lambda **kw: pipeline)
+    save = Mock()
+    monkeypatch.setattr(backfill, 'update_eod_collection_run_progress', save)
+    try:
+        outcome = resume(child)
+    except StopIteration:
+        pass
+    else:
+        pytest.fail(str(outcome['followup_recovery'])[:480])
+    assert run.call_args.kwargs['stages'] == ['fundamentals_daily_refresh']
+    assert run.call_args.kwargs['symbols'] == CODES[2:]
+    stored = save.call_args.kwargs['run_metadata']
+    assert stored['followup_admission_scope_outcome']['retry_debt_stock_codes'] == CODES
+    assert stored['split_price_recovery_pipeline_run_id'] == 93
+
+    # A later attempt with no stage publication must recheck the original source.
+    current = {
+        **pipeline, 'id': 94, 'stages': {}, 'run_metadata': {
+            'reused_eod_collection_run_id': 8, 'symbols': CODES[2:], 'resolved_stages': SUFFIX[:1],
+        },
+    }
+    monkeypatch.setattr(state, 'get_latest_run_for_context', lambda **kw: current)
+    run.reset_mock()
+    with pytest.raises(StopIteration):
+        resume(child)
+    assert run.call_args.kwargs['symbols'] == CODES[2:]
+    assert run.call_args.kwargs['stages'] == SUFFIX[:1]
+    pipeline['run_metadata']['verified_split_price_baseline_id'] = 6
+    run.reset_mock()
+    assert resume(child)['followup_recovery']['status'] == 'blocked'
+    run.assert_not_called()

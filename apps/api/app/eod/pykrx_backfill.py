@@ -4674,6 +4674,17 @@ def _linked_split_suffix(
     )
 
 
+def _split_numeric_inputs(metadata: Mapping[str, Any], symbols: Sequence[str]) -> dict[str, Any]:
+    """Project the verified price union for validation only. Keep the EOD receipt unchanged."""
+    return {
+        **metadata,
+        'followup_admission_scope_outcome': build_exact_symbol_scope_outcome(
+            manifest_version='auto_eod_followup_admission_scope_outcomes_v1',
+            selected_symbols=symbols, successful_symbols=symbols, retry_debt_symbols=[],
+        ),
+    }
+
+
 def _proven_followup_recovery_symbols(
     *, stages: Mapping[str, Any], stage_ids: Sequence[str],
     symbols: Sequence[str], market_date: str,
@@ -4738,7 +4749,10 @@ def _proven_followup_recovery_symbols(
                     return []
                 preferred = set(claim)
             elif stage_id == 'piotroski_filter':
-                preferred.intersection_update(terminal)
+                if terminal != preferred:
+                    return []
+            elif terminal:
+                return []
             continue
         admission = (
             _validated_followup_admission_partition({
@@ -8927,6 +8941,23 @@ class PykrxBackfillService:
                 stage_id for stage_id in recovery_scope
                 if stage_id in incomplete_stages or stage_id in preopen_rebuild_stages
             ]
+        # A later single-stage repair can supersede the saved split run. Recheck
+        # its original linkage before using the union, including after a crash.
+        split_source = None
+        if numeric_only and provider_admission_fence_owned and not price_retry_symbols and downstream_retry_symbols:
+            saved_id = latest_eod_metadata.get('split_price_recovery_pipeline_run_id')
+            candidate: Mapping[str, Any] | None = pipeline_run
+            if type(saved_id) is int and saved_id > 0 and saved_id != pipeline_run.get('id'):
+                candidate = daily_pipeline_run_state_service.get_run(pipeline_run_id=saved_id)
+            if (
+                candidate is not None and type(candidate.get('id')) is int and candidate['id'] > 0
+                and (saved_id is None or (type(saved_id) is int and saved_id == candidate['id']))
+                and _linked_split_suffix(
+                    candidate, latest_eod_run, market_date=market_date, symbols=downstream_retry_symbols,
+                )
+            ):
+                split_source = candidate
+                latest_eod_metadata = _split_numeric_inputs(latest_eod_metadata, downstream_retry_symbols)
         if upstream_admission_rebuild_pending or preopen_rebuild_stages:
             # Exact follow-up debt is scoped by the upstream admission
             # partition. When enrichment (or another admission prerequisite)
@@ -8983,6 +9014,7 @@ class PykrxBackfillService:
             reconciled_persistence = (
                 self._persist_followup_stage_debt_state(
                     latest_eod_run=latest_eod_run,
+                    split_source=split_source,
                     state=stage_debt_state,
                 )
             )
@@ -9005,6 +9037,8 @@ class PykrxBackfillService:
             persisted_metadata = latest_eod_run.get('run_metadata')
             if isinstance(persisted_metadata, Mapping):
                 latest_eod_metadata = dict(persisted_metadata)
+                if split_source is not None:
+                    latest_eod_metadata = _split_numeric_inputs(latest_eod_metadata, downstream_retry_symbols)
         stage_debt_request = (
             _next_followup_stage_debt_request(stage_debt_state)
             if stage_debt_state is not None
@@ -9339,6 +9373,7 @@ class PykrxBackfillService:
                 debt_persistence = (
                     self._persist_followup_stage_debt_state(
                         latest_eod_run=latest_eod_run,
+                        split_source=split_source,
                         state=stage_debt_state,
                     )
                 )
@@ -9666,13 +9701,7 @@ class PykrxBackfillService:
                 }
                 if point_in_time_recovery:
                     point_in_time_membership_symbols = set(first_scope)
-                    latest_eod_metadata = {
-                        **latest_eod_metadata,
-                        'followup_admission_scope_outcome': build_exact_symbol_scope_outcome(
-                            manifest_version='auto_eod_followup_admission_scope_outcomes_v1',
-                            selected_symbols=first_scope, successful_symbols=first_scope, retry_debt_symbols=[],
-                        ),
-                    }
+                    latest_eod_metadata = _split_numeric_inputs(latest_eod_metadata, first_scope)
         if (
             dart_recovery_scope.get('required') is True
             and dart_recovery_scope.get('ready') is not True
@@ -11117,6 +11146,7 @@ class PykrxBackfillService:
                 stage_debt_convergence = (
                     self._persist_followup_stage_debt_state(
                         latest_eod_run=latest_eod_run,
+                        split_source=split_source,
                         state=advanced_stage_debt,
                     )
                 )
@@ -11623,6 +11653,7 @@ class PykrxBackfillService:
         *,
         latest_eod_run: Mapping[str, Any],
         state: Mapping[str, Any],
+        split_source: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Persist exact per-stage debt without clearing unrelated debt."""
 
@@ -11644,6 +11675,12 @@ class PykrxBackfillService:
             if admission_partition is not None
             else []
         )
+        if split_source is not None and _linked_split_suffix(
+            split_source, latest_eod_run,
+            market_date=str(latest_eod_run.get('trade_date')), symbols=publication_symbols,
+        ):
+            metadata['split_price_recovery_pipeline_run_id'] = split_source['id']
+            parent_symbols = publication_symbols
         if not parent_symbols or type(latest_eod_run.get('id')) is not int:
             return {
                 'updated': False,
