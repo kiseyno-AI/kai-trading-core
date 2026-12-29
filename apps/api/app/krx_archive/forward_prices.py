@@ -6,10 +6,19 @@ import io
 import json
 import math
 from collections import Counter
-from datetime import date
+from datetime import date, datetime, time
 
 import httpx
+from sqlalchemy import select, text
 
+from app.market.daily_bar import (
+    KRX_AFTER_MARKET_START,
+    daily_bar_integer,
+    valid_daily_ohlcv,
+    verified_cap_close,
+)
+
+from .access import KST, now
 from .sessions import xkrx
 
 
@@ -105,46 +114,97 @@ def public_prices(day: date):
     return parse_prices(day, index, *quotes)
 
 
-def stock_closes(day: date):
-    from app.db import isolated_engine
+def valuation_query(days, markets):
+    from app.db_models import DailyPriceBar as Bar
+    from app.db_models import DailyPykrxEnrichmentRow as Value
+    from app.db_models import Symbol
 
-    with isolated_engine.connect() as conn, conn.begin():
-        conn.exec_driver_sql('SET TRANSACTION READ ONLY')
-        conn.exec_driver_sql("SET LOCAL statement_timeout='4s'")
-        conn.exec_driver_sql("SET LOCAL lock_timeout='300ms'")
-        if conn.exec_driver_sql('SHOW transaction_read_only').scalar_one() != 'on':
+    # A missing bar must not remove a valuation from the board's quality denominator.
+    return (
+        select(Value, Bar)
+        .select_from(Value)
+        .outerjoin(
+            Symbol,
+            (Symbol.id == Value.symbol_id)
+            & (Symbol.symbol == Value.scope_key)
+            & (Symbol.market == Value.market)
+            & (Symbol.instrument_type == "equity"),
+        )
+        .outerjoin(Bar, (Bar.symbol_id == Symbol.id) & (Bar.trade_date == Value.market_date))
+        .where(
+            Value.market_date.in_(days),
+            Value.category == "valuation_snapshot",
+            Value.scope_type == "symbol",
+            Value.source == "pykrx",
+            Value.market.in_(markets),
+        )
+    )
+
+
+def valuation_fields(value, bar, as_of: datetime) -> tuple[int, int] | None:
+    """Return the verified close and capitalization without mixing session volumes."""
+    data = value.payload
+    if not isinstance(data, dict):
+        return None
+    try:
+        mark, volume, shares, cap = (
+            daily_bar_integer(data.get(k)) for k in ('close_price', 'volume', 'listed_shares', 'market_cap')
+        )
+    except ValueError:
+        return None
+    if not all((mark, volume, shares, cap)):
+        return None
+    if mark * shares == cap:
+        return mark, cap
+    day = value.market_date
+    if (
+        day < KRX_AFTER_MARKET_START or bar is None or bar.source != 'pykrx'
+        or bar.trade_date != day or not value.symbol_id or bar.symbol_id != value.symbol_id
+        or data.get('market') != value.market or bar.repair_origin_eod_run_id is not None
+        or not valid_daily_ohlcv(vars(bar)) or not 0 < bar.volume <= volume
+        or not verified_cap_close(bar.close_price, shares, cap)
+    ):
+        return None
+    close = xkrx().session_close(day.isoformat())
+    cutoff = min(as_of, datetime.combine(xkrx().next_session(day.isoformat()).date(), time(8), KST))
+    stamps = (bar.captured_at, value.captured_at, value.created_at, value.updated_at)
+    if not all(isinstance(t, datetime) and t.tzinfo and close <= t < cutoff for t in stamps):
+        return None
+    return bar.close_price, cap
+
+
+def stock_closes(day: date):
+    from app.db import IsolatedSessionLocal
+
+    with IsolatedSessionLocal() as db:
+        db.execute(text("SET TRANSACTION READ ONLY"))
+        db.execute(text("SET LOCAL statement_timeout='4s'"))
+        db.execute(text("SET LOCAL lock_timeout='300ms'"))
+        if db.scalar(text("SHOW transaction_read_only")) != "on":
             raise ValueError('read-only access required')
-        rows = conn.exec_driver_sql("""
-            SELECT market, scope_key, payload->>'close_price', payload->>'volume',
-                   payload->>'listed_shares', payload->>'market_cap'
-            FROM daily_pykrx_enrichment_rows
-            WHERE market_date=%s AND category='valuation_snapshot' AND source='pykrx'
-              AND scope_type='symbol' AND market IN ('KOSPI','KOSDAQ')
-        """, (day,)).all()
+        rows = db.execute(valuation_query([day], ['KOSPI', 'KOSDAQ'])).all()
     return validated_closes(rows)
 
 
 def validated_closes(rows):
+    as_of = now()
     prices: dict[str, int] = {}
     totals: Counter[str] = Counter()
     excluded: Counter[str] = Counter()
     seen = set()
-    for market, code, close, volume, shares, cap in rows:
+    for value, bar in rows:
+        market, code = value.market, value.scope_key
         key = f'{market}-{code}'
         if key in seen:
             raise ValueError('duplicate valuation')
         seen.add(key)
-        if volume in ('0', 0):
+        volume = value.payload.get('volume') if isinstance(value.payload, dict) else None
+        if not isinstance(volume, bool) and volume in ('0', 0):
             continue
         totals[market] += 1
-        try:
-            price = int(close)
-            valid = (price > 0 and int(volume) > 0 and int(shares) > 0
-                     and price * int(shares) == int(cap) and len(code) == 6)
-        except (ValueError, TypeError):
-            valid = False
-        if valid:
-            prices[key] = price
+        fields = valuation_fields(value, bar, as_of)
+        if fields is not None and len(code) == 6:
+            prices[key] = fields[0]
         else:
             excluded[market] += 1
     if any(n * 100 > totals[market] for market, n in excluded.items()):

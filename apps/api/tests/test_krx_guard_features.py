@@ -28,6 +28,8 @@ def _observations(rows):
         stamp = datetime.combine(day, datetime.min.time(), UTC) + timedelta(hours=8)
         v = SimpleNamespace(
             market_date=day,
+            market="KOSPI",
+            symbol_id=7,
             scope_key=code,
             captured_at=stamp,
             created_at=stamp,
@@ -46,6 +48,8 @@ def _observations(rows):
             if op is None
             else SimpleNamespace(
                 trade_date=day,
+                symbol_id=7,
+                repair_origin_eod_run_id=None,
                 captured_at=stamp,
                 open_price=op,
                 high_price=hi,
@@ -307,3 +311,30 @@ def test_transient_database_startup_retries_one_read_only(market, monkeypatch):
     with pytest.raises(OperationalError):
         guard.features(TODAY, closes)
     assert len(attempts) == 4
+
+
+def test_cap_confirmed_regular_closes_for_current_and_rank_day(market, monkeypatch):
+    closes, rows = market
+    evidence = list(_observations(rows))
+    monkeypatch.setattr(guard, "_read", lambda *_: evidence)
+    for i, price in enumerate((1000, 1020)):
+        value, _, _ = evidence[i]
+        value.payload.update(close_price="1050", volume="4", trading_value="4200")
+        bar = SimpleNamespace(
+            symbol_id=7, repair_origin_eod_run_id=None, trade_date=value.market_date, captured_at=value.captured_at,
+            open_price=1000, low_price=980, high_price=1020, close_price=price,
+            volume=2, turnover=0, source="pykrx",
+        )
+        evidence[i] = value, bar, None
+    # The regular close agrees with capitalization. The other session's cash does not.
+    result = guard.features(TODAY, closes)
+    assert result["oc_count"] == 359 and result["k_above20"] == 0.5
+    assert evidence[1][0].payload["close_price"] == "1050"
+    # Even matching volume and an in-range total cannot bind cash from a conflicting mark.
+    evidence[1][0].payload.update(volume="2", trading_value="2000")
+    assert guard.features(TODAY, closes)["oc_count"] == 359
+    evidence[1][1].turnover = 2040
+    assert guard.features(TODAY, closes)["oc_count"] == 360
+    evidence[0][1].captured_at += timedelta(days=1)
+    with pytest.raises(ValueError, match="valuation"):
+        guard.features(TODAY, closes)

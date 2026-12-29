@@ -187,11 +187,57 @@ def test_crash_during_publication_rebuilds_report_without_another_fill(replay, m
     assert before == read()
 
 
+@pytest.mark.parametrize(("field", "bad"), [
+    ("symbol_id", 8), ("source", "kis"), ("high_price", 99), ("repair_origin_eod_run_id", 3),
+    ("volume", 0), ("volume", 9), ("market", "KOSPI"), ("market_cap", 510),
+    ("close_price", False), ("close_price", 101.5), ("listed_shares", 0),
+    ("trade_date", "prior"), ("captured_at", "late"), ("captured_at", "early"), ("updated_at", "late"),
+])
+def test_paper_breadth_requires_regular_close_evidence(monkeypatch, field, bad):
+    from datetime import date, datetime, timedelta
+    from types import SimpleNamespace
+
+    from app.krx_archive import forward_prices
+    from app.krx_archive.access import KST
+
+    day = date(2026, 12, 29)
+    at = datetime(2026, 12, 29, 20, 10, tzinfo=KST)
+    cutoff = datetime(2026, 12, 30, 8, tzinfo=KST)
+    monkeypatch.setattr(forward_prices, 'now', lambda: cutoff + timedelta(hours=1))
+    value = SimpleNamespace(
+        market='KOSDAQ', scope_key='012340', market_date=day, symbol_id=7,
+        captured_at=at, created_at=at, updated_at=at,
+        payload={'market': 'KOSDAQ', 'close_price': 101, 'volume': 7, 'listed_shares': 5, 'market_cap': 500},
+    )
+    bar = SimpleNamespace(
+        source='pykrx', symbol_id=7, trade_date=day, captured_at=at, repair_origin_eod_run_id=None,
+        open_price=98, high_price=102, low_price=98, close_price=100, volume=3, turnover=300,
+    )
+    assert forward_prices.validated_closes([(value, bar)]) == ({'KOSDAQ-012340': 100}, {})
+    assert value.payload['close_price'] == 101
+    replacements = {"prior": day - timedelta(days=1), "late": cutoff, "early": at - timedelta(hours=6)}
+    if field in value.payload and field != "volume":
+        value.payload[field] = bad
+    else:
+        setattr(value if field == "updated_at" else bar, field, replacements.get(bad, bad))
+    with pytest.raises(ValueError, match='excessive invalid'):
+        forward_prices.validated_closes([(value, bar)])
+
+
 def test_single_bad_cap_can_be_excluded_but_more_than_one_percent_per_board_blocks():
+    from datetime import date
+    from types import SimpleNamespace
+
     from app.krx_archive.forward_prices import validated_closes
 
-    rows = [('KOSPI', f'{i:06d}', '100', '3', '5', '500') for i in range(99)]
-    missing = ('KOSPI', '000099', '100', '3', '5', '501')
+    def row(i, cap):
+        return SimpleNamespace(
+            market='KOSPI', scope_key=f'{i:06d}', market_date=date(2026, 12, 29),
+            payload={'close_price': '100', 'volume': '3', 'listed_shares': '5', 'market_cap': cap},
+        ), None
+
+    rows = [row(i, '500') for i in range(99)]
+    missing = row(99, '501')
     valid, exclusions = validated_closes([*rows, missing])
     assert len(valid) == 99 and exclusions == {'KOSPI': 1}
     with pytest.raises(ValueError):
