@@ -34,7 +34,7 @@ from .openapi import idle_snapshot
 from .sessions import xkrx
 
 
-def _session(live: Path) -> date | None:
+def _session(live: Path, *, filings_only: bool = False) -> date | None:
     now = access.now()
     if now.weekday() < 5 and time(6, 30) <= now.time() < time(21):
         return None
@@ -47,12 +47,14 @@ def _session(live: Path) -> date | None:
                     if any(s['stage_id'] == 'next_open_execution_plan' for s in r['stages'])]
         run = max(eligible, key=lambda r: date.fromisoformat(r['market_date']))
         day = date.fromisoformat(run['market_date'])
-        if (run['status'] not in {'completed', 'partial'} or not run['completed_at']
+        allowed = {'partial', 'failed', 'blocked'} if filings_only else {'completed', 'partial'}
+        if (run['status'] not in allowed or not run['completed_at']
                 or not timedelta() <= now.date() - day <= timedelta(days=3)
                 or (now.date() == day and now.hour < 21)
                 or not xkrx().is_session(day.isoformat())):
             return None
-        if not any(s['stage_id'] == 'next_open_execution_plan' and s['status'] == 'completed'
+        plans = {'blocked', 'failed'} if filings_only else {'completed'}
+        if not any(s['stage_id'] == 'next_open_execution_plan' and s['status'] in plans
                    for s in run['stages']):
             return None
         return day
@@ -90,34 +92,38 @@ def _publish(folder, name, collect, day, attempt):
         return record
 
 
-def run(live: Path, root: Path, jobs) -> dict:
+def run(live: Path, root: Path, jobs, *, filings_only: bool = False) -> dict:
     if not root.is_absolute() or root.is_symlink() or not root.is_dir() or root.stat().st_mode & 0o077:
         raise ValueError('expected existing private archive')
     with checkpoint_file_lock(root / 'daily') as acquired:
-        day = _session(live) if acquired else None
+        day = _session(live, filings_only=filings_only) if acquired else None
         if day is None:
             return {'status': 'waiting'}
         folder = root / day.isoformat()
         folder.mkdir(mode=0o700, exist_ok=True)
         journal = folder / 'status.json'
         old = json.loads(journal.read_bytes()) if journal.exists() else {}
-        failures = old.get('failures', {})
+        failures = old.get('failures', {}).copy()
         completed = 0
         deferred = False
         pending = []
-        denied = old.get('paused', {})
+        denied = old.get('paused', {}).copy()
         scheduled = set()
         entries = jobs(folder, day) if callable(jobs) else jobs.items()
         for name, collect in entries:
-            scheduled.add(name)
             group = name.split('-')[0]
+            if filings_only and group not in {'dart', 'material'}:
+                continue
+            scheduled.add(name)
             prior = failures.get(name, {})
             now = access.now()
             if (now.timestamp() < denied.get(group, 0)
                     or (group == 'material' and now.timestamp() < denied.get('documents', 0))
                     or prior.get('attempts', 0) >= 3 or now.timestamp() < prior.get('retry_at', 0)):
+                if filings_only and not prior and not (folder / name / 'receipt.json').is_file():
+                    pending.append(name)
                 continue
-            if _session(live) != day:
+            if _session(live, filings_only=filings_only) != day:
                 deferred = True
                 break
             try:
@@ -135,14 +141,20 @@ def run(live: Path, root: Path, jobs) -> dict:
                     denied[group] = retry
                 elif isinstance(exc, RuntimeError):
                     denied[group] = (access.now() + timedelta(hours=6)).timestamp()
-                write_checkpoint(journal, {'status': 'partial', 'failures': failures, 'paused': denied})
+                write_checkpoint(journal, {**(old if filings_only else {}), 'status': 'partial',
+                                           'failures': failures, 'paused': denied})
                 continue
             failures.pop(name, None)
             if result.get('pending'):
                 pending.append(name)
             else:
                 completed += 1
-        if not deferred:
+        if filings_only:
+            # Share retry debt with a later full pass without declaring that pass complete.
+            overall = {**old, 'status': 'partial', 'session': day.isoformat(), 'failures': failures, 'paused': denied}
+            if old != overall:
+                write_checkpoint(journal, overall)
+        if not deferred or filings_only:
             failures = {name: issue for name, issue in failures.items() if name in scheduled}
         status = 'deferred' if deferred else 'partial' if failures else 'completed'
         summary = {'status': status, 'session': day.isoformat(), 'completed': completed, 'failures': failures,
@@ -151,7 +163,9 @@ def run(live: Path, root: Path, jobs) -> dict:
             summary['pending'] = pending
             if status == 'completed':
                 summary['status'] = 'waiting'
-        if summary != old:
+        if filings_only:
+            summary['scope'] = 'filings_only'
+        elif summary != old:
             write_checkpoint(journal, summary)
         return summary
 
@@ -166,10 +180,13 @@ PUBLIC = {
 
 
 class Requests:
-    def __init__(self, live: Path, root: Path, day: date):
+    def __init__(self, live: Path, root: Path, day: date, *, filings_only: bool = False):
+        self.filings_only = filings_only
         self.live, self.root, self.day = live, root, day
 
     def guard(self, group: str):
+        if self.filings_only and group not in {'dart', 'documents'}:
+            raise Deferred
         now = access.now()
         ledger = self.root / f'budget-{now.date()}.json'
         counts = json.loads(ledger.read_bytes()) if ledger.exists() else {}
@@ -177,7 +194,7 @@ class Requests:
             raise RuntimeError('private collection limit reached')
         interval = 3 if group == 'kis' else 10
         sleep(max(0, min(interval, interval + counts.get('last', 0) - now.timestamp())))
-        if access.now().date() != now.date() or _session(self.live) != self.day:
+        if access.now().date() != now.date() or _session(self.live, filings_only=self.filings_only) != self.day:
             raise Deferred
         counts[group] = counts.get(group, 0) + 1
         write_checkpoint(ledger, dict(counts, last=access.now().timestamp()))
@@ -250,29 +267,47 @@ def _invalid_index(_directory, _day):
     raise ValueError('invalid cached disclosure index')
 
 
-def collectors(folder, day, *, live, symbols, fsc_credentials=None):
-    requests = Requests(live, folder.parent, day)
+def collectors(folder, day, *, live, symbols, fsc_credentials=None, filings_only=False):
+    requests = Requests(live, folder.parent, day, filings_only=filings_only)
     source = folder.parent / 'incoming' / f'{day}.csv'
-    if source.exists():
-        yield 'panel', partial(_panel, source=source)
-    yield 'kind', partial(collect_kind, get=requests.get)
+    if not filings_only:
+        if source.exists():
+            yield 'panel', partial(_panel, source=source)
+        yield 'kind', partial(collect_kind, get=requests.get)
     yield 'dart', partial(collect_dart, get=requests.get)
     clock = folder / 'dart' / 'clock.json'
     clocks = []
     valid = set()
-    if clock.exists():
+    receipt = clock.with_name('receipt.json')
+    if filings_only and not receipt.is_file():
+        return
+    if filings_only or clock.exists():
         try:
             index = json.loads(clock.read_bytes())
             numbers = index['spac_receipts']
             if not isinstance(numbers, list):
                 raise TypeError('invalid receipt list')
             clocks = index.get('clocks', [])
+            if filings_only:
+                meta = json.loads(receipt.read_bytes())
+                if (meta['session'] != day.isoformat() or not isinstance(index['clocks'], list)
+                        or meta['clocks'] != len(clocks)):
+                    raise ValueError('inconsistent release clock')
         except (OSError, ValueError, TypeError, KeyError):
             numbers = []
+            if filings_only:
+                yield 'material-index', _invalid_index
+                return
             yield 'documents-index', _invalid_index
         valid = {n for n in numbers if isinstance(n, str) and re.fullmatch('[0-9]{14}', n)}
         if len(valid) != len(numbers):
+            if filings_only:
+                yield 'material-index', _invalid_index
+                return
             yield 'documents-index', _invalid_index
+        if filings_only:
+            yield from _material_jobs(requests, clocks, day, valid)
+            return
         for number in sorted(valid):
             yield f'documents-{number}', partial(requests.distribution, number=number)
     # One observed vintage per ISO week, including holiday-shortened weeks.
@@ -294,6 +329,10 @@ def collectors(folder, day, *, live, symbols, fsc_credentials=None):
                                         fetch=partial(requests._fetch, 'fsc'))
 
     # Optional research shares the document quota and always follows all existing jobs.
+    yield from _material_jobs(requests, clocks, day, valid)
+
+
+def _material_jobs(requests, clocks, day, valid):
     if os.environ.get('DART_API_KEY'):
         try:
             events = material_events(clocks, day, valid)
@@ -306,13 +345,17 @@ def collectors(folder, day, *, live, symbols, fsc_credentials=None):
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--filings-only', action='store_true',
+                        help='Collect only DART clocks and material notices after a failed or blocked plan')
     parser.add_argument('--live', type=Path, required=True)
     parser.add_argument('--archive', type=Path, required=True)
     parser.add_argument('--credentials', type=Path)
     parser.add_argument('--symbols', type=Path)
     parser.add_argument('--fsc-credentials', type=Path)
     args = parser.parse_args(argv)
-    if _session(args.live) is None:
+    if args.filings_only and (args.symbols or args.fsc_credentials):
+        parser.error('filings-only cannot use broker or FSC inputs')
+    if _session(args.live, filings_only=args.filings_only) is None:
         return 0
     symbols = []
     if args.symbols:
@@ -328,10 +371,15 @@ def main(argv=None) -> int:
         allowed = {'DART_API_KEY', 'KIS_APP_KEY', 'KIS_APP_SECRET', 'KIS_USE_MOCK', 'KIS_BASE_URL',
                    'KIS_TOKEN_CACHE_DIRECTORY', 'KIS_MIN_REQUEST_INTERVAL_SECONDS',
                    'KIS_SHARED_REST_REAL_INTERVAL_SECONDS'}
+        if args.filings_only:
+            allowed = {'DART_API_KEY'}
         os.environ.update({k: v for k, v in dotenv_values(path, interpolate=False).items()
                            if k in allowed and v})
-    jobs = partial(collectors, live=args.live, symbols=symbols, fsc_credentials=args.fsc_credentials)
-    result = run(args.live, args.archive, jobs)
+    if args.filings_only and not os.environ.get('DART_API_KEY', '').strip():
+        raise ValueError('filings-only requires document access')
+    jobs = partial(collectors, live=args.live, symbols=symbols, fsc_credentials=args.fsc_credentials,
+                   filings_only=args.filings_only)
+    result = run(args.live, args.archive, jobs, filings_only=args.filings_only)
     print(json.dumps(result, sort_keys=True))
     return int(result['status'] == 'partial')
 
