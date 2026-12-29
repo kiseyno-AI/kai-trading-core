@@ -251,7 +251,9 @@ def _review(root, archive, panel, symbol, now, deadline, strategy, with_news, *,
     calls = []
 
     def respond(role, prompt, schema):
-        if not now <= access.now() < deadline:
+        stamp = access.now()
+        remaining = int((deadline - stamp).total_seconds())
+        if stamp < now or remaining <= 0:
             raise ValueError('expired review')
         if with_news and role in ('event-summarizer', 'fundamental-event-summarizer'):
             first = control['calls'][0]
@@ -259,7 +261,7 @@ def _review(root, archive, panel, symbol, now, deadline, strategy, with_news, *,
                 raise ValueError('unmatched control summary')
             return control['result']['summary']
         output, usage, proof = execute_observed(
-            prompt, expected_model=ANALYST_MODEL, schema=schema, effort='high', timeout=180
+            prompt, expected_model=ANALYST_MODEL, schema=schema, effort='high', timeout=min(180, remaining)
         )
         calls.append({'role': role, 'prompt_digest': digest(prompt), 'usage': usage, 'proof': proof})
         return output

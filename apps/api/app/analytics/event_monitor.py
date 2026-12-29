@@ -24,13 +24,16 @@ def _candidate(root, archive, panel, reactions, deadline, strategy, symbol):
             return {'status': 'window_closed'}
         outcome = events._review(root, archive, panel, symbol, stamp, deadline, strategy, news,
                                  reactions=reactions)
-        if outcome['status'] not in ('hypothesis', 'already_attempted'):
+        if outcome['status'] == 'abstain':
+            if news or not paired or outcome['calls'] != 2:
+                return {'status': 'abstain'}
+        elif outcome['status'] not in ('hypothesis', 'already_attempted'):
             return {'status': outcome['status']}
         review = events.verified_review(root, panel, symbol, strategy, access.now(), with_news=news)
         if review['reaction'] != reactions[symbol]:
             return {'status': 'evidence_changed'}
         result = review['result']
-        if result['status'] != 'hypothesis':
+        if result['status'] != 'hypothesis' and (news or not paired):
             return {'status': 'abstain'}
 
     # Positive relative performance can coexist with an absolute loss.
@@ -69,7 +72,7 @@ def _observe(root, archive, panel, opening):
                 continue
             try:
                 row = _candidate(root, archive, panel, reactions, deadline, strategy, code)
-            except (OSError, TypeError, ValueError, KeyError, IndexError, OverflowError, AttributeError, RecursionError):
+            except Exception:  # noqa: BLE001 - isolate each issuer and keep sensitive errors out of the ledger
                 row = {'status': 'unverified'}
             rows.append({'symbol': code, **row})
         return rows

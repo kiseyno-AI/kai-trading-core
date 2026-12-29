@@ -80,8 +80,7 @@ def _match(page, event, day, session):
     return match
 
 
-async def _collect(client, missing, day, session, deadline):
-    found = {}
+async def _collect(client, missing, day, session, deadline, found):
     for index, (number, event) in enumerate(missing.items()):
         if index:
             await asyncio.sleep(1)
@@ -97,7 +96,6 @@ async def _collect(client, missing, day, session, deadline):
         row = _match(page, event, day, session)
         if row and not any(client.api_key in value for value in row.values()):
             found[number] = dict(row, observed_at=observed.isoformat())
-    return found
 
 
 def prepare(root: Path, archive: Path, session: date) -> dict:
@@ -122,6 +120,9 @@ def prepare(root: Path, archive: Path, session: date) -> dict:
         docs = dict(_documents(archive, day, now))
         if not docs:
             return {'status': 'no_documents'}
+        # Keep the request bound independent of future changes to material_events.
+        if len(docs) > 20:
+            return {'status': 'invalid_document_batch'}
         present = _present(docs)
         missing = {n: event for n, event in docs.items() if n not in present}
         if not missing:
@@ -131,9 +132,16 @@ def prepare(root: Path, archive: Path, session: date) -> dict:
             return {'status': 'provider_unavailable'}
         claim = {'session': str(session), 'started_at': now.isoformat(), 'documents': digest(docs)}
         publish(path.with_suffix('.reserved'), claim)
-        rows = asyncio.run(asyncio.wait_for(_collect(
-            client, missing, day.strftime('%Y%m%d'), session.strftime('%Y%m%d'), deadline,
-        ), timeout=90))
+        rows: dict = {}
+        try:
+            asyncio.run(asyncio.wait_for(_collect(
+                client, missing, day.strftime('%Y%m%d'), session.strftime('%Y%m%d'), deadline, rows,
+            ), timeout=90))
+        except (OSError, httpx.HTTPError, RuntimeError, ValueError, KeyError, TypeError,
+                AttributeError, OverflowError, RecursionError):
+            # Stop at the failed page. Earlier issuers already have independent receipt evidence.
+            if not rows:
+                return {'status': 'unavailable'}
         data = {'claim': claim, 'rows': rows}
         publish(path, {'data': data, 'digest': digest(data)})
         return {'status': 'completed' if len(rows) == len(missing) else 'partial', 'captured': len(rows)}

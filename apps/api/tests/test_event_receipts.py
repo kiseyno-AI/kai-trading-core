@@ -158,3 +158,32 @@ def test_missed_deadline_or_incomplete_page_cannot_be_used(gap, monkeypatch, lat
     monkeypatch.setattr(receipts.DartClient(), 'fetch_disclosure_list', fetch)
     assert receipts.prepare(*args)['captured'] == 0
     assert receipts.supplement(*args, BEFORE, []) == []
+
+
+def test_late_issuer_timeout_does_not_erase_a_verified_mapping(gap, monkeypatch):
+    args, calls, _ = gap
+    client = receipts.DartClient()
+    original = client.fetch_disclosure_list
+    originals = dict(receipts._documents(args[1], DAY, BEFORE))
+    other = dict(originals[ID], corp_code='12345679', receipt_no='20261224000002')
+    monkeypatch.setattr(receipts, '_documents', lambda *a: {ID: originals[ID], other['receipt_no']: other})
+
+    async def fetch(**kwargs):
+        if kwargs['corp_code'] == CORP:
+            return await original(**kwargs)
+        calls.append(kwargs)
+        raise TimeoutError
+
+    monkeypatch.setattr(client, 'fetch_disclosure_list', fetch)
+    assert receipts.prepare(*args) == {'status': 'partial', 'captured': 1}
+    assert receipts.prepare(*args)['status'] == 'already_attempted'
+    assert len(calls) == 2
+    assert [r['rcept_no'] for r in receipts.supplement(*args, BEFORE, [])] == [ID]
+
+
+def test_an_oversized_document_set_never_exceeds_issuer_budget(gap, monkeypatch):
+    args, calls, _ = gap
+    many = {f'20261224{i:06}': {'corp_code': f'{i:08}'} for i in range(21)}
+    monkeypatch.setattr(receipts, '_documents', lambda *a: many)
+    assert receipts.prepare(*args) == {'status': 'invalid_document_batch'}
+    assert not calls

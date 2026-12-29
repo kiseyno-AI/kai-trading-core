@@ -136,13 +136,60 @@ def test_config_check_does_not_take_a_slot(tmp_path, monkeypatch, capsys):
     from app.internal import event_models
 
     credentials = tmp_path / 'config'
-    credentials.write_text('DART_API_KEY=local_unused_value')
+    credentials.write_text('DART_API_KEY=local_unused_value\nIGNORED_CREDENTIAL=unexpected')
+    monkeypatch.delenv('IGNORED_CREDENTIAL', raising=False)
     credentials.chmod(0o600)
     tmp_path.chmod(0o700)
     monkeypatch.setattr(morning, 'run', lambda *a: pytest.fail('unexpected scheduled step'))
     monkeypatch.setenv('DART_API_KEY', '')
     monkeypatch.setenv('DB_AUTO_UPGRADE', 'false')
     event_models.main(['--check', '--archive', str(tmp_path), '--credentials', str(credentials)])
+    assert 'IGNORED_CREDENTIAL' not in event_models.os.environ
     out = capsys.readouterr().out
     assert 'configuration' in out and 'local_unused_value' not in out
     assert list(tmp_path.iterdir()) == [credentials]
+
+
+def test_verified_abstention_can_be_challenged_by_timely_news(tmp_path, clock, monkeypatch):
+    from tests.test_event_comparison import news
+    from tests.test_short_thesis import responses
+
+    article = news()
+    monkeypatch.setattr(job, '_stored_news', lambda *a: {CODE: [article]})
+    morning.run(tmp_path)
+    clock[0] = clock[0].replace(hour=9, minute=14, second=35)
+    monkeypatch.setattr(job, 'opening_reactions', lambda *a: {CODE: REACTION})
+    timeouts = []
+
+    def reply(prompt, *, schema, expected_model, timeout, **kw):
+        timeouts.append(timeout)
+        props = schema['properties']
+        role = 'event-summarizer' if 'quote' in props else 'short-event-decider'
+        patch = {'view': 'abstain', 'invalidation': 'none'}
+        if 'news_id' in props:
+            patch = {'news_use': 'incremental', 'news_id': article['evidence_id'], 'news_quote': '조건 일부 미공개'}
+        return responses([], second=patch)(role, prompt, schema), {}, {
+            'provider': 'openai', 'model': expected_model.split('/')[1],
+            'fingerprint': {'rollout_size': 4000, 'rollout_mtime_ns': 12345},
+        }
+
+    monkeypatch.setattr(job, 'execute_observed', reply)
+    assert morning.run(tmp_path)['watches'] == 1
+    assert timeouts == [25, 25, 25]
+
+
+def test_one_unavailable_issuer_does_not_erase_remaining_work(tmp_path, clock, monkeypatch):
+    monkeypatch.setattr(job, 'read_disclosures', lambda archive, session, cutoff: {
+        'session': str(session), 'source_day': '2026-12-24', 'cutoff': cutoff.isoformat(),
+        'status': 'available', 'skipped': {}, 'symbols': {CODE: [EVENT], '000660': [dict(EVENT, corp_code='00164779')]},
+    })
+    morning.run(tmp_path)
+    clock[0] = clock[0].replace(hour=9, minute=6)
+    monkeypatch.setattr(job, 'opening_reactions', lambda *a: {CODE: REACTION, '000660': {'status': 'incomplete'}})
+
+    def interrupted(*a, **kwargs):
+        raise RuntimeError('isolated delivery failure')
+    monkeypatch.setattr(job, 'execute_observed', interrupted)
+    result = morning.run(tmp_path)
+    assert result['short'] == 2 and result['unverified'] == 1
+    assert not result['watches']

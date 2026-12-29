@@ -178,3 +178,10 @@ support an observation. A negative view never sells an existing holding.
 The recorded invalidation is a hypothesis condition. It supplies no
 executable stop, limit, quantity or order authority. The job does not write
 Core plans, contact Exec or refresh prior feedback.
+
+The +9 wake-up only covers a missed or interrupted first run. A surviving
+reservation without its verified result stays unresolved. A complete watch
+file is never replaced. If one issuer times out, preserve the previously
+verified receipt mappings and do not issue additional requests. A valid
+two-call abstention can be compared with a timely news excerpt. Missing
+summaries or unverifiable replies cannot.
