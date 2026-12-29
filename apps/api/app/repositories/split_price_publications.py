@@ -1,6 +1,8 @@
 """Verify stored publications before accepting a split, same-day KRX price run."""
 
+from collections.abc import Mapping
 from datetime import date
+from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -17,7 +19,11 @@ _PUBLICATIONS = text("""
         FROM eod_collection_runs WHERE trade_date=:day AND market='KRX' AND source='pykrx'
     )
     SELECT s.symbol, b.eod_run_id, b.volume, b.turnover, b.open_price, b.close_price, b.low_price,
-           b.high_price, runs.unpaired->s.symbol = to_jsonb(b.volume) AS documented
+           b.high_price, runs.unpaired->s.symbol = to_jsonb(b.volume) AS documented,
+           k.snapshot_payload, k.is_trade_halted, k.is_management_item, k.is_investment_caution,
+           k.is_short_overheated, k.is_short_sale_overheated, k.is_dishonest_disclosure,
+           k.is_vi_triggered, k.vi_class_code, k.market_warning_code, k.market_warning_name,
+           k.short_overheat_class_code, m.filter_payload, m.risk_state, m.passed_filter, m.watchlist_flagged
     FROM daily_price_bars b JOIN symbols s ON s.id=b.symbol_id
     JOIN runs ON runs.id=b.eod_run_id
     JOIN daily_price_contexts c ON c.symbol_id=b.symbol_id AND c.market_date=:day
@@ -43,17 +49,9 @@ _PUBLICATIONS = text("""
           'volume',jsonb_build_object('current',b.volume),'price_bar_context',c.context_payload)
       AND a.summary_payload::jsonb @> jsonb_build_object('symbol',s.symbol,'market_date',b.trade_date)
       AND k.source='kis_quote2_snapshot_v1' AND k.market_code='J' AND k.source_endpoint='inquire-price-2'
-      AND k.snapshot_payload::jsonb @> jsonb_build_object(
-          'feature_version',k.source,'market_code',k.market_code,'source_endpoint',k.source_endpoint)
       AND k.snapshot_payload->'raw'->>'stck_prpr' ~ '^[1-9][0-9]*$'
       AND m.source='kis_market_risk_v1' AND m.captured_at>=k.captured_at
-      AND m.filter_payload::jsonb @> jsonb_build_object(
-          'feature_version',m.source,'snapshot_source',k.source,'snapshot_feature_version',k.source,
-          'snapshot_market_date',k.market_date,'snapshot_market_code',k.market_code,
-          'snapshot_source_endpoint',k.source_endpoint)
       AND (m.filter_payload->>'snapshot_captured_at')::timestamptz=k.captured_at
-      AND m.passed_filter=(json_array_length(m.filter_payload->'blocking_reasons')=0)
-      AND m.watchlist_flagged=(json_array_length(m.filter_payload->'watchlist_reasons')>0)
       AND (m.is_trade_halted,m.is_management_item,m.is_investment_caution,m.is_short_overheated,
            m.is_short_sale_overheated,m.is_dishonest_disclosure,m.is_vi_triggered,m.vi_class_code,
            m.market_warning_code,m.market_warning_name,m.short_overheat_class_code)
@@ -77,6 +75,32 @@ _PUBLICATIONS = text("""
 """)
 
 
+def _risk_publication_matches(row: Mapping[str, Any], market_date: str) -> bool:
+    from app.signals.market_risk_evaluators import (
+        build_market_risk_filter_result_from_snapshot,
+    )
+    from app.signals.market_risk_snapshot import build_market_risk_snapshot
+
+    stored, payload = row['snapshot_payload'], row['filter_payload']
+    blocking = payload.get('blocking_reasons')
+    if not isinstance(blocking, list):
+        return False
+    snapshot = build_market_risk_snapshot(
+        symbol=row['symbol'], market_date=market_date, quote_response={'output': stored['raw']},
+    )
+    # SQL verified this instant. Preserve the producer's timestamp offset for comparison.
+    snapshot['captured_at'] = payload['snapshot_captured_at']
+    # Dormancy comes from historical bars outside KIS and requires zero volume today.
+    snapshot['no_recent_trading'] = row['volume'] == 0 and 'no_recent_trading' in blocking
+    result = build_market_risk_filter_result_from_snapshot(snapshot)
+    return (
+        all(stored.get(key) == value for key, value in snapshot['snapshot_payload'].items())
+        and all(payload.get(key) == value for key, value in result['filter_payload'].items())
+        and all(row[key] == value for key, value in result['_snapshot_fields'].items())
+        and all(row[key] == result[key] for key in ('risk_state', 'passed_filter', 'watchlist_flagged'))
+    )
+
+
 def split_price_publications_match(*, market_date: str, owners: dict[str, int], positive_volume: set[str]) -> bool:
     """All numeric prerequisites must belong to the expected per-symbol EOD attempt."""
     if not owners or not positive_volume or any(type(v) is not int or v <= 0 for v in owners.values()):
@@ -97,7 +121,7 @@ def split_price_publications_match(*, market_date: str, owners: dict[str, int], 
     if {r['symbol'] for r in rows if r['volume'] > 0} != positive_volume:
         return False
     for row in rows:
-        if not valid_daily_ohlcv(row):
+        if not valid_daily_ohlcv(row) or not _risk_publication_matches(row, market_date):
             return False
         if not row['volume'] or (row['turnover'] == 0 and row['documented']):
             continue

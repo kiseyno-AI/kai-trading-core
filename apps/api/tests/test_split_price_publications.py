@@ -16,7 +16,7 @@ DAY = date(2037, 1, 8)
 AT = datetime(2037, 1, 8, 12, tzinfo=UTC)
 
 
-def _seed(db, code, volume):
+def _seed(db, code, volume, *, dormant=False):
     stock = models.Symbol(symbol=code, name_ko=code, market='KOSPI')
     run = models.EODCollectionRun(
         trade_date=DAY,
@@ -66,10 +66,14 @@ def _seed(db, code, volume):
     snapshot = build_market_risk_snapshot(
         **identity,
         eod_run_id=run.id,
-        quote_response={'output': {'stck_prpr': '100', 'trht_yn': 'N' if volume else 'Y'}},
+        quote_response={'output': {
+            'stck_prpr': '100',
+            'trht_yn': 'N' if volume else 'Y',
+            'vi_cls_code': 'N' if volume else '',
+        }},
     )
     result = build_market_risk_filter_result_from_snapshot(
-        dict(snapshot, captured_at=AT.isoformat()),
+        dict(snapshot, captured_at=AT.isoformat(), no_recent_trading=dormant),
         eod_run_id=run.id,
         source='kis_market_risk_v1',
     )
@@ -94,7 +98,8 @@ def _seed(db, code, volume):
 @pytest.fixture
 def split(monkeypatch):
     with SessionLocal() as db:
-        first, _ = _seed(db, '991231', 0)
+        # An actual halt, an unknown VI watch and a separate historical dormancy block are valid.
+        first, _ = _seed(db, '991231', 0, dormant=True)
         second, rows = _seed(db, '991232', 10)
         monkeypatch.setattr(publications, 'session_scope', lambda **kw: nullcontext(db))
         yield db, {'991231': first, '991232': second}, rows
@@ -120,6 +125,13 @@ def test_match_requires_the_original_owner_for_every_publication(split):
         'stale_source',
         'wrong_volume_scope',
         'contradictory_filter',
+        'unreported_raw_halt',
+        'passed_halt',
+        'missing_single_price_block',
+        'dormant_despite_trading',
+        'stale_warning_name',
+        'wrong_risk_state',
+        'wrong_vi_status',
         'stale_snapshot',
         'unverified_zero_cash',
         'replaced_technical',
@@ -142,6 +154,24 @@ def test_split_proof_fails_closed_when_existing_publications_disagree(split, def
         }
     elif defect == 'contradictory_filter':
         decision.passed_filter = not decision.passed_filter
+    elif defect in {'unreported_raw_halt', 'passed_halt', 'missing_single_price_block'}:
+        flag = 'low_current_yn' if defect == 'missing_single_price_block' else 'trht_yn'
+        risk.snapshot_payload = {
+            **risk.snapshot_payload,
+            'raw': {**risk.snapshot_payload['raw'], flag: 'Y'},
+        }
+        if defect == 'passed_halt':
+            risk.is_trade_halted = decision.is_trade_halted = True
+    elif defect == 'dormant_despite_trading':
+        decision.passed_filter = False
+        decision.risk_state = 'fail'
+        decision.filter_payload = {**decision.filter_payload, 'blocking_reasons': ['no_recent_trading']}
+    elif defect == 'stale_warning_name':
+        risk.market_warning_name = decision.market_warning_name = 'stale'
+    elif defect == 'wrong_risk_state':
+        decision.risk_state = 'fail'
+    elif defect == 'wrong_vi_status':
+        decision.filter_payload = {**decision.filter_payload, 'vi_evidence_status': 'active'}
     elif defect == 'stale_snapshot':
         risk.captured_at = AT.replace(day=7)
         decision.filter_payload = {**decision.filter_payload, 'snapshot_captured_at': risk.captured_at.isoformat()}
