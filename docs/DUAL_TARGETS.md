@@ -38,3 +38,8 @@ to retain the first successful preview per KRX date. Schedule after the 08:00
 KST cutoff and before the exchange open. An invocation after open never creates
 a file. Each record answers what an empty pair would target on that date.
 Never accumulate these first-lot scenarios or treat them as an order ledger.
+
+Later repairs to a historical flow can change a previously frozen decision.
+If recalculation disagrees, the preview refuses that session. A repeat
+capture also verifies the saved result and its observation time. Preserve
+conflicting records for investigation.

@@ -235,7 +235,7 @@ def test_refuse_ambiguous_or_late_evidence(env, case):
         dual_targets.preview(*env)
 
 
-@pytest.mark.parametrize("status", ["missing_source_receipt", "missing_scheduled_slot"])
+@pytest.mark.parametrize("status", ["missing_source_receipt", "missing_scheduled_slot", "late_previous"])
 def test_next_cycle_requires_actual_flow_timestamp_and_matching_prior_slot(env, status):
     root, _, _ = env
     obj = json.loads((root / "ledger.json").read_bytes())
@@ -250,6 +250,7 @@ def test_next_cycle_requires_actual_flow_timestamp_and_matching_prior_slot(env, 
                 "day": "2024-01-05",
                 "signal_day": seed["day"],
                 "slot": 0,
+                "captured": "2024-01-04T22:00:00+09:00",
                 "decision": {"state": seed["prior"]},
             },
             "closes": obj["pending"]["prices"],
@@ -258,6 +259,9 @@ def test_next_cycle_requires_actual_flow_timestamp_and_matching_prior_slot(env, 
     obj["pending"]["slot"] = 1
     if status == "missing_scheduled_slot":
         obj["records"][0]["pending"]["slot"] = 1
+    if status == "late_previous":
+        obj["records"][0]["pending"]["captured"] = "2024-01-05T08:00:00+09:00"
+    if status != "missing_source_receipt":
         for flow in (obj["pending"]["flow"], obj["flows"][-1]):
             flow["source_fetched_at"] = "2024-01-05T18:35:00+09:00"
     save(root / "ledger.json", obj)
@@ -306,3 +310,14 @@ def test_morning_capture_cannot_overwrite_or_backfill_after_open(env, tmp_path, 
     path.unlink()
     assert dual_targets.capture(*env, destination) == "outside_slot"
     assert not path.exists()
+
+
+def test_corrupt_prior_capture_is_reported_and_preserved(env, tmp_path, monkeypatch):
+    destination = tmp_path / "targets"
+    destination.mkdir(mode=0o700)
+    monkeypatch.setattr(dual_targets, "now", lambda: datetime(2024, 1, 8, 8, 6, tzinfo=KST))
+    path = destination / "2024-01-08.json"
+    path.write_bytes(b'{"session":"2024-01-08"}')
+    with pytest.raises(TypeError):
+        dual_targets.capture(*env, destination)
+    assert path.read_bytes() == b'{"session":"2024-01-08"}'

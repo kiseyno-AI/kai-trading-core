@@ -44,10 +44,15 @@ def _prior(seed, records, last):
             state = dict(state, latch=False, blocked=True)
         else:
             previous = record["pending"]
+            captured = datetime.fromisoformat(previous.get("captured", ""))
             if (
                 previous["signal_day"] != expected[i]
                 or previous["day"] != record["day"]
+                or type(previous["slot"]) is not int
                 or previous["slot"] != i % LOTS
+                or captured.utcoffset() is None
+                or not datetime.combine(date.fromisoformat(expected[i]), time(19), KST) <= captured
+                < datetime.combine(date.fromisoformat(record["day"]), time(8), KST)
             ):
                 raise ValueError("unmatched prior signal")
             state = previous["decision"]["state"]
@@ -190,14 +195,23 @@ def capture(root: Path, upstream: Path, seed_sha: str, destination: Path) -> str
     if destination.resolve() != destination or destination in (root.resolve(), upstream.resolve()):
         raise ValueError("separate private target directory required")
     path = destination / f"{day}.json"
-    if path.exists():
-        return "already_saved"
     result = preview(root, upstream, seed_sha)
     if result["session"] != day or not stamp <= now() < xkrx().session_open(day):
         raise ValueError("wrong observation session")
     try:
         _publish(path, json.dumps(result, allow_nan=False).encode())
     except FileExistsError:
+        _private(path, directory=False)
+        if path.stat().st_size > 65536:
+            raise ValueError("unexpected target size")
+        saved = _read(path)
+        if not isinstance(saved, dict) or not isinstance(saved.get("checked_at"), str):
+            raise TypeError("invalid target capture")
+        checked = datetime.fromisoformat(saved["checked_at"])
+        if (not stamp.replace(hour=8, minute=0, second=0, microsecond=0) <= checked <= now()
+                or checked >= xkrx().session_open(day)
+                or _canonical(saved) != _canonical(dict(result, checked_at=saved["checked_at"]))):
+            raise ValueError("prior capture cannot be verified")
         return "already_saved"
     return "saved"
 
