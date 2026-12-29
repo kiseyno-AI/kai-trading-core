@@ -347,7 +347,10 @@ def _material_jobs(requests, clocks, day, valid):
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--filings-only', action='store_true',
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument('--allow-filings-fallback', action='store_true',
+                       help='Restrict a scheduled archive to disclosures when the plan is blocked or failed')
+    scope.add_argument('--filings-only', action='store_true',
                         help='Collect only DART clocks and material notices after a failed or blocked plan')
     parser.add_argument('--live', type=Path, required=True)
     parser.add_argument('--archive', type=Path, required=True)
@@ -357,6 +360,9 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.filings_only and (args.symbols or args.fsc_credentials):
         parser.error('filings-only cannot use broker or FSC inputs')
+    if args.allow_filings_fallback and _session(args.live, filings_only=True) is not None:
+        args.filings_only = True
+        args.symbols = args.fsc_credentials = None
     if _session(args.live, filings_only=args.filings_only) is None:
         return 0
     symbols = []

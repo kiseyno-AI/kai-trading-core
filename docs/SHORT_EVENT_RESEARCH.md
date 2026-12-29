@@ -138,3 +138,43 @@ eligible material documents. It cannot recreate an earlier observation,
 repair a missing Core disclosure row or mark the daily process complete.
 It requires a DART key and leaves an existing completed archive untouched.
 Normal collection still requires a completed plan. No command installs a job.
+
+## Prospective monitoring
+
+Run the independent evening archive with its usual arguments and
+`--allow-filings-fallback`. A terminal blocked or failed plan selects
+the disclosures-only collector and drops broker and FSC inputs for that
+invocation. A successful plan continues normal archiving. Both paths retain
+the same lock, backoff, provider limits, live-run exclusion and receipts.
+
+The morning entry point takes no date override. Use a physical, owner-only
+archive and a private credential file. Run with a minimal environment and
+a PATH containing the installed Codex CLI.
+
+    python -B -m app.internal.event_models --archive "$ARCHIVE" --credentials "$CORE_ENV" --check
+
+Remove `--check` for scheduled operation. Use the following offsets for
+09:00 and 10:00 KST opens. The actual XKRX calendar selects the eligible
+slot and ignores a wake-up on a holiday or outside the window.
+
+| Minutes from open | Work |
+| --- | --- |
+| −42 | Check the previous session's original material reports against Core. When a receipt is missing, query one OpenDART list page for the issuer. At most 20 issuers, once per date, 90 seconds total. |
+| −26 | Supplement missing NAVER evidence, subject to the earlier caps. |
+| −12, −7 | Freeze the first available panel with issuer evidence and matching financial statements. |
+| +5 | Reserve one shared KIS observation for the fixed sample if any original is eligible. |
+| +6, +9 | Read the opening observations once, then evaluate one symbol at a time in each of two independent lanes. Repeated calls reuse the sealed output. |
+
+A paired news check reuses the frozen summary. Invalid pairs never default
+to a positive control. No new reviews start at or after minute 15.
+Preserve the private `event-receipts/` and `event-monitor/` directories
+including reservations across restarts. Never backfill an opening
+observation or replay an incomplete model call.
+
+Each `event-monitor/YYYY-MM-DD-watch.json` separates short (3 KRX sessions)
+from signal (20 sessions). Interpret `up_watch` as an upward hypothesis and
+`relative_watch` as relative to KODEX 200. A receipt-only source can only
+support an observation. A negative view never sells an existing holding.
+The recorded invalidation is a hypothesis condition. It supplies no
+executable stop, limit, quantity or order authority. The job does not write
+Core plans, contact Exec or refresh prior feedback.
