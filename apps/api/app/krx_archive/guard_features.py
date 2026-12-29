@@ -8,13 +8,14 @@ from math import isfinite
 from re import fullmatch
 
 import numpy as np
-from sqlalchemy import select, text
+from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
 from app.market.daily_bar import daily_bar_integer, verified_daily_turnover
 from app.market.paired_liquidity import _amount
 
 from .access import now
+from .forward_prices import valuation_fields, valuation_query
 from .sessions import xkrx
 
 MIN_BREADTH = 350
@@ -23,33 +24,17 @@ MIN_BREADTH = 350
 def _read(day: date, rank_day: date | None):
     from app.db import IsolatedSessionLocal
     from app.db_models import DailyMarketRiskSnapshot as Risk
-    from app.db_models import DailyPriceBar as Bar
     from app.db_models import DailyPykrxEnrichmentRow as Value
     from app.db_models import Symbol
 
-    # One read-only snapshot. T-20 contributes capitalization only.
+    # Only the current day needs KIS turnover evidence.
     query = (
-        select(Value, Bar, Risk)
-        .select_from(Value)
-        .outerjoin(
-            Symbol,
-            (Symbol.id == Value.symbol_id)
-            & (Symbol.symbol == Value.scope_key)
-            & (Value.market_date == day)
-            & (Symbol.market == "KOSPI")
-            & (Symbol.instrument_type == "equity"),
-        )
-        .outerjoin(Bar, (Bar.symbol_id == Symbol.id) & (Bar.trade_date == Value.market_date))
+        valuation_query([day, rank_day], ["KOSPI"])
+        .add_columns(Risk)
         .outerjoin(
             Risk,
-            (Risk.symbol_id == Symbol.id) & (Risk.market_date == Value.market_date),
-        )
-        .where(
-            Value.market_date.in_([day, rank_day]),
-            Value.category == "valuation_snapshot",
-            Value.scope_type == "symbol",
-            Value.source == "pykrx",
-            Value.market == "KOSPI",
+            (Risk.symbol_id == Symbol.id) & (Risk.market_date == Value.market_date)
+            & (Value.market_date == day),
         )
     )
     with IsolatedSessionLocal() as db:
@@ -93,7 +78,8 @@ def _session(day, rank_day, current, prior, rank_caps):
     ranks = {} if rank_caps is None else rank_caps
     moves, amounts, positions = [], [], []
     close_time = xkrx().session_close(day.isoformat())
-    cutoff = min(now(), xkrx().next_open(close_time))
+    as_of = now()
+    cutoff = min(as_of, xkrx().next_open(close_time))
     lookup = rank_day if rank_caps is None else None
     try:
         rows = _read(day, lookup)
@@ -109,14 +95,10 @@ def _session(day, rank_day, current, prior, rank_caps):
         expected, weights = (current, caps) if stamp == day else (prior, ranks)
         if key not in expected:
             continue
-        if not isinstance(value.payload, dict) or not value.payload:
-            raise ValueError("invalid KOSPI valuation")
-        price, volume, shares, cap = (
-            daily_bar_integer(value.payload.get(field))
-            for field in ("close_price", "volume", "listed_shares", "market_cap")
-        )
-        if key in weights or price != expected[key] or not volume or not shares or cap != price * shares:
+        fields = valuation_fields(value, bar, as_of)
+        if key in weights or fields is None or fields[0] != expected[key]:
             raise ValueError("inconsistent KOSPI valuation")
+        price, cap = fields
         weights[key] = cap
         if stamp != day or bar is None:
             continue
@@ -147,13 +129,15 @@ def _session(day, rank_day, current, prior, rank_caps):
                 volume=bar.volume,
                 source_volume=bar.volume,
                 amount=bar.turnover,
-            ) or verified_daily_turnover(
-                low=lo,
-                high=hi,
-                volume=bar.volume,
-                source_volume=volume,
-                amount=value.payload.get("trading_value"),
             )
+            if not amount and price == daily_bar_integer(value.payload["close_price"]):
+                amount = verified_daily_turnover(
+                    low=lo,
+                    high=hi,
+                    volume=bar.volume,
+                    source_volume=value.payload.get("volume"),
+                    amount=value.payload.get("trading_value"),
+                )
         if amount:
             moves.append(close > op)
             amounts.append(amount)
