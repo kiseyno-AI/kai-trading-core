@@ -318,6 +318,25 @@ def test_corrupt_prior_capture_is_reported_and_preserved(env, tmp_path, monkeypa
     monkeypatch.setattr(dual_targets, "now", lambda: datetime(2024, 1, 8, 8, 6, tzinfo=KST))
     path = destination / "2024-01-08.json"
     path.write_bytes(b'{"session":"2024-01-08"}')
-    with pytest.raises(TypeError):
+    path.chmod(0o644)
+    with pytest.raises(ValueError, match="private storage"):
+        dual_targets.capture(*env, destination)
+    path.chmod(0o600)
+    with pytest.raises(TypeError, match="invalid target capture"):
         dual_targets.capture(*env, destination)
     assert path.read_bytes() == b'{"session":"2024-01-08"}'
+
+
+def test_capture_cli_must_not_write_to_the_source_ledgers(env, monkeypatch, capsys):
+    root, upstream, seed = env
+    monkeypatch.setattr(dual_targets, "now", lambda: datetime(2024, 1, 8, 8, 6, tzinfo=KST))
+    for directory in (root, upstream):
+        directory.chmod(0o700)
+        with pytest.raises(SystemExit) as exc:
+            dual_targets.main([
+                "--root", str(root), "--upstream", str(upstream), "--seed-sha", seed,
+                "--destination", str(directory),
+            ])
+        assert "ValueError" in str(exc.value) and str(directory) not in str(exc.value)
+        assert not (directory / "2024-01-08.json").exists()
+    assert not capsys.readouterr().out
