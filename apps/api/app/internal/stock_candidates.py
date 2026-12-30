@@ -65,6 +65,10 @@ async def _disclosures(corp, day, session):
 
 async def _unchanged(event, symbol, day, session):
     page = await _disclosures(event['corp_code'], day, session)
+    return unchanged_page(page, event, symbol, day, session)
+
+
+def unchanged_page(page, event, symbol, day, session):
     if page.get('status') in ('010', '011', '012', '020', '800', '901'):
         raise _ProviderRefused
     original = {'corp_code': event['corp_code'], 'receipt_no': event['receipt_no'], 'report_name': event['title']}
