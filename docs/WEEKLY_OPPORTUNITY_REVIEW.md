@@ -54,6 +54,22 @@ retries reuse the first report. Keep earlier evidence when investigating revisio
   trade touches, directional asks and asks inside the chase limit have separate
   meanings. No trade low or ask proves an order fill. REJECT decisions without
   observations are outside this universe.
+- For each role and the carry cohort, `plan_timing_counts` partitions decisions
+  separately at the watch's in-range ask (`watch_ask`) and the paper ledger's
+  ask entry (`paper_entry`). Both counters cover the full cohort, including
+  open and unverified entries excluded from the return comparison.
+  Each counter uses `plan_unknown` for no unique
+  matching snapshot, then `no_ask_time` for no recorded ask receipt. Otherwise
+  it compares `updated_at` to receipt time. `updated_by_receipt` includes
+  equality and `updated_after_receipt` leaves the earlier state unknown.
+  Absent buckets count as zero. See `touch.missing_watch` for decisions
+  without watch records. A matched plan retains both receipt times in
+  KST when available. For compatibility a missing watch receipt leaves
+  `known_by_ask` null and a missing entry receipt leaves `known_by_entry`
+  false. The CLI currently queries only target dates in the review week.
+  Its carry plans therefore count as `plan_unknown` even with ledger entries.
+  PostgreSQL can timestamp an update at transaction start. Neither bucket
+  proves commit visibility or an active veto at the ask.
 - Audit counts include retries. First and last timestamps cannot establish a
   continuous veto at a specific ask. Retrospective flag counts overlap and show
   both wins and losses on unbought cases. They do not establish causality.
@@ -61,8 +77,8 @@ retries reuse the first report. Keep earlier evidence when investigating revisio
   Relax only one role's reference score by 0.5. Missing scores stay unknown.
   Plan sensitivity adds only planned decisions blocked solely by the named
   strategy codes. Pattern-and-score adds the pattern-rejected group alone.
-  The main comparison requires a plan version available by the simulated ask
-  receipt. The end-of-day diagnostic can include changes after an exit.
+  The main comparison requires an update timestamp no later than the
+  simulated ask receipt. The end-of-day diagnostic can include changes after an exit.
 - Replay uses only verified, complete new ask-to-bid round trips, frozen costs,
   shared simulated cash and displayed size. Equal-time entries precede exits,
   with snapshot ID as a deterministic tie-break. A failed exit leaves return

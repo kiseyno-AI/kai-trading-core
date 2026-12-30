@@ -253,3 +253,66 @@ def test_model_payoff_trial_uses_only_scores_saved_before_entry_and_reports_flat
     assert report['score_sensitivity']['entry_score_10']['scenarios']['baseline']['executed_count'] == 0
     counts = report['roles']['signal-decider']['entry_scores']
     assert counts == {'scored': 3, 'distinct': 1, 'constant': True, 'at_or_above_floor': 0}
+
+
+def test_saved_plan_timing_distinguishes_watch_ask_from_paper_entry(tmp_path):
+    from app.analytics.weekly_opportunity_review import build_review
+    from tests.test_weekly_portfolio_replay import closed
+
+    ask = {'price_received_at': DAY + 'T00:00:01Z'}
+    watches = [watch(key, ask_entry=ask) for key in range(1, 5)]
+    watches.extend([watch(5, ask_touch=ask), watch(6)])
+    watches[-1]['status'] = 'touched'
+    plans = [plan(decision_snapshot_id=key, updated_at=DAY + 'T09:00:02+09:00')
+             for key in (1, 2, 5, 6)]
+    plans.append(plan(decision_snapshot_id=4, updated_at=DAY + 'T09:00:01+09:00'))
+    trades = [closed(tmp_path, key, symbol='005930', start=start)
+              for key, start in [(1, 2), (2, 1), (3, 1)]]
+    report = build_review(
+        week_start=WEEK, sessions=[dict(market_date=DAY, observations=watches, paper_trades=trades)],
+        execution=dict(orders=0, fills=0, by_decision={}, unattributed=False, sha256='a'*64),
+        plans=plans, audits=[], starting_cash_krw=2000)
+
+    first = next(c['plan'] for c in report['cases'] if c['decision_snapshot_id'] == '1')
+    assert first['watch_ask_received_at'] == DAY + 'T09:00:01+09:00'
+    assert first['entry_ask_received_at'] == DAY + 'T09:00:02+09:00'
+    assert first['known_by_ask'] is False and first['known_by_entry'] is True
+    summary = report['roles']['signal-decider']
+    assert summary['plan_known_by_ask'] == 1
+    assert summary['plan_timing_counts'] == {
+        'watch_ask': {'plan_unknown': 1, 'no_ask_time': 2, 'updated_after_receipt': 2, 'updated_by_receipt': 1},
+        'paper_entry': {'plan_unknown': 1, 'no_ask_time': 3, 'updated_after_receipt': 1, 'updated_by_receipt': 1},
+    }
+    assert report['roles']['short-term-decider']['plan_timing_counts'] == {'watch_ask': {}, 'paper_entry': {}}
+
+
+def test_missing_watch_and_non_ask_entry_do_not_supply_receipts(tmp_path):
+    from app.analytics.weekly_opportunity_review import build_review
+    from tests.test_weekly_portfolio_replay import closed
+
+    trade = closed(tmp_path, symbol='005930')
+    trade['entry'] = dict(trade['entry'], kind='trade')
+    carry = dict(watch(2), market_date='2026-12-04', source_market_date='2026-12-03',
+                 status='open', entry={'kind': 'ask', 'price_received_at': '2026-12-04T09:00:01+09:00'})
+    report = build_review(
+        week_start=WEEK, sessions=[dict(market_date=DAY, observations=[], paper_trades=[trade, carry])],
+        execution=dict(orders=0, fills=0, by_decision={}, unattributed=False, sha256='b'*64),
+        plans=[plan(updated_at=DAY + 'T09:00:00+09:00')], audits=[], starting_cash_krw=2000)
+
+    case = next(c for c in report['cases'] if c['cohort'] == 'new')
+    assert case['touch'] == 'missing_watch'
+    assert case['plan']['known_by_ask'] is None
+    assert case['plan']['watch_ask_received_at'] is None
+    assert case['plan']['entry_ask_received_at'] is None
+    assert case['plan']['known_by_entry'] is False
+    assert report['roles']['signal-decider']['plan_timing_counts'] == {
+        'watch_ask': {'no_ask_time': 1}, 'paper_entry': {'no_ask_time': 1},
+    }
+    assert report['carry']['plan_timing_counts'] == {
+        'watch_ask': {'plan_unknown': 1}, 'paper_entry': {'plan_unknown': 1},
+    }
+
+
+def test_watch_timing_rejects_an_ambiguous_local_clock():
+    with pytest.raises(ValueError, match='timezone-aware'):
+        review([watch(ask_entry={'price_received_at': DAY + 'T09:00:00'})], plans=[plan()])
