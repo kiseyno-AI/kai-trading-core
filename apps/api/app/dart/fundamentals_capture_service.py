@@ -40,6 +40,7 @@ from app.dart.service import (
     build_fundamentals_dataset,
 )
 from app.dart.signals_service import (
+    AUDIT_ARCHIVE_DIAGNOSTICS_VERSION,
     DartSignalsService,
     classify_durable_audit_signal,
     dart_signals_service,
@@ -50,6 +51,27 @@ from app.market_data_store import load_symbols
 from app.signals.piotroski_filter import daily_piotroski_filter_service
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
+
+
+def fully_decoded_ambiguous_audit(diagnostics: Any) -> bool:
+    """Re-fetching an intact, ambiguous filing immediately cannot resolve its meaning."""
+    if not isinstance(diagnostics, dict) or diagnostics.get('version') != AUDIT_ARCHIVE_DIAGNOSTICS_VERSION:
+        return False
+    digest = diagnostics.get('archive_sha256')
+    return (
+        diagnostics.get('truncated') is False
+        and isinstance(digest, str)
+        and re.fullmatch('[0-9a-f]{64}', digest) is not None
+        and all(
+            type(diagnostics.get(key)) is int and diagnostics[key] > 0
+            for key in (
+                'archive_size_bytes', 'member_count', 'decoded_member_count',
+                'ambiguous_authority_evidence_count',
+            )
+        )
+        and diagnostics['decoded_member_count'] == diagnostics['member_count']
+    )
+
 
 _REPORT_PERIOD_PATTERN = re.compile(r'\((\d{4})\.(\d{2})\)')
 _DIRECT_BACKFILL_REPORT_PATTERN = re.compile(r'direct_backfill_(\d{4})_(\d{5})', re.IGNORECASE)
@@ -1378,6 +1400,7 @@ class DartFundamentalsCaptureService:
                 )
                 active_timeout_seconds = self.event_timeout_seconds
                 audit_diagnostics: dict[str, Any] | None = None
+                ambiguous_audit = False
                 expected_recovery_candidate = (
                     event if legacy_cfs_no_data_recovery else None
                 )
@@ -1406,6 +1429,12 @@ class DartFundamentalsCaptureService:
                             audit_diagnostics = raw_audit_diagnostics
                         audit_signal = signal_result.get('audit_signal')
                         if not isinstance(audit_signal, dict):
+                            ambiguous_audit = (
+                                'audit_signal' in signal_result
+                                and audit_signal is None
+                                and signal_result.get('rcept_no') == event['rcept_no']
+                                and fully_decoded_ambiguous_audit(audit_diagnostics)
+                            )
                             raise RuntimeError(
                                 'DART annual filing audit evidence was not found; '
                                 f'keeping event retryable: rcept_no={event["rcept_no"]}'
@@ -1764,6 +1793,8 @@ class DartFundamentalsCaptureService:
                             audit_diagnostics
                         )
                         failed_result['audit_diagnostics'] = audit_diagnostics
+                    if ambiguous_audit and status_write_drift is None:
+                        failed_result['deferred_ambiguous_audit'] = True
                     run_metadata_with_progress = {
                         **run_metadata,
                         'candidate_count': len(events),
@@ -3892,7 +3923,6 @@ class DartFundamentalsCaptureService:
                 if pending_event_ids:
                     pending_batches.append(list(pending_event_ids))
 
-                retryable_next_batches: list[list[int]] = []
                 remaining_retryable_event_ids: list[int] = []
                 for batch_index, batch_event_ids in enumerate(pending_batches, start=1):
                     pending_event_ids = list(batch_event_ids)
@@ -3938,16 +3968,18 @@ class DartFundamentalsCaptureService:
                             if event_id not in pending_set:
                                 continue
                             if item.get('status') in RETRYABLE_CAPTURE_STATUSES:
-                                retryable_next.append(int(event_id))
+                                if item.get('deferred_ambiguous_audit') is True:
+                                    remaining_retryable_event_ids.append(int(event_id))
+                                else:
+                                    retryable_next.append(int(event_id))
                         pending_event_ids = retryable_next
-                        remaining_candidate_events = sum(len(batch) for batch in retryable_next_batches) + len(pending_event_ids) + sum(
+                        remaining_candidate_events = len(remaining_retryable_event_ids) + len(pending_event_ids) + sum(
                             len(batch) for batch in pending_batches[batch_index:]
                         )
                         if not pending_event_ids:
                             break
 
                     if pending_event_ids:
-                        retryable_next_batches.append(list(pending_event_ids))
                         remaining_retryable_event_ids.extend(pending_event_ids)
 
                 pending_event_ids = list(remaining_retryable_event_ids)

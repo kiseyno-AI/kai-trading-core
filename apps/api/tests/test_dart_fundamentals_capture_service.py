@@ -3022,6 +3022,65 @@ class DartFundamentalsCaptureServiceTests(unittest.IsolatedAsyncioTestCase):
             {'stale_incremental_backfill_deferred': 2},
         )
 
+    async def test_daily_audit_ambiguity_preserves_debt_without_repeating_a_complete_parse(self):
+        complete = {
+            **_complete_negative_audit_diagnostics(),
+            'positive_authority_evidence_count': 4,
+            'negative_authority_evidence_count': 0,
+            'ambiguous_authority_evidence_count': 1,
+        }
+        success = self.mock_capture_dart_signals.return_value
+        for override, attempts in (
+            ({}, 1),
+            ({'truncated': True}, 3),
+            ({'archive_sha256': ''}, 3),
+            ({'decoded_member_count': 0}, 3),
+            ({'ambiguous_authority_evidence_count': False}, 3),
+        ):
+            with self.subTest(override=override):
+                repository = FakeCaptureRepository()
+                service = DartFundamentalsCaptureService(
+                    client=FakeCaptureClient(), repository=repository,
+                    active_symbol_loader=lambda: [{'symbol': '222222'}, {'symbol': '123456'}],
+                )
+                self.mock_capture_dart_signals.reset_mock()
+                failure = {
+                    'rcept_no': '20260412000001',
+                    'audit_signal': None,
+                    'audit_diagnostics': {**complete, **override},
+                }
+                calls = []
+
+                async def capture(*, rcept_no, calls=calls, failure=failure):
+                    calls.append(rcept_no)
+                    if rcept_no == '20260412000001':
+                        return failure
+                    if calls.count(rcept_no) == 1:
+                        raise TimeoutError('temporary provider timeout')
+                    return success
+
+                self.mock_capture_dart_signals.side_effect = capture
+                with patch(
+                    'app.dart.sync_service.dart_disclosure_sync_service.sync_disclosures_for_corporations',
+                    return_value={'run_id': 77, 'status': 'completed', 'financial_report_events': 1},
+                ), patch(
+                    'app.dart.fundamentals_capture_service.settings.dart_fundamentals_daily_incremental_lookback_days',
+                    5000,
+                ):
+                    result = await service.run_daily_incremental_refresh(
+                        market_date=date(2026, 4, 14), retry_cycles=3,
+                        run_piotroski_followup=False, run_feedback_followup=False,
+                    )
+                self.assertEqual(calls.count('20260412000001'), attempts)
+                self.assertEqual(calls.count('20250320000001'), 2)
+                self.assertEqual(result['successful_stock_codes'], ['123456'])
+                self.assertEqual(result['retry_cycles_completed'], max(2, attempts))
+                self.assertEqual(result['status'], 'partial')
+                self.assertEqual(result['retry_debt_stock_codes'], ['222222'])
+                self.assertEqual(result['remaining_retryable_events'], 1)
+                self.assertEqual(result['capture']['remaining_retryable_event_ids_sample'], [7])
+                self.assertEqual(result['events_failed'], 1)
+
     async def test_daily_incremental_refresh_retries_failed_event_when_baseline_is_missing(self):
         client = FakeCaptureClient()
         repository = FakeCaptureRepository()

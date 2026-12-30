@@ -3888,6 +3888,97 @@ def test_stage_debt_rejects_globally_blocked_derived_successes() -> None:
     )
 
 
+@pytest.mark.parametrize('change', [
+    'none', 'archive', 'new_event', 'unmarked', 'other_debt', 'mixed_failure',
+    'run', 'missing_run', 'missing_basis', 'other_date', 'incomplete',
+])
+def test_auto_recheck_stops_only_for_the_same_ambiguous_annual_filing(change: str) -> None:
+    stage = 'fundamentals_daily_refresh'
+    symbol = SYMBOLS[1]
+    proof = _exact_result(
+        selected=[symbol], successful=[], retry_debt=[symbol], status='failed',
+        version='dart_fundamentals_scope_outcomes_v1',
+    )
+    proof.update(
+        run_id=22, fs_div='CFS', remaining_retryable_events=1, events_failed=1,
+        partial_reasons=['symbol_failures', 'event_failures', 'remaining_retryable_events', 'scope_retry_debt'],
+        capture={'results': [{
+            'status': 'failed', 'stock_code': symbol, 'deferred_ambiguous_audit': True,
+            'event_id': 21, 'rcept_no': '20261030000001',
+            'audit_diagnostics': {
+                'version': 'dart_audit_archive_diagnostics_v1', 'archive_sha256': 'a' * 64,
+                'archive_size_bytes': 113, 'member_count': 1, 'decoded_member_count': 1,
+                'ambiguous_authority_evidence_count': 1, 'truncated': False,
+            },
+        }]},
+    )
+    prior = deepcopy(proof)
+    prior['run_id'] = 21
+    proof[FOLLOWUP_STAGE_PROOF_RECOVERY_LINEAGE_KEY] = {
+        'pipeline_run_id': 92, 'eod_collection_run_id': 77, 'stage_id': stage,
+    }
+    debt: dict = {
+        'pending_by_stage': {stage: [symbol]}, 'proofs_by_stage': {stage: [prior, proof]},
+        'recovery_attempts_by_stage': {stage: 1}, 'applied_recovery_pipeline_run_ids': [92],
+    }
+    retry = {
+        'id': 92, 'market_date': '2026-10-30', 'trigger': AUTO_FOLLOWUP_RECOVERY_TRIGGER,
+        'status': 'failed', 'updated_at': '2026-10-30T18:00:00+00:00',
+        'run_metadata': {'resolved_stages': [stage], 'symbols': [symbol], 'reused_eod_collection_run_id': 77},
+        'stages': {stage: {'status': 'failed', 'details': {'result_summary': proof}}},
+    }
+    eod = {
+        'id': 77, 'trade_date': '2026-10-30', 'status': 'completed', 'symbols_failed': 0,
+        'run_metadata': {'requested_symbols': SYMBOLS, 'followup_admission_scope_outcome': _parent_admission_outcome()},
+    }
+    first = prior['capture']['results'][0]
+    if change == 'archive':
+        first['audit_diagnostics']['archive_sha256'] = 'b' * 64
+    elif change == 'new_event':
+        first['event_id'] += 1
+    elif change == 'unmarked':
+        del first['deferred_ambiguous_audit']
+    elif change == 'other_debt':
+        debt['pending_by_stage']['piotroski_filter'] = [SYMBOLS[0]]
+        debt['recovery_attempts_by_stage']['piotroski_filter'] = 2
+    elif change == 'mixed_failure':
+        proof['partial_reasons'].append('sync_failed')
+    elif change == 'run':
+        prior['run_id'] = proof['run_id']
+    elif change == 'missing_run':
+        del prior['run_id']
+    elif change == 'missing_basis':
+        del prior['fs_div']
+    elif change == 'other_date':
+        prior['market_date'] = '2026-10-29'
+    elif change == 'incomplete':
+        first['audit_diagnostics']['decoded_member_count'] = 0
+
+    service = PykrxBackfillService()
+    module = 'app.eod.pykrx_backfill.'
+    with (
+        patch(module + 'daily_pipeline_run_state_service.get_latest_run_for_context', return_value=retry),
+        patch(module + '_resolve_followup_stage_debt_state',
+              return_value={'required': True, 'ready': True, 'state': debt}),
+        patch.object(service, '_persist_followup_stage_debt_state', return_value={'updated': True}),
+        patch(module + 'daily_pipeline_run_state_service.count_runs', return_value=1) as count,
+        patch('app.eod.daily_pipeline_stages.daily_pipeline_stage_service.run') as run,
+    ):
+        result = service._resume_auto_daily_followups_if_due(
+            market_date='2026-10-30', latest_available_trade_date='2026-10-30',
+            latest_eod_run=eod, markets=('KOSPI', 'KOSDAQ'), numeric_only=True,
+        )
+        if change != 'none':
+            run.assert_called_once()
+            assert run.call_args.kwargs['symbols'] == [symbol]
+            return
+        assert result['reason'] == 'followup_recovery_dart_audit_ambiguous'
+        assert result['followup_recovery']['retry_scheduled'] is False
+        assert debt['pending_by_stage'] == {stage: [symbol]}
+        run.assert_not_called()
+        count.assert_not_called()
+
+
 def test_recovery_runs_dart_debt_then_exact_derived_debt() -> None:
     dart_result = _exact_result(
         selected=SYMBOLS,

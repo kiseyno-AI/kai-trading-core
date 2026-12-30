@@ -95,7 +95,10 @@ from app.eod.pykrx_import import (
     import_pykrx_stock,
     pykrx_request_context,
 )
-from app.dart.fundamentals_capture_service import dart_fundamentals_capture_service
+from app.dart.fundamentals_capture_service import (
+    dart_fundamentals_capture_service,
+    fully_decoded_ambiguous_audit,
+)
 from app.eod.daily_pipeline_state import (
     _terminal_continuation_execution_context_error,
     daily_pipeline_run_state_service,
@@ -4118,6 +4121,56 @@ def _next_followup_stage_debt_request(
         return None
     _, _, stage_id, symbols = min(candidates)
     return stage_id, symbols
+
+
+def _repeated_ambiguous_audit(
+    state: Mapping[str, Any], pipeline_run: Mapping[str, Any], market_date: str,
+) -> bool:
+    """Only defer an isolated failure after a separate recheck of the very same archive."""
+    stage = 'fundamentals_daily_refresh'
+    pending = state.get('pending_by_stage') or {}
+    proofs = (state.get('proofs_by_stage') or {}).get(stage) or []
+    if (
+        set(pending) != {stage} or len(pending[stage]) != 1 or len(proofs) < 2
+        or pipeline_run.get('trigger') != AUTO_FOLLOWUP_RECOVERY_TRIGGER
+        or pipeline_run.get('status') != 'failed'
+        or (pipeline_run.get('run_metadata') or {}).get('resolved_stages') != [stage]
+        or type(pipeline_run.get('id')) is not int
+        or (proofs[-1].get(FOLLOWUP_STAGE_PROOF_RECOVERY_LINEAGE_KEY) or {}).get('pipeline_run_id')
+        != pipeline_run['id']
+    ):
+        return False
+    symbol = pending[stage][0]
+    identities = []
+    for proof in proofs[-2:]:
+        capture = proof.get('capture')
+        rows = capture.get('results') if isinstance(capture, dict) else None
+        if (
+            type(proof.get('run_id')) is not int or proof['run_id'] <= 0
+            or proof.get('fs_div') not in ('CFS', 'OFS')
+            or proof.get('market_date') != market_date or proof.get('retry_debt_stock_codes') != [symbol]
+            or proof.get('remaining_retryable_events') != 1 or proof.get('events_failed') != 1
+            or proof.get('partial_reasons') != [
+                'symbol_failures', 'event_failures', 'remaining_retryable_events', 'scope_retry_debt',
+            ]
+            or not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
+        ):
+            return False
+        failures = [row for row in rows if row.get('status') == 'failed']
+        if len(failures) != 1:
+            return False
+        item = failures[0]
+        diagnostics = item.get('audit_diagnostics')
+        if (
+            item.get('stock_code') != symbol or item.get('deferred_ambiguous_audit') is not True
+            or type(item.get('event_id')) is not int or item['event_id'] <= 0
+            or not isinstance(item.get('rcept_no'), str) or len(item['rcept_no']) != 14
+            or not item['rcept_no'].isascii() or not item['rcept_no'].isdigit()
+            or not fully_decoded_ambiguous_audit(diagnostics)
+        ):
+            return False
+        identities.append((item['event_id'], item['rcept_no'], proof.get('fs_div'), diagnostics['archive_sha256']))
+    return identities[0] == identities[1] and proofs[-2].get('run_id') != proofs[-1].get('run_id')
 
 
 def _first_factor_after_progress(
@@ -9367,6 +9420,24 @@ class PykrxBackfillService:
                     'symbols': debt_symbols,
                     'blocker': 'stage_debt_partition_invalid',
                     'stage_debt_preserved': True,
+                }
+                return result
+            if (
+                numeric_only and debt_stage_id == 'fundamentals_daily_refresh' and stage_debt_state is not None
+                and not price_retry_symbols and (not downstream_retry_symbols or split_source is not None)
+                and _repeated_ambiguous_audit(stage_debt_state, pipeline_run, market_date)
+            ):
+                result = build_daily_skip_result(
+                    reason='followup_recovery_dart_audit_ambiguous',
+                    market_date=market_date,
+                    latest_available_trade_date=latest_available_trade_date,
+                    existing_run=latest_eod_run,
+                )
+                result['followup_recovery'] = {
+                    'status': 'blocked', 'retry_scheduled': False,
+                    'resume_from_stage': debt_stage_id, 'symbols': debt_symbols,
+                    'blocker': 'unchanged_ambiguous_audit', 'stage_debt_preserved': True,
+                    'attempt_started': False, 'consumes_retry_budget': False,
                 }
                 return result
             if not reconciled_stage_debt_persisted:
