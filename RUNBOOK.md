@@ -1597,6 +1597,9 @@ five minutes from the calendar open (10:00–10:05 KST on 2027-01-04), the
 existing quote consumer can start even with no live watches. It uses spare
 KIS slots for matched trade and depth registrations, sharing existing ones.
 Live subscriptions take priority. Pending removals still occupy capacity.
+A missing research unsubscribe confirmation reserves its slot until a late
+acknowledgment or disconnect. Core only resets the socket over such a slot
+if a live watch would otherwise lose coverage.
 There is no additional socket, REST quote polling, dashboard membership,
 monitoring checkpoint, WAIT observation or trading permission for these
 research-only symbols. Check the startup candidate count and tape directly.

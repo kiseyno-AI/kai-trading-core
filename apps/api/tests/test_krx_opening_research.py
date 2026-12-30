@@ -206,9 +206,20 @@ def test_research_unsubscribe_timeout_does_not_disable_live_depth(stream):
     now[0] = OPEN + timedelta(minutes=5)
     asyncio.run(service._sync_subscriptions(socket, approval_key='test'))
     service._pending_unsubscriptions[BOOK, '005930'] = 0
-    with pytest.raises(quotes.KISRealtimePriceSubscriptionError):
-        asyncio.run(service._sync_subscriptions(socket, approval_key='test'))
+    service._pending_unsubscriptions[TRADE, '005930'] = 0
+    asyncio.run(service._sync_subscriptions(socket, approval_key='test'))
     assert not service._orderbook_fallback_market_date
+    assert not service._pending_unsubscriptions
+    assert service.subscription_snapshot()['subscribed_symbols'] == ['000660']
+    assert len(socket.sent) == 5
+    # Late ACKs can safely release capacity, without forcing a live reconnect.
+    asyncio.run(service._handle_message(socket, json.dumps({
+        'header': {'tr_id': BOOK, 'tr_key': '005930'},
+        'body': {'rt_cd': '0', 'msg_cd': 'OPSP0001'},
+    })))
+    service.observe_monitored_symbols(['000660', '035420'], trigger='test')
+    asyncio.run(service._sync_subscriptions(socket, approval_key='test'))
+    assert requests(socket)[5:] == [('1', TRADE, '035420')]
 
 
 def test_budget_for_30_originals_preserves_live_depth_and_broker_notice(stream, monkeypatch, tmp_path):
@@ -270,3 +281,45 @@ def test_empty_live_session_uses_one_socket_and_records_real_tape(stream, monkey
     assert not service._prices
     with closing(sqlite3.connect(tmp_path / 'krx-2027-01-04.sqlite3')) as db:
         assert db.execute('SELECT symbol, source, volume FROM observations').fetchall() == [('005930', TRADE, 5)]
+
+
+@pytest.mark.parametrize('code', ['OPSP0002', 'OPSP0003'])
+def test_uncertain_registration_keeps_live_quotes_until_a_live_watch_needs_the_slot(stream, code):
+    service, socket, _ = stream
+    assert asyncio.run(service._has_stream_targets())
+    service.observe_monitored_symbols(['000660'], trigger='test')
+    asyncio.run(service._sync_subscriptions(socket, approval_key='test'))
+    asyncio.run(service._handle_message(socket, json.dumps({
+        'header': {'tr_id': BOOK, 'tr_key': '005930'},
+        'body': {'rt_cd': '1', 'msg_cd': code},
+    })))
+    asyncio.run(service._sync_subscriptions(socket, approval_key='test'))
+    assert set(requests(socket)[3:]) == {('2', BOOK, '005930'), ('2', TRADE, '005930')}
+    assert service.subscription_snapshot()['subscribed_symbols'] == ['000660']
+    # Even a rejected cleanup may still leave the broker's slot occupied.
+    asyncio.run(service._handle_message(socket, json.dumps({
+        'header': {'tr_id': BOOK, 'tr_key': '005930'},
+        'body': {'rt_cd': '1', 'msg_cd': code},
+    })))
+    service.observe_monitored_symbols(['000660', '035420', '005930'], trigger='test')
+    with pytest.raises(quotes.KISRealtimePriceSubscriptionError):
+        asyncio.run(service._sync_subscriptions(socket, approval_key='test'))
+    service._mark_disconnected()
+    service._mark_connected()
+    asyncio.run(service._sync_subscriptions(socket, approval_key='test'))
+    assert service.subscription_snapshot()['subscribed_symbols'] == ['000660', '005930', '035420']
+    assert not service._orderbook_fallback_market_date
+
+
+def test_cancelled_optional_reader_does_not_cancel_the_connection_loop(stream):
+    service, _, _ = stream
+
+    async def check():
+        service._opening_at = OPEN
+        service._opening_task = asyncio.create_task(asyncio.sleep(5))
+        service._opening_task.cancel()
+        assert not await service._has_stream_targets()
+        service.observe_monitored_symbols(['000660'], trigger='test')
+        assert await service._has_stream_targets()
+
+    asyncio.run(check())

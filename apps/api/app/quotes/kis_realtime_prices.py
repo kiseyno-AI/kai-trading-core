@@ -339,6 +339,7 @@ class KISRealtimePriceService:
         self._opening_symbols: tuple[str, ...] = ()
         self._opening_channels: set[tuple[str, str]] = set()
         self._opening_pending: set[tuple[str, str]] = set()
+        self._opening_uncertain: set[tuple[str, str]] = set()
         self._opening_rejected: set[str] = set()
         self._opening_task: asyncio.Task[None] | None = None
         self._research_errors = 0
@@ -496,6 +497,7 @@ class KISRealtimePriceService:
             self._subscribed_symbols.clear()
             self._opening_channels.clear()
             self._opening_pending.clear()
+            self._opening_uncertain.clear()
             self._orderbook_symbols.clear()
             self._rejected_orderbook_symbols.clear()
             self._pending_unsubscriptions.clear()
@@ -509,6 +511,7 @@ class KISRealtimePriceService:
             self._subscribed_symbols.clear()
             self._opening_channels.clear()
             self._opening_pending.clear()
+            self._opening_uncertain.clear()
             self._orderbook_symbols.clear()
             self._rejected_orderbook_symbols.clear()
             self._pending_unsubscriptions.clear()
@@ -1757,8 +1760,8 @@ class KISRealtimePriceService:
         if self._opening_channels and not self._opening_window(_utc_now()):
             await self._sync_subscriptions(websocket, approval_key=approval_key)
             return
-        # Read pending ACKs before a potentially slow source refresh.
-        if not self._pending_unsubscriptions:
+        # Live removals need their ACKs first. Optional cleanup must not stall live membership.
+        if not (self._pending_unsubscriptions.keys() - self._opening_pending):
             await self.refresh_subscription_source_if_due(trigger='background', force=False)
         await self._sync_subscriptions(websocket, approval_key=approval_key)
 
@@ -1863,7 +1866,7 @@ class KISRealtimePriceService:
         if live:
             return True
         if self._opening_task and not self._opening_task.done():
-            await self._opening_task
+            await asyncio.gather(self._opening_task, return_exceptions=True)
         with self._state_lock:
             return bool(self._opening_targets_locked(set()))
 
@@ -1877,7 +1880,7 @@ class KISRealtimePriceService:
                 or self._orderbook_fallback_market_date == now.astimezone(KST).date()):
             return extra
         budget = KIS_REALTIME_MAX_CHANNELS - int(settings.kis_realtime_order_notice_enabled)
-        spare = min(self._channel_limit(), budget) - len(live)
+        spare = min(self._channel_limit(), budget) - len(live) - len(self._opening_uncertain)
         for symbol in self._opening_symbols:
             if symbol in self._opening_rejected or symbol in self._rejected_orderbook_symbols:
                 continue
@@ -1887,6 +1890,15 @@ class KISRealtimePriceService:
                 extra.update(missing)
                 spare -= len(missing)
         return extra
+
+    def _quarantine_opening_channel_locked(self, key: tuple[str, str]) -> None:
+        # Keep its budget reserved until a late ACK or socket close. Research
+        # cannot make a healthy live socket reconnect just to regain capacity.
+        self._opening_rejected.add(key[1])
+        self._opening_channels.discard(key)
+        self._opening_pending.discard(key)
+        self._pending_unsubscriptions.pop(key, None)
+        self._opening_uncertain.add(key)
 
     async def _sync_subscriptions(self, websocket: Any, *, approval_key: str) -> None:
         if not self._recorded_market_session_is_active():
@@ -1898,10 +1910,12 @@ class KISRealtimePriceService:
                 key for key, deadline in self._pending_unsubscriptions.items()
                 if now_monotonic >= deadline
             }
+            for key in overdue & self._opening_pending:
+                self._quarantine_opening_channel_locked(key)
+                overdue.remove(key)
             if overdue:
                 reason = 'KIS unsubscribe acknowledgment timed out'
-                self._opening_rejected.update(symbol for _, symbol in overdue & self._opening_pending)
-                if any(channel == KIS_REALTIME_ORDERBOOK_TR_ID for channel, _ in overdue - self._opening_pending):
+                if any(channel == KIS_REALTIME_ORDERBOOK_TR_ID for channel, _ in overdue):
                     self._record_orderbook_fallback_locked(_utc_now().astimezone(KST).date(), reason)
                 raise KISRealtimePriceSubscriptionError(reason)
             allowed_symbols, limited_symbols = self._target_symbols_snapshot_locked()
@@ -1912,10 +1926,14 @@ class KISRealtimePriceService:
             }
             target = {(price_tr_id, symbol) for symbol in allowed_symbols}
             target.update((KIS_REALTIME_ORDERBOOK_TR_ID, symbol) for symbol in book_targets)
+            if target & self._opening_uncertain or len(target) + len(self._opening_uncertain) > self._channel_limit():
+                raise KISRealtimePriceSubscriptionError('Live watch needs an unconfirmed KIS channel')
             revision = self._observation_revision
             extra = self._opening_targets_locked(target)
             # Promote/demote shared registrations without sending duplicate KIS requests.
             for channel, symbol in self._opening_channels & target:
+                if symbol in self._opening_rejected:
+                    raise KISRealtimePriceSubscriptionError('Live watch needs a rejected KIS channel')
                 channel_symbols[channel].add(symbol)
                 self._opening_channels.remove((channel, symbol))
             for channel, symbol in extra:
@@ -1955,7 +1973,7 @@ class KISRealtimePriceService:
                 return
             with self._state_lock:
                 occupied = (sum(map(len, channel_symbols.values())) + len(self._opening_channels)
-                            + len(self._pending_unsubscriptions))
+                            + len(self._pending_unsubscriptions) + len(self._opening_uncertain))
                 if occupied >= self._channel_limit():
                     break
                 if (tr_id, symbol) in self._pending_unsubscriptions:
@@ -2049,6 +2067,7 @@ class KISRealtimePriceService:
             with self._state_lock:
                 self._pending_unsubscriptions.pop((tr_id, symbol), None)
                 self._opening_pending.discard((tr_id, symbol))
+                self._opening_uncertain.discard((tr_id, symbol))
                 if (
                     self._session_history is not None
                     and tr_id == self._price_tr_id()
@@ -2068,14 +2087,20 @@ class KISRealtimePriceService:
                 else f'{message_text} (rt_cd={result_code})'
             )
             with self._state_lock:
-                if failed_symbol and ((tr_id, failed_symbol) in self._opening_channels
-                                      or (tr_id, failed_symbol) in self._opening_pending):
-                    self._opening_rejected.add(failed_symbol)
-                    if (tr_id, failed_symbol) in self._opening_pending or message_code in {'OPSP0002', 'OPSP0003'}:
-                        # Reset ambiguous capacity without disabling live books for the day.
-                        raise KISRealtimePriceSubscriptionError(failure_message)
-                    self._opening_channels.discard((tr_id, failed_symbol))
-                    return
+                if failed_symbol:
+                    key = (tr_id, failed_symbol)
+                    if key in self._opening_uncertain:
+                        return
+                    if key in self._opening_pending:
+                        self._quarantine_opening_channel_locked(key)
+                        return
+                    if key in self._opening_channels:
+                        self._opening_rejected.add(failed_symbol)
+                        # If the broker might still hold the registration, send
+                        # one normal unsubscribe on the next synchronization.
+                        if message_code not in {'OPSP0002', 'OPSP0003'}:
+                            self._opening_channels.discard(key)
+                        return
                 if tr_id == KIS_REALTIME_ORDERBOOK_TR_ID:
                     market_date = received_at.astimezone(KST).date()
                     if self._orderbook_fallback_market_date == market_date:

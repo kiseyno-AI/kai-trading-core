@@ -14,18 +14,29 @@ from app.market.symbol_codes import KRX_SHORT_CODE_PATTERN
 _MAX_BYTES = 8 << 20
 
 
+def _read_panel(root: Path, session: str) -> bytes:
+    if not root.is_absolute() or root.resolve() != root:
+        raise ValueError('expected absolute private panel path')
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    directory = os.open(root, flags | os.O_DIRECTORY)
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError('expected private panel directory')
+        fd = os.open(f'{session}-panel.json', flags, dir_fd=directory)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError('expected private event panel')
+            return stream.read(_MAX_BYTES + 1)
+    finally:
+        os.close(directory)
+
+
 def opening_symbols(root: Path, opening: datetime) -> tuple[str, ...]:
     """Check the same pre-open session, sample and original filings as the paper observer."""
     session = str(opening.date())
-    path = root / f'{session}-panel.json'
-    if not root.is_absolute() or root.resolve() != root or path.is_symlink():
-        raise ValueError('expected absolute private panel path')
-    for item, kind in ((root, stat.S_ISDIR), (path, stat.S_ISREG)):
-        info = item.stat()
-        if not kind(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError('expected private event panel')
-    with path.open('rb') as stream:
-        data = stream.read(_MAX_BYTES + 1)
+    data = _read_panel(root, session)
     if len(data) > _MAX_BYTES:
         raise ValueError('oversized event panel')
     record = strict_json(data)
