@@ -47,6 +47,14 @@
 44. BTC/ETH Upbit crypto strategy context read route for paper/research decision support
 45. Read-only independent US-rebound observation status route
 
+## Standalone KIS lab
+
+The [loopback KIS lab](KIS_LOCAL_LAB.md) alone exposes
+[`POST /__lab/clock`](../.codex/skills/fastapi-trading-api/references/api/kis-lab-clock.md).
+A timezone-aware `as_of` fixes the broker clock and returns the instant in KST.
+Rewinding an active ledger or fixed clock returns 409. `POST /__lab/reset`
+clears the lab and restores system time.
+
 ## Current routes
 - `GET /health` (application and database liveness; also subject to bearer auth when `UPSTREAM_BEARER_TOKEN` is set)
 - `GET /strategies/us-rebound/status?target_trade_date=YYYY-MM-DD` (persisted observation evidence; date defaults to today KST)
