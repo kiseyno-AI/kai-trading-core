@@ -63,3 +63,27 @@ def test_quota_includes_failures_and_separates_daily_and_rolling_limits(monkeypa
         assert list(stats['daily_rest'].values()) == [4, 1]
         assert stats['quota_exceeded'] == {'second': 1, 'day': 1}
         assert stats['http_status'] == {'500': 3, '200': 2}
+
+
+def test_lab_clock_advances_broker_dates_without_losing_positions():
+    path = '/uapi/domestic-stock/v1/trading/'
+    account = {'CANO': '12345678', 'ACNT_PRDT_CD': '01'}
+    order = dict(account, PDNO='069500', ORD_UNPR='10005', ORD_QTY='2', ORD_DVSN='00')
+    app = create_app(latency=False)
+    with TestClient(app) as client:
+        assert client.post('/__lab/clock', json={'as_of': '2027-01-04T10:00:00'}).status_code == 422
+        for day, tr_id in [('04', 'TTTC0012U'), ('11', 'TTTC0011U')]:
+            as_of = f'2027-01-{day}T10:15:32+09:00'
+            assert client.post('/__lab/clock', json={'as_of': as_of}).json() == {'as_of': as_of}
+            placed = client.post(path + 'order-cash', headers={'tr_id': tr_id}, json=order).json()
+            assert placed['output']['ORD_TMD'] == '101532'
+            query = dict(account, ODNO=placed['output']['ODNO'])
+            page = client.get(path + 'inquire-daily-ccld', headers={'tr_id': 'TTTC0081R'}, params=query)
+            row, = page.json()['output1']
+            assert row['ord_dt'] == '202701' + day
+            assert row['tot_ccld_qty'] == '2'
+        back = {'as_of': '2027-01-04T10:00:00+09:00'}
+        assert client.post('/__lab/clock', json=back).status_code == 409
+        client.post('/__lab/reset')
+        assert app.state.lab.fixed_time is None
+        assert client.post('/__lab/clock', json=back).status_code == 200

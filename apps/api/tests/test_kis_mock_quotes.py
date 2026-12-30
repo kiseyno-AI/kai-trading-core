@@ -144,3 +144,13 @@ def test_us_detail_and_ranking_use_documented_fields():
     assert len(caps) == len(amounts) == 100
     assert caps[0]['mcap'] and amounts[0]['a_tamt']
     assert float(amounts[0]['pbid']) < float(amounts[0]['pask'])
+
+
+@pytest.mark.parametrize('symbol', ['069500', '114260', '122630'])
+def test_etf_cash_quotes_expose_five_won_ticks(symbol):
+    price = fetch(KR + 'inquire-price', FID_INPUT_ISCD=symbol)['output']
+    book = fetch(KR + 'inquire-asking-price-exp-ccn', FID_INPUT_ISCD=symbol)['output1']
+    batch = fetch(KR + 'intstock-multprice', FID_INPUT_ISCD_1=symbol)['output'][0]
+    assert price['aspr_unit'] == '5'
+    assert book['askp1'] == batch['inter2_askp'] == str(int(price['stck_prpr']) + 5)
+    assert book['bidp1'] == batch['inter2_bidp'] == str(int(price['stck_prpr']) - 5)

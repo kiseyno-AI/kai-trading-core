@@ -51,6 +51,26 @@ QUOTE_ROUTES: dict[str, tuple[str, ...]] = {
 }
 
 
+ETF_SYMBOLS = ('069500', '114260', '122630')
+
+
+def domestic_tick(symbol: str, price: int) -> int:
+    # KRX 호가가격단위. The lab is standalone and cannot import the trading app.
+    if price < 2_000:
+        return 1
+    if symbol in ETF_SYMBOLS or price < 5_000:
+        return 5
+    if price < 20_000:
+        return 10
+    if price < 50_000:
+        return 50
+    if price < 200_000:
+        return 100
+    if price < 500_000:
+        return 500
+    return 1_000
+
+
 def price_for(symbol: str) -> int:
     symbol = US_ALIASES.get(symbol, symbol)
     key = int(symbol) if symbol.isdigit() else sum(map(ord, symbol.upper()))
@@ -79,7 +99,7 @@ def _price(symbol: str, risk: bool) -> dict:
                     ssts_hot_yn='N', vi_cls_code='0', short_over_cls_code='00')
     return dict(**base, stck_shrn_iscd=symbol, temp_stop_yn='N', iscd_stat_cls_code='00',
                 mrkt_warn_cls_code='00', invt_caful_yn='N', mang_issu_yn='N',
-                lstn_stcn='10000000', hts_avls=str(p // 10), aspr_unit='10', eps='1000',
+                lstn_stcn='10000000', hts_avls=str(p // 10), aspr_unit=str(domestic_tick(symbol, p)), eps='1000',
                 per=f'{p / 1000:.2f}', bps='10000', pbr=f'{p / 10000:.2f}')
 
 
@@ -88,7 +108,7 @@ def _dates(params: dict, today: date) -> list[str]:
     day = min(datetime.strptime(end, '%Y%m%d').date(), today) if end else today
     start = params.get('FID_INPUT_DATE_1')
     first = datetime.strptime(start, '%Y%m%d').date() if start else day - timedelta(days=145)
-    days = []
+    days: list[str] = []
     while day >= first and len(days) < 100:
         if day.weekday() < 5:
             days.append(day.strftime('%Y%m%d'))
@@ -138,11 +158,11 @@ def _index(action: str, code: str, params: dict, now: datetime) -> dict:
                                          for d in _dates(params, now.date())])
 
 
-def _book(price: int, now: datetime) -> dict:
+def _book(price: int, now: datetime, unit: int) -> dict:
     book = dict(aspr_acpt_hour=now.strftime('%H%M%S'), total_askp_rsqn='1000',
                 total_bidp_rsqn='1000', ntby_aspr_rsqn='0', new_mkop_cls_code='20', antc_mkop_cls_code='00')
     for level in range(1, 11):
-        for side, tick in (('askp', 10), ('bidp', -10)):
+        for side, tick in (('askp', unit), ('bidp', -unit)):
             book[f'{side}{level}'] = str(price + tick * level)
             book[f'{side}_rsqn{level}'] = '100'
             book[f'{side}_rsqn_icdc{level}'] = '0'
@@ -153,12 +173,13 @@ def _book(price: int, now: datetime) -> dict:
 
 def _multi_row(symbol: str) -> dict:
     q = _price(symbol, False)
+    tick = int(q['aspr_unit'])
     p = price_for(symbol)
     return dict(inter_shrn_iscd=symbol, inter_kor_isnm=f'모의{symbol}', inter2_prpr=str(p),
                 inter2_prdy_vrss='100', prdy_vrss_sign='2', prdy_ctrt=q['prdy_ctrt'],
                 acml_vol=q['acml_vol'], inter2_oprc=q['stck_oprc'], inter2_hgpr=q['stck_hgpr'],
                 inter2_lwpr=q['stck_lwpr'], inter2_llam=q['stck_llam'], inter2_mxpr=q['stck_mxpr'],
-                inter2_askp=str(p + 10), inter2_bidp=str(p - 10), seln_rsqn='100', shnu_rsqn='100',
+                inter2_askp=str(p + tick), inter2_bidp=str(p - tick), seln_rsqn='100', shnu_rsqn='100',
                 total_askp_rsqn='1000', total_bidp_rsqn='1000', acml_tr_pbmn=q['acml_tr_pbmn'],
                 inter2_prdy_clpr=q['stck_sdpr'], inter2_sdpr=q['stck_sdpr'])
 
@@ -328,7 +349,7 @@ def quote_payload(path: str, params: dict[str, str], symbols: tuple[str, ...], n
     if action in ('inquire-price', 'inquire-price-2'):
         return dict(output=_price(symbol, action.endswith('-2')))
     if action == 'inquire-asking-price-exp-ccn':
-        return _book(p, now)
+        return _book(p, now, domestic_tick(symbol, p))
     if action == 'inquire-time-itemchartprice':
         turnover = str(p * 100000)
         # Exec verifies a continuous ten-minute window against same-response
