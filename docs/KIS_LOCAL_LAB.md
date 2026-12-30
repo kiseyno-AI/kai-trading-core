@@ -39,7 +39,7 @@ Connect WS at `/`, `/tryitout` or `/tryitout/{tr_id}`. Use the approval key from
 
 ## Coverage and capacity
 
-The route registry covers 4 auth/hash paths, 33 data paths and 12 trading paths. Check the mapping against both source trees using `python -m kis_mock.coverage /path/to/kai-trading-exec`. The matrix exercises success, delayed/custom responses and faults on all 66 path/TR pairs. Loopback tests cover real read timeouts and truncation. Add a route, independent contract assertions and a caller regression together when a consumer changes.
+The route registry covers 4 auth/hash paths, 34 data paths and 12 trading paths. Check the mapping against both source trees using `python -m kis_mock.coverage /path/to/kai-trading-exec`. The matrix exercises success, delayed/custom responses and faults on all 67 path/TR pairs. Loopback tests cover real read timeouts and truncation. Add a route, independent contract assertions and a caller regression together when a consumer changes.
 
 ```sh
 python -m kis_mock.budget
@@ -54,6 +54,7 @@ The model uses the same local 110/1010 ms spacing and separate 1110 ms domestic 
 
 ## Contract checks and service boundaries
 
+- [ETF quotes](../.codex/skills/fastapi-trading-api/references/api/kis-lab-etf-price.md) use `FHPST02400000` with market `J`. The three lab ETFs use synthetic NAV equal to the current tape price and prior NAV equal to the previous close. Inject a custom payload to exercise a premium or discount.
 - KIS [stock metadata](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/search_stock_info/search_stock_info.py#L69) uses CTPF1002R. [Product lookup](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/search_info/search_info.py) uses CTPF1604R.
 - [Multi-price](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/intstock_multprice/intstock_multprice.py#L87) covers up to 30 names. Display sampling can omit complete fresh subscribed trades. WAIT evidence still needs ask size and confirmation. Keep the timestamped index observation and surrounding turnover checks. A quote without event time cannot replace them.
 - [Trade and book fields](https://github.com/koreainvestment/open-trading-api/blob/b0a0d33b7e5f863a8f3c6790f50adb840829c806/examples_user/domestic_stock/domestic_stock_functions_ws.py) cover multiple rows per frame. Support both the previous and current trade layout.

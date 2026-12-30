@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 _KR = '/uapi/domestic-stock/v1/quotations/'
+_ETF_PRICE = '/uapi/etfetn/v1/quotations/inquire-price'
 _RANK = '/uapi/domestic-stock/v1/ranking/'
 _US = '/uapi/overseas-price/v1/quotations/'
 _US_RANK = '/uapi/overseas-stock/v1/ranking/'
@@ -15,6 +16,7 @@ _US_RANK = '/uapi/overseas-stock/v1/ranking/'
 US_ALIASES = {'AAPL': '005930', 'MSFT': '000660'}
 
 QUOTE_ROUTES: dict[str, tuple[str, ...]] = {
+    _ETF_PRICE: ('FHPST02400000',),
     _KR + 'inquire-price': ('FHKST01010100',),
     _KR + 'inquire-price-2': ('FHPST01010000',),
     _KR + 'inquire-time-itemchartprice': ('FHKST03010200',),
@@ -51,7 +53,12 @@ QUOTE_ROUTES: dict[str, tuple[str, ...]] = {
 }
 
 
-ETF_SYMBOLS = ('069500', '114260', '122630')
+_ETF_BENCHMARKS = {
+    '069500': ('2001', 'KOSPI200'),
+    '114260': ('9201', 'MKF 국고채지수(총수익)'),
+    '122630': ('2001', 'KOSPI200'),
+}
+ETF_SYMBOLS = tuple(_ETF_BENCHMARKS)
 
 
 def domestic_tick(symbol: str, price: int) -> int:
@@ -362,6 +369,18 @@ def quote_payload(path: str, params: dict[str, str], symbols: tuple[str, ...], n
               or params.get('MKSC_SHRN_ISCD') or symbols[0])
     if symbol not in symbols:
         raise ValueError('Unknown domestic symbol')
+    if path == _ETF_PRICE:
+        if params.get('FID_COND_MRKT_DIV_CODE') != 'J' or params.get('FID_INPUT_ISCD') not in ETF_SYMBOLS:
+            raise ValueError('Expected a KRX ETF')
+        code, benchmark = _ETF_BENCHMARKS[symbol]
+        quote = _price(symbol, risk=True)
+        return {'output': {
+            'etf_trgt_nmix_bstp_code': code, 'etf_rprs_bstp_kor_isnm': benchmark,
+            'bstp_kor_isnm': 'ETF(실물복제/수익증권)',
+            'stck_prpr': quote['stck_prpr'], 'stck_prdy_clpr': quote['stck_prdy_clpr'],
+            'nav': quote['stck_prpr'] + '.00', 'prdy_last_nav': quote['stck_prdy_clpr'] + '.00',
+            'prdy_ctrt': quote['prdy_ctrt'], 'nav_prdy_ctrt': quote['prdy_ctrt'],
+        }}
     p = price_for(symbol)
     name = f'모의{symbol}'
     if action in ('inquire-price', 'inquire-price-2'):
