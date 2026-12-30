@@ -185,3 +185,76 @@ file is never replaced. If one issuer times out, preserve the previously
 verified receipt mappings and do not issue additional requests. A valid
 two-call abstention can be compared with a timely news excerpt. Missing
 summaries or unverifiable replies cannot.
+
+## Offline stock candidates
+
+Use `app.analytics.event_intents.load_stock_evidence(root, strategy=..., symbol=..., now=...)`
+with the private `event-monitor/` directory. This verifies the original filing, frozen panel,
+saved calls and watch without contacting an agent. Load the symbol once with
+`load_stock_bars(symbol=..., cutoff=datetime.fromisoformat(review['cutoff']))`.
+The isolated read-only query selects KOSPI or KOSDAQ equity bars visible by the cutoff.
+A later repair cannot stand in for a superseded bar. Discard a failed read.
+
+`build_stock_intent` takes these inputs in memory. A digest binds records together,
+but cannot authenticate their writer. Use the verified reader for stored data.
+Only the observed upward short or relative signal view in minutes [6, 15) after
+the actual KRX open can qualify. Require explicit clearance of amendments and
+a subsequent, unhalted, two-sided book younger than three seconds. Never chase
+above the last verified opening-window print. Recheck any subsequent invalidation
+before acting. A single book cannot prove a stop was never crossed.
+
+* Require 480 consecutive prior sessions with positive OHLCV. Allow capture from
+  each session close through the frozen cutoff. Reject price discontinuities
+  beyond ±30.5% across bars and into the current session. This screen cannot
+  identify every corporate action.
+* On the older 240 sessions use disjoint blocks of 3 (short) or 20 (signal).
+  Measure the median low and nearest-rank 75th percentile later high relative
+  to the block open. Anchor both at the last opening-window print. Tighten the
+  short stop to the half-move invalidation when closer. Round stops up and
+  targets down to stock ticks. Reserve the rounded-up stressed paper round trip
+  at the target plus a full current spread. Require net reward/risk ≥1.8.
+* On the newer 240 sessions replay those proportional barriers using block
+  opens as entry proxies. Count day-one downside, ignore day-one upside,
+  prefer stops on ambiguous bars, use worse opening gaps and otherwise exit
+  at the final close. Require positive mean net basis points even for a
+  relative view. The 80 or 12 windows are historical absolute-return screens.
+  They lack matched events and intraday fills and cannot establish a trading edge.
+* Supply remaining lane cash, shared account risk, remaining symbol room
+  and account equity in whole won. Quantity cannot exceed displayed asks,
+  remaining budgets, 30% of equity in one name or 1.5% of equity at risk.
+  The caller must reserve shared exposure across lanes. Gaps can exceed stop risk.
+
+A candidate is always non-executable. It expires with the quote or the observation
+window, whichever comes first. The hypothetical exit is 11 minutes before the
+close on session 3 or 20 including entry. Existing five-session holdings are unchanged.
+The pure function does not reserve funds, manage exits, or track later amendments.
+For a complete synthetic input see `tests/test_event_intents.py::stock_case`.
+
+The field `expected_net_bps` is the whole-basis-point floor of that historical
+mean under an opening-price proxy. It does not estimate the actual five-minute
+fill or establish statistical significance. The database key is unique per
+symbol and session. Duplicate dates in supplied history block the candidate.
+
+## Morning handoff
+
+Consume `app.internal.stock_candidates.collect_stock_intents(root, snapshot=callback)`
+as an async iterator once when the current watch is sealed. Supply an async
+`callback(*, strategy, symbol)` returning fresh `book` and `limits` in the fixture
+format. Consume each result immediately. A blocked row includes the reason.
+This internal caller schedules no jobs, starts no models and sends no orders.
+On the January 4, 2027 session the KST wakeups are 09:18, 09:34, 09:48,
+09:53, 10:05, 10:06 and 10:09. The entry window ends at 10:15.
+
+The caller verifies saved evidence and loads history before checking
+[OpenDART disclosures](https://opendart.fss.or.kr/guide/detail.do?apiGrpCd=DS001&apiId=2019001).
+Use the official service and configured Core DART key. Query at most one
+complete page per eligible symbol per invocation, spaced at least one second
+apart. Include amendments from the previous trading date through today with
+`last_reprt_at=N`. Require the matching original, issuer, symbol and complete
+remarks. Corrections, withdrawals, conflicting material notices, incomplete
+responses and provider errors cannot grant clearance. Access or quota refusal
+stops subsequent upstream checks in that pass. Both lanes share the response.
+Expiry is also capped at three seconds from request start. This covers only
+reports visible on OpenDART at that instant. Repeat invocations do not share
+a cache, so the caller must deduplicate by watch digest. Later amendment
+monitoring and continuous stop checks remain independent requirements.
