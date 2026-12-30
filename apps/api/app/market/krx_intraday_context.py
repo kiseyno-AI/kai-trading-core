@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from datetime import datetime, time
+from datetime import datetime
 from zoneinfo import ZoneInfo
+
+from app.market.session import during_krx_hours
 
 
 SCHEMA_VERSION = 'krx_market_intraday_v1'
@@ -64,7 +66,7 @@ def build_krx_intraday_context(
         or observed is None or checked_at.utcoffset() is None
         or observed.astimezone(SEOUL).date() != checked_at.astimezone(SEOUL).date()
         or observed.astimezone(SEOUL).weekday() >= 5
-        or not time(9) <= observed.astimezone(SEOUL).time().replace(tzinfo=None) <= time(15, 30)
+        or not during_krx_hours(observed)
         or not 0 <= (checked_at - observed).total_seconds() <= 360
         or not isinstance(index_leg, Mapping)
         or index_leg.get('status') != 'ready'
@@ -113,7 +115,7 @@ def build_krx_intraday_context(
                 'value', 'change_percent', 'up_ratio', 'up_ratio_upper',
             ))
             if (at is not None and at.astimezone(SEOUL).date() == observed.astimezone(SEOUL).date()
-                and time(9) <= at.astimezone(SEOUL).time().replace(tzinfo=None) <= time(15, 30)
+                and during_krx_hours(at)
                 and 0 <= (observed - at).total_seconds() <= WINDOW_SECONDS
                 and old_value is not None and old_value > 0
                 and old_change is not None and old_change > -100

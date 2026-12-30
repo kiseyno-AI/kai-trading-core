@@ -1,15 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Callable
-from zoneinfo import ZoneInfo
 
-from app.market.session import next_krx_trading_date
-
-
-KRX_TIME_ZONE = ZoneInfo('Asia/Seoul')
-KRX_REGULAR_SESSION_OPEN = time(9, 0)
+from app.market.session import krx_regular_window, next_krx_trading_date
 
 
 def _snapshot_value(snapshot: Any, field: str) -> Any:
@@ -30,11 +25,7 @@ def decision_snapshot_observed_at_utc(snapshot: Any) -> datetime | None:
 
 def decision_snapshot_target_open_at_utc(target_trade_date: date) -> datetime:
     """Return the canonical KRX regular-session open for a trade date."""
-    return datetime.combine(
-        target_trade_date,
-        KRX_REGULAR_SESSION_OPEN,
-        tzinfo=KRX_TIME_ZONE,
-    ).astimezone(timezone.utc)
+    return krx_regular_window(target_trade_date)[0].astimezone(timezone.utc)
 
 
 def is_decision_snapshot_pre_target_open(

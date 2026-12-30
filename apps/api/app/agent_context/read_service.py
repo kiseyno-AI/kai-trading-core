@@ -8,7 +8,7 @@ from typing import Any, Callable, Sequence, TypeVar
 from zoneinfo import ZoneInfo
 
 import exchange_calendars
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.agent_context.derived_contexts import DEFAULT_DERIVED_CONTEXT_HISTORY_DAYS, build_price_context
@@ -46,7 +46,7 @@ from app.macro_context.service import macro_context_service
 from app.market.clock import get_market_state
 from app.market.daily_bar import KRX_AFTER_MARKET_START, daily_bar_integer, verified_daily_turnover
 from app.market.krx_intraday_context import KIS_BREADTH_RISK_BASIS, LEGACY_KIS_BREADTH_RISK_BASIS
-from app.market.session import build_market_session_metadata
+from app.market.session import build_market_session_metadata, krx_regular_window
 from app.market.symbol_codes import is_krx_preferred_share
 from app.market_data_store import (
     load_current_market_snapshot_context,
@@ -115,9 +115,7 @@ MARKET_REGIME_AGGRESSIVE_OPEN_MULTIPLIER_CAP = 1.0
 MARKET_REGIME_TREND_DAY_MULTIPLIER_CAP = 1.0
 MARKET_REGIME_AGGRESSIVE_OPEN_SHADOW_MULTIPLIER_CAP = 2.0
 MARKET_REGIME_TREND_DAY_SHADOW_MULTIPLIER_CAP = 1.25
-MARKET_REGIME_OPEN_WINDOW_START = '09:00:00+09:00'
-MARKET_REGIME_OPEN_WINDOW_END = '09:20:00+09:00'
-MARKET_REGIME_TREND_WINDOW_START = '09:20:00+09:00'
+MARKET_OPEN_WINDOW = timedelta(minutes=20)
 MARKET_REGIME_TREND_WINDOW_END = '14:30:00+09:00'
 MARKET_OPEN_DRIVE_SOURCE = 'kis_market_snapshot_v1'
 MARKET_OPEN_DRIVE_SOURCE_TABLE = 'current_market_snapshot_cache'
@@ -125,7 +123,6 @@ MARKET_OPEN_DRIVE_BASELINE_SOURCE = 'pykrx'
 MARKET_OPEN_DRIVE_BASELINE_SOURCE_TABLE = 'daily_price_bars'
 MARKET_OPEN_DRIVE_BASELINE_BASIS = 'prior_complete_market_session_positive_provider_turnover_sum'
 MARKET_OPEN_DRIVE_MAX_BASELINE_AGE_DAYS = 7
-MARKET_OPEN_DRIVE_SESSION_MINUTES = 390
 # A linear opening-volume extrapolation is unsafe because KRX turnover is U-shaped.
 # Requiring at least 25% of prior full-session value in the denominator makes the
 # opening comparison deliberately harder to pass while preserving a deterministic baseline.
@@ -2843,9 +2840,11 @@ def _build_market_open_drive_context(
         return unavailable('decision_time_market_date_mismatch', 'decision_time')
 
     local_time = decision_at.time().replace(tzinfo=None)
-    if time(9, 0) <= local_time <= time(9, 20):
+    session_open_at, session_close_at = krx_regular_window(requested_market_date)
+    opening_end = (session_open_at + MARKET_OPEN_WINDOW).time()
+    if session_open_at.time() <= local_time <= opening_end:
         phase = 'opening'
-    elif time(9, 20) < local_time <= time(14, 30):
+    elif opening_end < local_time <= time(14, 30):
         phase = 'trend'
     elif regular_session_breadth and time(14, 30) < local_time <= time(15, 30):
         # Fresh ordinary BUY evidence must not inherit the strategy sizing cutoff.
@@ -2911,7 +2910,7 @@ def _build_market_open_drive_context(
             phase=phase,
         )
     observed_local_time = observed_at.time().replace(tzinfo=None)
-    if not time(9, 0) <= observed_local_time <= time(15, 30):
+    if not session_open_at.time() <= observed_local_time <= session_close_at.time():
         return unavailable(
             'snapshot_provider_observation_outside_regular_session',
             'snapshot.market.provider_session_time',
@@ -3058,9 +3057,9 @@ def _build_market_open_drive_context(
             baseline_source = MARKET_OPEN_DRIVE_BASELINE_SOURCE
             baseline_source_table = MARKET_OPEN_DRIVE_BASELINE_SOURCE_TABLE
 
-    session_open_at = decision_at.replace(hour=9, minute=0, second=0, microsecond=0)
+    session_minutes = (session_close_at - session_open_at).total_seconds() / 60.0
     elapsed_minutes = max((decision_at - session_open_at).total_seconds() / 60.0, 0.0)
-    elapsed_fraction_actual = min(elapsed_minutes / MARKET_OPEN_DRIVE_SESSION_MINUTES, 1.0)
+    elapsed_fraction_actual = min(elapsed_minutes / session_minutes, 1.0)
     elapsed_fraction_denominator = max(
         elapsed_fraction_actual,
         MARKET_OPEN_DRIVE_MIN_ELAPSED_FRACTION,
@@ -3436,12 +3435,14 @@ def _build_open_drive_evidence(
 
 
 def _market_regime_window(*, requested_market_date: date, market_regime: str) -> dict[str, Any] | None:
+    start = krx_regular_window(requested_market_date)[0]
+    opening_end = (start + MARKET_OPEN_WINDOW).isoformat()
     if market_regime == 'aggressive_open':
         return {
             'name': 'aggressive_open',
             'timezone': 'Asia/Seoul',
-            'valid_from': f'{requested_market_date.isoformat()}T{MARKET_REGIME_OPEN_WINDOW_START}',
-            'valid_until': f'{requested_market_date.isoformat()}T{MARKET_REGIME_OPEN_WINDOW_END}',
+            'valid_from': start.isoformat(),
+            'valid_until': opening_end,
             'quantity_multiplier_cap': MARKET_REGIME_AGGRESSIVE_OPEN_MULTIPLIER_CAP,
             'shadow_quantity_multiplier_cap': MARKET_REGIME_AGGRESSIVE_OPEN_SHADOW_MULTIPLIER_CAP,
             'entry_priority_boost': False,
@@ -3453,7 +3454,7 @@ def _market_regime_window(*, requested_market_date: date, market_regime: str) ->
         return {
             'name': 'trend_day',
             'timezone': 'Asia/Seoul',
-            'valid_from': f'{requested_market_date.isoformat()}T{MARKET_REGIME_TREND_WINDOW_START}',
+            'valid_from': opening_end,
             'valid_until': f'{requested_market_date.isoformat()}T{MARKET_REGIME_TREND_WINDOW_END}',
             'quantity_multiplier_cap': MARKET_REGIME_TREND_DAY_MULTIPLIER_CAP,
             'shadow_quantity_multiplier_cap': MARKET_REGIME_TREND_DAY_SHADOW_MULTIPLIER_CAP,

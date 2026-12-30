@@ -26,6 +26,7 @@ from app.brokers.kis.provider import kis_client
 from app.core.settings import settings
 from app.market.clock import async_get_market_state
 from app.market.session import (
+    during_krx_hours,
     CALENDAR_SOURCE_KIS_CHK_HOLIDAY,
     CALENDAR_SOURCE_STATUS_OK,
     CALENDAR_SOURCE_STATUS_UNAVAILABLE,
@@ -1421,7 +1422,7 @@ class KISRealtimePriceService:
                 })
             if (
                 not symbols or not self._recorded_market_session_is_active()
-                or not datetime_time(9) <= local_now.time() < datetime_time(15, 30)
+                or not during_krx_hours(local_now, include_close=False)
             ):
                 await asyncio.sleep(2)
                 continue
@@ -2034,7 +2035,7 @@ class KISRealtimePriceService:
                 ask_size = _parse_decimal(values[offset + 23])
                 bid_size = _parse_decimal(values[offset + 33])
                 if (
-                    session_class != '0' or not datetime_time(9) <= exchange_time < datetime_time(15, 30)
+                    session_class != '0' or not during_krx_hours(as_of, include_close=False)
                     or received_at - as_of > KIS_REALTIME_ORDERBOOK_MAX_AGE
                     or (as_of > received_at and not self._research_accepts_clock_lead(as_of - received_at))
                     or ask is None or bid is None or not 0 < bid <= ask

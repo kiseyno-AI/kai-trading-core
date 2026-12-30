@@ -5,7 +5,7 @@ import copy
 import hashlib
 import logging
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
@@ -14,6 +14,7 @@ from app.brokers.kis.client import KISClient
 from app.brokers.kis.provider import kis_real_client
 from app.eod.pykrx_enrichment import is_decision_usable_pykrx_enrichment_row
 from app.market.clock import async_get_market_state
+from app.market.session import during_krx_hours
 from app.market.snapshot import KIS_INDEX_OBSERVATION_SOURCE, market_snapshot_service
 from app.market_data_store import load_daily_pykrx_enrichment_rows
 from app.quotes.kis_realtime_prices import (
@@ -37,8 +38,6 @@ LIVE_SECTOR_MAX_PENDING_REST = 64
 LIVE_SECTOR_PROJECTION_MIN_MARKET_CAP_COVERAGE_RATIO = Decimal('0.60')
 LIVE_SECTOR_PROJECTION_QUOTE_CONCURRENCY = 4
 LIVE_SECTOR_REST_START_INTERVAL_SECONDS = 0.5
-KRX_REGULAR_SESSION_OPEN = time(9, 0)
-KRX_REGULAR_SESSION_CLOSE = time(15, 30)
 SUPPORTED_MARKETS = frozenset({'KOSPI', 'KOSDAQ'})
 
 
@@ -822,13 +821,11 @@ def _normalize_current_session_rest_quote(
             return _unavailable_quote('kis_quote_provider_timestamp_invalid')
         dated_bars.append((datetime.combine(business_date, local_time, tzinfo=SEOUL_TZ), bar))
     observed_at, output = max(dated_bars, key=lambda item: item[0])
-    local_time = observed_at.time()
     prior_close = _decimal(output1.get('stck_prdy_clpr'))
     current_price = _decimal(output.get('stck_prpr'))
     if (
         observed_at.date() != session_date
-        or local_time < KRX_REGULAR_SESSION_OPEN
-        or local_time > KRX_REGULAR_SESSION_CLOSE
+        or not during_krx_hours(observed_at)
         or prior_close is None
         or prior_close <= 0
         or current_price is None

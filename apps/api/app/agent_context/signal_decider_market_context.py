@@ -8,7 +8,7 @@ from typing import Any
 
 from app.core.settings import settings
 from app.market.clock import get_market_state
-from app.market.session import build_market_session_metadata
+from app.market.session import build_market_session_metadata, krx_regular_window
 from app.market.snapshot import market_snapshot_service, normalize_market_snapshot_payload
 from app.core.numbers import finite_float as _to_float
 
@@ -406,7 +406,8 @@ class SignalDeciderMarketContextBuilder:
         if str(flow_leg.get('provider_business_date') or '').strip() != market_date.isoformat():
             return False
         session_time = str(flow_leg.get('provider_session_time') or '').strip()
-        if not ('09:00:00' <= session_time <= '15:30:00'):
+        opened, closed = krx_regular_window(market_date)
+        if not (opened.time().isoformat() <= session_time <= closed.time().isoformat()):
             return False
         observed_at = _normalize_datetime(flow_leg.get('provider_observed_at'))
         if observed_at is None or observed_at.tzinfo is None or observed_at.date() != market_date:

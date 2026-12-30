@@ -8,7 +8,7 @@ import re
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -25,6 +25,7 @@ from app.fx.snapshot_store import (
 )
 from app.fx.service import KoreaEximRateNotFoundError, KoreaEximService, fx_service
 from app.integrations.fx.client import KoreaEximAPIError
+from app.market.session import during_krx_hours, krx_regular_window
 from app.market.snapshot_store import (
     MarketSnapshotCacheRecord,
     MarketSnapshotCacheStore,
@@ -961,9 +962,7 @@ class MarketSnapshotService:
                 provider_observed_at is not None
                 and provider_observed_at.astimezone(SEOUL_TZ).date()
                 == index_received_at.astimezone(SEOUL_TZ).date()
-                and time(9, 0)
-                <= provider_observed_at.astimezone(SEOUL_TZ).time().replace(tzinfo=None)
-                <= time(15, 30)
+                and during_krx_hours(provider_observed_at)
                 and provider_observation_age_seconds is not None
                 and 0
                 <= provider_observation_age_seconds
@@ -1124,9 +1123,7 @@ class MarketSnapshotService:
                     flow_provider_observed_at is not None
                     and flow_provider_observed_at.astimezone(SEOUL_TZ).date()
                     == flow_collected_at.astimezone(SEOUL_TZ).date()
-                    and time(9, 0)
-                    <= flow_provider_observed_at.astimezone(SEOUL_TZ).time().replace(tzinfo=None)
-                    <= time(15, 30)
+                    and during_krx_hours(flow_provider_observed_at)
                     and observation_payload_match is True
                 )
                 flow_live_fresh = bool(
@@ -1162,9 +1159,10 @@ class MarketSnapshotService:
                 and cached_flow_leg.get('current_session') is True
                 and cached_flow_business_date
                 and cached_flow_business_date == candidate_business_date
-                and '09:00:00'
+                and provider_observed_at is not None
+                and krx_regular_window(provider_observed_at.date())[0].time().isoformat()
                 <= str(cached_flow_leg.get('provider_session_time') or '')
-                <= '15:30:00'
+                <= krx_regular_window(provider_observed_at.date())[1].time().isoformat()
             )
             if cached_flow_is_trusted_same_date:
                 rejected_flow_candidate = {
