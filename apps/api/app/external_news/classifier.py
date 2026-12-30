@@ -5,18 +5,24 @@ from datetime import date, datetime
 from urllib.parse import urlparse
 from typing import Any
 
-CLASSIFIER_VERSION = 'rule_based_external_news_contract_v1'
+CLASSIFIER_VERSION = 'rule_based_external_news_contract_v2'
+# Retain only explicitly approved, timestamped versions when the active classifier changes.
+HISTORICAL_CLASSIFIERS = frozenset({'rule_based_external_news_contract_v1'})
 MATERIALITY_VALUES = {'material', 'noise', 'unknown'}
 ACCESS_STATUS_VALUES = {'full_text', 'headline_only', 'paywalled', 'fetch_failed'}
 
 TAG_KEYWORDS: tuple[tuple[str, tuple[str, ...], float], ...] = (
+    # Exchange names and disclosure channels identify the source, not an enforcement action.
+    ('regulatory', (
+        '제재', '규제', '소송', '과징금', '과태료', '불성실공시', '공시위반', '공시 위반',
+        '거래정지', '영업정지', '세무조사', '조사 착수', '조사에 착수', 'lawsuit', 'sanction',
+    ), 0.20),
     ('earnings', ('실적', '영업이익', '순이익', '매출', '어닝', 'earnings', 'profit', 'revenue'), 0.22),
     ('guidance', ('전망', '가이던스', '목표가', '상향', '하향', 'forecast', 'guidance', 'outlook'), 0.16),
     ('contract', ('계약', '수주', '공급', '납품', 'contract', 'order', 'supply deal'), 0.20),
     ('investment', ('투자계획', '신규 투자', '증설', '공장', '설비', 'capex', 'investment plan', 'plant'), 0.18),
     ('mna', ('인수', '합병', '매각', '지분', 'm&a', 'merger', 'acquisition', 'stake sale'), 0.20),
     ('financing', ('유상증자', '전환사채', 'cb', 'bw', '차입', '회사채', '증자', 'financing', 'bond'), 0.18),
-    ('regulatory', ('공시', '금감원', '거래소', '제재', '조사', '규제', '소송', 'regulator', 'lawsuit'), 0.16),
     ('executive_change', ('대표이사', 'ceo', 'cfo', '임원', '선임', '사임', 'appoint', 'resign', 'executive'), 0.16),
     ('product', ('출시', '신제품', '승인', '허가', '임상', '특허', 'launch', 'approval', 'patent'), 0.14),
     ('supply_chain', ('공급망', '원자재', '재고', '부품', '납기', 'supply chain', 'inventory'), 0.12),
@@ -33,7 +39,7 @@ NEGATIVE_KEYWORDS = (
     '하락', '약세', '부진', '감소', '적자', '손실', '우려', '리스크', '하향', '취소', '소송', '제재', '급락',
     'miss', 'loss', 'negative', 'risk', 'downgrade', 'lawsuit', 'probe', 'fall', 'decline'
 )
-URGENT_KEYWORDS = ('긴급', '단독', '속보', '공시', '조회공시', '거래정지', '상한가', '하한가', 'breaking')
+URGENT_KEYWORDS = ('긴급', '단독', '속보', '조회공시', '거래정지', '상한가', '하한가', 'breaking')
 
 _WORD_RE = re.compile(r'\s+')
 _PAYWALL_RE = re.compile(r'paywall|subscription|subscriber|premium|유료|구독|회원전용', re.IGNORECASE)
@@ -63,7 +69,47 @@ MATERIAL_EVENT_TYPES = {
     'regulatory',
     'executive_change',
     'product_launch_or_approval',
+    'buyback_decision',
+    'buyback_completed',
+    'treasury_share_cancellation_decision',
+    'treasury_share_cancellation_completed',
+    'treasury_share_disposal',
 }
+
+_TREASURY_ACTION = re.compile(
+    r'(?:자사주|자기주식)(?:을|를|의)?'
+    r'(?:[0-9.,조억만천백십주원%]{1,20}(?:규모|어치|상당)?(?:을|를|의)?)?'
+    r'(?:전량|일부|직접|장내)?(?P<action>매수|매입|취득|소각|처분|매각|매도)'
+    r'(?:하기로|을|를|이|가)?(?P<stage>신청|결정|완료(?:됐다|했다)?|마쳤다|했다|했습니다)?'
+)
+_UNCONFIRMED_STAGE = re.compile(
+    r'(?:을|를|은|는|이|가)?(?:철회|취소|무산|예정|예상|전망|가능성|검토|사실무근|부인|설(?!비)|루머|소문|[?？]'
+    r'|(?:안|못)(?:했|하|됐|되|내)|(?:하|되|내리)지(?:는)?(?:않|못)'
+    r'|(?:한|된|내린)?(?:사실|바|적)(?:이|은)?없|아니)'
+)
+_INSIDER = re.compile(r'(?:대표이사|대표|임원|직원|경영진|회장|사장|최대주주|CEO)(?:이|가|은|는|의|들|,|직접|장내){0,3}$')
+
+
+def _treasury_share_event(*fields: str | None) -> tuple[str, str] | None:
+    # Do not construct a stage by joining a headline to an unrelated snippet.
+    for field in fields:
+        compact = _WORD_RE.sub('', str(field or ''))
+        match = _TREASURY_ACTION.search(compact)
+        if not match:
+            continue
+        action, stage = match.group('action', 'stage')
+        event = 'treasury_share_update'
+        # A director acquiring their employer's stock is not an issuer buyback.
+        if not _INSIDER.search(compact[:match.start()]) and not _UNCONFIRMED_STAGE.match(compact, match.end()):
+            if action in ('처분', '매각', '매도'):
+                event = 'treasury_share_disposal'
+            elif stage == '신청' and action != '소각':
+                event = 'buyback_application'
+            elif stage in ('결정', '완료', '완료됐다', '완료했다', '마쳤다', '했다', '했습니다'):
+                kind = 'treasury_share_cancellation' if action == '소각' else 'buyback'
+                event = kind + ('_decision' if stage == '결정' else '_completed')
+        return event, match.group()
+    return None
 
 
 def _normalize_text(*values: Any) -> str:
@@ -218,6 +264,19 @@ def classify_external_news_item(
         matched_keywords[tag] = matches[:5]
         score += weight
 
+    event_type = _resolve_event_type(tags)
+    treasury = _treasury_share_event(title, description)
+    if treasury:
+        event, evidence = treasury
+        matched_keywords[event] = [evidence]
+        if event_type == 'regulatory':
+            tags.append(event)
+        else:
+            tags.insert(0, event)
+            event_type = event
+            if event in MATERIAL_EVENT_TYPES:
+                score += 0.20
+
     positive_hits = [keyword for keyword in POSITIVE_KEYWORDS if keyword.lower() in text]
     negative_hits = [keyword for keyword in NEGATIVE_KEYWORDS if keyword.lower() in text]
     if positive_hits and not negative_hits:
@@ -250,7 +309,6 @@ def classify_external_news_item(
     else:
         materiality_bucket = 'low'
 
-    event_type = _resolve_event_type(tags)
     access_status = _resolve_access_status(text=text, payload=payload, url=url, source_url=source_url)
     materiality, materiality_reason = _resolve_materiality(
         event_type=event_type,

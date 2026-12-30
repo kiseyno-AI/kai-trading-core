@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.db_models import Base, ExternalNewsItem as StoredExternalNewsItem
 from app.db_models import ExternalNewsItemClassification, ExternalNewsItemSymbol, Symbol
-from app.eod.pipeline_status import _load_external_news_counts
+from app.eod.pipeline_status import EODPipelineStatusService, _load_external_news_counts
 from app.external_news.provider import ExternalNewsItem
 from app.external_news.store import (
     _build_external_news_classification_insert_statement,
@@ -561,7 +561,7 @@ class ExternalNewsAssociationStoreTests(unittest.TestCase):
         )
         self.assertEqual(
             after_classification[0]['classification']['classifier'],
-            'rule_based_external_news_contract_v1',
+            'rule_based_external_news_contract_v2',
         )
         self.assertEqual(
             after_classification[0]['classification_provenance']['source'],
@@ -853,7 +853,7 @@ class ExternalNewsAssociationStoreTests(unittest.TestCase):
             after_cutoff[0]['classification_provenance'],
             {
                 'source': 'append_only_sidecar',
-                'classifier_version': 'rule_based_external_news_contract_v1',
+                'classifier_version': 'rule_based_external_news_contract_v2',
                 'classified_at': classified_at.replace(tzinfo=None).isoformat(),
             },
         )
@@ -920,34 +920,74 @@ class ExternalNewsAssociationStoreTests(unittest.TestCase):
             )
         self.assertEqual(version_count, 2)
 
+    def test_replayed_article_classifies_original_text_once_and_preserves_historical_completion(self):
+        first = datetime(2026, 5, 8, 6, tzinfo=timezone.utc)
+        replay = first + timedelta(days=3)
+        with (
+            patch('app.external_news.store.session_scope', self._session_scope),
+            patch('app.external_news.store._utcnow', return_value=first),
+            patch('app.external_news.classifier.CLASSIFIER_VERSION', 'rule_based_external_news_contract_v1'),
+        ):
+            persist_external_news_items(
+                symbol='005930', items=[self._provider_item(title='한국거래소 자사주 매수 신청 내역')],
+            )
+        with patch('app.eod.pipeline_status.session_scope', self._session_scope):
+            historical = _load_external_news_counts(market_date='2026-05-08')
+        with (
+            patch('app.external_news.store.session_scope', self._session_scope),
+            patch('app.external_news.store._utcnow', return_value=replay),
+        ):
+            for _ in range(2):
+                persist_external_news_items(
+                    symbol='000660', items=[self._provider_item(title='다른 제목 거래정지')],
+                )
+            rows = list_external_news_items(symbols=['000660'])
+        with self.session_factory() as session:
+            self.assertEqual(len(session.scalars(select(ExternalNewsItemClassification)).all()), 2)
+        self.assertEqual(rows[0]['event_type'], 'buyback_application')
+        self.assertEqual(rows[0]['classification']['classifier'], 'rule_based_external_news_contract_v2')
+        self.assertEqual(historical['contract_classified_items'], 0)
+        self.assertEqual(historical['historical_classified_items'], 1)
+        status = EODPipelineStatusService()._build_external_news_enrich_stage(
+            market_date='2026-05-08', aggregate=historical, collect_stage={'status': 'completed'},
+        )
+        self.assertEqual(status['status'], 'completed')
+        self.assertEqual(status['details']['contract_classified_items'], 0)
+
     def test_point_in_time_read_selects_latest_classification_strictly_before_cutoff(self):
         first_classified_at = datetime(2026, 5, 8, 6, 0, tzinfo=timezone.utc)
         second_classified_at = first_classified_at + timedelta(days=1)
+        original = {
+            'classifier': 'rule_based_external_news_contract_v1',
+            'event_type': 'regulatory',
+            'event_tags': ['regulatory'],
+            'materiality': 'material',
+            'materiality_reason': 'Legacy exchange keyword',
+            'access_status': 'headline_only',
+            'source_evidence': {},
+        }
         with (
             patch('app.external_news.store.session_scope', self._session_scope),
             patch('app.external_news.store._utcnow', return_value=first_classified_at),
+            patch('app.external_news.classifier.CLASSIFIER_VERSION', original['classifier']),
+            patch('app.external_news.store.classify_external_news_item', return_value=original),
         ):
             persist_external_news_items(
                 symbol='005930',
-                items=[self._provider_item(title='original v1 classification')],
+                items=[self._provider_item(title='한국거래소 자사주 매수 신청 내역')],
             )
 
-        with self.session_factory.begin() as session:
+        with (
+            patch('app.external_news.store.session_scope', self._session_scope),
+            patch('app.external_news.store._utcnow', return_value=second_classified_at),
+        ):
+            result = enrich_recent_external_news_classification(symbols=['005930'])
+            self.assertEqual(result['classification_versions_inserted'], 1)
+            repeated = enrich_recent_external_news_classification(symbols=['005930'])
+            self.assertEqual(repeated['classification_versions_inserted'], 0)
+        with self.session_factory() as session:
             article = session.scalars(select(StoredExternalNewsItem)).one()
-            first_version = session.scalars(
-                select(ExternalNewsItemClassification)
-            ).one()
-            second_payload = dict(first_version.classification_payload)
-            second_payload['classifier'] = 'rule_based_external_news_contract_v2'
-            second_payload['sentiment'] = 'negative'
-            session.add(
-                ExternalNewsItemClassification(
-                    external_news_item_id=article.id,
-                    classifier_version='rule_based_external_news_contract_v2',
-                    classified_at=second_classified_at,
-                    classification_payload=second_payload,
-                )
-            )
+            self.assertEqual(article.payload['classification'], original)
 
         def _read(cutoff: datetime) -> dict[str, object]:
             with patch('app.external_news.store.session_scope', self._session_scope):
@@ -975,7 +1015,9 @@ class ExternalNewsAssociationStoreTests(unittest.TestCase):
             after_second_version['classification']['classifier'],
             'rule_based_external_news_contract_v2',
         )
-        self.assertEqual(after_second_version['sentiment'], 'negative')
+        self.assertEqual(at_second_version['classification'], original)
+        self.assertEqual(after_second_version['event_type'], 'buyback_application')
+        self.assertEqual(after_second_version['sentiment'], 'neutral')
         self.assertEqual(
             after_second_version['classification_provenance']['classified_at'],
             second_classified_at.replace(tzinfo=None).isoformat(),

@@ -54,3 +54,33 @@ abstentions only.
 - Automated tests use a mock gateway and simulated Codex replies. They do not measure live model quality or quota.
 - The postmortem uses a compact built-in outcome calculation (51 bp round trip, next-open entry), not the signal lab, which is a separate unmerged PR.
 - The market snapshot cache (`/market/snapshot`) was empty when checked; this package does not depend on it.
+
+## Market observations for the two stock deciders
+
+Core can add `signal_decider_policy.market_analyst` to a new short-term or
+signal request. It reads the validated file for that KRX date from
+`SIDE_AGENTS_OUTPUT_DIR`. A release with a shared `apps/api/.env` symlink
+uses the scheduler checkout's `var/side-agents` for this read by default.
+Normal writes keep their existing paths. A file saved before the close, at
+or after the frozen summary cutoff, or at or after the next open is ineligible.
+The historical `completed_at` field records invocation, so Core also checks
+the open file's modification time.
+
+Only categorical values, counts, dates, confidence and provenance are
+passed. Both roles consider conflicts within their own holding horizon.
+Missing data is neutral. Prompt limits drop optional advice before essential
+inputs. Revalidation retains the original advice or absence. No analyst runs
+during this lookup.
+
+News classification v2 separates a treasury-share application from a
+decision, completion, disposal or cancellation. An application alone does
+not establish execution. Storage failures retain retry eligibility. A
+returning article gets an append-only classification of the original text.
+Closed-day v1 coverage is counted separately from current classification.
+
+Preserve original modification times and the integrity of the scheduler's
+private output directory. The invocation stamp alone cannot prove when a
+result became available. A copied or touched file can be ineligible, and
+backdating restored files makes availability untrustworthy. Restore into an
+isolated directory for analysis. When changing the classifier version, review
+`HISTORICAL_CLASSIFIERS` explicitly before retiring an earlier contract.

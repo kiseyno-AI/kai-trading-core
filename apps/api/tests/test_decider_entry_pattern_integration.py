@@ -107,6 +107,7 @@ def test_persisted_feedback_revalidates_the_dispatched_pattern_and_preserves_leg
     if legacy:
         payload['signal_decider_policy'].pop('entry_pattern_policy', None)
     else:
+        payload['signal_decider_policy']['market_analyst'] = {'advisory_only': True, 'regime': 'neutral'}
         payload['signal_decider_policy']['financial_context'] = {
             'authority': 'advisory_only', 'cash_flow': {'conversion': 0.6},
         }
@@ -175,6 +176,11 @@ def test_persisted_feedback_revalidates_the_dispatched_pattern_and_preserves_leg
     assert unchanged['valid_snapshot_ids'] == [1], unchanged['validations']
     if not legacy:
         # Frozen, optional facts are bound to this request. Changing them invalidates the fingerprint.
+        advice = payload['signal_decider_policy']['market_analyst']
+        advice['regime'] = 'risk_off'
+        altered = service.revalidate_persisted_decider_snapshots(market_date=MARKET_DATE, snapshots=[snapshot])
+        assert altered['invalid_snapshot_ids'] == [1]
+        advice['regime'] = 'neutral'
         cash = payload['signal_decider_policy']['financial_context']['cash_flow']
         cash['conversion'] = 0.9
         altered = service.revalidate_persisted_decider_snapshots(market_date=MARKET_DATE, snapshots=[snapshot])

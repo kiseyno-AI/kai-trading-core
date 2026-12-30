@@ -12,6 +12,7 @@ from hashlib import sha256
 from html.parser import HTMLParser
 from pathlib import Path
 
+from .filing_documents import event_kind
 from .history import read_archive
 from .sessions import FIRST_DAY, trading_days, xkrx
 
@@ -28,6 +29,7 @@ class _DisclosureList(HTMLParser):
         self.link = ''
         self.spac_issuer = False
         self.spac_links: set[str] = set()
+        self.report_names: dict[str, str] = {}
 
     def handle_starttag(self, tag, attrs):
         if tag == 'table' and dict(attrs).get('class') == 'tbList':
@@ -58,9 +60,13 @@ class _DisclosureList(HTMLParser):
             if len(self.rows[-1]) == 1:
                 issuer = ''.join(self.cell.split())
                 self.spac_issuer = bool(re.search(r'(?:기업인수목적|스팩)(?:[0-9]+호)?(?:주식회사)?$', issuer))
-            elif len(self.rows[-1]) == 2 and self.spac_issuer:
+            elif len(self.rows[-1]) == 2:
                 title = ''.join(self.cell.split())
-                if re.fullmatch(r'(?:\[[^]]*정정\])?(?:사업|반기|분기)보고서(?:\([0-9]{4}\.[0-9]{2}\))?', title):
+                if event_kind(title):
+                    self.report_names[self.link] = title
+                elif self.spac_issuer and re.fullmatch(
+                    r'(?:\[[^]]*정정\])?(?:사업|반기|분기)보고서(?:\([0-9]{4}\.[0-9]{2}\))?', title,
+                ):
                     self.spac_links.add(self.link)
             self.rows[-1].append(self.link or self.cell.strip())
         elif tag == 'table':
@@ -68,9 +74,8 @@ class _DisclosureList(HTMLParser):
             self.in_table = False
 
 
-def _read_page(raw: bytes, spac_links: set[str] | None = None, requested_day: date | None = None):
+def _read_page(raw: bytes, parser: _DisclosureList, requested_day: date | None):
     markup = raw.decode('utf-8')
-    parser = _DisclosureList()
     parser.feed(markup)
     parser.close()
     if not parser.closed or not parser.rows or parser.rows[0] != _COLUMNS:
@@ -99,8 +104,6 @@ def _read_page(raw: bytes, spac_links: set[str] | None = None, requested_day: da
     if (total != footer[0][2] or pages != (count + 99) // 100 or not 1 <= index <= pages
             or len(parser.rows) - 1 != expected):
         raise ValueError('inconsistent disclosure page size')
-    if spac_links is not None:
-        spac_links.update(parser.spac_links)
     return section, date(int(year), int(month), int(day)), count, index, parser.rows[1:]
 
 
@@ -121,9 +124,9 @@ def read_clock_page(
     """Validate one list against the batch's receipt IDs, retaining no submitter names."""
     if len(raw) > 2 * 1024**2:
         raise ValueError('invalid disclosure page')
-    spac_links: set[str] = set()
+    parser = _DisclosureList()
     spac_receipts = []
-    section, day, total, index, rows = _read_page(raw, spac_links, requested_day)
+    section, day, total, index, rows = _read_page(raw, parser, requested_day)
     source = {'section': section, 'day': day.isoformat(), 'total': total, 'page': index, 'rows': len(rows),
               'sha256': sha256(raw).hexdigest()}
     clocks: list[dict] = []
@@ -145,7 +148,9 @@ def read_clock_page(
         clocks.append({'receipt_no': receipt, 'corp_code': corp[1], 'displayed_minute_kst': f'{day}T{hm}+09:00'})
         if previous:
             clocks[-1]['previous_session_prefix'] = True
-        if report in spac_links:
+        elif report in parser.report_names:
+            clocks[-1]['report_name'] = parser.report_names[report]
+        if report in parser.spac_links:
             spac_receipts.append(receipt)
     return source, clocks, spac_receipts
 

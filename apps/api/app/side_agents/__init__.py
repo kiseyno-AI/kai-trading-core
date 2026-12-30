@@ -1,6 +1,5 @@
-"""Out-of-band OpenClaw analyst agents (market context, news events, postmortem).
+"""Independently scheduled market, news and postmortem analysts.
 
-These agents run beside the per-symbol decision pipeline: they are dispatched by
-their own CLI/scheduler, validated fail-closed, and written to files. Nothing
-here feeds the deciders or touches orders.
+Deciders may read a bounded projection of an already saved market analysis.
+These analysts never place orders or run on the decision path.
 """

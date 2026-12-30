@@ -171,7 +171,7 @@ class ExternalNewsService:
         resolved_freshness_published_before = (
             resolved_freshness_published_before.astimezone(timezone.utc)
         )
-        summary = {
+        summary: dict[str, Any] = {
             'requested_symbol_count': len(requested_symbols),
             'matched_symbol_count': 0,
             'collected_symbol_count': 0,
@@ -296,10 +296,15 @@ class ExternalNewsService:
                 source=STOCK_NEWS_OBSERVATION if published_on is not None else self.provider.provider_name,
             )
 
+            summary['items_fetched'] += len(fetched)
+            if persist_result.get('reason'):
+                summary['failed_symbol_count'] += 1
+                summary['items_skipped'] += int(persist_result.get('skipped', 0))
+                items_out.append({'symbol': symbol, 'status': 'failed', 'reason': persist_result['reason']})
+                continue
             if checkpoint:
                 checkpoint(symbol, observed=True)
             summary['collected_symbol_count'] += 1
-            summary['items_fetched'] += len(fetched)
             summary['items_inserted'] += int(persist_result.get('inserted', 0))
             summary['items_updated'] += int(persist_result.get('updated', 0))
             summary['items_skipped'] += int(persist_result.get('skipped', 0))

@@ -16,6 +16,22 @@ def default_output_dir() -> Path:
     return Path(__file__).resolve().parents[4] / 'var' / 'side-agents'
 
 
+def market_context_read_dir() -> Path:
+    """Follow a release's shared apps/api/.env to the scheduler checkout, for reads only."""
+    root = default_output_dir()
+    if (settings.side_agents_output_dir or '').strip():
+        return root
+    env = Path(__file__).resolve().parents[2] / '.env'
+    try:
+        if env.is_symlink():
+            target = env.resolve(strict=True)
+            if target.parts[-3:] == ('apps', 'api', '.env'):
+                return target.parents[2] / 'var' / 'side-agents'
+    except (OSError, RuntimeError):
+        pass
+    return root
+
+
 class SideAgentStore:
     def __init__(self, root: Path | None = None) -> None:
         self.root = Path(root) if root is not None else default_output_dir()

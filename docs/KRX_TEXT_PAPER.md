@@ -83,3 +83,42 @@ each open. Never treat staggered paths as independent trials or select the best
 of many in-sample signals for trading. No scheduled command consumes the trials.
 
 See [the independent daily KODEX 200 comparison](KRX_FORWARD_ETF.md) for the forward-only accounts.
+
+## Optional original documents
+
+The private daily archive retains eligible same-session material filing names
+and downloads up to 20 main documents per session after existing jobs.
+These share the 60-request document budget with distribution lookups.
+The sample is deterministic by receipt hash. Amendments retain separate
+receipt numbers. The text export checks the receipt and document digest,
+then uses the later of the observation and the end of the displayed minute.
+It exposes the 8-digit issuer code to prevent guessing a listed symbol.
+A missing document does not mean the issuer made no disclosure.
+
+Naver search provides a headline and snippet. Full article ingestion requires
+separate rights. An authorized source may deliver a single owner-only
+`incoming/YYYY-MM-DD.jsonl` inside the private text root before that
+morning's capture. Supply at most 1,000 rows and 4 MiB in total.
+Each row must include the following fields.
+
+| Field | Meaning |
+| --- | --- |
+| article_id, url_hash | Numeric Core news ID and lowercase SHA-256 of its exact URL, both present in the local stock archive |
+| source, licensed | Provider identifier and explicit boolean true for authorized storage |
+| released_at, body | Timestamp with UTC offset and article text of 80 to 100,000 characters |
+
+No URL is fetched. Conflicting deliveries for one ID in the same batch are
+excluded. The first capture freezes that day's accepted batch. A changed body
+in a later batch has a new observation time. The paper packet's `documents`
+lists eligible references over 14 calendar days. Use the matching archive ID
+and URL hash with the stock association available at the same cutoff before
+attributing an article. The full text stays private and untrusted. The
+industry series continues to deduplicate across topics and retain corrections.
+Neither the presence nor the absence of an original creates a trading signal.
+
+Use the physical private root path without symlinks. Check the daily
+`YYYY-MM-DD/status.json` failures for `material-index` if the filing index
+cannot be validated. A conflicting receipt prevents that material batch
+from publishing. Existing collectors run first. Check the text capture's
+`licensed` field and the paper packet's `documents.invalid` counter before
+interpreting coverage. An invalid file or a missing provider is a data gap.

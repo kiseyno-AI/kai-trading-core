@@ -378,6 +378,23 @@ class ExternalNewsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['summary']['requested_symbol_count'], 1)
         self.assertEqual(result['summary']['items_fetched'], 0)
 
+    async def test_persistence_rejection_cannot_set_a_successful_observation(self):
+        service = ExternalNewsService(provider=FakeExternalNewsProvider(enabled=True))
+        checkpoints = []
+        with (
+            patch('app.external_news.service.load_symbols', return_value=[{'symbol': '005930'}]),
+            patch('app.external_news.service.persist_external_news_items',
+                  return_value={'reason': 'symbol_not_found', 'skipped': 1}),
+        ):
+            result = await service.collect_for_symbols(
+                symbols='005930', checkpoint=lambda code, observed: checkpoints.append((code, observed)),
+            )
+        self.assertEqual(checkpoints, [('005930', False)])
+        self.assertEqual(result['status'], 'partial')
+        self.assertEqual(result['summary']['failed_symbol_count'], 1)
+        self.assertEqual(result['summary']['collected_symbol_count'], 0)
+        self.assertEqual(result['items'][0]['reason'], 'symbol_not_found')
+
     async def test_collect_builds_symbol_query_and_persists_normalized_items(self) -> None:
         provider = FakeExternalNewsProvider(enabled=True)
         service = ExternalNewsService(provider=provider)
@@ -537,6 +554,71 @@ class NaverNewsProviderTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ExternalNewsClassifierTests(unittest.TestCase):
+    def test_an_exchange_buyback_application_is_neither_a_sanction_nor_a_fill(self):
+        result = classify_external_news_item(
+            title='[코스닥] 자사주 매수 신청 내역',
+            description='한국거래소 공시 자료에 따르면 삼성전자가 매수 신청했다.',
+        )
+        self.assertEqual(result['event_type'], 'buyback_application')
+        self.assertNotIn('regulatory', result['event_tags'])
+        self.assertNotIn('urgency', result['matched_keywords'])
+        self.assertEqual(result['materiality'], 'unknown')
+        self.assertEqual(result['sentiment'], 'neutral')
+        self.assertTrue(result['price_forecast_prohibited'])
+
+    def test_treasury_share_stage_requires_explicit_evidence(self):
+        for headline, expected in (
+            ('자기주식취득결정', 'buyback_decision'),
+            ('삼성전자, 자사주 1,000억원 규모 매입 결정', 'buyback_decision'),
+            ('자사주 5만 주 매수 완료', 'buyback_completed'),
+            ('자사주 매입이 완료됐다', 'buyback_completed'),
+            ('자사주 매입을 마쳤다', 'buyback_completed'),
+            ('자사주 소각을 완료했다', 'treasury_share_cancellation_completed'),
+            ('자사주 취득 결정 설비 투자도 추진', 'buyback_decision'),
+            ('자사주 매입을 마쳤다는 소문', 'treasury_share_update'),
+            ('자기주식을 취득했다', 'buyback_completed'),
+            ('자사주 전량 소각 결정', 'treasury_share_cancellation_decision'),
+            ('자기주식 소각 완료', 'treasury_share_cancellation_completed'),
+            ('자기주식처분결정', 'treasury_share_disposal'),
+            ('자사주 매입 결정 철회', 'treasury_share_update'),
+            ('자사주 취득 완료 예정', 'treasury_share_update'),
+            ('자사주 소각 검토', 'treasury_share_update'),
+            ('자사주 취득 신탁계약 체결 결정', 'treasury_share_update'),
+            ('자사주 취득 결정 가능성', 'treasury_share_update'),
+            ('자사주 소각 완료 사실 무근', 'treasury_share_update'),
+            ('자사주 취득 결정한 바 없다', 'treasury_share_update'),
+            ('자기주식 소각이 완료되지 않았다', 'treasury_share_update'),
+            ('자사주 매입 결정설', 'treasury_share_update'),
+            ('자사주 취득 결정 안 했다', 'treasury_share_update'),
+            ('자사주 매입 결정을 내리지 않았다', 'treasury_share_update'),
+            ('자사주 매입 결정한 사실이 없다', 'treasury_share_update'),
+            ('자사주 취득 결정을 내린 바 없어', 'treasury_share_update'),
+            ('자사주 소각 완료 못했다', 'treasury_share_update'),
+            ('자기주식 취득 결정이 무산됐다', 'treasury_share_update'),
+            ('자사주 매입 신청 취소', 'treasury_share_update'),
+            ('자사주 소각 완료 루머', 'treasury_share_update'),
+            ('자사주 취득결과보고서', 'treasury_share_update'),
+            ('대표이사가 자사주 1만주 매입했다', 'treasury_share_update'),
+            ('자사주 소각 결정?', 'treasury_share_update'),
+        ):
+            with self.subTest(headline=headline):
+                result = classify_external_news_item(title=headline, description='금감원 전자공시시스템')
+                self.assertEqual(result['event_type'], expected)
+                self.assertIn(expected, result['event_tags'])
+                self.assertNotIn('regulatory', result['event_tags'])
+                self.assertEqual(result['materiality'], 'unknown' if expected == 'treasury_share_update' else 'material')
+
+    def test_disclosure_source_alone_never_proves_a_regulatory_event(self):
+        for headline in ('금감원 전자공시시스템', '한국거래소 공시', '시장 조사 보고서'):
+            result = classify_external_news_item(title=headline, description=None)
+            self.assertNotIn('regulatory', result['event_tags'])
+        result = classify_external_news_item(title='공시', description='자기주식 매수 신청')
+        self.assertEqual(result['event_type'], 'buyback_application')
+        for headline in ('불성실공시법인 지정', '금감원 조사 착수', '거래소, 자사주 취득 공시 위반 제재'):
+            result = classify_external_news_item(title=headline, description='자사주 취득 결정 관련')
+            self.assertEqual(result['event_type'], 'regulatory')
+            self.assertEqual(result['materiality'], 'material')
+
     def test_rule_based_classifier_tags_sentiment_and_materiality(self) -> None:
         classification = classify_external_news_item(
             title='삼성전자 대규모 반도체 공급 계약 체결, 실적 개선 기대',
@@ -553,7 +635,7 @@ class ExternalNewsClassifierTests(unittest.TestCase):
         self.assertGreaterEqual(classification['materiality_score'], 0.5)
         self.assertEqual(classification['access_status'], 'headline_only')
         self.assertTrue(classification['price_forecast_prohibited'])
-        self.assertEqual(classification['classifier'], 'rule_based_external_news_contract_v1')
+        self.assertEqual(classification['classifier'], 'rule_based_external_news_contract_v2')
 
     def test_rule_based_classifier_labels_noise_event(self) -> None:
         classification = classify_external_news_item(

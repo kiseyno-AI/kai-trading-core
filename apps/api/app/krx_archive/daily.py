@@ -29,6 +29,7 @@ from .daily_fsc import OPERATIONS as FSC_OPERATIONS
 from .daily_fsc import collect_fsc
 from .daily_industry import collect_industry
 from .daily_public import collect_dart, collect_kind
+from .filing_documents import material_document, material_events
 from .openapi import idle_snapshot
 from .sessions import xkrx
 
@@ -113,6 +114,7 @@ def run(live: Path, root: Path, jobs) -> dict:
             prior = failures.get(name, {})
             now = access.now()
             if (now.timestamp() < denied.get(group, 0)
+                    or (group == 'material' and now.timestamp() < denied.get('documents', 0))
                     or prior.get('attempts', 0) >= 3 or now.timestamp() < prior.get('retry_at', 0)):
                 continue
             if _session(live) != day:
@@ -204,7 +206,7 @@ class Requests:
                     raise ValueError('oversized source')
             return bytes(data)
 
-    def distribution(self, directory, day, number):
+    def _document(self, number: str) -> tuple[bytes, str]:
         key = os.environ.get('DART_API_KEY')
         if not key or not re.fullmatch('[0-9]{14}', number):
             raise RuntimeError('missing disclosure access or identifier')
@@ -212,6 +214,19 @@ class Requests:
                           {'rcept_no': number, 'crtfc_key': key})
         if not raw.startswith(b'PK'):
             raise RuntimeError('unavailable disclosure')
+        return raw, key
+
+    def material(self, directory, day, event):
+        raw, key = self._document(event['receipt_no'])
+        document = material_document(raw, event)
+        if key in json.dumps(document, ensure_ascii=False):
+            raise ValueError('unsafe disclosure')
+        target = directory / 'document.json'
+        write_checkpoint(target, document)
+        return {'sha256': document['sha256'], 'document_sha256': sha256(target.read_bytes()).hexdigest()}
+
+    def distribution(self, directory, day, number):
+        raw, key = self._document(number)
         rows = distribution_rows(raw, receipt_no=number)
         if key in json.dumps(rows, ensure_ascii=False):
             raise ValueError('unsafe disclosure')
@@ -243,11 +258,15 @@ def collectors(folder, day, *, live, symbols, fsc_credentials=None):
     yield 'kind', partial(collect_kind, get=requests.get)
     yield 'dart', partial(collect_dart, get=requests.get)
     clock = folder / 'dart' / 'clock.json'
+    clocks = []
+    valid = set()
     if clock.exists():
         try:
-            numbers = json.loads(clock.read_bytes())['spac_receipts']
+            index = json.loads(clock.read_bytes())
+            numbers = index['spac_receipts']
             if not isinstance(numbers, list):
                 raise TypeError('invalid receipt list')
+            clocks = index.get('clocks', [])
         except (OSError, ValueError, TypeError, KeyError):
             numbers = []
             yield 'documents-index', _invalid_index
@@ -273,6 +292,16 @@ def collectors(folder, day, *, live, symbols, fsc_credentials=None):
         for name in FSC_OPERATIONS:
             yield f'fsc-{name}', partial(collect_fsc, name=name, credentials=fsc_credentials,
                                         fetch=partial(requests._fetch, 'fsc'))
+
+    # Optional research shares the document quota and always follows all existing jobs.
+    if os.environ.get('DART_API_KEY'):
+        try:
+            events = material_events(clocks, day, valid)
+        except ValueError:
+            yield 'material-index', _invalid_index
+            return
+        for event in events:
+            yield f"material-{event['receipt_no']}", partial(requests.material, event=event)
 
 
 def main(argv=None) -> int:

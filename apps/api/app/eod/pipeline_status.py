@@ -90,6 +90,7 @@ from app.eod.summary_cutoff_contract import (
 from app.external_news.provider import STOCK_NEWS_OBSERVATION
 from app.external_news.classifier import (
     CLASSIFIER_VERSION,
+    HISTORICAL_CLASSIFIERS,
     external_news_classification_has_schema_contract,
 )
 from app.macro_context.service import macro_context_service
@@ -782,12 +783,24 @@ def _load_external_news_counts(*, market_date: str) -> dict[str, Any]:
             contract_classified_ids.add(item_id)
             legacy_classified_ids.discard(item_id)
             outdated_classified_ids.discard(item_id)
+    historical = 0
+    closed = end <= datetime.now(timezone.utc)
     for item_id, row in latest_classification_rows.items():
         if item_id in contract_classified_ids:
             continue
         classification = row.classification_payload
         if isinstance(classification, dict) and classification:
             legacy_classified_ids.add(item_id)
+            # A version rollout cannot undo a completed historical observation.
+            # Embedded labels or a v1 result received after that day don't count.
+            if (
+                closed and row.classifier_version in HISTORICAL_CLASSIFIERS
+                and classification.get('classifier') == row.classifier_version
+                and external_news_classification_has_schema_contract(classification)
+                and row.classified_at is not None
+                and (row.classified_at if row.classified_at.tzinfo else row.classified_at.replace(tzinfo=timezone.utc)) < end
+            ):
+                historical += 1
     latest_updated_at = max(
         (
             timestamp
@@ -804,6 +817,7 @@ def _load_external_news_counts(*, market_date: str) -> dict[str, Any]:
         'symbols': len(symbol_ids),
         'classified_items': len(contract_classified_ids),
         'contract_classified_items': len(contract_classified_ids),
+        'historical_classified_items': historical,
         'legacy_classified_items': len(legacy_classified_ids),
         'outdated_classified_items': len(outdated_classified_ids),
         'classifier_version': CLASSIFIER_VERSION,
@@ -5491,13 +5505,15 @@ class EODPipelineStatusService:
     ) -> dict[str, Any]:
         definition = STAGE_DEFINITIONS['external_news_enrich']
         item_count = int(aggregate.get('items') or aggregate.get('items_persisted') or 0)
-        classified_count = int(
+        current_count = int(
             aggregate.get('contract_classified_items')
             if aggregate.get('contract_classified_items') is not None
             else aggregate.get('classified_items')
             or aggregate.get('classified')
             or 0
         )
+        historical_count = int(aggregate.get('historical_classified_items') or 0)
+        classified_count = current_count + historical_count
         legacy_classified_count = int(aggregate.get('legacy_classified_items') or 0)
         if item_count <= 0:
             status = 'pending'
@@ -5533,7 +5549,8 @@ class EODPipelineStatusService:
             ),
             'items_persisted': item_count,
             'classified_items': classified_count,
-            'contract_classified_items': classified_count,
+            'contract_classified_items': current_count,
+            'historical_classified_items': historical_count,
             'legacy_classified_items': legacy_classified_count,
             'classification_coverage_ratio': coverage_ratio,
             'symbols_with_news': int(aggregate.get('symbols') or aggregate.get('symbol_count') or 0),
