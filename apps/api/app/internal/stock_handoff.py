@@ -126,7 +126,7 @@ def _run(args):
             return _hold('missing_original')
         ready = _verified(root, panel, watch, args.symbol, args.strategy, now)
         reason = 'history_unavailable'
-        bars = stock_candidates.load_stock_bars(symbol=args.symbol, cutoff=source_time(panel['cutoff']))
+        bars = stock_candidates.load_stock_bars(root=root, symbol=args.symbol, cutoff=source_time(panel['cutoff']))
         if len(bars) != event_intents.HISTORY_SESSIONS:
             return _hold(reason)
         if not now <= access.now() < opening + timedelta(minutes=15):

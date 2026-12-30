@@ -308,3 +308,32 @@ be relabeled without changing its digests. This label never selects a
 broker or grants permission to trade. Exec must check its own independent
 authority, holds, account binding, limits, freshness and exit ownership.
 There is no schedule or execution-side activation in this command.
+
+### Rechecking nonfinal historical stock inputs
+
+Both local stock readers can use an operator-verified KRX reference under the
+private event-monitor directory. The original 480-session requirement, spread,
+holding periods and risk checks remain in force. A premature capture, carry
+forward, valuation quote or fund-derived bar cannot supply final OHLCV on its
+own. A trusted regular-session frame and a separately retained equity archive
+must agree on all five numbers. The existing equity row must also match market,
+symbol, date and all four prices and have positive volume. The KRX reference
+supplies the entire row, including its session volume. The evidence timestamp
+is the new verification time. Earlier watch cutoffs cannot use it. The caller
+retains the original source and timestamp in the history digest.
+
+For an offline recheck prepare a headerless CSV of suspect keys only, with one
+ISO trading date, KOSPI or KOSDAQ, and six-character code per line. Use local
+official YYYYMMDD_MARKET.csv frames, the independently sealed historical_prices
+SQLite archive, its approved SHA-256, and an empty owner-only staging directory.
+
+```sh
+python -B -m app.internal.stock_history --scope "$KEYS" --official "$FRAMES" \
+  --peer "$PEER" --checksum "$PEER_SHA256" --output "$STAGING"
+```
+
+Review the coverage and digest before installing verified-history.json and
+verified-history.sha256 together in the private event-monitor directory.
+The checksum detects a damaged or mismatched file pair. Both files belong
+to the same local trust boundary. The compiler makes no network calls or
+production DB changes. Missing references and conflicting prices stay blocked.

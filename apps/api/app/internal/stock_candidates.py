@@ -141,7 +141,7 @@ async def collect_stock_intents(
                 yield _blocked('amendment_provider_refused', strategy, code)
             continue
         try:
-            bars = await asyncio.to_thread(load_stock_bars, symbol=code, cutoff=source_time(panel['cutoff']))
+            bars = await asyncio.to_thread(load_stock_bars, root=root, symbol=code, cutoff=source_time(panel['cutoff']))
             if len(bars) != HISTORY_SESSIONS:
                 raise ValueError('incomplete history')
         except Exception:  # noqa: BLE001 - never forward database errors
