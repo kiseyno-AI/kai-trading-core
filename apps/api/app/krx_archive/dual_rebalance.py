@@ -171,9 +171,10 @@ def _changes(lots, target, quotes, initial, pending, *, half):
         sales = [min(n - q, 0) for q, n in zip(held, goal, strict=True)]
         if half and sales[0] and any(lot[2] for lot in lots):
             # Do not sell the backing for retained leverage when the spread widens.
-            bid = conservative[0]
-            exposure = held[1] * asks[1] + dual_account._deficit(lots, slot, conservative, 1)
-            required = (exposure + bid - 1) // bid
+            ratio = dual_account._ratio(_HALF)
+            support = ratio * conservative[0]
+            exposure = held[1] * asks[1] + dual_account._deficit(lots, slot, conservative, ratio)
+            required = (exposure + support - 1) // support
             sales[0] = 0 if pending else min(0, max(sales[0], required - held[0]))
         return sales
 

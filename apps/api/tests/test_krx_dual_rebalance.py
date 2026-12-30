@@ -411,3 +411,15 @@ def test_half_does_not_infer_a_policy_change_when_settled_holdings_have_no_fract
     funds["leveraged"][1] = lot(100_000, {"069500": 4, "122630": 8, "114260": 1})
     frozen = freeze_half(preview(), funds, first_session="2026-12-30", now=stamp("09:30"))
     assert not frozen["targets"]["leveraged"]
+
+
+@pytest.mark.parametrize("fraction", [0, 0.75])
+def test_half_requires_its_policy_marker_even_for_a_defensive_signal(fraction):
+    funds = inventory()
+    frozen = freeze_half(preview(leveraged_fraction=fraction), funds, first_session=DAY, now=stamp("09:30"))
+    del frozen["leverage_cap"]
+    with pytest.raises(ValueError):
+        deltas_half(frozen, funds, window="open", quotes=quotes(), now=stamp("10:00"))
+    if fraction:
+        with pytest.raises(ValueError):
+            deltas(frozen, funds, window="open", quotes=quotes(), now=stamp("10:00"))

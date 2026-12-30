@@ -68,7 +68,11 @@ session open for the 50% allocation. Only a qualifying 75% research signal
 is resized. A zero signal stays zero. The ordinary book is unchanged.
 Keep this frozen plan with its `leverage_cap` of 0.5 and call `deltas_half`
 on current, segregated inventory. The original `freeze` and `deltas`
-pair remains the 75% research variant. The pairs reject mixed plans.
+pair remains the 75% research variant. Each pair validates its own target
+fractions, unique lot windows in chronological order and fresh two-sided
+quotes for all three ETFs. A missing allocation marker always invalidates
+a funded half-cap plan. The paper settlement job reads its own ledger
+and never consumes these inventory-based targets.
 
 For a 50% allocation, leveraged purchases at the ask require at least the
 same value of settled ordinary equity at the bid within the lot and across
