@@ -55,6 +55,10 @@ A timezone-aware `as_of` fixes the broker clock and returns the instant in KST.
 Rewinding an active ledger or fixed clock returns 409. `POST /__lab/reset`
 clears the lab and restores system time.
 
+The lab also serves [`GET /uapi/etfetn/v1/quotations/inquire-price`](../.codex/skills/fastapi-trading-api/references/api/kis-lab-etf-price.md)
+for synthetic KRX ETF prices, NAV and benchmark identities. This endpoint
+is isolated from the Core API.
+
 ## Current routes
 - `GET /health` (application and database liveness; also subject to bearer auth when `UPSTREAM_BEARER_TOKEN` is set)
 - `GET /strategies/us-rebound/status?target_trade_date=YYYY-MM-DD` (persisted observation evidence; date defaults to today KST)

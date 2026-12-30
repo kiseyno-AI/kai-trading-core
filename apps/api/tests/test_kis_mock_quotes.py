@@ -33,9 +33,10 @@ def test_quote_uses_kis_units_and_differentiates_risk_endpoint():
 
 @pytest.mark.parametrize("path", QUOTE_ROUTES)
 def test_every_registered_route_builds_an_isolated_body(path):
-    body = fetch(path)
+    params = {'FID_INPUT_ISCD': '069500', 'FID_COND_MRKT_DIV_CODE': 'J'} if '/etfetn/' in path else {}
+    body = fetch(path, **params)
     assert body.get('output') or body.get('output1') or body.get('output2')
-    assert body == fetch(path)
+    assert body == fetch(path, **params)
     assert 'rt_cd' not in body
 
 

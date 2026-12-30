@@ -3,6 +3,34 @@ from fastapi.testclient import TestClient
 from kis_mock.server import create_app
 
 
+def test_etf_benchmark_and_nav_follow_the_domestic_tape():
+    path = '/uapi/etfetn/v1/quotations/inquire-price'
+    headers = {'tr_id': 'FHPST02400000'}
+    with TestClient(create_app(latency=False)) as client:
+        for symbol, code, name in (
+            ('069500', '2001', 'KOSPI200'), ('122630', '2001', 'KOSPI200'),
+            ('114260', '9201', 'MKF 국고채지수(총수익)'),
+        ):
+            params = {'FID_INPUT_ISCD': symbol, 'FID_COND_MRKT_DIV_CODE': 'J'}
+            response = client.get(path, params=params, headers=headers)
+            assert response.status_code == 200 and response.json()['rt_cd'] == '0'
+            row = response.json()['output']
+            assert row['etf_trgt_nmix_bstp_code'] == code
+            assert row['etf_rprs_bstp_kor_isnm'] == name
+            assert row['bstp_kor_isnm'] == 'ETF(실물복제/수익증권)'
+            risk = client.get('/uapi/domestic-stock/v1/quotations/inquire-price-2',
+                              params=params, headers={'tr_id': 'FHPST01010000'}).json()['output']
+            assert row['stck_prpr'] == risk['stck_prpr']
+            assert row['stck_prdy_clpr'] == risk['stck_prdy_clpr']
+            assert row['nav'] == risk['stck_prpr'] + '.00'
+            assert row['prdy_last_nav'] == risk['stck_prdy_clpr'] + '.00'
+            assert row['nav_prdy_ctrt'] == row['prdy_ctrt'] == risk['prdy_ctrt']
+        assert client.get(path, params=params, headers={'tr_id': 'FHKST01010100'}).status_code == 400
+        for invalid in ({'FID_INPUT_ISCD': '069500'}, {'FID_COND_MRKT_DIV_CODE': 'J'},
+                        dict(params, FID_INPUT_ISCD='005930'), dict(params, FID_COND_MRKT_DIV_CODE='U')):
+            assert client.get(path, params=invalid, headers=headers).json()['rt_cd'] == '1'
+
+
 def test_local_server_issues_only_synthetic_credentials_and_limits_universe():
     with TestClient(create_app()) as client:
         symbols = client.get('/__lab/symbols').json()['symbols']

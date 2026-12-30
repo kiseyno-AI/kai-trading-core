@@ -24,6 +24,8 @@ AUTH_RESULT = {
 
 def _quote(path):
     action = path.rsplit("/", 1)[-1]
+    if path == "/uapi/etfetn/v1/quotations/inquire-price":
+        return {"FID_INPUT_ISCD": "069500", "FID_COND_MRKT_DIV_CODE": "J"}
     dates = {"FID_INPUT_DATE_1": "20261201", "FID_INPUT_DATE_2": "20261215", "FID_PERIOD_DIV_CODE": "D"}
     if action == "inquire-daily-chartprice":
         return {**dates, "FID_INPUT_ISCD": "SPX", "FID_COND_MRKT_DIV_CODE": "N"}
