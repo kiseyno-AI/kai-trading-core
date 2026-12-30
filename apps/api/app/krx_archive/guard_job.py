@@ -43,7 +43,7 @@ def _bond(root, archive, day):
         return _public_quote(day, _fund(client, "114260"))[:2]
 
 
-def _initial(seed, digest):
+def _initial(seed, digest, *, observations_only=False):
     history = seed["history"]
     # Prove the seed is usable, without fabricating a launch-day plan or prior NAV.
     signal(history, seed["models"])
@@ -52,7 +52,7 @@ def _initial(seed, digest):
         "seed": digest,
         "last": history[-1]["date"],
         "stocks": seed["stocks"],
-        "accounts": accounts(),
+        "accounts": {} if observations_only else accounts(),
         "pending": None,
         "observations": [],
         "records": [],
@@ -186,7 +186,7 @@ def _prepare(book, seed, source, path):
     return "planned"
 
 
-def run(root: Path, live: Path, upstream: Path, seed_sha: str) -> str:
+def run(root: Path, live: Path, upstream: Path, seed_sha: str, *, observations_only=False) -> str:
     if root.resolve() == upstream.resolve():
         raise ValueError("separate research directories required")
     raw = (root / "seed.json").read_bytes()
@@ -198,12 +198,14 @@ def run(root: Path, live: Path, upstream: Path, seed_sha: str) -> str:
         if not acquired:
             return "busy"
         if not path.exists():
-            write_checkpoint(path, _initial(seed, seed_sha))
+            write_checkpoint(path, _initial(seed, seed_sha, observations_only=observations_only))
         book = json.loads(path.read_bytes())
         source = json.loads((upstream / "ledger.json").read_bytes())
+        expected = {"baseline", "guarded"} if book["version"] == 1 else set(accounts())
         if (
             book["version"] not in (1, 2)
-            or set(book["accounts"]) != ({"baseline", "guarded"} if book["version"] == 1 else set(accounts()))
+            or (observations_only and book["version"] != 2)
+            or set(book["accounts"]) != (set() if observations_only else expected)
             or (book["pending"] is not None and book["pending"]["orders"].keys() != book["accounts"].keys())
             or book["seed"] != seed_sha
             or source["version"] != 1
@@ -249,6 +251,7 @@ def main():
     for name in ("root", "upstream", "live"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--seed-sha", required=True)
+    parser.add_argument("--observations-only", action="store_true", help="No legacy paper accounts")
     args = parser.parse_args()
     os.umask(0o077)
     hour = now().hour

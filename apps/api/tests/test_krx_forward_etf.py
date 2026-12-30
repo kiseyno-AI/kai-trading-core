@@ -291,3 +291,21 @@ def test_timer_does_no_work_out_of_hours_even_on_weekends(replay, monkeypatch, t
     with pytest.raises(SystemExit, match='initial weekend'):
         monkeypatch.setattr(sys, 'argv', [*sys.argv, '--prime'])
         job.main()
+
+
+def test_only_passive_benchmarks_without_publishing_legacy_models(replay, tmp_path, monkeypatch):
+    import hashlib
+    from datetime import datetime
+
+    from app.krx_archive.access import KST
+
+    job, _, read = replay
+    sha = hashlib.sha256((tmp_path / "seed.json").read_bytes()).hexdigest()
+    args = tmp_path, tmp_path, tmp_path, sha
+    for d in (18, 21):
+        monkeypatch.setattr(job, 'now', lambda: datetime(2026, 12, d, 23, tzinfo=KST))
+        assert job.run(*args, benchmarks_only=True) == 'updated'
+    assert set(read()['records'][-1]['accounts']) == {'hold', 'hold5', 'hold20'}
+    assert not (tmp_path / 'latest.md').exists()
+    with pytest.raises(ValueError):
+        job.run(*args)

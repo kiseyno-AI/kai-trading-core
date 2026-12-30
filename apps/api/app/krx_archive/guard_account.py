@@ -20,10 +20,12 @@ def _value(lot, prices):
     return lot[0] + lot[1] * prices[0] + lot[2] * prices[1]
 
 
-def plan(book, slot, prices, signal):
+def plan(book, slot, prices, signal, *, sell_factor=None):
     """Freeze the next sleeve's timing, band decision and integer quantities at T close."""
+    sell_factor = _SELL if sell_factor is None else sell_factor
     if not (
-        0 <= signal["broad"] <= 1
+        0 < sell_factor <= 1
+        and 0 <= signal["broad"] <= 1
         and isfinite(signal["day1"])
         and type(signal["guard"]) is bool
         and all(0 < p < float("inf") for p in prices)
@@ -47,17 +49,22 @@ def plan(book, slot, prices, signal):
         total = before
         for _ in range(4):
             changes = (total * weight - lot[1] * prices[0], total * (1 - weight) - lot[2] * prices[1])
-            total = before - sum(x * ((_BUY if x > 0 else _SELL) - 1) for x in changes)
+            total = before - sum(x * ((_BUY if x > 0 else sell_factor) - 1) for x in changes)
         shares = [floor(total * w / p) for w, p in zip((weight, 1 - weight), prices, strict=True)]
         plans[name] = {"weight": weight, "when": when, "shares": shares}
     return plans
 
 
-def _trade(lot, targets, prices):
-    if len(targets) != 2 or not all(type(v) is int and v >= 0 for v in targets):
+def _trade(lot, targets, prices, *, sell_factor=None):
+    sell_factor = _SELL if sell_factor is None else sell_factor
+    if (
+        len(prices) not in (2, 3)
+        or len(targets) != len(prices)
+        or not all(type(v) is int and v >= 0 for v in targets)
+    ):
         raise ValueError("invalid planned shares")
     sold = sum(max(0, lot[i] - n) * p for i, (n, p) in enumerate(zip(targets, prices, strict=True), 1))
-    lot[0] += sold * _SELL
+    lot[0] += sold * sell_factor
     paid = 0.0
     for i, (n, p) in enumerate(zip(targets, prices, strict=True), 1):
         kept = min(lot[i], n)
@@ -65,11 +72,11 @@ def _trade(lot, targets, prices):
         lot[i] = kept + count
         lot[0] = max(0.0, lot[0] - count * p * _BUY)
         paid += count * p
-    return sold * (1 - _SELL) + paid * (_BUY - 1)
+    return sold * (1 - sell_factor) + paid * (_BUY - 1)
 
 
 def settle(book, slot, plans, opening, closing):
-    if not all(0 < p < float("inf") for p in (*opening, *closing)):
+    if len(opening) != 2 or len(closing) != 2 or not all(0 < p < float("inf") for p in (*opening, *closing)):
         raise ValueError("invalid marks")
     marks = {}
     for name, account in book.items():

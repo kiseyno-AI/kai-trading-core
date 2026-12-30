@@ -22,7 +22,6 @@ MIN_BREADTH = 350
 
 
 def _read(day: date, rank_day: date | None):
-    from app.db import IsolatedSessionLocal
     from app.db_models import DailyMarketRiskSnapshot as Risk
     from app.db_models import DailyPykrxEnrichmentRow as Value
     from app.db_models import Symbol
@@ -37,6 +36,12 @@ def _read(day: date, rank_day: date | None):
             & (Value.market_date == day),
         )
     )
+    return _read_only(query)
+
+
+def _read_only(query):
+    from app.db import IsolatedSessionLocal
+
     with IsolatedSessionLocal() as db:
         db.execute(text("SET TRANSACTION READ ONLY"))
         db.execute(text("SET LOCAL statement_timeout='4s'"))
@@ -73,7 +78,7 @@ def _paired_amount(value, bar, risk, cutoff):
     return amount if not bar.turnover or bar.turnover == amount else None
 
 
-def _session(day, rank_day, current, prior, rank_caps):
+def _session(day, rank_day, current, prior, rank_caps, *, include_turnover=False):
     caps = {}
     ranks = {} if rank_caps is None else rank_caps
     moves, amounts, positions = [], [], []
@@ -150,11 +155,13 @@ def _session(day, rank_day, current, prior, rank_caps):
     ):
         raise ValueError("incomplete KOSPI capitalization")
     valid = len(moves) >= 0.95 * len(current) and bool(positions)
+    turnover = sum(amounts) if valid else None
     return ranks, {
+        **({"turnover": turnover} if include_turnover else {}),
         "oc_count": len(moves),
         "universe_count": len(current),
         "oc_adv": float(np.mean(moves)) if valid else None,
-        "oc_up_value": sum(a for a, up in zip(amounts, moves, strict=True) if up) / sum(amounts) if valid else None,
+        "oc_up_value": sum(a for a, up in zip(amounts, moves, strict=True) if up) / turnover if turnover else None,
         "oc_clv": float(np.mean(positions)) if valid else None,
         "top2_weight": sum(sorted(caps.values())[-2:]) / sum(caps.values()),
     }
@@ -175,9 +182,9 @@ def _universe(closes: dict[str, int]) -> dict[str, int]:
     return current
 
 
-def session_timing(day: date, closes: dict[str, int]):
+def session_timing(day: date, closes: dict[str, int], *, include_turnover: bool = False):
     """Recheck an unfilled timing input without replaying the rolling price window."""
-    return _session(day, None, _universe(closes), {}, {})[1]
+    return _session(day, None, _universe(closes), {}, {}, include_turnover=include_turnover)[1]
 
 
 def features(
