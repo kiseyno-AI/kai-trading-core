@@ -11,31 +11,31 @@ from app.krx_archive.sessions import xkrx
 def _inputs():
     days = xkrx().sessions_in_range("2023-01-02", "2023-12-28")
     rows = [
-        dict(
-            date=str(day.date()),
-            stock_close=100 + i * 0.2 + sin(i),
-            k_above20=0.45,
-            k_above60=0.6,
-            k_nhnl60=0.2,
-            oc_adv=0.4,
-            oc_up_value=0.6,
-            top2_weight=0.2,
-            small_above20=0.4,
-            mid_above20=0.6,
-            large_above20=0.7,
-        )
+        {
+            "date": str(day.date()),
+            "stock_close": 100 + i * 0.2 + sin(i),
+            "k_above20": 0.45,
+            "k_above60": 0.6,
+            "k_nhnl60": 0.2,
+            "oc_adv": 0.4,
+            "oc_up_value": 0.6,
+            "top2_weight": 0.2,
+            "small_above20": 0.4,
+            "mid_above20": 0.6,
+            "large_above20": 0.7,
+        }
         for i, day in enumerate(days)
     ]
     flows = [
-        dict(date=row["date"], foreign_spot=i % 5 - 2, foreign_futures=i % 3 - 1, turnover=1_000)
+        {"date": row["date"], "foreign_spot": i % 5 - 2, "foreign_futures": i % 3 - 1, "turnover": 1_000}
         for i, row in enumerate(rows)
     ]
-    fit = dict(
-        xavg=np.zeros(4), xsd=np.ones(4), cavg=np.zeros(11), csd=np.ones(11),
-        residual=np.zeros((12, 4)), sd=np.ones(4), beta=np.array([1, 0, 0, 0]), norm=1.0,
-    )
-    prior = dict(latch=False, shield=False, relief=False, blocked=False)
-    return rows, dict(broad=0.6, guard=False, day1=0.2), fit, prior, flows
+    fit = {
+        "xavg": np.zeros(4), "xsd": np.ones(4), "cavg": np.zeros(11), "csd": np.ones(11),
+        "residual": np.zeros((12, 4)), "sd": np.ones(4), "beta": np.array([1, 0, 0, 0]), "norm": 1.0,
+    }
+    prior = {"latch": False, "shield": False, "relief": False, "blocked": False}
+    return rows, {"broad": 0.6, "guard": False, "day1": 0.2}, fit, prior, flows
 
 
 def test_residual_adjustment_and_independent_leverage_in_a_rising_market():
@@ -44,7 +44,7 @@ def test_residual_adjustment_and_independent_leverage_in_a_rising_market():
     result = signal(history, base, fit, prior, flows)
     # Price leadership of 0.20 minus a 0.10 intercept, at a 10% step.
     assert result["broad"] == pytest.approx(0.61)
-    assert result["leveraged_fraction"] == 0.5
+    assert result["leveraged_fraction"] == 0.75
     assert result["state"] == prior
     assert not result["emergency"]
     assert result["day1"] == 0.2
@@ -99,7 +99,7 @@ def test_joint_selloff_blocks_only_the_leveraged_sleeve_until_ma10_recovers():
     assert waiting["reason"] == "awaiting_recovery" and waiting["emergency"]
     rows[-1]["stock_close"] = 152
     recovered = signal(rows, base, fit, waiting["state"], flows)
-    assert recovered["reason"] is None and recovered["leveraged_fraction"] == 0.5
+    assert recovered["reason"] is None and recovered["leveraged_fraction"] == 0.75
     assert selloff["broad"] == waiting["broad"] == recovered["broad"]
 
 
@@ -149,7 +149,7 @@ def test_optional_timing_gap_preserves_the_baseline_latch_and_stops(offset, fiel
     rows[offset][field] = None
     result = signal(rows, base, fit, prior, flows)
     assert result["forecast"] is None and result["broad"] == base["broad"]
-    assert result["leveraged_fraction"] == 0.5
+    assert result["leveraged_fraction"] == 0.75
     rows[-1]["k_above20"] = 0.7
     latched = signal(rows, base, fit, prior, flows)
     assert latched["state"]["latch"] and latched["broad"] == 1.0
@@ -203,4 +203,4 @@ def test_skipped_plan_still_activates_defense_before_partial_recovery():
     rows[-1]["stock_close"] = float(1.03 * previous)
     released = signal(rows, base, fit, result["state"], flows)
     assert not released["state"]["shield"]
-    assert released["broad"] == 1.0 and released["leveraged_fraction"] == 0.5
+    assert released["broad"] == 1.0 and released["leveraged_fraction"] == 0.75

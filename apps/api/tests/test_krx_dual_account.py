@@ -8,6 +8,44 @@ PRICES = (100_000, 50_000, 100_000)
 SIGNAL = {"broad": 0.8, "guard": False, "day1": 0.1, "leveraged_fraction": 0.5, "emergency": False}
 
 
+def test_three_quarters_applies_to_equity_only_and_rechecks_the_gap_on_fill():
+    book = dual_account.accounts()
+    orders = dual_account.plan(book, 0, PRICES, dict(SIGNAL, leveraged_fraction=0.75))
+    assert orders["plain"][0]["shares"] == [7, 0, 1]
+    assert orders["leveraged"][0]["shares"] == [2, 10, 1]
+    dual_account.settle(book, json.loads(json.dumps(orders)), (70_000, 90_000, 100_000), PRICES)
+    # The two plain units support up to 420k in leveraged units at the open.
+    assert book["leveraged"]["lots"][0][1:] == [2, 4, 1, 0.75]
+    assert book["plain"]["lots"][0][1:] == [7, 0, 1, 0.0]
+    assert book["leveraged"]["lots"][1:] == dual_account.accounts()["leveraged"]["lots"][1:]
+
+
+def test_new_lot_respects_drift_across_old_lots_without_rewriting_them():
+    book = dual_account.accounts()
+    old = [300_000, 1, 12, 0, 0.5]
+    book["leveraged"]["lots"][2] = old.copy()
+    orders = dual_account.plan(book, 0, PRICES, dict(SIGNAL, leveraged_fraction=0.75))
+    assert orders["leveraged"][0]["shares"] == [3, 8, 1]
+    dual_account.settle(book, orders, (100_000, 70_000, 100_000), PRICES)
+    assert book["leveraged"]["lots"][0][1:] == [3, 5, 1, 0.75]
+    assert book["leveraged"]["lots"][2] == old
+
+
+def test_three_quarters_exits_all_lots_then_reenters_only_the_due_lot():
+    book = dual_account.accounts()
+    active = dict(SIGNAL, leveraged_fraction=0.75)
+    for slot in range(5):
+        dual_account.settle(book, dual_account.plan(book, slot, PRICES, active), PRICES, PRICES)
+    assert all(lot[2] == 10 for lot in book["leveraged"]["lots"])
+    blocked = dict(active, leveraged_fraction=0.0, emergency=True)
+    orders = dual_account.plan(book, 0, PRICES, blocked)
+    assert [o["when"] for o in orders["leveraged"]] == ["open"] * 5
+    dual_account.settle(book, orders, PRICES, PRICES)
+    assert all(lot[2] == 0 for lot in book["leveraged"]["lots"])
+    dual_account.settle(book, dual_account.plan(book, 1, PRICES, active), PRICES, PRICES)
+    assert [i for i, lot in enumerate(book["leveraged"]["lots"]) if lot[2]] == [1]
+
+
 def test_half_capital_in_each_book_and_leverage_only_in_equity():
     book = dual_account.accounts()
     before = json.dumps(book)
@@ -71,7 +109,8 @@ def test_no_borrowing_even_after_large_gaps_and_marks_only_never_trade():
 @pytest.mark.parametrize(
     "patch",
     [
-        {"leveraged_fraction": 0.501}, {"leveraged_fraction": float("nan")}, {"emergency": True},
+        {"leveraged_fraction": 0.501}, {"leveraged_fraction": 0.751}, {"leveraged_fraction": float("nan")},
+        {"emergency": True}, {"emergency": True, "leveraged_fraction": 0.75},
         {"day1": float("inf")}, {"broad": -0.01}, {"guard": 1}, {"emergency": 0},
     ],
 )

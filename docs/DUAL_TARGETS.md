@@ -21,8 +21,22 @@ concerns the local records, with no independent live source check.
 Each invocation starts with two hypothetical KRW 5,000,000 budgets and no
 holdings. Only the first of five KRW 1,000,000 lots is modeled. The two books
 share the same equity signal. A monthly guard halves the broad target before
-whole-share sizing. The conditional book can allocate up to half its equity
-amount to the 2× ETF. The response shows each model's reference window, target
+whole-share sizing. In a qualifying uptrend the conditional book targets up to
+75% of its equity allocation in the 2× ETF. The plain book stays unleveraged.
+New purchases must fit a 3:1 leveraged-to-plain value limit, both within the
+rotating lot and across the account. Sizing checks whole shares and checks
+the limit again at the simulated fill price. Price drift can reduce purchases
+without causing an unscheduled sale. Already frozen 50% orders keep their
+original 1:1 limit.
+
+The existing joint foreign selloff or unavailable flow protection converts
+leveraged positions across all five lots at the next open. After a block,
+re-entry requires a close above the 10-session average and a qualifying
+uptrend. Only the scheduled lot resumes leverage. Replace the paper job and
+the preview together between capture windows, preserving both ledgers and
+settling prior orders as frozen. Do not regenerate missed targets.
+
+The response shows each model's reference window, target
 and change from zero for KODEX 200 (`069500`), KODEX Leverage (`122630`) and
 the three-year Treasury ETF (`114260`). Prices are the source session's closes.
 
