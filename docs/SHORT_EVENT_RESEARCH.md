@@ -258,3 +258,46 @@ Expiry is also capped at three seconds from request start. This covers only
 reports visible on OpenDART at that instant. Repeat invocations do not share
 a cache, so the caller must deduplicate by watch digest. Later amendment
 monitoring and continuous stop checks remain independent requirements.
+
+### Local stock evidence subprocess
+
+For a trusted local parent that already obtains its own OpenDART response,
+run the following from Core `apps/api` with an isolated read-only database
+and `DB_AUTO_UPGRADE=false`. Use the owner-only event-monitor directory.
+
+```sh
+python -B -m app.internal.stock_handoff --root "$ARCHIVE/event-monitor" --inspect
+python -B -m app.internal.stock_handoff --root "$ARCHIVE/event-monitor" --strategy short --symbol 005930 --ready
+```
+
+Inspection reads only sealed files and the local XKRX calendar. It lists
+eligible identities in `items` and reports unverified long views in `held`.
+For a single `short` or `signal` identity the child first loads 480 historical
+sessions with the frozen cutoff. With `--ready` it emits one `review_required`
+line after that read. Use its `corp_code`, `source_day` and `session` for the
+same complete disclosure check described above. No external requests, agent
+runs, orders or file writes are performed by the child.
+
+Send exactly one newline-terminated JSON object through the private stdin
+pipe (maximum 320 KiB). The parent must bound process lifetime, deduplicate
+and enforce its own authenticated review and current hold state. Never relay
+public request bodies. The keys are
+
+- `strategy`, `symbol`, `session`, `watch_digest`, `review_digest` copied from
+  the verified identity
+- `mode` (`mock`, `paper` or `live`), `account_scope` (24 lowercase hex digits),
+  `review_status` (`approved` required) and `hold` (must be boolean false)
+- `book` and `limits` per `tests/test_event_intents.py::stock_case`
+- `disclosure_started_at`, `disclosure_checked_at` (aware ISO timestamps),
+  `disclosure_page` (the full official response including remarks)
+
+The child replays the watch and review again after stdin. A hold yields
+`status=hold`, a reason and exit 3. Only accept a successful final
+`status=candidate` line before `candidate.expires_at`, exit 0. It includes
+the session list (entry inclusive), model levels, quantity, mode, account
+scope and digests of the request, history and packet. Use
+`app.agent_cli.shadow.digest` on the packet excluding `evidence_digest`.
+These digests identify inputs. They provide no authentication or approval.
+All results have `executable=false`. Exec must check its own independent
+authority, holds, account binding, limits, freshness and exit ownership.
+There is no schedule or execution-side activation in this command.
