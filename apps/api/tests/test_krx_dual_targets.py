@@ -102,13 +102,13 @@ def test_new_budgets_always_start_empty_and_never_copy_paper_positions(env):
     assert result["executable"] is False
     assert result["session"] == "2024-01-08"
     assert result["signal_day"] == "2024-01-05"
-    assert result["signal"]["leveraged_fraction"] == 0.5
+    assert result["signal"]["leveraged_fraction"] == 0.75
     assert result["reference_closes_krw"] == {
         "069500": 100_000,
         "122630": 50_000,
         "114260": 60_000,
     }
-    for name, expected in (("plain", [9, 0, 0]), ("leveraged", [5, 8, 0])):
+    for name, expected in (("plain", [9, 0, 0]), ("leveraged", [3, 12, 0])):
         model = result["models"][name]
         assert model["initial_krw"] == 5_000_000
         assert model["first_lot_krw"] == 1_000_000

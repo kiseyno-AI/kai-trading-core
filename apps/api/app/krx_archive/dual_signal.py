@@ -3,6 +3,7 @@
 import numpy as np
 import pandas as pd
 
+from .dual_account import LEVERAGED_FRACTION
 from .guard_signal import _cap
 from .sessions import xkrx
 
@@ -134,8 +135,8 @@ def signal(history, decision, fit, prior, flows):
     latch = bool(bull and (breadth > 0.5 or (prior["latch"] and breadth >= 0.4)))
     reason = _leverage_stop(flows, prices, vol, prior)
     blocked = reason is not None
-    return dict(
-        broad=1.0 if latch else broad, guard=guard, day1=decision["day1"],
-        leveraged_fraction=0.5 if bull and not blocked else 0.0, emergency=blocked, reason=reason,
-        state=dict(latch=latch, shield=shield, relief=relief, blocked=blocked), forecast=forecast,
-    )
+    return {
+        "broad": 1.0 if latch else broad, "guard": guard, "day1": decision["day1"],
+        "leveraged_fraction": LEVERAGED_FRACTION if bull and not blocked else 0.0, "emergency": blocked, "reason": reason,
+        "state": {"latch": latch, "shield": shield, "relief": relief, "blocked": blocked}, "forecast": forecast,
+    }

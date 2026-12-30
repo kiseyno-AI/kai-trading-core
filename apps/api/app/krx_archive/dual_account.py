@@ -8,6 +8,7 @@ from . import guard_account as guard
 # The ETF study uses the same buy multiplier but excludes 20 bp of equity tax on sales.
 _SELL = 0.9985 * 0.99996654028
 _NAMES = ("plain", "leveraged")
+LEVERAGED_FRACTION = 0.75
 
 
 def accounts(total: int = guard.START):
@@ -37,12 +38,16 @@ def _prices(prices):
         raise ValueError("invalid price triple")
 
 
+def _valid_fraction(fraction):
+    # Preserve the previous range for already frozen orders. Only the new model can exceed it.
+    return _finite(fraction) and (0 <= fraction <= 0.5 or fraction == LEVERAGED_FRACTION)
+
+
 def _positions(name, shares, fraction):
     if (
         len(shares) != 3
         or not all(type(n) is int and n >= 0 for n in shares)
-        or not _finite(fraction)
-        or not 0 <= fraction <= 0.5
+        or not _valid_fraction(fraction)
         or (name == "plain" and fraction)
         or (shares[1] and not fraction)
     ):
@@ -69,10 +74,15 @@ def validate(book):
     _check_drawdown(plain["combined_peak"], plain["combined_mdd_pct"], plain["start"] * 2)
 
 
-def _deficit(lots, slot, prices):
+def _ratio(fraction):
+    # Leveraged value / plain equity value. Legacy fills retain their 1:1 ceiling.
+    return 3 if fraction == LEVERAGED_FRACTION else 1
+
+
+def _deficit(lots, slot, prices, ratio):
     # Cover any excess in the other sleeves without borrowing their headroom.
     return max(0, sum(
-        lot[2] * prices[1] - lot[1] * prices[0]
+        lot[2] * prices[1] - ratio * lot[1] * prices[0]
         for i, lot in enumerate(lots) if i != slot
     ))
 
@@ -80,23 +90,24 @@ def _deficit(lots, slot, prices):
 def _equity_split(lots, slot, prices, equity, fraction):
     stock, leveraged, _ = prices
     held = lots[slot][2]
+    ratio = _ratio(fraction)
 
     def capacity(deficit):
-        # Maximize min(plain - deficit, equity - plain) over whole plain shares.
+        # Maximize min(ratio * plain - deficit, equity - plain) over whole plain shares.
         # The maximum must be next to the intersection of the two lines.
-        lower = int((equity + deficit) / (2 * stock)) * stock
-        return int(max(lower - deficit, equity - (lower + stock)) / leveraged)
+        lower = int((equity + deficit) / ((ratio + 1) * stock)) * stock
+        return int(max(ratio * lower - deficit, equity - (lower + stock)) / leveraged)
 
     # Every scheduled rebalance respects the sleeve limit, including partial
     # sales. Other sleeves' drift can only restrict additional purchases.
     lev = min(int(equity * fraction / leveraged + 1e-10), capacity(0))
     if lev > held:
-        lev = min(lev, max(held, capacity(_deficit(lots, slot, prices))))
+        lev = min(lev, max(held, capacity(_deficit(lots, slot, prices, ratio))))
     plain = int((equity - lev * leveraged) / stock + 1e-9)
     return plain, lev
 
 
-def _cap_purchase(lots, slot, shares, prices):
+def _cap_purchase(lots, slot, shares, prices, fraction):
     lot = lots[slot]
     if shares[1] <= lot[2]:
         return shares
@@ -104,7 +115,8 @@ def _cap_purchase(lots, slot, shares, prices):
     # order, but cannot increase either order or trigger a sale due to drift.
     probe = lot.copy()
     guard._trade(probe, shares, prices, sell_factor=_SELL)
-    room = probe[1] * prices[0] - _deficit(lots, slot, prices)
+    ratio = _ratio(fraction)
+    room = ratio * probe[1] * prices[0] - _deficit(lots, slot, prices, ratio)
     lev = min(shares[1], max(lot[2], int(room / prices[1])))
     return [shares[0], lev, shares[2]]
 
@@ -117,7 +129,7 @@ def plan(book, slot, prices, signal):
         type(slot) is not int or not 0 <= slot < guard.LOTS
         or not _finite(signal["broad"]) or not 0 <= signal["broad"] <= 1
         or not _finite(signal["day1"])
-        or not _finite(signal["leveraged_fraction"]) or not 0 <= signal["leveraged_fraction"] <= 0.5
+        or not _valid_fraction(signal["leveraged_fraction"])
         or type(signal["emergency"]) is not bool
         or (signal["emergency"] and signal["leveraged_fraction"] != 0)
     ):
@@ -198,7 +210,7 @@ def settle(book, orders, opens, closes):
                 _positions(name, order["shares"], order["fraction"])
                 lot = lots[slot]
                 prices = {"open": opens, "close": closes}[order["when"]]
-                shares = _cap_purchase(lots, slot, order["shares"], prices)
+                shares = _cap_purchase(lots, slot, order["shares"], prices, order["fraction"])
                 cost += guard._trade(lot, shares, prices, sell_factor=_SELL)
                 lot[4] = order["fraction"]
         leveraged = sum(lot[2] for lot in lots) * closes[1]
