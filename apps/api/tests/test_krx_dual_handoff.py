@@ -205,3 +205,31 @@ def test_slow_snapshot_read_cannot_hide_a_stale_quote(bridge, capsys, monkeypatc
 
     monkeypatch.setattr(dual_handoff, "_load", slow_read)
     _rejected(command, capsys)
+
+
+@pytest.mark.parametrize("flag", ["--root", "--upstream", "--targets"])
+def test_frozen_path_cannot_escape_into_a_private_source_subdirectory(bridge, capsys, flag):
+    from pathlib import Path
+
+    freeze = bridge[0]
+    nested = Path(freeze[freeze.index(flag) + 1]) / "nested"
+    nested.mkdir(mode=0o700)
+    freeze[freeze.index("--frozen") + 1] = str(nested / "plan.json")
+    _rejected(freeze, capsys)
+
+
+@pytest.mark.parametrize("stamp,ok", [
+    ("08:59:59.999999", False), ("09:00:00", True), ("09:00:05", True), ("09:00:05.000001", False)
+])
+def test_open_and_five_second_boundaries_use_the_same_clock(bridge, capsys, stamp, ok):
+    _, advance, stock, quotes, _, _, clock = bridge
+    command = advance()
+    at = clock("09:00:00")
+    _save(stock, {**json.loads(stock.read_bytes()), "as_of": at})
+    _save(quotes, {symbol: {**row, "as_of": at} for symbol, row in json.loads(quotes.read_bytes()).items()})
+    clock(stamp)
+    if ok:
+        dual_handoff.main(command)
+        assert json.loads(capsys.readouterr().out)["orders"]
+    else:
+        _rejected(command, capsys)

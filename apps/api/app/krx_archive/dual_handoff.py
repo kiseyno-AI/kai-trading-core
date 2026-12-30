@@ -72,7 +72,7 @@ def _freeze(args, saved, capture_sha):
     if checked.hour < 8 or os.path.lexists(args.frozen):
         raise ValueError("missing capture or existing plan")
     _directory(args.frozen.parent)
-    if args.frozen.parent in (args.root, args.upstream, args.targets):
+    if any(args.frozen.is_relative_to(folder) for folder in (args.root, args.upstream, args.targets)):
         raise ValueError("separate plan directory required")
     current = dual_targets.preview(args.root, args.upstream, args.seed_sha)
     current["checked_at"] = saved["checked_at"]
