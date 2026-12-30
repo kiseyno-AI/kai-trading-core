@@ -3890,7 +3890,7 @@ def test_stage_debt_rejects_globally_blocked_derived_successes() -> None:
 
 @pytest.mark.parametrize('change', [
     'none', 'archive', 'new_event', 'unmarked', 'other_debt', 'mixed_failure',
-    'run', 'missing_run', 'missing_basis', 'other_date', 'incomplete',
+    'run', 'missing_run', 'missing_basis', 'other_date', 'incomplete', 'write_failed', 'persisted',
 ])
 def test_auto_recheck_stops_only_for_the_same_ambiguous_annual_filing(change: str) -> None:
     stage = 'fundamentals_daily_refresh'
@@ -3927,7 +3927,7 @@ def test_auto_recheck_stops_only_for_the_same_ambiguous_annual_filing(change: st
         'run_metadata': {'resolved_stages': [stage], 'symbols': [symbol], 'reused_eod_collection_run_id': 77},
         'stages': {stage: {'status': 'failed', 'details': {'result_summary': proof}}},
     }
-    eod = {
+    eod: dict = {
         'id': 77, 'trade_date': '2026-10-30', 'status': 'completed', 'symbols_failed': 0,
         'run_metadata': {'requested_symbols': SYMBOLS, 'followup_admission_scope_outcome': _parent_admission_outcome()},
     }
@@ -3953,6 +3953,8 @@ def test_auto_recheck_stops_only_for_the_same_ambiguous_annual_filing(change: st
         prior['market_date'] = '2026-10-29'
     elif change == 'incomplete':
         first['audit_diagnostics']['decoded_member_count'] = 0
+    elif change == 'persisted':
+        eod['run_metadata']['followup_stage_debt'] = deepcopy(debt)
 
     service = PykrxBackfillService()
     module = 'app.eod.pykrx_backfill.'
@@ -3960,7 +3962,8 @@ def test_auto_recheck_stops_only_for_the_same_ambiguous_annual_filing(change: st
         patch(module + 'daily_pipeline_run_state_service.get_latest_run_for_context', return_value=retry),
         patch(module + '_resolve_followup_stage_debt_state',
               return_value={'required': True, 'ready': True, 'state': debt}),
-        patch.object(service, '_persist_followup_stage_debt_state', return_value={'updated': True}),
+        patch.object(service, '_persist_followup_stage_debt_state',
+                     return_value={'updated': change != 'write_failed'}) as persist,
         patch(module + 'daily_pipeline_run_state_service.count_runs', return_value=1) as count,
         patch('app.eod.daily_pipeline_stages.daily_pipeline_stage_service.run') as run,
     ):
@@ -3968,12 +3971,20 @@ def test_auto_recheck_stops_only_for_the_same_ambiguous_annual_filing(change: st
             market_date='2026-10-30', latest_available_trade_date='2026-10-30',
             latest_eod_run=eod, markets=('KOSPI', 'KOSDAQ'), numeric_only=True,
         )
-        if change != 'none':
+        if change == 'write_failed':
+            assert result['reason'] == 'followup_stage_debt_state_unavailable'
+            run.assert_not_called()
+            return
+        if change not in ('none', 'persisted'):
             run.assert_called_once()
             assert run.call_args.kwargs['symbols'] == [symbol]
             return
         assert result['reason'] == 'followup_recovery_dart_audit_ambiguous'
         assert result['followup_recovery']['retry_scheduled'] is False
+        if change == 'persisted':
+            persist.assert_not_called()
+        else:
+            persist.assert_called_once_with(latest_eod_run=eod, split_source=None, state=debt)
         assert debt['pending_by_stage'] == {stage: [symbol]}
         run.assert_not_called()
         count.assert_not_called()

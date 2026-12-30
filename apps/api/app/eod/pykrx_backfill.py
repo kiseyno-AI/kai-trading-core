@@ -9422,25 +9422,16 @@ class PykrxBackfillService:
                     'stage_debt_preserved': True,
                 }
                 return result
-            if (
+            defer_audit = (
                 numeric_only and debt_stage_id == 'fundamentals_daily_refresh' and stage_debt_state is not None
                 and not price_retry_symbols and (not downstream_retry_symbols or split_source is not None)
                 and _repeated_ambiguous_audit(stage_debt_state, pipeline_run, market_date)
-            ):
-                result = build_daily_skip_result(
-                    reason='followup_recovery_dart_audit_ambiguous',
-                    market_date=market_date,
-                    latest_available_trade_date=latest_available_trade_date,
-                    existing_run=latest_eod_run,
-                )
-                result['followup_recovery'] = {
-                    'status': 'blocked', 'retry_scheduled': False,
-                    'resume_from_stage': debt_stage_id, 'symbols': debt_symbols,
-                    'blocker': 'unchanged_ambiguous_audit', 'stage_debt_preserved': True,
-                    'attempt_started': False, 'consumes_retry_budget': False,
-                }
-                return result
-            if not reconciled_stage_debt_persisted:
+            )
+            stored_audit = (
+                defer_audit and split_source is None
+                and latest_eod_metadata.get(FOLLOWUP_STAGE_DEBT_METADATA_KEY) == stage_debt_state
+            )
+            if not reconciled_stage_debt_persisted and not stored_audit:
                 debt_persistence = (
                     self._persist_followup_stage_debt_state(
                         latest_eod_run=latest_eod_run,
@@ -9463,6 +9454,20 @@ class PykrxBackfillService:
                         'blocker': debt_persistence.get('reason'),
                     }
                     return result
+            if defer_audit:
+                result = build_daily_skip_result(
+                    reason='followup_recovery_dart_audit_ambiguous',
+                    market_date=market_date,
+                    latest_available_trade_date=latest_available_trade_date,
+                    existing_run=latest_eod_run,
+                )
+                result['followup_recovery'] = {
+                    'status': 'blocked', 'retry_scheduled': False,
+                    'resume_from_stage': debt_stage_id, 'symbols': debt_symbols,
+                    'blocker': 'unchanged_ambiguous_audit', 'stage_debt_preserved': True,
+                    'attempt_started': False, 'consumes_retry_budget': False,
+                }
+                return result
             incomplete_stages = [debt_stage_id]
             if debt_stage_id not in recovery_scope:
                 recovery_scope.append(debt_stage_id)
