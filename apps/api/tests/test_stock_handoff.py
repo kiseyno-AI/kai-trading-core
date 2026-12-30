@@ -8,8 +8,9 @@ import pytest
 
 from app.agent_cli.shadow import digest
 from app.internal import stock_candidates, stock_handoff
+from tests import test_stock_candidates
 
-pytest_plugins = ('tests.test_stock_candidates',)
+observed = test_stock_candidates.observed
 
 
 def snapshot(observed, strategy='short'):
