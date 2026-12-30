@@ -1581,12 +1581,27 @@ time, so the history can miss quotes between samples.
 Set `KRX_RESEARCH_TAPE_DIR` to an existing private absolute directory on the
 research volume. The default is off. Live Core copies validated, subscribed
 H0STCNT0 trades, H0STASP0 depth and existing REST snapshots into a
-bounded queue. This adds no registrations, remote requests, production SQL,
+bounded queue. The tape alone adds no registrations, remote requests, production SQL,
 order or agent work. The independent writer stores KST session files named
 `krx-YYYY-MM-DD.sqlite3`. Missing storage, less than 2 GiB free or queue pressure
 can lose observations. Check `realtime_prices.research_tape` in KIS health
 for write errors, rejected rows, duplicates and drops. Archive closed files
 offline according to available space. Unset the path and restart when idle to disable.
+
+Optionally set `KRX_OPENING_PANEL_DIR` to the private absolute directory
+containing the event observer's `YYYY-MM-DD-panel.json`. With the live tape
+enabled, Core reads that day's file once after KIS confirms the open. Only
+the frozen sample's single original filings with verified issuers qualify.
+A missing, invalid, stale or late panel skips this collection. For the first
+five minutes from the calendar open (10:00–10:05 KST on 2027-01-04), the
+existing quote consumer can start even with no live watches. It uses spare
+KIS slots for matched trade and depth registrations, sharing existing ones.
+Live subscriptions take priority. Pending removals still occupy capacity.
+There is no additional socket, REST quote polling, dashboard membership,
+monitoring checkpoint, WAIT observation or trading permission for these
+research-only symbols. Check the startup candidate count and tape directly.
+There is no guarantee of sufficient prints or a fresh book. Unset the panel
+directory and restart to return to passive recording.
 
 Read `observations` offline using read-only SQLite. Compare both exchange
 and receipt timestamps against the decision cutoff. Multi-symbol `rest` records keep available displayed quantities with receipt

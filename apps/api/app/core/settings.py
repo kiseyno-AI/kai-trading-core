@@ -124,6 +124,7 @@ class Settings(BaseSettings):
     kis_realtime_order_notice_enabled: bool = True
     kis_realtime_price_enabled: bool = True
     krx_research_tape_dir: str = ''
+    krx_opening_panel_dir: str = ''
     kis_realtime_price_tr_id: str = 'H0STCNT0'
     kis_realtime_price_max_subscriptions: int = 40
     kis_realtime_price_subscription_refresh_seconds: float = 30.0

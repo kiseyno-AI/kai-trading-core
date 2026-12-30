@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable
 from zoneinfo import ZoneInfo
 
@@ -334,6 +335,12 @@ class KISRealtimePriceService:
         self._wait_orderbook_task: asyncio.Task[None] | None = None
         self._session_history = session_history
         self._research_tape = research_tape
+        self._opening_at: datetime | None = None
+        self._opening_symbols: tuple[str, ...] = ()
+        self._opening_channels: set[tuple[str, str]] = set()
+        self._opening_pending: set[tuple[str, str]] = set()
+        self._opening_rejected: set[str] = set()
+        self._opening_task: asyncio.Task[None] | None = None
         self._research_errors = 0
         self._research_excluded = 0
         self._session_history_task: asyncio.Task[None] | None = None
@@ -487,6 +494,8 @@ class KISRealtimePriceService:
             self._health['last_connected_at'] = _isoformat(_utc_now())
             self._health['consecutive_failures'] = 0
             self._subscribed_symbols.clear()
+            self._opening_channels.clear()
+            self._opening_pending.clear()
             self._orderbook_symbols.clear()
             self._rejected_orderbook_symbols.clear()
             self._pending_unsubscriptions.clear()
@@ -498,6 +507,8 @@ class KISRealtimePriceService:
             self._health['websocket_connected'] = False
             self._health['last_disconnected_at'] = _isoformat(_utc_now())
             self._subscribed_symbols.clear()
+            self._opening_channels.clear()
+            self._opening_pending.clear()
             self._orderbook_symbols.clear()
             self._rejected_orderbook_symbols.clear()
             self._pending_unsubscriptions.clear()
@@ -688,6 +699,12 @@ class KISRealtimePriceService:
             except asyncio.CancelledError:
                 pass
 
+        opening_task, self._opening_task = self._opening_task, None
+        if opening_task and not opening_task.done():
+            opening_task.cancel()
+            await asyncio.gather(opening_task, return_exceptions=True)
+        self._opening_at = None
+        self._opening_symbols = ()
         if source_refresh_task is not None and not source_refresh_task.done():
             source_refresh_task.cancel()
             try:
@@ -1608,8 +1625,7 @@ class KISRealtimePriceService:
                     self._set_market_idle(market)
                     continue
                 self._record_market_session(market, active=True)
-                allowed_symbols, _ = self._target_symbols_snapshot()
-                if not allowed_symbols:
+                if not await self._has_stream_targets():
                     reconnect_delay = base_reconnect_delay
                     self._set_status('idle_no_symbols')
                     await self._wait_for_change_or_timeout(
@@ -1677,8 +1693,7 @@ class KISRealtimePriceService:
                             websocket,
                             approval_key=approval['approval_key'],
                         )
-                        allowed_symbols, _ = self._target_symbols_snapshot()
-                        if not allowed_symbols:
+                        if not await self._has_stream_targets():
                             break
             except asyncio.CancelledError:
                 raise
@@ -1737,6 +1752,10 @@ class KISRealtimePriceService:
                 websocket,
                 approval_key=approval_key,
             )
+            return
+        # Release opening channels before a potentially slow source refresh.
+        if self._opening_channels and not self._opening_window(_utc_now()):
+            await self._sync_subscriptions(websocket, approval_key=approval_key)
             return
         # Read pending ACKs before a potentially slow source refresh.
         if not self._pending_unsubscriptions:
@@ -1807,6 +1826,68 @@ class KISRealtimePriceService:
         with self._state_lock:
             return self._target_symbols_snapshot_locked()
 
+    async def _read_opening_panel(self, directory: str, opening: datetime) -> None:
+        try:
+            from app.quotes.opening_research import opening_symbols
+
+            symbols = await asyncio.wait_for(
+                asyncio.to_thread(opening_symbols, Path(directory), opening), timeout=3.0,
+            )
+        except (OSError, LookupError, TypeError, ValueError, RuntimeError, OverflowError, AttributeError, ImportError) as exc:
+            logger.warning('Skipping optional KRX opening panel (%s)', type(exc).__name__)
+            return
+        with self._state_lock:
+            if self._opening_at == opening:
+                self._opening_symbols = symbols
+                logger.info('KRX opening tape candidates=%d session=%s', len(symbols), opening.date())
+
+    async def _has_stream_targets(self) -> bool:
+        live, _ = self._target_symbols_snapshot()
+        directory = settings.krx_opening_panel_dir.strip()
+        if (not directory or self._research_tape is None or settings.kis_use_mock
+                or self._price_tr_id() != KIS_REALTIME_PRICE_TR_ID):
+            return bool(live)
+        with self._state_lock:
+            opening = _parse_iso_datetime(self._health.get('market_session_open_at'))
+            now = _utc_now()
+            if (not opening or not opening <= now < opening + timedelta(minutes=5)
+                    or not self._recorded_market_session_is_active(at=now)):
+                return bool(live)
+            opening = opening.astimezone(KST)
+            if opening != self._opening_at:
+                self._opening_at = opening
+                self._opening_symbols = ()
+                self._opening_rejected.clear()
+                self._opening_task = asyncio.create_task(self._read_opening_panel(directory, opening))
+        # Never wait on research storage before subscribing a live watch.
+        if live:
+            return True
+        if self._opening_task and not self._opening_task.done():
+            await self._opening_task
+        with self._state_lock:
+            return bool(self._opening_targets_locked(set()))
+
+    def _opening_window(self, stamp: datetime) -> bool:
+        return self._opening_at is not None and self._opening_at <= stamp < self._opening_at + timedelta(minutes=5)
+
+    def _opening_targets_locked(self, live: set[tuple[str, str]]) -> set[tuple[str, str]]:
+        now = _utc_now()
+        extra: set[tuple[str, str]] = set()
+        if (not self._opening_symbols or not self._opening_window(now)
+                or self._orderbook_fallback_market_date == now.astimezone(KST).date()):
+            return extra
+        budget = KIS_REALTIME_MAX_CHANNELS - int(settings.kis_realtime_order_notice_enabled)
+        spare = min(self._channel_limit(), budget) - len(live)
+        for symbol in self._opening_symbols:
+            if symbol in self._opening_rejected or symbol in self._rejected_orderbook_symbols:
+                continue
+            pair = {(KIS_REALTIME_PRICE_TR_ID, symbol), (KIS_REALTIME_ORDERBOOK_TR_ID, symbol)}
+            missing = pair - live
+            if len(missing) <= spare:
+                extra.update(missing)
+                spare -= len(missing)
+        return extra
+
     async def _sync_subscriptions(self, websocket: Any, *, approval_key: str) -> None:
         if not self._recorded_market_session_is_active():
             return
@@ -1814,12 +1895,13 @@ class KISRealtimePriceService:
         with self._state_lock:
             now_monotonic = time.monotonic()
             overdue = {
-                tr_id for (tr_id, _), deadline in self._pending_unsubscriptions.items()
+                key for key, deadline in self._pending_unsubscriptions.items()
                 if now_monotonic >= deadline
             }
             if overdue:
                 reason = 'KIS unsubscribe acknowledgment timed out'
-                if KIS_REALTIME_ORDERBOOK_TR_ID in overdue:
+                self._opening_rejected.update(symbol for _, symbol in overdue & self._opening_pending)
+                if any(channel == KIS_REALTIME_ORDERBOOK_TR_ID for channel, _ in overdue - self._opening_pending):
                     self._record_orderbook_fallback_locked(_utc_now().astimezone(KST).date(), reason)
                 raise KISRealtimePriceSubscriptionError(reason)
             allowed_symbols, limited_symbols = self._target_symbols_snapshot_locked()
@@ -1830,9 +1912,22 @@ class KISRealtimePriceService:
             }
             target = {(price_tr_id, symbol) for symbol in allowed_symbols}
             target.update((KIS_REALTIME_ORDERBOOK_TR_ID, symbol) for symbol in book_targets)
+            revision = self._observation_revision
+            extra = self._opening_targets_locked(target)
+            # Promote/demote shared registrations without sending duplicate KIS requests.
+            for channel, symbol in self._opening_channels & target:
+                channel_symbols[channel].add(symbol)
+                self._opening_channels.remove((channel, symbol))
+            for channel, symbol in extra:
+                if symbol in channel_symbols[channel]:
+                    channel_symbols[channel].remove(symbol)
+                    self._opening_channels.add((channel, symbol))
+                    if channel == KIS_REALTIME_ORDERBOOK_TR_ID:
+                        self._orderbooks.pop(symbol, None)
             subscribed = {(channel, symbol) for channel, symbols in channel_symbols.items() for symbol in symbols}
+            subscribed.update(self._opening_channels)
 
-        for tr_id, symbol in sorted(subscribed - target):
+        for tr_id, symbol in sorted(subscribed - target - extra):
             if not self._recorded_market_session_is_active():
                 return
             await self._send_subscription(
@@ -1841,16 +1936,26 @@ class KISRealtimePriceService:
             )
             with self._state_lock:
                 channel_symbols[tr_id].discard(symbol)
+                if (tr_id, symbol) in self._opening_channels:
+                    self._opening_channels.remove((tr_id, symbol))
+                    self._opening_pending.add((tr_id, symbol))
                 self._pending_unsubscriptions[(tr_id, symbol)] = time.monotonic() + KIS_UNSUBSCRIBE_ACK_TIMEOUT_SECONDS
                 if tr_id == KIS_REALTIME_ORDERBOOK_TR_ID:
                     self._orderbooks.pop(symbol, None)
                 self._health['metrics']['unsubscribe_requests'] += 1
 
-        for tr_id, symbol in sorted(target - subscribed):
+        # Send live subscriptions first. Yield to any newer live roster before
+        # starting a research pair or recycling an unconfirmed channel.
+        for tr_id, symbol in sorted(target - subscribed) + sorted(extra - subscribed, key=lambda key: (key[1], key[0])):
+            research = (tr_id, symbol) in extra
+            if research and (self._pending_unsubscriptions or revision != self._observation_revision
+                             or not self._opening_window(_utc_now())):
+                break
             if not self._recorded_market_session_is_active():
                 return
             with self._state_lock:
-                occupied = sum(map(len, channel_symbols.values())) + len(self._pending_unsubscriptions)
+                occupied = (sum(map(len, channel_symbols.values())) + len(self._opening_channels)
+                            + len(self._pending_unsubscriptions))
                 if occupied >= self._channel_limit():
                     break
                 if (tr_id, symbol) in self._pending_unsubscriptions:
@@ -1859,7 +1964,10 @@ class KISRealtimePriceService:
                 websocket, approval_key=approval_key, symbol=symbol, tr_id=tr_id, tr_type='1',
             )
             with self._state_lock:
-                channel_symbols[tr_id].add(symbol)
+                if research:
+                    self._opening_channels.add((tr_id, symbol))
+                else:
+                    channel_symbols[tr_id].add(symbol)
                 self._health['metrics']['subscribe_requests'] += 1
 
         with self._state_lock:
@@ -1940,6 +2048,7 @@ class KISRealtimePriceService:
         if result_code == '0' and message_code == 'OPSP0001' and symbol:
             with self._state_lock:
                 self._pending_unsubscriptions.pop((tr_id, symbol), None)
+                self._opening_pending.discard((tr_id, symbol))
                 if (
                     self._session_history is not None
                     and tr_id == self._price_tr_id()
@@ -1959,6 +2068,14 @@ class KISRealtimePriceService:
                 else f'{message_text} (rt_cd={result_code})'
             )
             with self._state_lock:
+                if failed_symbol and ((tr_id, failed_symbol) in self._opening_channels
+                                      or (tr_id, failed_symbol) in self._opening_pending):
+                    self._opening_rejected.add(failed_symbol)
+                    if (tr_id, failed_symbol) in self._opening_pending or message_code in {'OPSP0002', 'OPSP0003'}:
+                        # Reset ambiguous capacity without disabling live books for the day.
+                        raise KISRealtimePriceSubscriptionError(failure_message)
+                    self._opening_channels.discard((tr_id, failed_symbol))
+                    return
                 if tr_id == KIS_REALTIME_ORDERBOOK_TR_ID:
                     market_date = received_at.astimezone(KST).date()
                     if self._orderbook_fallback_market_date == market_date:
@@ -2015,7 +2132,11 @@ class KISRealtimePriceService:
         with self._state_lock:
             for offset in range(0, len(values), width):
                 symbol, hour, session_class = values[offset:offset + 3]
-                if symbol not in self._orderbook_symbols:
+                research = (KIS_REALTIME_ORDERBOOK_TR_ID, symbol) in self._opening_channels
+                if research:
+                    if not self._opening_window(received_at):
+                        continue
+                elif symbol not in self._orderbook_symbols:
                     continue
                 if len(hour) != 6 or not hour.isascii() or not hour.isdecimal():
                     self._orderbooks.pop(symbol, None)
@@ -2047,8 +2168,10 @@ class KISRealtimePriceService:
                     bid=bid, ask=ask, bid_size=int(bid_size), ask_size=int(ask_size),
                     as_of=as_of, received_at=received_at,
                 )
-                if self._research_tape is not None:
+                if self._research_tape is not None and (not research or self._opening_window(as_of)):
                     observations.append((symbol, book, offset))
+                if research:
+                    continue
                 if as_of > received_at:
                     self._orderbooks.pop(symbol, None)
                     continue
@@ -2136,13 +2259,22 @@ class KISRealtimePriceService:
                     self._health['metrics']['invalid_trade_frames'] += 1
             return []
         verified = []
+        live_ticks = []
         with self._state_lock:
             self._health['metrics']['price_messages_received'] += 1
             self._health['metrics']['prices_ingested'] += len(ticks)
             self._health['last_price_received_at'] = _isoformat(received_at)
             for tick in ticks:
-                self._prices[tick.symbol] = tick
-                record_trade = self._collect_session_trade_locked(tick)
+                research = tick.symbol in self._opening_symbols and tick.symbol not in self._subscribed_symbols
+                if research:
+                    # A stale frame can arrive after unsubscribe or before registration.
+                    if ((KIS_REALTIME_PRICE_TR_ID, tick.symbol) not in self._opening_channels
+                            or not self._opening_window(received_at) or not self._opening_window(tick.price_as_of)):
+                        continue
+                else:
+                    self._prices[tick.symbol] = tick
+                    live_ticks.append(tick)
+                record_trade = self._collect_session_trade_locked(tick, research_only=research)
                 if self._research_tape is not None:
                     if record_trade:
                         verified.append(tick)
@@ -2160,7 +2292,7 @@ class KISRealtimePriceService:
             )
         from app.agent_context.wait_price_observations import wait_price_observations
 
-        for tick in ticks:
+        for tick in live_ticks:
             size = tick.raw_fields.get('ASKP_RSQN1', '')
             if (
                 not tick.trade_halt and size.isascii() and size.isdecimal()
@@ -2179,14 +2311,14 @@ class KISRealtimePriceService:
                         received_at=tick.received_at, source='kis_trade_packet_bid',
                     )
             wait_price_observations.observe(tick)
-        return [tick.to_public_dict() for tick in ticks]
+        return [tick.to_public_dict() for tick in live_ticks]
 
-    def _collect_session_trade_locked(self, tick: KISRealtimePriceTick) -> bool:
+    def _collect_session_trade_locked(self, tick: KISRealtimePriceTick, *, research_only: bool = False) -> bool:
         """Checkpoint a causal last price and return whether the trade qualifies for research."""
         if (
             (self._session_history is None and self._research_tape is None)
             or not self._health.get('market_session_active')
-            or tick.symbol not in self._subscribed_symbols
+            or (not research_only and tick.symbol not in self._subscribed_symbols)
             or tick.trade_halt
             or tick.current_price is None
             or not tick.current_price.is_finite()
@@ -2208,7 +2340,7 @@ class KISRealtimePriceService:
         # Preserve both timestamps on tape only, never in the last-price checkpoint.
         if tick.price_as_of > tick.received_at:
             return self._research_accepts_clock_lead(tick.price_as_of - tick.received_at)
-        if self._session_history is None:
+        if research_only or self._session_history is None:
             return True
         session = self._pending_session_history.setdefault(local.date(), {})
         previous = session.get(tick.symbol)
