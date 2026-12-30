@@ -177,7 +177,14 @@ def test_only_gap_before_latest_is_healed_without_rewriting_frozen_order(env, mo
     assert job.run(**env) == "current"
     repaired = json.loads(path.read_bytes())
     assert repaired["pending"] == plan
-    assert repaired["flows"][-2]["date"] == "2026-12-24"
+    assert repaired["flow_repairs"] == [{"date": "2026-12-24"}]
+    assert repaired["flows"][-2]["date"] == "2026-12-23"
+    monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 29, 23, tzinfo=KST))
+    row = {"date": "2026-12-29", "stock_open": 81000, "stock_close": 81495, "bond_open": 61500, "bond_close": 61580}
+    assert job._marks(env["root"], path, repaired, row) is None
+    settled = json.loads(path.read_bytes())
+    assert "flow_repairs" not in settled
+    assert settled["flows"][-2]["date"] == "2026-12-24"
 
 
 def test_future_market_capture_cannot_freeze(env):
@@ -270,3 +277,13 @@ def test_quote_failure_preserves_ledger_until_next_budgeted_retry(env, monkeypat
     monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 28, 23, 39, tzinfo=KST))
     assert job.run(**env) == "planned"
     assert len(json.loads(ledger.read_bytes())["records"]) == 1
+
+
+def test_unchanged_upstream_cannot_hide_an_overdue_close(env, monkeypatch):
+    assert job.run(**env) == "planned"
+    path = env["root"] / "ledger.json"
+    frozen = path.read_bytes()
+    for day, hour, expected in ((28, 18, "current"), (28, 19, "waiting_upstream"), (29, 2, "waiting_upstream")):
+        monkeypatch.setattr(job, "now", lambda d=day, h=hour: datetime(2026, 12, d, h, tzinfo=KST))
+        assert job.run(**env) == expected
+        assert path.read_bytes() == frozen

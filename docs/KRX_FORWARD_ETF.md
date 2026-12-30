@@ -10,6 +10,23 @@ DB_AUTO_UPGRADE=false DB_CONNECT_TIMEOUT_SECONDS=3 python -m app.krx_archive.for
 
 Use a separate OS process every 30 minutes during 22:00–23:59 and 02:00–06:59 in Seoul. An explicit --prime is available outside those hours for first weekend setup only. An active, absent or stale Core snapshot defers work. One invocation consumes at most one outstanding XKRX session, starting with the session after the seed. Current sessions only qualify after 19:00. A reserved attempt survives a crash. At most four attempts per Korean date, 30 minutes apart, each use one read-only valuation snapshot query (4s statement and 300ms lock timeout) and at most three unauthenticated GETs. Use DB read credentials without broker credentials. Do not point this command at the live application directory.
 
+### Passive inputs for the two ETF books
+
+Pass `--benchmarks-only` on a dedicated ledger for hold, hold5 and hold20.
+The observation job uses the same verified KOSPI 200 index, 069500 prices
+and board snapshots. The semiconductor ETF belongs to the separate regime
+comparison. Passive runs leave its seed windows untouched and publish only
+participation and board lead. Do not switch modes on an existing ledger.
+
+Public reads use the existing four attempts per Korean date, at least
+30 minutes apart, with at most two GETs per attempt. Validate the dated
+index before requesting 069500. A dated local FSC receipt can proceed even
+when the public budget is spent. Read-only DB snapshots have a separate
+four-attempt, 30-minute limit. Preserve both counters across restarts.
+A malformed receipt fails closed. Check `status.json` for the failed
+stage (`ks200`, `069500`, `fsc`, `valuations` or `transition`) and
+exception type. The journal omits provider responses and SQL.
+
 ## Initial conditions
 
 Prepare an offline seed.json from the frozen research panel. Pin its SHA-256 externally. The current cohort starts with last = 2026-12-17. Use ordered session windows ending on last and avoid any future data.

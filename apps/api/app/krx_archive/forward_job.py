@@ -16,7 +16,12 @@ from app.internal.exact_repair_manifest import checkpoint_file_lock, write_check
 
 from .access import KST, now
 from .forward_etf import accounts, mark, participation, targets
-from .forward_prices import archived_prices, public_prices, stock_closes
+from .forward_prices import (
+    BenchmarkPriceError,
+    archived_prices,
+    public_prices,
+    stock_closes,
+)
 from .openapi import idle_snapshot
 from .sessions import xkrx
 
@@ -43,29 +48,37 @@ def _load(path, seed_sha, *, benchmarks_only=False):
     return {**seed, 'version': 1, 'seed': seed_sha, 'accounts': selected, 'records': []}
 
 
-def _reserve(path, stamp):
+def _reserve(path, stamp, *, check_only=False):
     day = stamp.date().isoformat()
     usage = json.loads(path.read_bytes()) if path.exists() else {}
     count = usage['count'] if usage.get('day') == day else 0
     if count >= 4 or (usage and stamp - datetime.fromisoformat(usage['at']) < timedelta(minutes=30)):
         return False
-    write_checkpoint(path, {'at': stamp.isoformat(), 'day': day, 'count': count + 1})
+    if not check_only:
+        write_checkpoint(path, {'at': stamp.isoformat(), 'day': day, 'count': count + 1})
     return True
 
 
-def _advance(book, day, stocks, quotes, source, excluded):
+def _advance(book, day, stocks, quotes, source, excluded, *, benchmarks_only=False):
     index, opening, close, change = quotes
     above, lead = participation(book['stocks'] + [stocks])
     prices = book['index'] + [index]
-    changes = book['returns'] + [change]
-    if len(changes) != 20:
-        raise ValueError('incomplete sector window')
-    semis = math.prod(1 + r for r in changes) - prices[-1] / prices[-21]
-    prior = [(a, b) for year, a, b in book['history'] if year < day.year]
-    signals = targets(prices, above, lead, semis, {
-        'lead': [a for a, _ in prior if a is not None],
-        'semis': [b for _, b in prior if b is not None],
-    })
+    if benchmarks_only:
+        if len(prices) != 201 or not all(math.isfinite(v) and v > 0 for v in prices):
+            raise ValueError('incomplete market signal')
+        signals = {'above': above, 'lead': lead}
+    else:
+        changes = book['returns'] + [change]
+        if len(changes) != 20:
+            raise ValueError('incomplete sector window')
+        semis = math.prod(1 + r for r in changes) - prices[-1] / prices[-21]
+        prior = [(a, b) for year, a, b in book['history'] if year < day.year]
+        signals = targets(prices, above, lead, semis, {
+            'lead': [a for a, _ in prior if a is not None],
+            'semis': [b for _, b in prior if b is not None],
+        })
+        book['returns'] = changes[1:]
+        book['history'].append([day.year, lead, semis])
     records = book['records']
     timely = book.get('timely', False)
     if timely or records:
@@ -80,12 +93,11 @@ def _advance(book, day, stocks, quotes, source, excluded):
                                 'mdd_pct': 100 * a['mdd'], 'weight': a['weight']}
                          for name, a in book['accounts'].items()},
         })
-    book['history'].append([day.year, lead, semis])
     following = _next(day.isoformat())
     captured = now()
     book.update(last=day.isoformat(), next=following.isoformat(), captured=captured.isoformat(),
                 timely=captured < datetime.combine(following, time(8), KST),
-                index=prices[1:], stocks=book['stocks'][1:] + [stocks], returns=changes[1:],
+                index=prices[1:], stocks=book['stocks'][1:] + [stocks],
                 signals=signals, source=source, excluded=excluded)
 
 
@@ -134,23 +146,38 @@ def run(root: Path, live: Path, archive: Path, seed_sha: str, *, benchmarks_only
             return 'current'
         if idle_snapshot(live) is None:
             return 'core_busy'
-        if not _reserve(root / 'attempts.json', stamp):
-            return 'backoff'
+        stage = 'fsc'
         try:
+            quotes = archived_prices(archive, day, benchmarks_only=benchmarks_only)
+            source = 'fsc' if quotes is not None else 'fdr_naver'
+            if benchmarks_only:
+                # Do not spend the DB budget waiting for public prices, or vice versa.
+                snapshots = root / 'snapshot-attempts.json'
+                if quotes is None:
+                    if not _reserve(snapshots, stamp, check_only=True) or not _reserve(root / 'attempts.json', stamp):
+                        return 'backoff'
+                    stage = 'public'
+                    quotes = public_prices(day, benchmarks_only=True)
+                if not _reserve(snapshots, stamp):
+                    return 'backoff'
+            elif not _reserve(root / 'attempts.json', stamp):
+                return 'backoff'
+            stage = 'valuations'
             stocks, excluded = stock_closes(day)
             for board in ('KOSDAQ-', 'KOSPI-'):
                 if sum(k.startswith(board) for k in stocks) < .9 * sum(
                     k.startswith(board) for k in book['stocks'][-1]
                 ):
                     return 'incomplete_snapshot'
-            quotes = archived_prices(archive, day)
-            source = 'fsc' if quotes is not None else 'fdr_naver'
             if quotes is None:
                 quotes = public_prices(day)
-            _advance(book, day, stocks, quotes, source, excluded)
+            stage = 'transition'
+            _advance(book, day, stocks, quotes, source, excluded, benchmarks_only=benchmarks_only)
+        except BenchmarkPriceError as exc:
+            return exc.status
         except (OSError, HTTPError, SQLAlchemyError, ValueError, TypeError, KeyError, ArithmeticError) as exc:
             # Keep provider responses, SQL and credentials out of the journal.
-            return 'waiting_' + type(exc).__name__
+            return 'waiting_' + (stage + '_' if benchmarks_only else '') + type(exc).__name__
         write_checkpoint(path, book)
         _publish(root, book)
         return 'updated'

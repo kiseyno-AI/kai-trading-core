@@ -78,11 +78,11 @@ def replay(tmp_path, monkeypatch):
     (tmp_path / 'seed.json').write_bytes(seed)
     monkeypatch.setattr(job, 'idle_snapshot', lambda _: {'active': False})
     monkeypatch.setattr(job, 'stock_closes', lambda d: (stocks(60 + d.day), {}))
-    monkeypatch.setattr(job, 'public_prices', lambda d: (80., 100, 110, .01))
+    monkeypatch.setattr(job, 'public_prices', lambda d, **kw: (80., 100, 110, None if kw.get('benchmarks_only') else .01))
 
-    def tick(iso):
+    def tick(iso, **kw):
         monkeypatch.setattr(job, 'now', lambda: datetime.fromisoformat(iso).replace(tzinfo=KST))
-        return job.run(tmp_path, tmp_path, tmp_path, hashlib.sha256(seed).hexdigest())
+        return job.run(tmp_path, tmp_path, tmp_path, hashlib.sha256(seed).hexdigest(), **kw)
 
     return job, tick, lambda: json.loads((tmp_path / 'ledger.json').read_text())
 
@@ -309,3 +309,87 @@ def test_only_passive_benchmarks_without_publishing_legacy_models(replay, tmp_pa
     assert not (tmp_path / 'latest.md').exists()
     with pytest.raises(ValueError):
         job.run(*args)
+
+
+@pytest.mark.parametrize('missing,expected', [
+    ('ks200', 'waiting_ks200_ValueError'),
+    ('069500', 'waiting_069500_ValueError'),
+    (None, 'updated'),
+])
+def test_benchmark_requires_only_exact_index_and_fund(replay, monkeypatch, tmp_path, missing, expected):
+    from app.krx_archive import forward_prices
+
+    job, tick, read = replay
+    calls = []
+
+    def index(client, url):
+        calls.append('ks200')
+        return '' if missing == 'ks200' else 'Date,Open,Close,High,Low\n2026-12-18,100,101,102,99\n'
+
+    def fund(client, code):
+        calls.append(code)
+        if code == missing:
+            raise ValueError('private provider payload')
+        assert code == '069500'
+        return [{'localTradedAt': '2026-12-18', 'openPrice': '100', 'highPrice': '110', 'lowPrice': '95',
+                 'closePrice': '101', 'compareToPreviousClosePrice': '1', 'accumulatedTradingVolume': 180,
+                 'compareToPreviousPrice': {'code': '2'}}]
+
+    monkeypatch.setattr(job, 'public_prices', forward_prices.public_prices)
+    monkeypatch.setattr(forward_prices, '_read', index)
+    monkeypatch.setattr(forward_prices, '_fund', fund)
+    assert tick('2026-12-18T22:00', benchmarks_only=True) == expected
+    assert calls == (['ks200'] if missing == 'ks200' else ['ks200', '069500'])
+    if missing:
+        assert not (tmp_path / 'ledger.json').exists()
+    else:
+        assert read()['index'][-1] == 101
+        assert 'semis' not in read()['signals']
+
+
+def test_exhausted_public_budget_does_not_block_local_benchmark_receipt(replay, tmp_path, monkeypatch):
+    import json
+
+    job, tick, read = replay
+    usage = tmp_path / 'attempts.json'
+    usage.write_text(json.dumps({'day': '2026-12-21', 'count': 4, 'at': '2026-12-21T04:00:00+09:00'}))
+    def no_http(*args, **kwargs):
+        raise AssertionError('unexpected HTTP')
+
+    monkeypatch.setattr(job, 'public_prices', no_http)
+    assert tick('2026-12-21T05:00', benchmarks_only=True) == 'backoff'
+    folder = tmp_path / '2026-12-21' / 'fsc-etf'
+    folder.mkdir(parents=True)
+    row = {'basDt': '20261218', 'mkp': '100', 'hipr': '110', 'lopr': '95', 'clpr': '101',
+           'trqu': '20', 'vs': '-2', 'bssIdxClpr': '89', 'bssIdxIdxNm': '코스피 200', 'srtnCd': '069500'}
+    (folder / 'rows.json').write_text(json.dumps([row]))
+    receipt = folder / 'receipt.json'
+    receipt.write_text(json.dumps({'source_day': '2026-12-17'}))
+    assert tick('2026-12-21T05:30', benchmarks_only=True) == 'waiting_fsc_ValueError'
+    receipt.write_text(json.dumps({'source_day': '2026-12-18'}))
+    (folder / 'rows.json').write_text(json.dumps([{**row, 'bssIdxIdxNm': None}]))
+    assert tick('2026-12-21T05:45', benchmarks_only=True) == 'waiting_fsc_ValueError'
+    (folder / 'rows.json').write_text(json.dumps([row]))
+    assert tick('2026-12-21T06:00', benchmarks_only=True) == 'updated'
+    assert read()['source'] == 'fsc' and read()['index'][-1] == 89
+    assert json.loads(usage.read_bytes())['count'] == 4
+    assert tick('2026-12-21T06:20', benchmarks_only=True) == 'current'
+
+
+def test_snapshot_budget_is_bounded_even_if_public_budget_is_unused(replay, tmp_path, monkeypatch):
+    import json
+
+    job, tick, _read = replay
+    snapshots = tmp_path / 'snapshot-attempts.json'
+    snapshots.write_text(json.dumps({'day': '2026-12-18', 'count': 4, 'at': '2026-12-18T21:00:00+09:00'}))
+
+    def unavailable(day):
+        raise ValueError('do not journal SQL')
+
+    monkeypatch.setattr(job, 'stock_closes', unavailable)
+    assert tick('2026-12-18T22:00', benchmarks_only=True) == 'backoff'
+    assert not (tmp_path / 'attempts.json').exists()
+    assert tick('2026-12-19T02:00', benchmarks_only=True) == 'waiting_valuations_ValueError'
+    assert tick('2026-12-19T02:20', benchmarks_only=True) == 'backoff'
+    assert json.loads(snapshots.read_bytes())['count'] == 1
+    assert not (tmp_path / 'ledger.json').exists()

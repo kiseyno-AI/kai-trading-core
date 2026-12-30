@@ -340,3 +340,29 @@ def test_capture_cli_must_not_write_to_the_source_ledgers(env, monkeypatch, caps
         assert "ValueError" in str(exc.value) and str(directory) not in str(exc.value)
         assert not (directory / "2024-01-08.json").exists()
     assert not capsys.readouterr().out
+
+
+def test_overnight_flow_repair_cannot_reprice_a_frozen_preview(env, monkeypatch):
+    from app.krx_archive import dual_job, dual_prices
+
+    root, upstream, _ = env
+    path = root / "ledger.json"
+    obj = json.loads(path.read_bytes())
+    source = json.loads((upstream / "ledger.json").read_bytes())
+    market = json.loads((upstream / "seed.json").read_bytes())
+    seed = json.loads((root / "seed.json").read_bytes())
+    missing = seed["flows"].pop(-2)
+    digest = save(root / "seed.json", seed)
+    obj["seed"] = digest
+    obj["flows"] = seed["flows"]
+    rows = market["history"] + source["observations"]
+    decision = signal(rows, source["pending"]["decision"], seed["fit"], seed["prior"], obj["flows"])
+    assert decision["reason"] == "flow_unavailable"
+    obj["pending"]["decision"] = decision
+    obj["state"] = decision["state"]
+    save(path, obj)
+    before = dual_targets.preview(root, upstream, digest)
+    monkeypatch.setattr(dual_job, "now", lambda: datetime(2024, 1, 8, 2, tzinfo=KST))
+    monkeypatch.setattr(dual_prices, "read_flows", lambda *args: missing)
+    dual_job._refresh(root, path, obj, {"stocks": [{}, {}]}, dual_job._opening(obj["last"]))
+    assert dual_targets.preview(root, upstream, digest) == before
