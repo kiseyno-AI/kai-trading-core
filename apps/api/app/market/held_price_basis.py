@@ -21,7 +21,8 @@ _MAX_HELD = 64
 # Use the actual previous trading day's candle. Never substitute an adjusted
 # quote, a VI reference or the issue announcement as an effective price.
 _READ = text("""
-    SELECT p.id AS plan_id, o.id AS outcome_id, p.symbol, s.standard_code AS isin,
+    SELECT DISTINCT ON (p.id) p.id AS plan_id, count(*) OVER (PARTITION BY p.id) AS match_count,
+           o.id AS outcome_id, p.symbol, s.standard_code AS isin,
            o.entry_filled_at AS acquired, k.fetched_at AS calendar_at, b.close_price,
            r.id AS risk_id, r.captured_at AS risk_at, r.snapshot_payload AS snapshot,
            (SELECT jsonb_agg(n) FROM (
@@ -45,10 +46,11 @@ _READ = text("""
       AND r.source = 'kis_quote2_snapshot_v1' AND r.market_code = 'J'
       AND r.source_endpoint = 'inquire-price-2' AND r.captured_at <= :now AND r.created_at <= :now AND r.updated_at <= :now
     WHERE p.id = ANY(CAST(:ids AS bigint[])) AND p.planned_side = 'buy' AND p.broker_name = 'kis'
-      AND o.entry_side = 'buy' AND o.lifecycle_status = 'open' AND o.open_quantity > 0
+      AND o.entry_side = 'buy' AND o.open_quantity > 0
+      AND o.lifecycle_status IN ('open', 'partially_open', 'exit_submitted', 'partially_closed')
       AND o.entry_filled_at <= :now AND o.computed_at <= :now AND o.updated_at <= :now
       AND p.created_at <= :now AND o.created_at <= :now
-    ORDER BY p.id LIMIT 65
+    ORDER BY p.id LIMIT 64
 """)
 
 
@@ -78,6 +80,12 @@ def _same_day(stamp: datetime | None, now: datetime) -> TypeGuard[datetime]:
             and stamp <= now and stamp.astimezone(_KST).date() == now.date())
 
 
+def _kis_price(value: object) -> int | None:
+    if isinstance(value, str) and re.fullmatch('[0-9]{1,12}', value) and int(value):
+        return int(value)
+    return None
+
+
 def _reference(row: Mapping, now: datetime) -> int | None:
     snapshot = row['snapshot']
     if not isinstance(snapshot, dict) or not _same_day(row['risk_at'], now):
@@ -85,14 +93,11 @@ def _reference(row: Mapping, now: datetime) -> int | None:
     raw = snapshot.get('raw')
     if (not isinstance(raw, dict) or snapshot.get('feature_version') != 'kis_quote2_snapshot_v1'
             or snapshot.get('market_code') != 'J' or snapshot.get('source_endpoint') != 'inquire-price-2'
-            or raw.get('stck_shrn_iscd', row['symbol']) != row['symbol']
-            or raw.get('stck_bsop_date', now.strftime('%Y%m%d')) != now.strftime('%Y%m%d')
-            or raw.get('stck_prdy_clpr') != str(row['close_price'])):
+            or raw.get('stck_shrn_iscd') != row['symbol']
+            or raw.get('stck_bsop_date') != now.strftime('%Y%m%d')
+            or _kis_price(raw.get('stck_prdy_clpr')) != row['close_price']):
         return None
-    price = raw.get('stck_sdpr')
-    if isinstance(price, str) and re.fullmatch('[0-9]{1,12}', price) and int(price):
-        return int(price)
-    return None
+    return _kis_price(raw.get('stck_sdpr'))
 
 
 def _print_price(tick: Mapping, now: datetime) -> int | None:
@@ -114,6 +119,9 @@ def inspect_held_price_basis(
     Optional H0STCNT0 observations are the latest single verified trade per
     symbol, with timezone-aware exchange and receipt timestamps. A large
     move alone never certifies a reference change or a share conversion.
+    Only an original notice from the previous trading session can corroborate
+    the change. Older announcements do not establish today's ex-date.
+    A verified reference difference without that notice remains unexplained.
     """
     if (as_of.utcoffset() is None or len(held_plan_ids) > _MAX_HELD or len(trades) > _MAX_HELD
             or any(type(key) is not int or not 0 < key < 2**63 for key in held_plan_ids)
@@ -130,9 +138,11 @@ def inspect_held_price_basis(
         return result
     previous = KRX_EXCHANGE_CALENDAR.previous_session(str(day)).date()
     rows = db.execute(_READ, {'ids': list(held_plan_ids), 'day': day, 'previous': previous, 'now': now}).mappings().all()
-    by_id = {r['plan_id']: r for r in rows}
-    if len(by_id) != len(rows):
-        raise ValueError('ambiguous held entry')
+    # Duplicate source rows consume one result slot and only invalidate their own holding.
+    by_id: dict[int, Mapping | None] = {}
+    for record in rows:
+        plan = record['plan_id']
+        by_id[plan] = record if plan not in by_id and record.get('match_count', 1) == 1 else None
     for key in held_plan_ids:
         item = {'plan_id': key, 'status': 'unverified_holding'}
         items.append(item)
@@ -149,8 +159,10 @@ def inspect_held_price_basis(
         price = _print_price(ticks.get(row['symbol'], {}), now)
         item.update(previous_session=str(previous), prior_close=prior, receipt_ids=notices,
                     official_reference=reference, risk_id=row['risk_id'] if reference else None, trade_price=price)
-        if reference is not None:
-            item['status'] = 'reference_changed' if reference != prior else 'reference_unchanged'
+        if reference is not None and reference != prior:
+            item['status'] = 'reference_changed' if notices else 'reference_changed_unexplained'
+        elif reference is not None:
+            item['status'] = 'reference_unchanged'
         # Outside a conservative 30% band, ask for independent verification.
         # This is never a price adjustment, even on an apparent 3-for-1 move.
         elif notices and prior and price and abs(price - prior) * 10 > 3 * prior:

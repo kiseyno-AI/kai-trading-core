@@ -132,3 +132,84 @@ def test_closed_day_and_empty_holds_do_not_touch_db():
     assert not inspect_held_price_basis(db, as_of=NOW, held_plan_ids=[])['items']
     assert not inspect_held_price_basis(db, as_of=NOW + timedelta(days=1), held_plan_ids=[19454])['items']
     db.execute.assert_not_called()
+
+
+@pytest.mark.parametrize('field', ['stck_shrn_iscd', 'stck_bsop_date'])
+def test_quote_must_identify_the_symbol_and_session(field):
+    row = with_reference()
+    del row['snapshot']['raw'][field]
+    assert check(row)['status'] == 'awaiting_reference'
+
+
+def test_prior_price_compared_numerically_and_changed_reference_without_notice_is_unexplained():
+    from decimal import Decimal
+
+    row = {**with_reference(), 'close_price': Decimal('89900.00')}
+    assert check(row)['status'] == 'reference_changed'
+    row['notices'] = []
+    assert check(row)['status'] == 'reference_changed_unexplained'
+    row['close_price'] = Decimal('89900.50')
+    assert check(row)['official_reference'] is None
+
+
+def test_duplicate_join_isolated_to_that_holding():
+    db = Mock()
+    row = evidence()
+    db.execute.return_value.mappings.return_value.all.return_value = [row, row, {**row, 'plan_id': 123}]
+    report = inspect_held_price_basis(db, as_of=NOW, held_plan_ids=[19454, 123], trades=[trade()])
+    assert [item['status'] for item in report['items']] == ['unverified_holding', 'possible_reference_break']
+
+
+def test_postgres_retains_positive_live_lifecycles_and_isolates_duplicates():
+    from app.db import isolated_engine
+
+    with isolated_engine.connect() as db:
+        for table in (
+            'signal_decider_execution_plan_items', 'signal_decider_actual_execution_outcomes', 'symbols',
+            'daily_price_bars', 'daily_market_risk_snapshots', 'krx_calendar_days', 'dart_disclosure_events',
+        ):
+            db.exec_driver_sql(f'CREATE TEMP TABLE {table} ON COMMIT DROP AS SELECT * FROM public.{table} WITH NO DATA')
+        db.exec_driver_sql("""
+            INSERT INTO symbols (id, symbol, standard_code, is_active, market)
+            VALUES (1,'448900','KR7448900001',true,'KOSDAQ')
+        """)
+        db.exec_driver_sql("""
+            INSERT INTO krx_calendar_days (calendar_date, is_open, source, fetched_at)
+            VALUES ('2026-12-30',true,'kis_chk_holiday','2026-12-30 08:00+09')
+        """)
+        db.exec_driver_sql("""
+            INSERT INTO daily_price_bars (symbol_id, trade_date, source, captured_at, volume, close_price)
+            VALUES (1,'2026-12-29','pykrx','2026-12-29 20:00+09',500,89900)
+        """)
+        db.exec_driver_sql("""
+            INSERT INTO dart_disclosure_events
+                (id, stock_code, rcept_no, corp_code, receipt_date, report_nm, created_at, updated_at)
+            VALUES (1,'448900','20261229900907','00765897','2026-12-29','권리락 (무상증자)',
+                    '2026-12-30 08:09+09','2026-12-30 08:09+09')
+        """)
+        db.exec_driver_sql("""
+            INSERT INTO signal_decider_execution_plan_items
+                (id, decision_snapshot_id, symbol, account_reference, broker_name, planned_side, created_at)
+            SELECT i,i,'448900','test','kis','buy','2026-12-17 09:00+09' FROM generate_series(1,8) AS i
+        """)
+        db.exec_driver_sql("""
+            INSERT INTO signal_decider_actual_execution_outcomes
+                (id, entry_plan_item_id, decision_snapshot_id, symbol, account_reference, broker_name,
+                 entry_side, lifecycle_status, open_quantity, entry_filled_at, computed_at, updated_at, created_at)
+            SELECT 100+i,i,i,'448900','test','kis','buy',state,qty,'2026-12-17 10:00+09',
+                   '2026-12-17 15:30+09','2026-12-17 15:30+09','2026-12-17 15:30+09'
+            FROM (VALUES (1,'open',1),(2,'partially_open',1),(3,'exit_submitted',1),
+                         (4,'partially_closed',1),(5,'closed',1),(6,'open',0),(7,'entry_submitted',1),
+                         (8,'open',1)) AS evidence(i,state,qty)
+        """)
+        db.exec_driver_sql("""
+            INSERT INTO signal_decider_actual_execution_outcomes
+            SELECT * FROM signal_decider_actual_execution_outcomes WHERE entry_plan_item_id=1
+        """)
+        report = inspect_held_price_basis(db, as_of=NOW, held_plan_ids=list(range(1, 9)), trades=[trade()])
+        uncertain = 'unverified_holding'
+        warn = 'possible_reference_break'
+        assert [r['status'] for r in report['items']] == [
+            uncertain, warn, warn, warn, uncertain, uncertain, uncertain, warn,
+        ]
+        assert report['items'][1]['receipt_ids'] == ['20261229900907']
