@@ -3,7 +3,7 @@ from datetime import datetime
 import pytest
 
 from app.krx_archive.access import KST
-from app.krx_archive.dual_rebalance import deltas, freeze
+from app.krx_archive.dual_rebalance import deltas, deltas_half, freeze, freeze_half
 
 DAY = "2027-01-04"
 PRICES = {"069500": 100_000, "122630": 50_000, "114260": 100_000}
@@ -316,3 +316,110 @@ def test_emergency_conversion_can_precede_separately_frozen_close_trade():
     funds["leveraged"][1] = lot(90_000, {"069500": 8})
     rows = deltas(frozen, funds, window="close", quotes=quotes("15:25"), now=stamp("15:25"))
     assert [(r["side"], r["symbol"], r["quantity"]) for r in rows] == [("sell", "069500", 8)]
+
+
+def test_half_sizes_same_verified_signal_without_changing_the_plain_book_or_study():
+    funds = inventory()
+    evidence = preview()
+    study = freeze(evidence, funds, first_session=DAY, now=stamp("09:30"))
+    half = freeze_half(evidence, funds, first_session=DAY, now=stamp("09:30"))
+    assert evidence == preview()
+    assert funds == inventory()
+    assert study["targets"]["plain"] == half["targets"]["plain"]
+    assert study["targets"]["leveraged"][0]["shares"] == [2, 10, 1]
+    assert half["targets"]["leveraged"][0] == {
+        "slot": 0, "when": "open", "shares": [4, 6, 1], "fraction": 0.5,
+    }
+    assert half["executable"] is False
+    with pytest.raises(ValueError):
+        freeze_half(preview(leveraged_fraction=0.5), funds, first_session=DAY, now=stamp("09:30"))
+
+
+def test_half_refuses_mixed_policies_and_an_upgraded_target():
+    funds = inventory()
+    study = freeze(preview(), funds, first_session=DAY, now=stamp("09:30"))
+    half = freeze_half(preview(), funds, first_session=DAY, now=stamp("09:30"))
+    with pytest.raises(ValueError):
+        deltas_half(study, funds, window="open", quotes=quotes(), now=stamp("10:00"))
+    with pytest.raises(ValueError):
+        deltas(half, funds, window="open", quotes=quotes(), now=stamp("10:00"))
+    half["targets"]["leveraged"] = study["targets"]["leveraged"]
+    with pytest.raises(ValueError):
+        deltas_half(half, funds, window="open", quotes=quotes(), now=stamp("10:00"))
+
+
+def test_half_caps_filled_equity_at_bid_against_leverage_at_ask_and_sibling_drift():
+    funds = inventory()
+    plan = freeze_half(preview(), funds, first_session=DAY, now=stamp("09:30"))
+    q = quotes(**{"069500": {"bid": 70_000, "ask": 75_000}, "122630": {"bid": 65_000, "ask": 75_000}})
+
+    def additions():
+        rows = deltas_half(plan, funds, window="open", quotes=q, now=stamp("10:00"))
+        return [r["quantity"] for r in rows if r["symbol"] == "122630"]
+
+    assert not additions()
+    funds["leveraged"][0] = lot(775_000, {"069500": 3})
+    assert not additions()
+    funds["leveraged"][0] = lot(700_000, {"069500": 4})
+    assert additions() == [3]
+    funds["leveraged"][4] = lot(100_000, {"069500": 1, "122630": 2})
+    assert additions() == [2]
+    funds["leveraged"][0] = lot(550_000, {"069500": 4, "122630": 2})
+    assert not additions()
+    funds["leveraged"][4] = lot()
+    funds["leveraged"][3].update(reserved=5, available=999_995)
+    assert not additions()
+
+
+def test_half_keeps_remaining_plain_support_when_a_spread_opens_during_reduction():
+    funds = inventory()
+    funds["leveraged"][1] = lot(100_000, {"069500": 6, "122630": 6})
+    frozen = freeze_half(preview(broad=.6, day1=-.1), funds, first_session="2026-12-30", now=stamp("09:30"))
+    target = frozen["targets"]["leveraged"][0]
+    assert target["shares"][:2] == [4, 6]
+    q = quotes(**{"069500": {"bid": 80_000}, "122630": {"ask": 65_000}})
+    rows = deltas_half(frozen, funds, window="open", quotes=q, now=stamp("10:00"))
+    assert [(r["side"], r["symbol"], r["quantity"]) for r in rows if r["strategy"] == "leveraged"] == [
+        ("sell", "069500", 1)
+    ]
+
+
+def test_half_emergency_unwinds_held_leverage_first_even_when_already_over_cap():
+    funds = inventory()
+    funds["leveraged"][1] = lot(100_000, {"069500": 3, "122630": 10})
+    funds["leveraged"][4] = lot(100_000, {"069500": 2, "122630": 6})
+    frozen = freeze_half(
+        preview(broad=0, guard=True, emergency=True, leveraged_fraction=0, day1=-0.1),
+        funds, first_session="2026-12-30", now=stamp("09:30"),
+    )
+    rows = deltas_half(frozen, funds, window="open", quotes=quotes(), now=stamp("10:00"))
+    assert sorted((r["lot"], r["side"], r["symbol"], r["quantity"]) for r in rows if r["strategy"] == "leveraged") == [
+        (1, "sell", "122630", 10), (4, "sell", "122630", 6)
+    ]
+
+
+def test_half_rejects_duplicate_frozen_lot_before_it_can_allocate_twice():
+    funds = inventory()
+    frozen = freeze_half(preview(), funds, first_session=DAY, now=stamp("09:30"))
+    frozen["targets"]["leveraged"] *= 2
+    with pytest.raises(ValueError):
+        deltas_half(frozen, funds, window="open", quotes=quotes(), now=stamp("10:00"))
+
+
+def test_half_does_not_infer_a_policy_change_when_settled_holdings_have_no_fraction():
+    funds = inventory()
+    funds["leveraged"][1] = lot(100_000, {"069500": 4, "122630": 8, "114260": 1})
+    frozen = freeze_half(preview(), funds, first_session="2026-12-30", now=stamp("09:30"))
+    assert not frozen["targets"]["leveraged"]
+
+
+@pytest.mark.parametrize("fraction", [0, 0.75])
+def test_half_requires_its_policy_marker_even_for_a_defensive_signal(fraction):
+    funds = inventory()
+    frozen = freeze_half(preview(leveraged_fraction=fraction), funds, first_session=DAY, now=stamp("09:30"))
+    del frozen["leverage_cap"]
+    with pytest.raises(ValueError):
+        deltas_half(frozen, funds, window="open", quotes=quotes(), now=stamp("10:00"))
+    if fraction:
+        with pytest.raises(ValueError):
+            deltas(frozen, funds, window="open", quotes=quotes(), now=stamp("10:00"))

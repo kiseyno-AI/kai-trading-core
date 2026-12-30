@@ -60,3 +60,29 @@ in `flow_repairs` until that session settles. This preserves the sequence
 used for the morning preview. If recalculation disagrees, the preview
 still refuses that session. A repeat capture also verifies the saved
 result and its observation time. Preserve conflicting records for investigation.
+
+## Inventory-based allocation variants
+
+After verifying the preview, call `dual_rebalance.freeze_half` before the
+session open for the 50% allocation. Only a qualifying 75% research signal
+is resized. A zero signal stays zero. The ordinary book is unchanged.
+Keep this frozen plan with its `leverage_cap` of 0.5 and call `deltas_half`
+on current, segregated inventory. The original `freeze` and `deltas`
+pair remains the 75% research variant. Each pair validates its own target
+fractions, unique lot windows in chronological order and fresh two-sided
+quotes for all three ETFs. A missing allocation marker always invalidates
+a funded half-cap plan. The paper settlement job reads its own ledger
+and never consumes these inventory-based targets.
+
+For a 50% allocation, leveraged purchases at the ask require at least the
+same value of settled ordinary equity at the bid within the lot and across
+the five lots. Unfilled ordinary purchases supply no backing. Reservations
+in another lot defer leverage additions. When reducing risk, leveraged
+sales take priority. Retain enough ordinary shares to cover remaining
+leverage at current quotes. Price drift by itself never schedules a sale.
+
+Both variants return non-executable calculations. The caller must verify
+funding, eligibility and balances, reserve each change exactly once,
+reconcile fills and refresh inventory before requesting more changes.
+The offline fixture `tests.four_etf_lab.exercise(inventory, stage, half=True)`
+uses the same prices and signals as the study to replay the capped variant.

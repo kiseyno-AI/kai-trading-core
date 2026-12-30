@@ -8,6 +8,7 @@ from .guard_account import LOTS
 from .sessions import xkrx
 
 _SYMBOLS = ("069500", "122630", "114260")
+_HALF = 0.5
 
 
 def _local(stamp):
@@ -38,7 +39,7 @@ def _shares(values):
     return [values.get(symbol, 0) for symbol in _SYMBOLS]
 
 
-def _book(inventory, *, initial=False):
+def _book(inventory, *, initial=False, cap=dual_account.LEVERAGED_FRACTION):
     book = dual_account.accounts()
     if not isinstance(inventory, dict) or inventory.keys() != book.keys():
         raise ValueError("both segregated strategies required")
@@ -51,7 +52,7 @@ def _book(inventory, *, initial=False):
                 raise ValueError("invalid lot")
             cash, available, reserved = (row.get(key) for key in ("cash", "available", "reserved"))
             holdings, sales = _shares(row.get("holdings")), _shares(row.get("reserved_sales"))
-            prior = row.get("fraction", dual_account.LEVERAGED_FRACTION if holdings[1] else 0.0)
+            prior = row.get("fraction", cap if holdings[1] else 0.0)
             if (
                 any(type(v) is not int or v < 0 for v in (cash, available, reserved))
                 or cash != available + reserved
@@ -67,6 +68,15 @@ def _book(inventory, *, initial=False):
 
 def freeze(preview, inventory, *, first_session: str, now: datetime) -> dict:
     """Use a verified dual_targets.preview and the funded session, never the paper slot."""
+    return _freeze(preview, inventory, first_session, now, dual_account.LEVERAGED_FRACTION)
+
+
+def freeze_half(preview, inventory, *, first_session: str, now: datetime) -> dict:
+    """Size the funded 1:1 variant from the same verified research observation."""
+    return _freeze(preview, inventory, first_session, now, _HALF)
+
+
+def _freeze(preview, inventory, first_session, now, cap):
     day = preview.get("session")
     opening, _ = _bounds(day)
     _bounds(first_session)
@@ -91,14 +101,17 @@ def freeze(preview, inventory, *, first_session: str, now: datetime) -> dict:
         or not isinstance(signal, dict)
         or not {"broad", "guard", "day1", "leveraged_fraction", "emergency"} <= signal.keys()
         or type(signal["guard"]) is not bool
+        or type(signal["leveraged_fraction"]) not in (int, float)
         or signal["leveraged_fraction"] not in (0, dual_account.LEVERAGED_FRACTION)
         or (signal["guard"] and signal["leveraged_fraction"])
     ):
         raise ValueError("invalid ETF observation")
     slot = (len(xkrx().sessions_in_range(first_session, day)) - 1) % LOTS
-    book = _book(inventory, initial=first_session == day)
+    book = _book(inventory, initial=first_session == day, cap=cap)
+    if signal["leveraged_fraction"]:
+        signal = {**signal, "leveraged_fraction": cap}
     targets = dual_account.plan(book, slot, [prices[s] for s in _SYMBOLS], signal)
-    return {
+    frozen = {
         "session": day,
         "first_session": first_session,
         "signal_day": preview["signal_day"],
@@ -107,6 +120,9 @@ def freeze(preview, inventory, *, first_session: str, now: datetime) -> dict:
         "positions": {name: [lot[1:4] for lot in account["lots"]] for name, account in book.items()},
         "executable": False,
     }
+    if cap == _HALF:
+        frozen["leverage_cap"] = _HALF
+    return frozen
 
 
 def _check_window(session, window, quotes, now):
@@ -118,6 +134,8 @@ def _check_window(session, window, quotes, now):
         start, end = closing - timedelta(minutes=10), closing
     else:
         raise ValueError("invalid ETF window")
+    if not isinstance(quotes, dict) or not set(_SYMBOLS) <= quotes.keys():
+        raise ValueError("incomplete ETF quotes")
     if not start <= stamp < end:
         raise ValueError("outside ETF window")
     for symbol in _SYMBOLS:
@@ -136,7 +154,7 @@ def _check_window(session, window, quotes, now):
             raise ValueError("stale or invalid ETF quote")
 
 
-def _changes(lots, target, quotes, initial, pending):
+def _changes(lots, target, quotes, initial, pending, *, half):
     slot = target["slot"]
     held = lots[slot][1:4]
     goal = target["shares"]
@@ -146,17 +164,25 @@ def _changes(lots, target, quotes, initial, pending):
     if held[1] > goal[1]:
         # Do not remove the ordinary equity supporting an unfilled leverage sale.
         return [0, goal[1] - held[1], 0]
+    asks = [quotes[s]["ask"] for s in _SYMBOLS]
+    conservative = [quotes[_SYMBOLS[0]]["bid"], *asks[1:]]
     if any(q > n for q, n in zip(held, goal, strict=True)):
         # No estimated proceeds, even if the price would cover the next purchase.
-        return [min(n - q, 0) for q, n in zip(held, goal, strict=True)]
+        sales = [min(n - q, 0) for q, n in zip(held, goal, strict=True)]
+        if half and sales[0] and any(lot[2] for lot in lots):
+            # Do not sell the backing for retained leverage when the spread widens.
+            ratio = dual_account._ratio(_HALF)
+            support = ratio * conservative[0]
+            exposure = held[1] * asks[1] + dual_account._deficit(lots, slot, conservative, ratio)
+            required = (exposure + support - 1) // support
+            sales[0] = 0 if pending else min(0, max(sales[0], required - held[0]))
+        return sales
 
-    asks = [quotes[s]["ask"] for s in _SYMBOLS]
     if goal[1] > held[1]:
         if pending or goal[0] > held[0]:
             # An unfilled ordinary ETF buy cannot support a simultaneous leverage buy.
             goal = [goal[0], held[1], held[2]]
         else:
-            conservative = [quotes[_SYMBOLS[0]]["bid"], *asks[1:]]
             goal = dual_account._cap_purchase(lots, slot, goal, conservative, target["fraction"])
     probe = lots[slot].copy()
     dual_account.guard._trade(probe, goal, asks, sell_factor=dual_account._SELL)
@@ -169,8 +195,19 @@ def deltas(frozen, inventory, *, window: str, quotes: dict, now: datetime) -> li
     Re-read the ledger after fills. Closing auction limits can remain unfilled.
     Leave residual cash and units with their lot and never replay an elapsed window.
     """
+    return _deltas(frozen, inventory, window, quotes, now, dual_account.LEVERAGED_FRACTION)
+
+
+def deltas_half(frozen, inventory, *, window: str, quotes: dict, now: datetime) -> list[dict]:
+    """Use only a half-cap target and settled ledger. Reservations remain the caller's duty."""
+    return _deltas(frozen, inventory, window, quotes, now, _HALF)
+
+
+def _deltas(frozen, inventory, window, quotes, now, cap):
+    if frozen.get("leverage_cap", dual_account.LEVERAGED_FRACTION) != cap:
+        raise ValueError("wrong ETF allocation policy")
     _check_window(frozen["session"], window, quotes, now)
-    book = _book(inventory)
+    book = _book(inventory, cap=cap)
     if (
         frozen.get("executable") is not False
         or xkrx().previous_session(frozen["session"]).date().isoformat() != frozen["signal_day"]
@@ -181,11 +218,18 @@ def deltas(frozen, inventory, *, window: str, quotes: dict, now: datetime) -> li
     for name, targets in frozen["targets"].items():
         positions = frozen["positions"][name].copy()
         pending = any(row["reserved"] or any(row["reserved_sales"].values()) for row in inventory[name])
+        seen = set()
         for target in targets:
             slot = target["slot"]
             if type(slot) is not int or not 0 <= slot < LOTS:
                 raise ValueError("invalid frozen lot")
             dual_account._positions(name, target["shares"], target["fraction"])
+            if target["fraction"] not in (0, cap):
+                raise ValueError("wrong ETF target fraction")
+            when = target["when"]
+            if when not in ("open", "close") or (slot, when) in seen or (slot, "close") in seen:
+                raise ValueError("ambiguous ETF window")
+            seen.add((slot, when))
             if target["when"] != window:
                 if window == "close" and target["when"] == "open":
                     # An emergency conversion may precede a close rebalance of the same lot.
@@ -194,7 +238,9 @@ def deltas(frozen, inventory, *, window: str, quotes: dict, now: datetime) -> li
             snapshot = inventory[name][slot]
             if snapshot["reserved"] or any(snapshot["reserved_sales"].values()):
                 continue
-            changes = _changes(book[name]["lots"], target, quotes, positions[slot], pending)
+            changes = _changes(
+                book[name]["lots"], target, quotes, positions[slot], pending, half=cap == _HALF and name == "leveraged"
+            )
             for symbol, quantity in zip(_SYMBOLS, changes, strict=True):
                 if quantity:
                     rows.append(
