@@ -16,7 +16,8 @@ from app.krx_archive.sessions import xkrx
 from app.krx_archive.times import source_time
 from app.market.symbol_codes import KRX_SHORT_CODE_PATTERN
 
-_HALF = 240
+HISTORY_SESSIONS = 480
+_HALF = HISTORY_SESSIONS // 2
 _COST_BPS = max(50, ceil((1 - PaperCosts().multiplier()) * 10000))
 _HORIZONS = {'short': 3, 'signal': 20}
 
@@ -95,7 +96,7 @@ def _same_scale(previous, low, high):
 def _history(bars, symbol, cutoff, first, anchor, bid, ask):
     day = cutoff.date().isoformat()
     cal = xkrx()
-    dates = cal.sessions_in_range(cal.session_offset(day, -2 * _HALF), cal.previous_session(day))
+    dates = cal.sessions_in_range(cal.session_offset(day, -HISTORY_SESSIONS), cal.previous_session(day))
     previous = None
     for bar, expected in zip(bars, dates, strict=True):
         start, high, low, close = (bar[k + '_price'] for k in ('open', 'high', 'low', 'close'))
@@ -183,7 +184,7 @@ def build_stock_intent(*, watch: dict, review: dict, strategy: str, symbol: str,
         if not stop < bid < ask < target or 5 * reward < 9 * risk:
             return {**blocked, 'reason': 'invalidated_or_insufficient_reward'}
         samples = [_net_bps(bars[i:i + horizon], stop, target, ask, cost)
-                   for i in range(_HALF, 2 * _HALF, horizon)]
+                   for i in range(_HALF, HISTORY_SESSIONS, horizon)]
         expected = sum(samples) // len(samples)
         if expected <= 0:
             return {**blocked, 'reason': 'nonpositive_absolute_expectancy'}
@@ -251,7 +252,7 @@ def load_stock_bars(*, symbol: str, cutoff: datetime) -> list[dict]:
     opening = xkrx().session_open(str(day)).to_pydatetime()
     if not opening - timedelta(minutes=30) <= cutoff < opening:
         raise ValueError('expected frozen pre-open cutoff')
-    start = xkrx().session_offset(str(day), -2 * _HALF).date()
+    start = xkrx().session_offset(str(day), -HISTORY_SESSIONS).date()
     query = (
         select(Symbol.symbol, Bar.trade_date, Bar.captured_at, Bar.open_price, Bar.high_price,
                Bar.low_price, Bar.close_price, Bar.volume)

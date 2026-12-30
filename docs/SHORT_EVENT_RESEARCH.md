@@ -229,3 +229,32 @@ window, whichever comes first. The hypothetical exit is 11 minutes before the
 close on session 3 or 20 including entry. Existing five-session holdings are unchanged.
 The pure function does not reserve funds, manage exits, or track later amendments.
 For a complete synthetic input see `tests/test_event_intents.py::stock_case`.
+
+The field `expected_net_bps` is the whole-basis-point floor of that historical
+mean under an opening-price proxy. It does not estimate the actual five-minute
+fill or establish statistical significance. The database key is unique per
+symbol and session. Duplicate dates in supplied history block the candidate.
+
+## Morning handoff
+
+Consume `app.internal.stock_candidates.collect_stock_intents(root, snapshot=callback)`
+as an async iterator once when the current watch is sealed. Supply an async
+`callback(*, strategy, symbol)` returning fresh `book` and `limits` in the fixture
+format. Consume each result immediately. A blocked row includes the reason.
+This internal caller schedules no jobs, starts no models and sends no orders.
+On the January 4, 2027 session the KST wakeups are 09:18, 09:34, 09:48,
+09:53, 10:05, 10:06 and 10:09. The entry window ends at 10:15.
+
+The caller verifies saved evidence and loads history before checking
+[OpenDART disclosures](https://opendart.fss.or.kr/guide/detail.do?apiGrpCd=DS001&apiId=2019001).
+Use the official service and configured Core DART key. Query at most one
+complete page per eligible symbol per invocation, spaced at least one second
+apart. Include amendments from the previous trading date through today with
+`last_reprt_at=N`. Require the matching original, issuer, symbol and complete
+remarks. Corrections, withdrawals, conflicting material notices, incomplete
+responses and provider errors cannot grant clearance. Access or quota refusal
+stops subsequent upstream checks in that pass. Both lanes share the response.
+Expiry is also capped at three seconds from request start. This covers only
+reports visible on OpenDART at that instant. Repeat invocations do not share
+a cache, so the caller must deduplicate by watch digest. Later amendment
+monitoring and continuous stop checks remain independent requirements.

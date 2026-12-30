@@ -282,3 +282,16 @@ def test_negative_move_fade_has_price_invalidation_and_bounded_expiry():
     assert result['stop_price'] == 9900
     assert result['expires_at'] == '2027-01-04T10:15:00+09:00'
     assert result['close_exit_at'] == '2027-01-06T15:19:00+09:00'
+
+
+def test_visible_ask_depth_caps_quantity_below_remaining_budget():
+    case = stock_case('short')
+    case['book']['ask_size'] = 4
+    assert build_stock_intent(**case)['quantity'] == 4
+
+
+def test_ambiguous_later_session_and_down_gap_do_not_receive_target_credit():
+    case = stock_case('signal')
+    for i in range(240, 480, 20):
+        case['bars'][i + 1].update(low_price=9300, open_price=9400)
+    assert build_stock_intent(**case)['reason'] == 'nonpositive_absolute_expectancy'
