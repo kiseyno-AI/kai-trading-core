@@ -66,7 +66,7 @@ def parse_prices(day, index, fund, sector):
     return close, op, mark, _public_quote(day, sector)[2]
 
 
-def archived_prices(directory, day, *, benchmarks_only=False):
+def archived_etfs(directory, day):
     # The archive folder is named after the collection session, not the ETF session.
     following = xkrx().next_session(day.isoformat()).date()
     folder = directory / following.isoformat() / 'fsc-etf'
@@ -75,7 +75,14 @@ def archived_prices(directory, day, *, benchmarks_only=False):
     receipt = json.loads((folder / 'receipt.json').read_bytes())
     if receipt['source_day'] != day.isoformat():
         raise ValueError('wrong FSC receipt')
-    rows = json.loads((folder / 'rows.json').read_bytes())
+    return receipt, json.loads((folder / 'rows.json').read_bytes())
+
+
+def archived_prices(directory, day, *, benchmarks_only=False):
+    archive = archived_etfs(directory, day)
+    if archive is None:
+        return None
+    _, rows = archive
 
     def find(code):
         return _one([r for r in rows if r['basDt'] == day.strftime('%Y%m%d') and r['srtnCd'] == code])

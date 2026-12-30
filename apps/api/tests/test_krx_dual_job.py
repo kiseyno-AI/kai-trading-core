@@ -181,7 +181,7 @@ def test_only_gap_before_latest_is_healed_without_rewriting_frozen_order(env, mo
     assert repaired["flows"][-2]["date"] == "2026-12-23"
     monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 29, 23, tzinfo=KST))
     row = {"date": "2026-12-29", "stock_open": 81000, "stock_close": 81495, "bond_open": 61500, "bond_close": 61580}
-    assert job._marks(env["root"], path, repaired, row) is None
+    assert job._marks(env["root"], path, repaired, row, env["upstream"].parent / "daily") is None
     settled = json.loads(path.read_bytes())
     assert "flow_repairs" not in settled
     assert settled["flows"][-2]["date"] == "2026-12-24"
@@ -287,3 +287,81 @@ def test_unchanged_upstream_cannot_hide_an_overdue_close(env, monkeypatch):
         monkeypatch.setattr(job, "now", lambda d=day, h=hour: datetime(2026, 12, d, h, tzinfo=KST))
         assert job.run(**env) == expected
         assert path.read_bytes() == frozen
+
+
+@pytest.fixture
+def delayed_close(env, monkeypatch):
+    from app.krx_archive.daily_fsc import OPERATIONS
+
+    assert job.run(**env) == "planned"
+    next_close(env, monkeypatch)
+    assert job.run(**env) == "planned"
+    upstream = env["upstream"] / "ledger.json"
+    source = json.loads(upstream.read_bytes())
+    for day in ("2026-12-29", "2026-12-30"):
+        source["observations"].append(dict(source["observations"][-1], date=day))
+        source["stocks"].append({})
+    source.update(last="2026-12-30", pending={
+        "day": "2027-01-04", "signal_day": "2026-12-30", "captured": "2026-12-30T22:05:00+09:00",
+    })
+    save(upstream, source)
+    monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 30, 23, tzinfo=KST))
+    folder = upstream.parent.parent / "daily/2026-12-30/fsc-etf"
+    folder.mkdir(parents=True)
+    save(folder / "receipt.json", {
+        "operation": OPERATIONS["etf"], "session": "2026-12-30", "source_day": "2026-12-29",
+        "observed_at": "2026-12-30T22:00:00+09:00", "rows": 1,
+    })
+    save(folder / "rows.json", [{
+        "isinCd": "KR7122630007", "srtnCd": "122630", "basDt": "20261229", "mkp": "30000",
+        "hipr": "31500", "lopr": "29500", "clpr": "31000", "vs": "1000", "fltRt": "3.33",
+        "trqu": "200", "trPrc": "6200000", "nav": "31005",
+    }])
+    return folder
+
+
+def test_dated_archive_recovers_frozen_session_and_skips_missed_plan(env, delayed_close, monkeypatch):
+    usage = env["root"] / "price-attempts.json"
+    exhausted = {"day": "2026-12-30", "count": 4, "at": "2026-12-30T04:10:00+09:00"}
+    save(usage, exhausted)
+    path = env["root"] / "ledger.json"
+    frozen = json.loads(path.read_bytes())["pending"]
+    assert job.run(**env) == "marked"
+    record = json.loads(path.read_bytes())["records"][-1]
+    assert record["day"] == "2026-12-29" and record["pending"] == frozen
+    assert record["fund_source"] == "fsc"
+    assert (record["opens"][1], record["closes"][1]) == (30000, 31000)
+    assert job.run(**env) == "price_backoff"
+    assert json.loads(usage.read_bytes()) == exhausted
+    monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 31, 2, tzinfo=KST))
+    assert job.run(**env) == "waiting_flow"
+    monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 31, 22, tzinfo=KST))
+    assert job.run(**env) == "planned"
+    book = json.loads(path.read_bytes())
+    assert [r["day"] for r in book["records"]] == ["2026-12-28", "2026-12-29", "2026-12-30"]
+    assert book["records"][-1]["pending"] is None
+    assert book["records"][-1]["fund_source"] == "naver"
+    assert book["pending"]["day"] == "2027-01-04"
+    assert json.loads(usage.read_bytes())["count"] == 1
+
+
+@pytest.mark.parametrize("key,value", [
+    ("source_day", "2026-12-28"), ("session", "2026-12-29"), ("observed_at", "2026-12-31T01:00:00+09:00"),
+    ("operation", "other"), ("rows", 2), ("basDt", "20261228"), ("isinCd", "KR7069500007"),
+    ("srtnCd", "069500"), ("trqu", "0"), ("fltRt", "-3.33"), ("duplicate", True),
+])
+def test_conflicting_archive_defers_mark_without_spending_public_budget(env, delayed_close, key, value):
+    receipt = json.loads((delayed_close / "receipt.json").read_bytes())
+    rows = json.loads((delayed_close / "rows.json").read_bytes())
+    if key == "duplicate":
+        rows *= 2
+        receipt["rows"] = 2
+    elif key in receipt:
+        receipt[key] = value
+    else:
+        rows[0][key] = value
+    save(delayed_close / "receipt.json", receipt)
+    save(delayed_close / "rows.json", rows)
+    before = {path: path.read_bytes() for path in env["root"].glob("*.json")}
+    assert job.run(**env) == "waiting_fsc_price"
+    assert all(path.read_bytes() == data for path, data in before.items())
