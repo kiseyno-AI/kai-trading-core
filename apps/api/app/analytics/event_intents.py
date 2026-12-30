@@ -238,10 +238,11 @@ def load_stock_evidence(root: Path, *, strategy: str, symbol: str, now: datetime
     return watch, review
 
 
-def load_stock_bars(*, symbol: str, cutoff: datetime) -> list[dict]:
+def load_stock_bars(*, symbol: str, cutoff: datetime, root: Path | None = None) -> list[dict]:
     """Read a single equity as of the pre-open cutoff. A superseded row may leave a gap."""
     from sqlalchemy import select, text
 
+    from app.analytics.event_history import confirmed_bars
     from app.db import IsolatedSessionLocal
     from app.db_models import DailyPriceBar as Bar
     from app.db_models import Symbol
@@ -254,7 +255,7 @@ def load_stock_bars(*, symbol: str, cutoff: datetime) -> list[dict]:
         raise ValueError('expected frozen pre-open cutoff')
     start = xkrx().session_offset(str(day), -HISTORY_SESSIONS).date()
     query = (
-        select(Symbol.symbol, Bar.trade_date, Bar.captured_at, Bar.open_price, Bar.high_price,
+        select(Symbol.symbol, Symbol.market, Symbol.standard_code, Bar.source, Bar.trade_date, Bar.captured_at, Bar.open_price, Bar.high_price,
                Bar.low_price, Bar.close_price, Bar.volume)
         .join(Bar, Bar.symbol_id == Symbol.id)
         .where(Symbol.symbol == symbol, Symbol.instrument_type == 'equity', Symbol.market.in_(('KOSPI', 'KOSDAQ')),
@@ -268,5 +269,4 @@ def load_stock_bars(*, symbol: str, cutoff: datetime) -> list[dict]:
         if db.scalar(text('SHOW transaction_read_only')) != 'on':
             raise ValueError('read-only access required')
         rows = db.execute(query).mappings().all()
-    return [{**r, 'trade_date': r['trade_date'].isoformat(), 'captured_at': r['captured_at'].isoformat()}
-            for r in rows]
+    return confirmed_bars(rows, symbol, cutoff, root, start=start)

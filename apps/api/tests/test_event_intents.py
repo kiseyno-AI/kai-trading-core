@@ -39,7 +39,7 @@ def stock_case(strategy):
             'book_at': (opening + timedelta(seconds=298)).isoformat(),
         },
     }
-    watch = {
+    watch: dict = {
         'session': session, 'advisory_only': True, 'panel_digest': review['frozen_digest'],
         'completed_at': (opening + timedelta(minutes=7)).isoformat(), 'short': [], 'signal': [],
     }
@@ -223,7 +223,11 @@ def test_replay_sealed_observation_and_reject_tampered_review(tmp_path, monkeypa
 
     monkeypatch.setattr(short_events, 'execute_observed', stub)
     assert event_monitor.run(tmp_path)['status'] == 'observed'
-    monkeypatch.setattr(short_events, 'execute_observed', lambda *a, **kw: pytest.fail('model replay'))
+
+    def unexpected_replay(*args, **kwargs):
+        raise AssertionError('model replay')
+
+    monkeypatch.setattr(short_events, 'execute_observed', unexpected_replay)
     root = tmp_path / 'event-monitor'
     case['watch'], case['review'] = load_stock_evidence(root, strategy='short', symbol=code, now=now)
     assert build_stock_intent(**case)['status'] == 'candidate'
@@ -246,7 +250,7 @@ def test_store_reads_only_prior_equity_bars_in_isolated_read_only_transaction(mo
     monkeypatch.setattr(db, 'IsolatedSessionLocal', lambda: session)
     reader = session.__enter__.return_value
     reader.scalar.return_value = 'on'
-    rows = [{**bar, 'trade_date': date.fromisoformat(bar['trade_date']),
+    rows = [{**bar, 'source': 'pykrx', 'market': 'KOSPI', 'trade_date': date.fromisoformat(bar['trade_date']),
              'captured_at': datetime.fromisoformat(bar['captured_at'])} for bar in case['bars']]
     rows[0]['captured_at'] = cutoff - timedelta(seconds=1)  # late correction visible by the cutoff
     reader.execute.return_value.mappings.return_value.all.return_value = rows
@@ -295,3 +299,157 @@ def test_ambiguous_later_session_and_down_gap_do_not_receive_target_credit():
     for i in range(240, 480, 20):
         case['bars'][i + 1].update(low_price=9300, open_price=9400)
     assert build_stock_intent(**case)['reason'] == 'nonpositive_absolute_expectancy'
+
+
+@pytest.mark.parametrize('bad', ['none', 'late', 'price', 'wrong_market', 'tamper', 'unverified', 'zero', 'normal'])
+def test_historical_recheck_only_uses_verified_krx_session_data(monkeypatch, tmp_path, bad):
+    import hashlib
+    import json
+    from datetime import date
+    from unittest.mock import MagicMock
+
+    from app import db
+    from app.analytics.event_intents import load_stock_bars
+
+    case = stock_case('signal')
+    cutoff = datetime.fromisoformat(case['review']['cutoff'])
+    session = MagicMock()
+    monkeypatch.setattr(db, 'IsolatedSessionLocal', lambda: session)
+    reader = session.__enter__.return_value
+    reader.scalar.return_value = 'on'
+    rows: list[dict] = [{**bar, 'source': 'pykrx', 'market': 'KOSPI', 'trade_date': date.fromisoformat(bar['trade_date']),
+             'captured_at': datetime.fromisoformat(bar['captured_at'])} for bar in case['bars']]
+    target = rows[400]
+    day = str(target['trade_date'])
+    if bad != 'normal':
+        target.update(source='daily_price_bars_carry_forward', captured_at=target['captured_at'] - timedelta(hours=8))
+    reader.execute.return_value.mappings.return_value.all.return_value = rows
+    at = cutoff + timedelta(minutes=1) if bad == 'late' else cutoff - timedelta(days=2)
+    market = 'KOSDAQ' if bad == 'wrong_market' else 'KOSPI'
+    record = [market, 10000, 11000, 9950, 9900 if bad == 'price' else 10000, 0 if bad == 'zero' else 50001]
+    body = json.dumps({'version': 1, 'verified_at': at.isoformat(), 'sources': 'a' * 64,
+                       'bars': {case['symbol']: {day: record}}}).encode()
+    if bad != 'unverified':
+        data = tmp_path / 'verified-history.json'
+        pin = tmp_path / 'verified-history.sha256'
+        data.write_bytes(body)
+        pin.write_text(hashlib.sha256(body).hexdigest() if bad != 'tamper' else 'b' * 64)
+        data.chmod(0o600)
+        pin.chmod(0o600)
+    if bad not in ('none', 'normal'):
+        with pytest.raises(ValueError):
+            load_stock_bars(symbol=case['symbol'], cutoff=cutoff, root=tmp_path)
+        return
+    case['bars'] = load_stock_bars(symbol=case['symbol'], cutoff=cutoff, root=tmp_path)
+    restored = case['bars'][400]
+    assert restored['volume'] == (50000 if bad == 'normal' else 50001)
+    if bad == 'none':
+        assert restored['captured_at'] == at.isoformat()
+        assert restored['original_captured_at'] == target['captured_at'].isoformat()
+        assert restored['source'] == 'verified_krx_archive'
+    assert build_stock_intent(**case)['status'] == 'candidate'
+
+
+def test_local_history_compiler_matches_an_entire_official_row_and_a_pinned_peer(tmp_path, monkeypatch):
+    import hashlib
+    import sqlite3
+    from contextlib import closing
+
+    from app.analytics.event_history import _archive
+    from app.internal.stock_history import prepare
+    from app.krx_archive import access
+
+    day = '2026-08-18'
+    scope = tmp_path / 'scope.csv'
+    scope.write_text(f'{day},KOSPI,005930\n{day},KOSPI,000660\n')
+    peer = tmp_path / 'bars.db'
+    with closing(sqlite3.connect(peer)) as db, db:
+        db.execute('CREATE TABLE prices(day,series,market,symbol,open,high,low,close,volume,usable)')
+        for code in ('005930', '000660'):
+            db.execute("INSERT INTO prices VALUES(?,'stock','KOSPI',?,100,110,90,105,500,1)", (day, code))
+    checksum = hashlib.sha256(peer.read_bytes()).hexdigest()
+    frame = tmp_path / '20260818_KOSPI.csv'
+    header = 'code,시가,고가,저가,종가,거래량,거래대금\n'
+    frame.write_text(header + '005930,100,110,90,105,500,50000\n000660,100,110,90,105,501,50000\n')
+    with pytest.raises(ValueError, match='digest'):
+        prepare(scope, tmp_path, peer, '0' * 64, tmp_path)
+    monkeypatch.setattr(access, 'now', lambda: datetime.fromisoformat('2026-08-18T09:00:00+09:00'))
+    with pytest.raises(ValueError, match='incomplete session'):
+        prepare(scope, tmp_path, peer, checksum, tmp_path)
+    monkeypatch.setattr(access, 'now', lambda: datetime.fromisoformat('2026-08-19T09:00:00+09:00'))
+    assert prepare(scope, tmp_path, peer, checksum, tmp_path) == 1
+    assert _archive(tmp_path)[0]['bars'] == {'005930': {day: ['KOSPI', 100, 110, 90, 105, 500]}}
+    with pytest.raises(FileExistsError):
+        prepare(scope, tmp_path, peer, checksum, tmp_path)
+    frame.write_text(frame.read_text() + '005930,100,110,90,105,500,50000\n')
+    with pytest.raises(ValueError, match='duplicate'):
+        prepare(scope, tmp_path, peer, checksum, tmp_path)
+
+
+@pytest.mark.parametrize('kind', ['rotated', 'zero_open', 'zero_volume', 'null_volume', 'other_prices', 'other_source'])
+def test_only_internally_impossible_known_bar_shapes_can_use_a_different_reference(monkeypatch, kind):
+    from app.analytics import event_history
+
+    day = '2026-07-23'
+    evidence = {'verified_at': '2026-12-30T12:00:00+09:00',
+                'bars': {'005380': {day: ['KOSPI', 419500, 433000, 416500, 432000, 717603]}}}
+    monkeypatch.setattr(event_history, '_archive', lambda root: (evidence, 'b' * 64))
+    row: dict = {'symbol': '005380', 'market': 'KOSPI', 'trade_date': datetime.fromisoformat(day).date(),
+               'captured_at': datetime.fromisoformat('2026-07-24T03:07:31+09:00'), 'source': 'pykrx',
+               'open_price': 433000, 'high_price': 416500, 'low_price': 432000, 'close_price': 419500, 'volume': 717600}
+    if kind == 'zero_open':
+        row.update(open_price=0, high_price=432000, low_price=432000, close_price=432000)
+    if kind == 'other_prices':
+        row.update(low_price=430000)
+    if kind == 'other_source':
+        row.update(source='kis')
+    if kind in ('zero_volume', 'null_volume'):
+        row.update(volume=0 if kind == 'zero_volume' else None)
+    args = ([row], '005380', datetime.fromisoformat('2027-01-04T09:48:00+09:00'), None)
+    if kind not in ('rotated', 'zero_open'):
+        with pytest.raises(ValueError):
+            event_history.confirmed_bars(*args)
+        return
+    result, = event_history.confirmed_bars(*args)
+    assert result['open_price'] == 419500 and result['close_price'] == 432000
+    assert result['original_volume'] == 717600 and result['volume'] == 717603
+    assert result['original_prices'][0] == row['open_price']
+
+
+def test_stock_prefix_requires_continuity_market_and_same_security(tmp_path, monkeypatch):
+    import hashlib
+    import sqlite3
+    from contextlib import closing
+    from datetime import date
+
+    from app.analytics.event_history import confirmed_bars
+    from app.internal.stock_history import prepare
+    from app.krx_archive import access
+
+    monkeypatch.setattr(access, 'now', lambda: datetime.fromisoformat('2026-12-30T09:00:00+09:00'))
+    day = '2025-07-31'
+    scope = tmp_path / 'scope.csv'
+    scope.write_text(f'{day},KOSPI,005930\n')
+    peer = tmp_path / 'bars.db'
+    prefix = tmp_path / 'prefix.db'
+    isin = 'KR7005930003'
+    with closing(sqlite3.connect(peer)) as db, db:
+        db.execute('CREATE TABLE prices(day,series,market,symbol,open,high,low,close,volume,usable)')
+        db.execute("INSERT INTO prices VALUES(?,'stock','KOSPI','005930',100,110,90,105,500,1)", (day,))
+    with closing(sqlite3.connect(prefix)) as db, db:
+        db.execute('CREATE TABLE prefix_bars(day,symbol,open,high,low,close,volume,isin,usable,source,matching_sessions,captured_at)')
+        db.execute("INSERT INTO prefix_bars VALUES(?,'005930',100,110,90,105,500,?,1,'pykrx',170,?)",
+                   (day, isin, '2026-04-05T12:00:00+09:00'))
+    assert prepare(scope, tmp_path, peer, hashlib.sha256(peer.read_bytes()).hexdigest(), tmp_path,
+                   prefix=prefix, prefix_checksum=hashlib.sha256(prefix.read_bytes()).hexdigest()) == 1
+    row = {'symbol': '005930', 'standard_code': isin, 'market': 'KOSPI', 'trade_date': date(2025, 8, 1),
+               'captured_at': datetime.fromisoformat('2026-04-05T04:00:00+09:00'), 'source': 'kis',
+               'open_price': 106, 'high_price': 112, 'low_price': 100, 'close_price': 110, 'volume': 800}
+    cutoff = datetime.fromisoformat('2030-01-01T09:48:00+09:00')
+    args = ([row], row['symbol'], cutoff, tmp_path)
+    assert [r['trade_date'] for r in confirmed_bars(*args, start=date.fromisoformat(day))] == [day, '2025-08-01']
+    with pytest.raises(ValueError, match='prefix'):
+        confirmed_bars(*args, start=date(2025, 7, 30))
+    row['standard_code'] = 'KR7000660001'
+    with pytest.raises(ValueError, match='identity'):
+        confirmed_bars(*args, start=date.fromisoformat(day))
