@@ -3,14 +3,43 @@
 import hashlib
 import json
 from datetime import date, datetime, time
+from pathlib import Path
 
 import httpx
 from sqlalchemy import select
 
 from . import forward_prices, guard_features
 from .access import KST, now
+from .daily_fsc import OPERATIONS, validate_and_enrich_etf
+from .sessions import xkrx
 
 FUTURES_URL = "https://raw.githubusercontent.com/Jaey27/kr-flow-dashboard/main/data/flows.json"
+_FUND_ISIN = "KR7122630007"
+
+
+def archived_fund(directory: Path, day: date, as_of: datetime) -> tuple[float, float] | None:
+    archive = forward_prices.archived_etfs(directory, day)
+    if archive is None:
+        return None
+    receipt, rows = archive
+    session = xkrx().next_session(day.isoformat()).date()
+    observed = datetime.fromisoformat(receipt["observed_at"])
+    if (
+        receipt["operation"] != OPERATIONS["etf"] or receipt["session"] != session.isoformat()
+        or not datetime.combine(session, time.min, KST) <= observed <= as_of
+        or not isinstance(rows, list) or not rows or type(receipt["rows"]) is not int or receipt["rows"] != len(rows)
+    ):
+        raise ValueError("invalid ETF archive receipt")
+    matches = [r for r in rows if r["srtnCd"] == "122630" or r["isinCd"] == _FUND_ISIN]
+    if not matches:
+        return None
+    row = forward_prices._one(matches)
+    if (
+        row["basDt"] != day.strftime("%Y%m%d") or row["isinCd"] != _FUND_ISIN
+        or not validate_and_enrich_etf(row)
+    ):
+        raise ValueError("invalid archived leverage ETF quote")
+    return float(row["mkp"]), float(row["clpr"])
 
 
 def read_fund(day: date) -> tuple[float, float]:

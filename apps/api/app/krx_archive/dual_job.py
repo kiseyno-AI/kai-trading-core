@@ -41,16 +41,25 @@ def _opening(key):
     return datetime.combine(_next(key), time(8), KST)
 
 
-def _marks(root, path, book, row):
-    from .dual_prices import read_fund
+def _marks(root, path, book, row, archive):
+    from .dual_prices import archived_fund, read_fund
 
-    if not _reserve(root / "price-attempts.json", now()):
-        return "price_backoff"
     day = row["date"]
+    session = date.fromisoformat(day)
     try:
-        op, close = read_fund(date.fromisoformat(day))
-    except (ValueError, httpx.HTTPError):
-        return "waiting_price"
+        prices = archived_fund(archive, session, now())
+    except (OSError, LookupError, ValueError, TypeError, OverflowError, RecursionError):
+        return "waiting_fsc_price"
+    source = "fsc"
+    if prices is None:
+        if not _reserve(root / "price-attempts.json", now()):
+            return "price_backoff"
+        source = "naver"
+        try:
+            prices = read_fund(session)
+        except (ValueError, httpx.HTTPError):
+            return "waiting_price"
+    op, close = prices
     pending = book["pending"]
     if pending and (
         pending["day"] != day or pending["signal_day"] != book["last"]
@@ -60,7 +69,9 @@ def _marks(root, path, book, row):
     opens = [row["stock_open"], op, row["bond_open"]]
     closes = [row["stock_close"], close, row["bond_close"]]
     marks = settle(book["accounts"], pending["orders"] if pending else None, opens, closes)
-    book["records"].append(dict(day=day, pending=pending, marks=marks, opens=opens, closes=closes))
+    book["records"].append({
+        "day": day, "pending": pending, "marks": marks, "opens": opens, "closes": closes, "fund_source": source,
+    })
     if not pending:
         # Never carry a pre-gap bullish latch across a missed session.
         book["state"].update(latch=False, blocked=True)
@@ -184,7 +195,7 @@ def run(root: Path, upstream: Path, live: Path, seed_sha: str) -> str:
             rows = [x for x in source["observations"] if x["date"] == key]
             if len(rows) != 1:
                 return "ambiguous_observations" if rows else "waiting_observations"
-            status = _marks(root, path, book, rows[0])
+            status = _marks(root, path, book, rows[0], upstream.parent / "daily")
             if status or book["last"] < source["last"]:
                 return status or "marked"
         if now() >= _opening(book["last"]):

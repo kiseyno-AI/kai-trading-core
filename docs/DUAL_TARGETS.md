@@ -61,6 +61,17 @@ used for the morning preview. If recalculation disagrees, the preview
 still refuses that session. A repeat capture also verifies the saved
 result and its observation time. Preserve conflicting records for investigation.
 
+For delayed paper marks, `dual_job` checks the sibling `daily` archive
+beside the observation directory before requesting 122630. The folder
+date is the following XKRX session. The FSC receipt must identify the
+original price date, collection session, ETF operation, row count and
+observation time. A conflicting receipt or quote produces
+`waiting_fsc_price` without changing the ledger or public budget.
+If the receipt or fund is absent, the existing public quote limit applies
+(four attempts per Seoul date, at least 30 minutes apart). Each new
+record identifies its 122630 source in `fund_source`. Recovery marks one
+session per invocation and leaves missed plans unfilled.
+
 ## Inventory-based allocation variants
 
 After verifying the preview, call `dual_rebalance.freeze_half` before the
