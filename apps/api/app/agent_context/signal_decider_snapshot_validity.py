@@ -3,8 +3,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import date, datetime, timezone
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 from app.market.session import krx_regular_window, next_krx_trading_date
+
+# Also consumed by the lazy pre-open continuation check.
+KRX_TIME_ZONE = ZoneInfo("Asia/Seoul")
 
 
 def _snapshot_value(snapshot: Any, field: str) -> Any:
