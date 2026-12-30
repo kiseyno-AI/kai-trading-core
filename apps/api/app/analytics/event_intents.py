@@ -255,7 +255,7 @@ def load_stock_bars(*, symbol: str, cutoff: datetime, root: Path | None = None) 
         raise ValueError('expected frozen pre-open cutoff')
     start = xkrx().session_offset(str(day), -HISTORY_SESSIONS).date()
     query = (
-        select(Symbol.symbol, Symbol.market, Bar.source, Bar.trade_date, Bar.captured_at, Bar.open_price, Bar.high_price,
+        select(Symbol.symbol, Symbol.market, Symbol.standard_code, Bar.source, Bar.trade_date, Bar.captured_at, Bar.open_price, Bar.high_price,
                Bar.low_price, Bar.close_price, Bar.volume)
         .join(Bar, Bar.symbol_id == Symbol.id)
         .where(Symbol.symbol == symbol, Symbol.instrument_type == 'equity', Symbol.market.in_(('KOSPI', 'KOSDAQ')),
@@ -269,4 +269,4 @@ def load_stock_bars(*, symbol: str, cutoff: datetime, root: Path | None = None) 
         if db.scalar(text('SHOW transaction_read_only')) != 'on':
             raise ValueError('read-only access required')
         rows = db.execute(query).mappings().all()
-    return confirmed_bars(rows, symbol, cutoff, root)
+    return confirmed_bars(rows, symbol, cutoff, root, start=start)

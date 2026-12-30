@@ -317,7 +317,11 @@ holding periods and risk checks remain in force. A premature capture, carry
 forward, valuation quote or fund-derived bar cannot supply final OHLCV on its
 own. A trusted regular-session frame and a separately retained equity archive
 must agree on all five numbers. The existing equity row must also match market,
-symbol, date and all four prices and have positive volume. The KRX reference
+symbol and date, have positive volume, and normally match all four prices.
+Two exceptions apply only to impossible PyKRX rows. A shifted H/L/C/O row
+must match O/H/L/C after reversing the rotation. A zero open with H=L=C
+must match the confirmed close. Record the original price tuple and volume
+with the new evidence, including any volume difference. The KRX reference
 supplies the entire row, including its session volume. The evidence timestamp
 is the new verification time. Earlier watch cutoffs cannot use it. The caller
 retains the original source and timestamp in the history digest.
@@ -331,6 +335,13 @@ SQLite archive, its approved SHA-256, and an empty owner-only staging directory.
 python -B -m app.internal.stock_history --scope "$KEYS" --official "$FRAMES" \
   --peer "$PEER" --checksum "$PEER_SHA256" --output "$STAGING"
 ```
+
+An optional --prefix and --prefix-checksum pair supplies the sealed
+prefix_bars archive. Include the exact earlier dates in the scope CSV.
+Only PyKRX rows with at least 30 matching overlapping sessions, a separately
+matching peer OHLCV, and the current market and ISIN are eligible. This
+can restore a continuous leading interval. It cannot fill an internal gap,
+skip a halt, or invent the most recent bar.
 
 Review the coverage and digest before installing verified-history.json and
 verified-history.sha256 together in the private event-monitor directory.
