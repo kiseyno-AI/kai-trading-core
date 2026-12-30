@@ -64,6 +64,10 @@ def _marks(root, path, book, row):
     if not pending:
         # Never carry a pre-gap bullish latch across a missed session.
         book["state"].update(latch=False, blocked=True)
+    repairs = book.pop("flow_repairs", [])
+    if repairs:
+        # Release the historical observations only after the frozen session settles.
+        book["flows"] = sorted(book["flows"] + repairs, key=lambda f: f["date"])[-83:]
     book.update(last=day, pending=None, fund=[op, close])
     write_checkpoint(path, book)
     return None
@@ -79,7 +83,7 @@ def _refresh(root, path, book, source, cutoff):
     session = date.fromisoformat(book["last"])
     if stamp.hour == 2:
         # Heal a missing historical input only for subsequent, unfrozen signals.
-        present = {row["date"] for row in book["flows"]}
+        present = {row["date"] for row in book["flows"] + book.get("flow_repairs", [])}
         days = xkrx().sessions_in_range(book["flows"][0]["date"], book["last"])
         window = min(len(days), len(source["stocks"]))
         missing = [i for i in range(-window, -1) if days[i].date().isoformat() not in present]
@@ -97,7 +101,11 @@ def _refresh(root, path, book, source, cutoff):
         return
     if row["date"] != session.isoformat():
         raise ValueError("wrong flow day")
-    book["flows"] = sorted(book["flows"] + [row], key=lambda f: f["date"])[-83:]
+    if book.get("pending"):
+        # The morning preview verifies the entire sequence used to freeze this signal.
+        book.setdefault("flow_repairs", []).append(row)
+    else:
+        book["flows"] = sorted(book["flows"] + [row], key=lambda f: f["date"])[-83:]
     write_checkpoint(path, book)
 
 
@@ -161,7 +169,10 @@ def run(root: Path, upstream: Path, live: Path, seed_sha: str) -> str:
         ):
             raise ValueError("incompatible paper ledger")
         if book["last"] == source["last"] and book["pending"]:
-            if now().hour == 2 and idle_snapshot(live) is not None:
+            stamp = now()
+            if stamp >= datetime.combine(_next(book["last"]), time(19), KST):
+                return "waiting_upstream"
+            if stamp.hour == 2 and idle_snapshot(live) is not None:
                 _refresh(root, path, book, source, _opening(book["last"]))
             return "current"
         if book["last"] < source["last"]:

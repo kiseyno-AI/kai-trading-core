@@ -53,7 +53,10 @@ KST cutoff and before the exchange open. An invocation after open never creates
 a file. Each record answers what an empty pair would target on that date.
 Never accumulate these first-lot scenarios or treat them as an order ledger.
 
-Later repairs to a historical flow can change a previously frozen decision.
-If recalculation disagrees, the preview refuses that session. A repeat
-capture also verifies the saved result and its observation time. Preserve
-conflicting records for investigation.
+When the upstream ledger is still behind at 19:00 KST on the pending
+session, `dual_job` reports `waiting_upstream` and preserves the existing
+plan. Historical flow repairs observed at 02:00 after a plan freezes stay
+in `flow_repairs` until that session settles. This preserves the sequence
+used for the morning preview. If recalculation disagrees, the preview
+still refuses that session. A repeat capture also verifies the saved
+result and its observation time. Preserve conflicting records for investigation.

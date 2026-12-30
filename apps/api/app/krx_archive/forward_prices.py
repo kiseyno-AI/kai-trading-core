@@ -51,17 +51,22 @@ def _public_quote(day, rows):
     return values
 
 
-def parse_prices(day, index, fund, sector):
+def _index_close(day, index):
     source = csv.DictReader(io.StringIO(index.lstrip('\ufeff')))
     row = _one([r for r in source if r['Date'] == day.isoformat()])
     close = float(row['Close'])
     if not (math.isfinite(close) and 0 < float(row['Low']) <= close <= float(row['High'])):
         raise ValueError('invalid KOSPI 200 price')
+    return close
+
+
+def parse_prices(day, index, fund, sector):
+    close = _index_close(day, index)
     op, mark, _ = _public_quote(day, fund)
     return close, op, mark, _public_quote(day, sector)[2]
 
 
-def archived_prices(directory, day):
+def archived_prices(directory, day, *, benchmarks_only=False):
     # The archive folder is named after the collection session, not the ETF session.
     following = xkrx().next_session(day.isoformat()).date()
     folder = directory / following.isoformat() / 'fsc-etf'
@@ -80,10 +85,11 @@ def archived_prices(directory, day):
 
     fund = find('069500')
     price = float(fund['bssIdxClpr'])
-    if fund['bssIdxIdxNm'].replace(' ', '') != '코스피200' or not (0 < price < math.inf):
+    name = fund['bssIdxIdxNm']
+    if not isinstance(name, str) or name.replace(' ', '') != '코스피200' or not (0 < price < math.inf):
         raise ValueError('unexpected underlying')
     op, mark, _ = quote(fund)
-    return price, op, mark, quote(find('091160'))[2]
+    return price, op, mark, None if benchmarks_only else quote(find('091160'))[2]
 
 
 def _read(client, url):
@@ -106,10 +112,29 @@ def cd_prices(day: date):
         return _public_quote(day, _fund(client, '357870'))[:2]
 
 
-def public_prices(day: date):
+class BenchmarkPriceError(ValueError):
+    """Journal only the failed instrument and exception type."""
+
+    def __init__(self, instrument, cause):
+        self.status = f'waiting_{instrument}_{type(cause).__name__}'
+        super().__init__(self.status)
+
+
+def public_prices(day: date, *, benchmarks_only=False):
     with httpx.Client(timeout=8, trust_env=False, follow_redirects=False) as client:
-        index = _read(client, 'https://raw.githubusercontent.com/FinanceData/fdr_krx_data_cache/master/'
-                              f'data/index/year_ks200/{day.year}.csv')
+        stage = 'ks200'
+        try:
+            index = _read(client, 'https://raw.githubusercontent.com/FinanceData/fdr_krx_data_cache/master/'
+                                  f'data/index/year_ks200/{day.year}.csv')
+            if benchmarks_only:
+                close = _index_close(day, index)
+                stage = '069500'
+                op, mark, _ = _public_quote(day, _fund(client, stage))
+                return close, op, mark, None
+        except (httpx.HTTPError, csv.Error, ValueError, TypeError, KeyError, ArithmeticError, RecursionError) as exc:
+            if benchmarks_only:
+                raise BenchmarkPriceError(stage, exc) from None
+            raise
         quotes = [_fund(client, code) for code in ('069500', '091160')]
     return parse_prices(day, index, *quotes)
 
