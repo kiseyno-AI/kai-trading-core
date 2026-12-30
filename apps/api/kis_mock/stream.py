@@ -15,7 +15,7 @@ from typing import Any
 
 from fastapi import WebSocket, WebSocketDisconnect
 
-from .quotes import domestic_tick, price_for
+from .quotes import domestic_levels, previous_close, price_for
 
 _TRADE = 'H0STCNT0'
 _BOOK = 'H0STASP0'
@@ -55,23 +55,22 @@ def _quote(tr_id: str, symbol: str, now: datetime, payload: Any) -> str:
     if isinstance(payload, list):
         return f'0|{tr_id}|001|' + '^'.join(map(str, payload))
     p = price_for(symbol)
-    tick = domestic_tick(symbol, p)
+    asks, bids = domestic_levels(symbol, p, 10 if tr_id == _BOOK else 1)
     hour = now.strftime('%H%M%S')
     if tr_id == _BOOK:
         columns = _BOOK_FIELDS
         row = [
-            symbol, hour, '0', *(p + tick * n for n in range(1, 11)),
-            *(p - tick * n for n in range(1, 11)), *([100] * 20),
+            symbol, hour, '0', *asks, *bids, *([100] * 20),
             1000, 1000, 0, 0, 0, 0, 0, 0, 3, '0.00', 100000, 0, 0, 0, 0, '00', p, 0, '0', 'K',
         ]
     else:
         columns = _TRADE_FIELDS
         row = [
             symbol, hour, p, 2, 100, f'{10000 / (p - 100):.2f}', p, p - 50, p + 200, p - 200,
-            p + tick, p - tick, 10, 100000, p * 100000, 450, 550, 100, '122.22', 45000, 55000,
+            asks[0], bids[0], 10, 100000, p * 100000, 450, 550, 100, '122.22', 45000, 55000,
             '1', '55.00', '100.00', '090000', 2, 50, hour, 5, -200, hour, 2, 200,
             now.strftime('%Y%m%d'), '20', 'N', 100, 100, 1000, 1000, '1.00', 100000,
-            '100.00', '0', '00', p - 100, 'K',
+            '100.00', '0', '00', previous_close(symbol, p), 'K',
         ]
     overrides = payload or {}
     fields = [overrides.get(col, value) for col, value in zip(columns, row, strict=True)]

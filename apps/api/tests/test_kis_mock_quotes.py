@@ -154,3 +154,20 @@ def test_etf_cash_quotes_expose_five_won_ticks(symbol):
     assert price['aspr_unit'] == '5'
     assert book['askp1'] == batch['inter2_askp'] == str(int(price['stck_prpr']) + 5)
     assert book['bidp1'] == batch['inter2_bidp'] == str(int(price['stck_prpr']) - 5)
+
+
+@pytest.mark.parametrize('symbol,mark,ask,bid', [
+    ('005930', 2000, 2005, 1999), ('005930', 5000, 5010, 4995),
+    ('005930', 20000, 20050, 19990), ('005930', 50000, 50100, 49950),
+    ('005930', 200000, 200500, 199900), ('005930', 500000, 501000, 499500),
+    ('069500', 2000, 2005, 1999),
+])
+def test_orderbook_walks_each_price_band(monkeypatch, symbol, mark, ask, bid):
+    monkeypatch.setattr('kis_mock.quotes.price_for', lambda _: mark)
+    book = fetch(KR + 'inquire-asking-price-exp-ccn', FID_INPUT_ISCD=symbol)['output1']
+    batch = fetch(KR + 'intstock-multprice', FID_INPUT_ISCD_1=symbol)['output'][0]
+    assert book['askp1'] == batch['inter2_askp'] == str(ask)
+    assert book['bidp1'] == batch['inter2_bidp'] == str(bid)
+    monkeypatch.setattr('kis_mock.quotes.price_for', lambda _: bid)
+    lower = fetch(KR + 'inquire-asking-price-exp-ccn', FID_INPUT_ISCD=symbol)['output1']
+    assert lower['askp2'] == str(ask)

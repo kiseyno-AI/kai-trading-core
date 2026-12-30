@@ -207,8 +207,12 @@ def create_app(*, seed: int = 42, latency: bool = True, ws_limit: int = 40,
         # No state is shared across resets, even for outstanding delayed calls.
         if event['delay_ms']:
             await asyncio.sleep(event['delay_ms'] / 1000)
-        if lab is not app.state.lab or clock_at_start != lab.fixed_time:
+        if lab is not app.state.lab:
             raise HTTPException(409, 'Scenario reset during request')
+        # Clock changes and order recording run on one event loop. Reject
+        # requests delayed across a clock change before they touch the ledger.
+        if clock_at_start != lab.fixed_time:
+            raise HTTPException(409, 'Broker clock changed during request')
         outcome = event['outcome']
         if outcome == 'malformed':
             return Response('{', media_type='application/json')

@@ -71,6 +71,23 @@ def domestic_tick(symbol: str, price: int) -> int:
     return 1_000
 
 
+def domestic_levels(symbol: str, price: int, depth: int = 1) -> tuple[list[int], list[int]]:
+    asks: list[int] = []
+    bids: list[int] = []
+    ask = bid = price
+    for _ in range(depth):
+        ask += domestic_tick(symbol, ask)
+        bid -= domestic_tick(symbol, bid - 1)
+        asks.append(ask)
+        bids.append(bid)
+    return asks, bids
+
+
+def previous_close(symbol: str, price: int) -> int:
+    previous = price - 100
+    return previous - previous % domestic_tick(symbol, previous)
+
+
 def price_for(symbol: str) -> int:
     symbol = US_ALIASES.get(symbol, symbol)
     key = int(symbol) if symbol.isdigit() else sum(map(ord, symbol.upper()))
@@ -88,12 +105,13 @@ def _ohlc(price: int) -> dict:
 
 def _price(symbol: str, risk: bool) -> dict:
     p = price_for(symbol)
+    prior = previous_close(symbol, p)
     base = dict(**_summary(p), **_ohlc(p), acml_tr_pbmn=str(p * 100000),
-                stck_sdpr=str(p - 100), stck_mxpr=str((p - 100) * 13 // 100 * 10),
-                stck_llam=str(((p - 100) * 7 + 99) // 100 * 10),
+                stck_sdpr=str(prior), stck_mxpr=str(prior * 13 // 100 * 10),
+                stck_llam=str((prior * 7 + 99) // 100 * 10),
                 rprs_mrkt_kor_name='KOSPI', bstp_kor_isnm='전기전자', marg_rate='40')
     if risk:
-        return dict(**base, stck_prdy_clpr=str(p - 100), bstp_cls_code='0013', sltr_yn='N',
+        return dict(**base, stck_prdy_clpr=str(prior), bstp_cls_code='0013', sltr_yn='N',
                     trht_yn='N', short_over_yn='N', low_current_yn='N', mang_issu_yn='N',
                     mrkt_warn_cls_code='00', invt_caful_yn='N', stange_runup_yn='N',
                     ssts_hot_yn='N', vi_cls_code='0', short_over_cls_code='00')
@@ -158,12 +176,12 @@ def _index(action: str, code: str, params: dict, now: datetime) -> dict:
                                          for d in _dates(params, now.date())])
 
 
-def _book(price: int, now: datetime, unit: int) -> dict:
+def _book(price: int, now: datetime, symbol: str) -> dict:
     book = dict(aspr_acpt_hour=now.strftime('%H%M%S'), total_askp_rsqn='1000',
                 total_bidp_rsqn='1000', ntby_aspr_rsqn='0', new_mkop_cls_code='20', antc_mkop_cls_code='00')
-    for level in range(1, 11):
-        for side, tick in (('askp', unit), ('bidp', -unit)):
-            book[f'{side}{level}'] = str(price + tick * level)
+    for side, levels in zip(('askp', 'bidp'), domestic_levels(symbol, price, 10), strict=True):
+        for level, value in enumerate(levels, 1):
+            book[f'{side}{level}'] = str(value)
             book[f'{side}_rsqn{level}'] = '100'
             book[f'{side}_rsqn_icdc{level}'] = '0'
     return dict(output1=book, output2=dict(**_ohlc(price), stck_prpr=str(price), acml_vol='100000',
@@ -173,13 +191,13 @@ def _book(price: int, now: datetime, unit: int) -> dict:
 
 def _multi_row(symbol: str) -> dict:
     q = _price(symbol, False)
-    tick = int(q['aspr_unit'])
     p = price_for(symbol)
+    asks, bids = domestic_levels(symbol, p)
     return dict(inter_shrn_iscd=symbol, inter_kor_isnm=f'모의{symbol}', inter2_prpr=str(p),
                 inter2_prdy_vrss='100', prdy_vrss_sign='2', prdy_ctrt=q['prdy_ctrt'],
                 acml_vol=q['acml_vol'], inter2_oprc=q['stck_oprc'], inter2_hgpr=q['stck_hgpr'],
                 inter2_lwpr=q['stck_lwpr'], inter2_llam=q['stck_llam'], inter2_mxpr=q['stck_mxpr'],
-                inter2_askp=str(p + tick), inter2_bidp=str(p - tick), seln_rsqn='100', shnu_rsqn='100',
+                inter2_askp=str(asks[0]), inter2_bidp=str(bids[0]), seln_rsqn='100', shnu_rsqn='100',
                 total_askp_rsqn='1000', total_bidp_rsqn='1000', acml_tr_pbmn=q['acml_tr_pbmn'],
                 inter2_prdy_clpr=q['stck_sdpr'], inter2_sdpr=q['stck_sdpr'])
 
@@ -304,7 +322,7 @@ def _stock_history(action: str, symbol: str, params: dict, now: datetime) -> dic
         bar.update(ssts_cntg_qty='100', ssts_vol_rlim='0.10', ssts_tr_pbmn=str(p * 100),
                    ssts_tr_pbmn_rlim='0.10', avrg_prc=str(p))
     else:
-        summary.update(_ohlc(p), stck_prdy_clpr=str(p - 100), stck_shrn_iscd=symbol,
+        summary.update(_ohlc(p), stck_prdy_clpr=str(previous_close(symbol, p)), stck_shrn_iscd=symbol,
                        acml_tr_pbmn=bar['acml_tr_pbmn'], hts_kor_isnm=f'모의{symbol}')
         bar.update(flng_cls_code='00', prtt_rate='0.00', mod_yn='N', revl_issu_reas='')
     rows = []
@@ -349,7 +367,7 @@ def quote_payload(path: str, params: dict[str, str], symbols: tuple[str, ...], n
     if action in ('inquire-price', 'inquire-price-2'):
         return dict(output=_price(symbol, action.endswith('-2')))
     if action == 'inquire-asking-price-exp-ccn':
-        return _book(p, now, domestic_tick(symbol, p))
+        return _book(p, now, symbol)
     if action == 'inquire-time-itemchartprice':
         turnover = str(p * 100000)
         # Exec verifies a continuous ten-minute window against same-response
@@ -362,7 +380,7 @@ def quote_payload(path: str, params: dict[str, str], symbols: tuple[str, ...], n
                              stck_prpr=str(p), stck_oprc=str(p), stck_lwpr=str(p - 10),
                              stck_hgpr=str(p + 10), cntg_vol='1000',
                              acml_tr_pbmn=str(p * (100000 - offset * 1000))))
-        return dict(output1=dict(**_summary(p), hts_kor_isnm=name, stck_prdy_clpr=str(p - 100),
+        return dict(output1=dict(**_summary(p), hts_kor_isnm=name, stck_prdy_clpr=str(previous_close(symbol, p)),
                                  acml_tr_pbmn=turnover), output2=bars)
     if action in ('inquire-daily-itemchartprice', 'daily-short-sale', 'investor-trade-by-stock-daily'):
         return _stock_history(action, symbol, params, now)

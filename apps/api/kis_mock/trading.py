@@ -7,7 +7,7 @@ from decimal import Decimal
 from threading import Lock
 from zoneinfo import ZoneInfo
 
-from .quotes import US_ALIASES, domestic_tick, price_for
+from .quotes import US_ALIASES, domestic_levels, domestic_tick, previous_close, price_for
 
 KR = "/uapi/domestic-stock/v1/trading/"
 US = "/uapi/overseas-stock/v1/trading/"
@@ -199,10 +199,10 @@ class Ledger:
             return _reject("Invalid tick size")
         price = limit or _mark(symbol, us)
         if division == "03":
-            tick = domestic_tick(symbol, int(price))
-            price += tick if side == "02" else -tick  # Cross the synthetic best quote.
+            asks, bids = domestic_levels(symbol, int(price))
+            price = Decimal(asks[0] if side == "02" else bids[0])
         elif division == "05":
-            price -= 100  # Pre-open orders use the previous close.
+            price = Decimal(previous_close(symbol, int(price)))
         # Check the replacement before releasing any of the original reservation.
         if not cancel:
             released = old.price * qty if old else 0

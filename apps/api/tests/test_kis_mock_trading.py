@@ -174,3 +174,14 @@ def test_domestic_off_tick_orders_are_rejected_before_reserving_cash():
         order = {**BUY, "PDNO": symbol, "ORD_UNPR": price}
         assert ledger.request(KR + "order-cash", "TTTC0012U", order, NOW, fill="open")["rt_cd"] == "1"
     assert ledger.request(KR + "inquire-psbl-order", "TTTC8908R", BUY, NOW)["output"]["max_buy_qty"] == "10000"
+
+
+def test_preopen_and_best_sell_share_valid_bids_at_band_boundary(monkeypatch):
+    monkeypatch.setattr("kis_mock.trading.price_for", lambda _: 500000)
+    ledger = Ledger(SYMBOLS)
+    for tr_id, division, expected in (("TTTC0012U", "05", "499500"), ("TTTC0011U", "03", "499500")):
+        order = {**BUY, "ORD_DVSN": division, "ORD_UNPR": "0"}
+        response = ledger.request(KR + "order-cash", tr_id, order, NOW)
+        query = {**ACCOUNT, "ODNO": response["output"]["ODNO"]}
+        row, = ledger.request(KR + "inquire-daily-ccld", "TTTC0081R", query, NOW)["output1"]
+        assert row["avg_prvs"] == expected
