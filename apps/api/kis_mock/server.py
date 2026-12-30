@@ -11,15 +11,16 @@ from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .budget import latency_ms
+from .quotes import ETF_SYMBOLS
 
 KST = ZoneInfo('Asia/Seoul')
-SYMBOLS = ('005930', '000660', '005745', '448900', '131090', '371950') + tuple(
-    f'{i:06d}' for i in range(1, 95)
-)
+_FIXED_SYMBOLS = ('005930', '000660', '005745', '448900', '131090', '371950')
+_SYNTHETIC_COUNT = 100 - len(_FIXED_SYMBOLS) - len(ETF_SYMBOLS)
+SYMBOLS = _FIXED_SYMBOLS + tuple(f'{i:06d}' for i in range(1, _SYNTHETIC_COUNT + 1)) + ETF_SYMBOLS
 AUTH = ('/oauth2/tokenP', '/oauth2/revokeP', '/oauth2/Approval', '/uapi/hashkey')
 
 
@@ -38,6 +39,11 @@ class Rule(BaseModel):
     tr_cont: Literal['', 'F', 'M', 'D', 'E'] = ''
 
 
+class Clock(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    as_of: AwareDatetime
+
+
 class Scenarios(BaseModel):
     model_config = ConfigDict(extra='forbid')
     rules: list[Rule] = Field(max_length=1000)
@@ -52,27 +58,28 @@ class Lab:
         self.ws_limit = ws_limit
         self.rest_limit = rest_limit
         self.daily_limit = daily_limit
-        self.days = Counter()
-        self.exceeded = Counter()
-        self.status = Counter()
-        self.trs = Counter()
+        self.days: Counter[str] = Counter()
+        self.exceeded: Counter[str] = Counter()
+        self.status: Counter[str] = Counter()
+        self.trs: Counter[str] = Counter()
         self.latency = latency
         self.observed = observed
         self.random = random.Random(seed)
         self.rules: list[Rule] = []
-        self.hours = Counter()
-        self.paths = Counter()
-        self.outcomes = Counter()
+        self.hours: Counter[str] = Counter()
+        self.paths: Counter[str] = Counter()
+        self.outcomes: Counter[str] = Counter()
         self.recent: deque[float] = deque()
         self.peak = 0
         self.ledger = None
+        self.fixed_time: datetime | None = None
 
     def now(self) -> datetime:
-        return datetime.now(KST)
+        return self.fixed_time or datetime.now(KST)
 
     def next_event(self, path: str, tr_id: str, symbol: str) -> dict:
         # Consume a matching rule before yielding so concurrent calls cannot reuse it.
-        event = {'outcome': 'success'}
+        event: dict[str, Any] = {'outcome': 'success'}
         for i, rule in enumerate(self.rules):
             if (rule.path == path and rule.tr_id in (None, tr_id)
                     and rule.symbol in (None, symbol)):
@@ -124,6 +131,15 @@ def create_app(*, seed: int = 42, latency: bool = True, ws_limit: int = 40,
         return {'reset': True}
 
     app.state.lab = new_lab()
+
+    @app.post('/__lab/clock')
+    async def clock(body: Clock):
+        lab = app.state.lab
+        value = body.as_of.astimezone(KST)
+        if (lab.fixed_time or lab.ledger) and value < lab.now():
+            raise HTTPException(409, 'Reset the lab before rewinding broker time')
+        lab.fixed_time = value
+        return {'as_of': value.isoformat()}
 
     @app.get('/__lab/symbols')
     async def symbols():
@@ -183,6 +199,7 @@ def create_app(*, seed: int = 42, latency: bool = True, ws_limit: int = 40,
         symbol = next((params.get(k) for k in (
             'PDNO', 'FID_INPUT_ISCD', 'FID_INPUT_ISCD_1', 'SYMB', 'SHTN_PDNO', 'MKSC_SHRN_ISCD', 'ITEM_CD',
         ) if params.get(k)), '')
+        clock_at_start = lab.fixed_time
         event = lab.next_event(path, tr_id, symbol)
         headers = {'tr_id': tr_id, 'tr_cont': event.get('tr_cont', '')}
         if path not in AUTH and tr_id not in routes()[path]:
@@ -192,6 +209,10 @@ def create_app(*, seed: int = 42, latency: bool = True, ws_limit: int = 40,
             await asyncio.sleep(event['delay_ms'] / 1000)
         if lab is not app.state.lab:
             raise HTTPException(409, 'Scenario reset during request')
+        # Clock changes and order recording run on one event loop. Reject
+        # requests delayed across a clock change before they touch the ledger.
+        if clock_at_start != lab.fixed_time:
+            raise HTTPException(409, 'Broker clock changed during request')
         outcome = event['outcome']
         if outcome == 'malformed':
             return Response('{', media_type='application/json')

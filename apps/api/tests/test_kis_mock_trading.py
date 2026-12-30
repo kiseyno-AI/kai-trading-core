@@ -147,3 +147,41 @@ def test_best_and_after_hours_divisions_match_quote_prices():
     for division in ("99", "00", "07"):
         bad = {**BUY, "ORD_DVSN": division, "ORD_UNPR": "0"}
         assert ledger.request(KR + "order-cash", "TTTC0012U", bad, NOW)["rt_cd"] == "1"
+
+
+def test_four_model_roundtrips_keep_distinct_receipts_and_requested_limit_prices():
+    ledger = Ledger(SYMBOLS)
+    assert len(set(SYMBOLS)) == len(SYMBOLS) == 100
+    numbers = set()
+    for symbol, price in (("069500", 10005), ("114260", 12605), ("122630", 11305),
+                          ("005930", 10000), ("000660", 10000)):
+        for tr_id in ("TTTC0012U", "TTTC0011U"):
+            params = {**BUY, "PDNO": symbol, "ORD_UNPR": str(price)}
+            number = ledger.request(KR + "order-cash", tr_id, params, NOW)["output"]["ODNO"]
+            assert number not in numbers
+            numbers.add(number)
+            query = {**ACCOUNT, "ODNO": number}
+            row, = ledger.request(KR + "inquire-daily-ccld", "TTTC0081R", query, NOW)["output1"]
+            assert (row["pdno"], row["tot_ccld_qty"], row["tot_ccld_amt"]) == (symbol, "8", str(8 * price))
+    balance = ledger.request(KR + "inquire-balance", "TTTC8434R", ACCOUNT, NOW)
+    assert not balance["output1"]
+    assert balance["output2"][0]["dnca_tot_amt"] == "100000000"
+
+
+def test_domestic_off_tick_orders_are_rejected_before_reserving_cash():
+    ledger = Ledger(SYMBOLS)
+    for symbol, price in (("005930", "10005"), ("069500", "10001"), ("000660", "20010")):
+        order = {**BUY, "PDNO": symbol, "ORD_UNPR": price}
+        assert ledger.request(KR + "order-cash", "TTTC0012U", order, NOW, fill="open")["rt_cd"] == "1"
+    assert ledger.request(KR + "inquire-psbl-order", "TTTC8908R", BUY, NOW)["output"]["max_buy_qty"] == "10000"
+
+
+def test_preopen_and_best_sell_share_valid_bids_at_band_boundary(monkeypatch):
+    monkeypatch.setattr("kis_mock.trading.price_for", lambda _: 500000)
+    ledger = Ledger(SYMBOLS)
+    for tr_id, division, expected in (("TTTC0012U", "05", "499500"), ("TTTC0011U", "03", "499500")):
+        order = {**BUY, "ORD_DVSN": division, "ORD_UNPR": "0"}
+        response = ledger.request(KR + "order-cash", tr_id, order, NOW)
+        query = {**ACCOUNT, "ODNO": response["output"]["ODNO"]}
+        row, = ledger.request(KR + "inquire-daily-ccld", "TTTC0081R", query, NOW)["output1"]
+        assert row["avg_prvs"] == expected

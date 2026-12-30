@@ -179,3 +179,11 @@ def test_stream_ticks_and_heartbeat_continue_while_an_ack_is_delayed(server, lab
         assert heartbeat['header']['tr_id'] == 'PINGPONG'
         socket.send_json(heartbeat)
         assert socket.receive_text().startswith('0|H0STCNT0|001|')
+
+
+@pytest.mark.parametrize('tr_id,ask,bid', [('H0STCNT0', 10, 11), ('H0STASP0', 3, 13)])
+def test_etf_spread_matches_resting_book(ws, tr_id, ask, bid):
+    ws.send_json(request(tr_id, '069500'))
+    assert ws.receive_json()['body']['rt_cd'] == '0'
+    fields = ws.receive_text().split('|')[3].split('^')
+    assert (fields[ask], fields[bid]) == ('10005', '9995')
