@@ -5349,3 +5349,22 @@ class AgentContextReadServiceTests(unittest.TestCase):
         self.assertEqual(result['summary']['investor_flow_context_count'], 1)
         self.assertEqual(result['summary']['pre_decider_enrichment_context_count'], 1)
         self.assertEqual(result['summary']['context_completeness']['market_breadth_context']['coverage_status'], 'complete')
+
+
+def test_delayed_open_turnover_uses_the_shorter_session():
+    result = _build_market_open_drive_context(
+        requested_market_date=date(2027, 1, 4), market='KOSPI',
+        decision_time=datetime.fromisoformat('2027-01-04T12:45:00+09:00'),
+        snapshot_context=_stored_market_snapshot_context(as_of='2027-01-04T12:44:55+09:00'),
+        prior_market_turnover_baseline={
+            **_prior_market_turnover_baseline(), 'trade_date': '2026-12-30',
+            'coverage_proof': {
+                **_prior_market_turnover_baseline()['coverage_proof'], 'membership_trade_date': '2026-12-30',
+            },
+            'eod_run_completed_at': '2026-12-30T16:00:00+09:00',
+        },
+    )
+    assert result['status'] == 'available'
+    calculation = result['provenance']['calculation']
+    assert calculation['elapsed_session_minutes'] == 165
+    assert calculation['elapsed_fraction_actual'] == 0.5

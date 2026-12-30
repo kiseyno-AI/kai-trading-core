@@ -505,6 +505,10 @@ def krx_regular_window(day: date) -> tuple[datetime, datetime]:
         # historical date-only callers, without granting trading-day authority.
         start = datetime(day.year, day.month, day.day, 9, tzinfo=_KST)
         return start, start.replace(hour=15, minute=30)
+    if day == date(2027, 1, 4):
+        # KRX notice 20261216003059, independent of calendar package revision.
+        start = datetime(2027, 1, 4, 10, tzinfo=_KST)
+        return start, start.replace(hour=15, minute=30)
     return (
         KRX_EXCHANGE_CALENDAR.session_open(key).tz_convert(_KST).to_pydatetime(),
         KRX_EXCHANGE_CALENDAR.session_close(key).tz_convert(_KST).to_pydatetime(),
@@ -514,7 +518,10 @@ def krx_regular_window(day: date) -> tuple[datetime, datetime]:
 def during_krx_hours(at: datetime, *, include_close: bool = True) -> bool:
     if at.utcoffset() is None:
         return False
-    start, end = krx_regular_window(at.astimezone(_KST).date())
+    day = at.astimezone(_KST).date()
+    if not _exchange_calendar_is_open(day):
+        return False
+    start, end = krx_regular_window(day)
     return start <= at and (at <= end if include_close else at < end)
 
 

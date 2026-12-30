@@ -769,3 +769,15 @@ class MarketSessionTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_intraday_evidence_excludes_closures_and_respects_close_boundary():
+    from app.market.session import during_krx_hours
+
+    assert not during_krx_hours(datetime(2027, 1, 4, 11))
+    assert not during_krx_hours(datetime(2027, 1, 1, 11, tzinfo=KST))
+    assert not during_krx_hours(datetime(2026, 12, 31, 11, tzinfo=KST))
+    assert not during_krx_hours(datetime(2027, 1, 4, 9, 59, tzinfo=KST))
+    end = datetime(2027, 1, 4, 15, 30, tzinfo=KST)
+    assert during_krx_hours(end)
+    assert not during_krx_hours(end, include_close=False)

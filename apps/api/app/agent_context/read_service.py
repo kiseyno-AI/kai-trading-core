@@ -2846,7 +2846,7 @@ def _build_market_open_drive_context(
         phase = 'opening'
     elif opening_end < local_time <= time(14, 30):
         phase = 'trend'
-    elif regular_session_breadth and time(14, 30) < local_time <= time(15, 30):
+    elif regular_session_breadth and time(14, 30) < local_time <= session_close_at.time():
         # Fresh ordinary BUY evidence must not inherit the strategy sizing cutoff.
         phase = 'regular_session'
     else:

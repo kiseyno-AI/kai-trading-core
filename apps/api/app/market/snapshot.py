@@ -1149,8 +1149,8 @@ class MarketSnapshotService:
                 cached_flow_leg.get('provider_business_date') or ''
             ).strip()
             candidate_business_date = (
-                provider_observed_at.date().isoformat()
-                if provider_observed_at is not None
+                provider_observed_at.astimezone(SEOUL_TZ).date().isoformat()
+                if provider_observed_at is not None and provider_observed_at.utcoffset() is not None
                 else ''
             )
             cached_flow_is_trusted_same_date = bool(
@@ -1159,10 +1159,10 @@ class MarketSnapshotService:
                 and cached_flow_leg.get('current_session') is True
                 and cached_flow_business_date
                 and cached_flow_business_date == candidate_business_date
-                and provider_observed_at is not None
-                and krx_regular_window(provider_observed_at.date())[0].time().isoformat()
+                and provider_observed_at is not None and during_krx_hours(provider_observed_at)
+                and krx_regular_window(provider_observed_at.astimezone(SEOUL_TZ).date())[0].time().isoformat()
                 <= str(cached_flow_leg.get('provider_session_time') or '')
-                <= krx_regular_window(provider_observed_at.date())[1].time().isoformat()
+                <= krx_regular_window(provider_observed_at.astimezone(SEOUL_TZ).date())[1].time().isoformat()
             )
             if cached_flow_is_trusted_same_date:
                 rejected_flow_candidate = {
