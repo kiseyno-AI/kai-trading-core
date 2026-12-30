@@ -467,6 +467,24 @@ class MarketSessionTests(unittest.TestCase):
         self.assertEqual(preopen.next_session_open_at, '2026-12-07T09:00:00+09:00')
         self.assertEqual(opened.next_session_open_at, '2026-12-08T09:00:00+09:00')
 
+    def test_new_year_current_and_fallback_clocks_follow_late_open(self):
+        set_krx_calendar_provider(KisKrxTradingCalendarProvider(
+            client=FakeCalendarClient({'output': [{'bass_dt': '20270104', 'opnd_yn': 'Y'}]})
+        ))
+        for hour, minute, state in [(9, 5, 'PREOPEN'), (9, 59, 'PREOPEN'), (10, 0, 'OPEN'),
+                                    (15, 30, 'OPEN'), (15, 31, 'CLOSED')]:
+            at = datetime(2027, 1, 4, hour, minute, tzinfo=KST)
+            actual = get_market_state(at)
+            self.assertEqual((actual.state, actual.is_open), (state, state == 'OPEN'))
+            self.assertEqual(actual.session_open_at, '2027-01-04T10:00:00+09:00')
+            self.assertEqual(actual.session_close_at, '2027-01-04T15:30:00+09:00')
+            with patch('app.api.routes_market.datetime', fixed_datetime_class(at)), patch(
+                'app.api.routes_market.async_get_market_state', side_effect=TimeoutError
+            ):
+                fallback = asyncio.run(market_status())
+            for key in ('state', 'is_open', 'session_open_at', 'session_close_at', 'next_session_open_at'):
+                self.assertEqual(fallback[key], getattr(actual, key))
+
     def test_kis_closure_unknown_to_the_exchange_calendar_skips_today_open(self):
         provider = KisKrxTradingCalendarProvider(
             client=FakeCalendarClient(
@@ -751,3 +769,15 @@ class MarketSessionTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_intraday_evidence_excludes_closures_and_respects_close_boundary():
+    from app.market.session import during_krx_hours
+
+    assert not during_krx_hours(datetime(2027, 1, 4, 11))
+    assert not during_krx_hours(datetime(2027, 1, 1, 11, tzinfo=KST))
+    assert not during_krx_hours(datetime(2026, 12, 31, 11, tzinfo=KST))
+    assert not during_krx_hours(datetime(2027, 1, 4, 9, 59, tzinfo=KST))
+    end = datetime(2027, 1, 4, 15, 30, tzinfo=KST)
+    assert during_krx_hours(end)
+    assert not during_krx_hours(end, include_close=False)

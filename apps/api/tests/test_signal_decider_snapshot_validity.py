@@ -72,3 +72,15 @@ def test_source_date_validity_uses_the_next_krx_trading_session() -> None:
         next_trading_date_resolver=resolve_next_session,
     )
     assert observed_source_dates == [date(2026, 5, 1)]
+
+
+def test_first_session_uses_the_delayed_open_for_both_decision_and_market_windows():
+    from app.agent_context.read_service import _market_regime_window
+
+    day = date(2027, 1, 4)
+    assert decision_snapshot_target_open_at_utc(day) == datetime(2027, 1, 4, 1, tzinfo=timezone.utc)
+    opening = _market_regime_window(requested_market_date=day, market_regime='aggressive_open')
+    trend = _market_regime_window(requested_market_date=day, market_regime='trend_day')
+    assert opening['valid_from'] == '2027-01-04T10:00:00+09:00'
+    assert opening['valid_until'] == trend['valid_from'] == '2027-01-04T10:20:00+09:00'
+    assert trend['valid_until'] == '2027-01-04T14:30:00+09:00'
