@@ -68,6 +68,7 @@ def _candidate(root, ready, event, bars, request):
         return _hold('review_pending_or_held')
     if request.keys() != _FIELDS:
         return _hold('invalid_snapshot')
+    # Bind the caller's environment to the evidence. No mode selects a broker or enables execution.
     if (any(request.get(k) != ready[k] for k in _IDENTITY)
             or request.get('mode') not in ('mock', 'paper', 'live')
             or not re.fullmatch('[a-f0-9]{24}', request.get('account_scope', ''))):
@@ -133,8 +134,8 @@ def _run(args):
         if args.ready:
             _emit(ready)
         reason = 'invalid_snapshot'
-        raw = sys.stdin.buffer.readline(_MAX_BYTES + 1)
-        if not raw.endswith(b'\n') or len(raw) > _MAX_BYTES:
+        raw = sys.stdin.buffer.read(_MAX_BYTES + 1)
+        if not raw.endswith(b'\n') or raw.count(b'\n') != 1 or len(raw) > _MAX_BYTES:
             return _hold(reason)
         return _candidate(root, ready, originals[args.symbol], bars, strict_json(raw))
     except Exception:  # noqa: BLE001 - the subprocess must not expose private files, query details or credentials

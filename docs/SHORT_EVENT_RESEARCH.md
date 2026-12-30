@@ -279,7 +279,8 @@ same complete disclosure check described above. No external requests, agent
 runs, orders or file writes are performed by the child.
 
 Send exactly one newline-terminated JSON object through the private stdin
-pipe (maximum 320 KiB). The parent must bound process lifetime, deduplicate
+pipe (maximum 320 KiB) and close stdin. A second line invalidates the
+entire request. The parent must bound process lifetime, deduplicate
 and enforce its own authenticated review and current hold state. Never relay
 public request bodies. The keys are
 
@@ -292,12 +293,18 @@ public request bodies. The keys are
   `disclosure_page` (the full official response including remarks)
 
 The child replays the watch and review again after stdin. A hold yields
-`status=hold`, a reason and exit 3. Only accept a successful final
+`status=hold`, a reason and exit 3. With `--ready`, the first
+`review_required` line only signals readiness for input. Even after that
+line the final result can be a hold. Wait for process exit, check the
+exit code and use only the last line. Only accept a successful final
 `status=candidate` line before `candidate.expires_at`, exit 0. It includes
 the session list (entry inclusive), model levels, quantity, mode, account
 scope and digests of the request, history and packet. Use
 `app.agent_cli.shadow.digest` on the packet excluding `evidence_digest`.
 These digests identify inputs. They provide no authentication or approval.
-All results have `executable=false`. Exec must check its own independent
+All results have `executable=false`. The `live` mode value binds evidence
+to the environment observed by the trusted parent so mock evidence cannot
+be relabeled without changing its digests. This label never selects a
+broker or grants permission to trade. Exec must check its own independent
 authority, holds, account binding, limits, freshness and exit ownership.
 There is no schedule or execution-side activation in this command.

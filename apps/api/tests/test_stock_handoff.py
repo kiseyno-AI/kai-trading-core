@@ -175,3 +175,34 @@ def test_child_does_not_echo_private_database_errors(observed, monkeypatch, caps
 
     monkeypatch.setattr(stock_candidates, 'load_stock_bars', failing)
     assert run_line(observed, monkeypatch, capsys, snapshot(observed)) == 'history_unavailable'
+
+
+def test_rejects_trailing_conflicting_snapshot(observed, monkeypatch, capsys):
+    body = json.dumps(snapshot(observed)).encode()
+    assert run_line(observed, monkeypatch, capsys, body + b'\n{"hold":true}\n') == 'invalid_snapshot'
+
+
+@pytest.mark.parametrize('hold', [False, True])
+def test_live_label_binds_evidence_only_and_final_line_decides(observed, monkeypatch, capsys, hold):
+    root, calls, _, _, _ = observed
+    data = {**snapshot(observed), 'mode': 'live', 'hold': hold}
+    monkeypatch.setattr('sys.stdin', io.TextIOWrapper(io.BytesIO((json.dumps(data) + '\n').encode())))
+    code = stock_handoff.main(['--root', str(root), '--strategy', 'short', '--symbol', '005930', '--ready'])
+    ready, result = map(json.loads, capsys.readouterr().out.splitlines())
+    assert not calls and ready['status'] == 'review_required'
+    assert result['executable'] is False and ready['executable'] is False
+    if hold:
+        assert code == 3 and result['status'] == 'hold' and 'candidate' not in result
+    else:
+        assert result['mode'] == 'live' and result['candidate']['executable'] is False
+        assert code == 0 and result['status'] == 'candidate'
+        assert result['request_digest'] != digest({**data, 'mode': 'mock'})
+
+
+def test_inspection_stops_before_jan4_delayed_open(observed, capsys):
+    root, calls, _, _, stamp = observed
+    stamp[0] -= timedelta(hours=1)
+    assert stock_handoff.main(['--root', str(root), '--inspect']) == 3
+    body = json.loads(capsys.readouterr().out)
+    assert body == {'status': 'hold', 'reason': 'outside_slot', 'executable': False}
+    assert not calls
