@@ -103,7 +103,7 @@ def _needs_flow(book, source):
     return gap is not None and gap[0] >= -MIN_FLOW_SESSIONS
 
 
-def _refresh(root, path, book, source, cutoff):
+def _refresh(root, path, book, source, cutoff, live):
     stamp = now()
     # The final source often posts just after 07:00. Preserve the morning
     # request budget and prioritize the latest session over a missing prior row.
@@ -122,6 +122,8 @@ def _refresh(root, path, book, source, cutoff):
         gap = _prior_gap(book, source)
         if gap and gap[0] >= -MIN_FLOW_SESSIONS:
             requests.append(gap)
+    if idle_snapshot(live) is None:
+        return "core_busy"
     if not _reserve(root / "flow-attempts.json", stamp):
         return "backoff"
     _capture(path, book, source, requests)
@@ -138,8 +140,10 @@ def _capture(path, book, source, requests):
             row = read_flows(session, source["stocks"][offset], archive=archive)
         except (ValueError, SQLAlchemyError, httpx.HTTPError):
             break
-        if row["date"] != session.isoformat():
-            raise ValueError("wrong flow day")
+        if row.get("date") != session.isoformat():
+            if not rows:
+                raise ValueError("wrong flow day")
+            break
         rows.append(row)
     if not rows:
         return
@@ -167,9 +171,9 @@ def _prepare(root, path, book, source, market, seed, live):
         return "waiting_observations"
     # The market feed is refreshed before freezing. A missed cutoff never becomes a retroactive fill.
     if _needs_flow(book, source) and now() < cutoff.replace(hour=7, minute=45):
-        if idle_snapshot(live) is None:
-            return "core_busy"
-        result = _refresh(root, path, book, source, cutoff)
+        result = _refresh(root, path, book, source, cutoff, live)
+        if result == "core_busy":
+            return result
         # A slightly early retry may still be inside the provider backoff.
         final_read = cutoff.replace(hour=7, minute=45 if result == "backoff" else 30)
         if _needs_flow(book, source) and now() < final_read:
@@ -214,8 +218,8 @@ def run(root: Path, upstream: Path, live: Path, seed_sha: str) -> str:
             stamp = now()
             if stamp >= datetime.combine(_next(book["last"]), time(19), KST):
                 return "waiting_upstream"
-            if stamp.hour == 2 and idle_snapshot(live) is not None:
-                _refresh(root, path, book, source, _opening(book["last"]))
+            if stamp.hour == 2:
+                _refresh(root, path, book, source, _opening(book["last"]), live)
             return "current"
         if book["last"] < source["last"]:
             key = _next(book["last"]).isoformat()

@@ -161,8 +161,8 @@ def test_missing_older_flow_does_not_starve_today(env, monkeypatch):
     assert json.loads(path.read_bytes())["flows"][-1]["date"] == "2026-12-28"
 
 
-@pytest.mark.parametrize("prior_ready", [False, True])
-def test_latest_arrival_waits_for_the_prior_session_before_freezing(env, monkeypatch, prior_ready):
+@pytest.mark.parametrize("prior_result", ["provisional", "mismatched", "ready"])
+def test_latest_arrival_waits_for_the_prior_session_before_freezing(env, monkeypatch, prior_result):
     from app.krx_archive import dual_prices
 
     job.run(**env)
@@ -171,6 +171,7 @@ def test_latest_arrival_waits_for_the_prior_session_before_freezing(env, monkeyp
     save(path, dict(json.loads(path.read_bytes()), flows=[{"date": "2026-12-23"}]))
     upstream = env["upstream"] / "ledger.json"
     save(upstream, dict(json.loads(upstream.read_bytes()), stocks=[{"A": 1}, {"A": 2}]))
+    prior_ready = prior_result == "ready"
     calls = []
     downloads = []
 
@@ -178,6 +179,8 @@ def test_latest_arrival_waits_for_the_prior_session_before_freezing(env, monkeyp
         archive()
         calls.append((day.isoformat(), closes["A"]))
         if closes["A"] == 1 and not prior_ready and job.now().hour != 2:
+            if prior_result == "mismatched":
+                return {"date": "2026-12-28"}
             raise ValueError("prior day still provisional")
         return {"date": day.isoformat()}
 

@@ -58,9 +58,11 @@ sessions. When the latest flow arrives, reuse that futures response for
 the nearest missing session, with its own spot and turnover checks.
 Keep a confirmed latest row even if the earlier row remains provisional.
 Retry the missing session at 02:00 KST or in the final 07:00 window once
-the latest row is present. The same four-request daily limit and 30-minute
-spacing apply. Until 07:30 on the trading day (07:45 during backoff or while Core is busy), a
-remaining gap yields `waiting_flow`. At the deadline an incomplete sequence
+the latest row is present. Each external request can cover up to two
+sessions. Spot and turnover checks read only the local database. The
+daily limit stays at four requests with at least 30 minutes between them.
+A gap yields `waiting_flow` until 07:30 on the trading day, extended to
+07:45 for backoff or `core_busy`. At the deadline an incomplete sequence
 keeps leverage off. From 07:45 to 08:00 use stored inputs only. An already
 frozen allocation remains immutable.
 
