@@ -267,11 +267,24 @@ and `DB_AUTO_UPGRADE=false`. Use the owner-only event-monitor directory.
 
 ```sh
 python -B -m app.internal.stock_handoff --root "$ARCHIVE/event-monitor" --inspect
+python -B -m app.internal.stock_handoff --root "$ARCHIVE/event-monitor" --inspect --verify-tape
 python -B -m app.internal.stock_handoff --root "$ARCHIVE/event-monitor" --strategy short --symbol 005930 --ready
 ```
 
-Inspection reads only sealed files and the local XKRX calendar. It lists
+Plain inspection reads only sealed files and the local XKRX calendar. It lists
 eligible identities in `items` and reports unverified long views in `held`.
+
+Add `--verify-tape` to inspection to read the current session's
+`$ARCHIVE/tape/krx-YYYY-MM-DD.sqlite3` once for both lanes. Use the same
+physical, owner-only archive and tape directories as the morning monitor.
+Each returned review must match the complete observed reaction recomputed
+from trades and depth in the first five minutes after the actual XKRX open.
+Missing or incomplete data, changed prices, counts or timestamps and
+supplemental quotes cannot qualify. A mismatch holds that review individually.
+Only a successful verified inspection includes top-level `tape_verified: true`.
+If no review qualifies, the child returns a hold (exit 3). This check supplies
+no approval, budget reservation or execution authority.
+
 For a single `short` or `signal` identity the child first loads 480 historical
 sessions with the frozen cutoff. With `--ready` it emits one `review_required`
 line after that read. Use its `corp_code`, `source_day` and `session` for the

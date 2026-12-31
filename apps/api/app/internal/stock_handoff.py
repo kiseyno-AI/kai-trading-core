@@ -11,9 +11,11 @@ from pathlib import Path
 from app.agent_cli.runner import strict_json
 from app.agent_cli.shadow import digest
 from app.analytics import event_intents, short_events
+from app.analytics.short_reaction import opening_reactions
 from app.internal import stock_candidates
 from app.krx_archive import access
 from app.krx_archive.execution_evidence import MAX_BOOK_AGE
+from app.krx_archive.preopen_auction import _private
 from app.krx_archive.sessions import xkrx
 from app.krx_archive.times import source_time
 
@@ -31,10 +33,14 @@ def _emit(body):
     print(json.dumps(body, allow_nan=False, sort_keys=True), flush=True)
 
 
-def _verified(root, panel, watch, symbol, strategy, now):
+def _verified(root, panel, watch, symbol, strategy, now, *, reactions=None):
     review = short_events.verified_review(
         root, panel, symbol, strategy, now, with_news=bool(panel['news'].get(symbol)),
     )
+    if reactions is not None:
+        raw = reactions[symbol]
+        if raw['status'] != 'observed' or digest(raw) != digest(review['reaction']):
+            raise ValueError('unverified opening reaction')
     row = event_intents._observation(watch, review, strategy, symbol, now)
     sessions = [str(d.date()) for d in xkrx().sessions_in_range(panel['session'], row['last_session'])]
     source = str(xkrx().previous_session(panel['session']).date())
@@ -48,14 +54,27 @@ def _verified(root, panel, watch, symbol, strategy, now):
     }
 
 
-def _inspect(root, panel, watch, lanes):
+def _tape_reactions(root, session, lanes, now):
+    tape = root.parent / 'tape'
+    try:
+        _private(root.parent)
+        _private(tape)
+        if root.resolve() != root:
+            return {}
+        # Use only archived prints and depth. The monitor can also use a supplemental quote.
+        return opening_reactions(tape, session, set(lanes), now) or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _inspect(root, panel, watch, lanes, *, reactions=None):
     rows, held = [], []
     for symbol, entries in lanes.items():
         for strategy, status in entries:
             if status not in ('up_watch', 'relative_watch'):
                 continue
             try:
-                rows.append(_verified(root, panel, watch, symbol, strategy, access.now()))
+                rows.append(_verified(root, panel, watch, symbol, strategy, access.now(), reactions=reactions))
             except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, ArithmeticError):
                 held.append({'symbol': symbol, 'strategy': strategy, 'reason': 'unverified_review'})
     if not rows:
@@ -121,7 +140,13 @@ def _run(args):
         root = args.root
         panel, watch, originals, lanes = stock_candidates._sealed(root, session, opening)
         if args.inspect:
-            return _inspect(root, panel, watch, lanes)
+            reactions = _tape_reactions(root, session, lanes, now) if args.verify_tape else None
+            result = _inspect(root, panel, watch, lanes, reactions=reactions)
+            if args.verify_tape and result['status'] == 'review_required':
+                if not now <= access.now() < opening + timedelta(minutes=15):
+                    return _hold('outside_slot')
+                result['tape_verified'] = True
+            return result
         if args.symbol not in originals:
             return _hold('missing_original')
         ready = _verified(root, panel, watch, args.symbol, args.strategy, now)
@@ -146,12 +171,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--inspect', action='store_true')
+    parser.add_argument('--verify-tape', action='store_true')
     parser.add_argument('--symbol')
     parser.add_argument('--strategy', choices=('short', 'signal'))
     parser.add_argument('--ready', action='store_true')
     args = parser.parse_args(argv)
     if args.inspect and (args.ready or args.symbol or args.strategy):
-        parser.error('inspection accepts only --root')
+        parser.error('inspection accepts only --root and optional --verify-tape')
+    if args.verify_tape and not args.inspect:
+        parser.error('--verify-tape requires --inspect')
     if not args.inspect and not (args.symbol and args.strategy):
         parser.error('expected --symbol and --strategy')
     try:
