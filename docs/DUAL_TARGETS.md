@@ -53,6 +53,19 @@ KST cutoff and before the exchange open. An invocation after open never creates
 a file. Each record answers what an empty pair would target on that date.
 Never accumulate these first-lot scenarios or treat them as an order ledger.
 
+Before the first freeze, check for repairable gaps in the last 48 KRX
+sessions. When the latest flow arrives, reuse that futures response for
+the nearest missing session, with its own spot and turnover checks.
+Keep a confirmed latest row even if the earlier row remains provisional.
+Retry the missing session at 02:00 KST or in the final 07:00 window once
+the latest row is present. Each external request can cover up to two
+sessions. Spot and turnover checks read only the local database. The
+daily limit stays at four requests with at least 30 minutes between them.
+A gap yields `waiting_flow` until 07:30 on the trading day, extended to
+07:45 for backoff or `core_busy`. At the deadline an incomplete sequence
+keeps leverage off. From 07:45 to 08:00 use stored inputs only. An already
+frozen allocation remains immutable.
+
 When the upstream ledger is still behind at 19:00 KST on the pending
 session, `dual_job` reports `waiting_upstream` and preserves the existing
 plan. Historical flow repairs observed at 02:00 after a plan freezes stay

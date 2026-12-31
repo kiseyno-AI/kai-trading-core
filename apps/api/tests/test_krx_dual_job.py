@@ -64,7 +64,7 @@ def next_close(env, monkeypatch):
     save(path, src)
     monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 28, 23, tzinfo=KST))
     monkeypatch.setattr(dual_prices, "read_fund", lambda day: (65000, 64000))
-    monkeypatch.setattr(dual_prices, "read_flows", lambda day, closes: {"date": day.isoformat()})
+    monkeypatch.setattr(dual_prices, "read_flows", lambda day, closes, **kwargs: {"date": day.isoformat()})
 
 
 def test_settle_once_after_close_preserves_both_sleeves(env, monkeypatch):
@@ -98,7 +98,7 @@ def test_missing_flow_preserves_fill_and_never_replays(env, monkeypatch):
     assert job.run(**env) == "planned"
     next_close(env, monkeypatch)
 
-    def missing(*args):
+    def missing(*args, **kwargs):
         raise ValueError("missing data")
 
     monkeypatch.setattr(dual_prices, "read_flows", missing)
@@ -133,7 +133,7 @@ def test_overnight_retries_cannot_exhaust_final_morning_read(env, monkeypatch):
     next_close(env, monkeypatch)
     calls = []
 
-    def delayed(day, closes):
+    def delayed(day, closes, **kwargs):
         calls.append(job.now().hour)
         if job.now().hour != 7:
             raise ValueError("not published")
@@ -161,6 +161,98 @@ def test_missing_older_flow_does_not_starve_today(env, monkeypatch):
     assert json.loads(path.read_bytes())["flows"][-1]["date"] == "2026-12-28"
 
 
+@pytest.mark.parametrize("prior_result", ["provisional", "mismatched", "ready"])
+def test_latest_arrival_waits_for_the_prior_session_before_freezing(env, monkeypatch, prior_result):
+    from app.krx_archive import dual_prices
+
+    job.run(**env)
+    next_close(env, monkeypatch)
+    path = env["root"] / "ledger.json"
+    save(path, dict(json.loads(path.read_bytes()), flows=[{"date": "2026-12-23"}]))
+    upstream = env["upstream"] / "ledger.json"
+    save(upstream, dict(json.loads(upstream.read_bytes()), stocks=[{"A": 1}, {"A": 2}]))
+    prior_ready = prior_result == "ready"
+    calls = []
+    downloads = []
+
+    def fetch(day, closes, *, archive):
+        archive()
+        calls.append((day.isoformat(), closes["A"]))
+        if closes["A"] == 1 and not prior_ready and job.now().hour != 2:
+            if prior_result == "mismatched":
+                return {"date": "2026-12-28"}
+            raise ValueError("prior day still provisional")
+        return {"date": day.isoformat()}
+
+    monkeypatch.setattr(dual_prices, "read_flows", fetch)
+    monkeypatch.setattr(dual_prices, "read_futures_archive", lambda: downloads.append(1))
+    assert job.run(**env) == ("planned" if prior_ready else "waiting_flow")
+    assert calls == [("2026-12-28", 2), ("2026-12-24", 1)]
+    assert len(downloads) == 1
+    if not prior_ready:
+        assert json.loads(path.read_bytes())["pending"] is None
+        assert job.run(**env) == "waiting_flow"
+        assert len(downloads) == 1
+        monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 29, 2, 10, tzinfo=KST))
+        monkeypatch.setattr(job, "idle_snapshot", lambda path: None)
+        assert job.run(**env) == "core_busy"
+        monkeypatch.setattr(job, "idle_snapshot", lambda path: {})
+        assert job.run(**env) == "planned"
+        assert calls[-1] == ("2026-12-24", 1)
+    result = json.loads(path.read_bytes())
+    assert result["pending"]["flow"] == {"date": "2026-12-28"}
+    assert [row["date"] for row in result["flows"]] == ["2026-12-23", "2026-12-24", "2026-12-28"]
+    assert job.run(**env) == "current"
+    assert len(downloads) == (1 if prior_ready else 2)
+
+
+@pytest.fixture
+def prior_gap(env, monkeypatch):
+    job.run(**env)
+    next_close(env, monkeypatch)
+    path = env["root"] / "ledger.json"
+    book = json.loads(path.read_bytes())
+    book.update(pending=None, last="2026-12-28", flows=[{"date": "2026-12-23"}, {"date": "2026-12-28"}])
+    save(path, book)
+    upstream = env["upstream"] / "ledger.json"
+    save(upstream, dict(json.loads(upstream.read_bytes()), stocks=[{}, {}]))
+    return path, book
+
+
+def test_unpublished_prior_never_replaces_latest_or_delays_morning_fallback(env, monkeypatch, prior_gap):
+    from app.krx_archive import dual_prices
+
+    path, book = prior_gap
+    attempts = []
+
+    def unavailable(day, closes, **kwargs):
+        attempts.append(day.isoformat())
+        raise ValueError("not yet confirmed")
+
+    monkeypatch.setattr(dual_prices, "read_flows", unavailable)
+    for minute, expected in [(1, "waiting_flow"), (31, "planned")]:
+        monkeypatch.setattr(job, "now", lambda m=minute: datetime(2026, 12, 29, 7, m, tzinfo=KST))
+        assert job.run(**env) == expected
+    assert attempts == ["2026-12-24", "2026-12-24"]
+    assert json.loads(path.read_bytes())["flows"] == book["flows"]
+
+
+def test_busy_core_at_final_deadline_uses_only_stored_inputs(env, monkeypatch, prior_gap):
+    from app.krx_archive import dual_prices
+
+    path, _ = prior_gap
+    monkeypatch.setattr(job, "idle_snapshot", lambda path: None)
+    monkeypatch.setattr(dual_prices, "read_flows", lambda *a, **kw: pytest.fail("unexpected lookup"))
+    decide = job.signal
+    monkeypatch.setattr(job, "signal", lambda *a: dict(decide(*a), reason="flow_unavailable", emergency=True))
+    monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 29, 7, 40, tzinfo=KST))
+    assert job.run(**env) == "core_busy"
+    monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 29, 7, 46, tzinfo=KST))
+    assert job.run(**env) == "planned_without_flow"
+    assert json.loads(path.read_bytes())["pending"]["decision"]["leveraged_fraction"] == 0
+    assert not (env["root"] / "flow-attempts.json").exists()
+
+
 def test_only_gap_before_latest_is_healed_without_rewriting_frozen_order(env, monkeypatch):
 
     job.run(**env)
@@ -169,10 +261,11 @@ def test_only_gap_before_latest_is_healed_without_rewriting_frozen_order(env, mo
     book = json.loads(path.read_bytes())
     book["flows"] = [{"date": "2026-12-23"}]
     save(path, book)
-    upstream = env["upstream"] / "ledger.json"
-    save(upstream, dict(json.loads(upstream.read_bytes()), stocks=[{}, {}]))
+    # The gap is outside the available stocks when frozen. It becomes repairable later.
     assert job.run(**env) == "planned"
     plan = json.loads(path.read_bytes())["pending"]
+    upstream = env["upstream"] / "ledger.json"
+    save(upstream, dict(json.loads(upstream.read_bytes()), stocks=[{}, {}]))
     monkeypatch.setattr(job, "now", lambda: datetime(2026, 12, 29, 2, 10, tzinfo=KST))
     assert job.run(**env) == "current"
     repaired = json.loads(path.read_bytes())
@@ -203,7 +296,7 @@ def test_slightly_early_retry_does_not_forfeit_last_read(env, monkeypatch):
     next_close(env, monkeypatch)
     calls = []
 
-    def morning(day, closes):
+    def morning(day, closes, **kwargs):
         calls.append(job.now().minute)
         if len(calls) == 1:
             raise ValueError("not ready")

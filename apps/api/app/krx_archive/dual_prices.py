@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from collections.abc import Callable
 from datetime import date, datetime, time
 from pathlib import Path
 
@@ -85,7 +86,7 @@ def _spot(day: date) -> int:
     return result
 
 
-def _futures(day: date) -> tuple[int, str, str]:
+def read_futures_archive() -> bytes:
     body = bytearray()
     with httpx.Client(timeout=8, trust_env=False, follow_redirects=False) as client:
         with client.stream("GET", FUTURES_URL) as response:
@@ -94,6 +95,10 @@ def _futures(day: date) -> tuple[int, str, str]:
                 if len(body) + len(chunk) > 6_000_000:
                     raise ValueError("oversize futures archive")
                 body.extend(chunk)
+    return bytes(body)
+
+
+def _futures(day: date, body: bytes) -> tuple[int, str, str]:
     feed = json.loads(body)
     dates, values = feed["dates"], feed["series"]["fut_foreign"]
     asof = feed["asof"]["futures"]
@@ -116,14 +121,16 @@ def _futures(day: date) -> tuple[int, str, str]:
     return int(contracts), stamp.isoformat(), hashlib.sha256(body).hexdigest()
 
 
-def read_flows(day: date, closes: dict[str, int]) -> dict:
+def read_flows(
+    day: date, closes: dict[str, int], *, archive: Callable[[], bytes] = read_futures_archive,
+) -> dict:
     """Reject missing data; zero is valid only when the source reported zero."""
     try:
         spot = _spot(day)
         turnover = guard_features.session_timing(day, closes, include_turnover=True)["turnover"]
         if not turnover:
             raise ValueError("insufficient KOSPI common share turnover coverage")
-        contracts, fetched, digest = _futures(day)
+        contracts, fetched, digest = _futures(day, archive())
     except (KeyError, TypeError, OverflowError, RecursionError) as exc:
         raise ValueError("malformed flow observation") from exc
     return {
