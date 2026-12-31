@@ -55,7 +55,7 @@ def save_watch(root, strategy='short', **overrides):
         'symbol': '005930', 'status': 'relative_watch' if signal else 'up_watch',
         'direction': 'outperform' if signal else 'higher', 'evidence_quality': 'observed',
         'horizon_sessions': 20 if signal else 3, 'last_session': '2027-01-29' if signal else '2027-01-06',
-        'available_at': '2027-01-04T10:07:01+09:00', 'review_digest': 'a' * 64,
+        'available_at': '2027-01-04T10:07:01+09:00', 'review_digest': 'a' * 64, 'with_news': False,
     }
     if signal:
         row['benchmark'] = '069500'
@@ -234,7 +234,7 @@ def test_due_signal_on_twentieth_session_shares_live_slots_and_reports_shortfall
 
 @pytest.mark.parametrize('condition', [
     'invalid_digest', 'changed_panel', 'missing_watch', 'permissions', 'wrong_close', 'unknown_symbol',
-    'wrong_due_date', 'late', 'negative', 'receipt_only',
+    'wrong_due_date', 'late', 'conflicting_direction', 'receipt_only',
 ])
 def test_exit_requires_a_matched_watch_and_calendar(stream, tmp_path, condition):
     service, socket, now = stream
@@ -242,7 +242,7 @@ def test_exit_requires_a_matched_watch_and_calendar(stream, tmp_path, condition)
         'unknown_symbol': {'symbol': '000660'},
         'wrong_due_date': {'last_session': '2027-01-05'},
         'late': {'available_at': '2027-01-04T10:08:01+09:00'},
-        'negative': {'status': 'no_long_view'},
+        'conflicting_direction': {'status': 'no_long_view'},
         'receipt_only': {'evidence_quality': 'receipt_only'},
     }.get(condition, {}))
     if condition == 'invalid_digest':
@@ -264,6 +264,84 @@ def test_exit_requires_a_matched_watch_and_calendar(stream, tmp_path, condition)
     assert not asyncio.run(service._has_stream_targets())
     asyncio.run(service._sync_subscriptions(socket, approval_key='test'))
     assert not socket.sent
+
+
+@pytest.mark.parametrize('lane', ['short', 'signal'])
+def test_verified_negative_view_gets_a_tape_exit_without_live_membership(stream, tmp_path, monkeypatch, lane):
+    service, socket, now = stream
+    signal = lane == 'signal'
+    save_watch(tmp_path, lane, status='no_long_view', direction='underperform' if signal else 'lower')
+    monkeypatch.setattr(settings, 'kis_realtime_price_max_subscriptions', 4)
+    now[0] = datetime(2027, 1, 29 if signal else 6, 15, 18, tzinfo=quotes.KST)
+    market = _market_state('OPEN', now=now[0])
+    market.session_open_at = now[0].replace(hour=9, minute=0).isoformat()
+    market.session_close_at = now[0].replace(minute=30).isoformat()
+    service._record_market_session(market, active=True)
+    assert asyncio.run(service._has_stream_targets())
+    asyncio.run(service._sync_subscriptions(socket, approval_key='test'))
+    codes = ['005930', '069500'] if signal else ['005930']
+    assert set(requests(socket)) == {('1', channel, code) for channel in (TRADE, BOOK) for code in codes}
+    assert not service.subscription_snapshot()['subscribed_symbols']
+    assert not service.subscription_snapshot()['desired_symbols']
+
+
+@pytest.mark.parametrize('lane', ['short', 'signal'])
+def test_only_exact_abstentions_in_the_completed_sample_can_use_a_control_slot(stream, tmp_path, lane):
+    path = save_watch(tmp_path, lane)
+    watch = json.loads(path.read_text())
+    del watch['digest']
+    if lane == 'signal':
+        watch['short'] = [{'symbol': '005930', 'status': 'unverified'}]
+    start = datetime(2027, 1, 29 if lane == 'signal' else 6, 9, tzinfo=quotes.KST)
+    close = start.replace(hour=15, minute=30)
+    row = {'symbol': '005930', 'status': 'abstain'}
+    for bad in ({'status': 'unverified'}, {'status': 'observation_only'}, {'symbol': '000660'},
+                {'horizon_sessions': 3}, {'evidence_quality': 'receipt_only'}):
+        watch[lane] = [{**row, **bad}]
+        path.write_text(json.dumps({**watch, 'digest': digest(watch)}))
+        assert closing_symbols(tmp_path, start, close) == ()
+    watch[lane] = [row]
+    path.write_text(json.dumps({**watch, 'digest': digest(watch)}))
+    expected = ('005930', '069500') if lane == 'signal' else ('005930',)
+    assert closing_symbols(tmp_path, start, close) == expected
+    if lane == 'signal':
+        data = panel()
+        save(tmp_path, data)
+        watch['panel_digest'] = digest(data)
+        path.write_text(json.dumps({**watch, 'digest': digest(watch)}))
+        assert closing_symbols(tmp_path, start, close) == ()
+
+
+@pytest.mark.parametrize('capacity', [4, 6])
+def test_short_control_waits_for_signal_stock_and_benchmark(stream, tmp_path, monkeypatch, capacity):
+    service, socket, now = stream
+    save_watch(tmp_path, 'signal')
+    # On January 29 the January 27 short control competes with the January 4 signal.
+    data = {
+        **panel(), 'session': '2027-01-27', 'source_day': '2027-01-26',
+        'cutoff': '2027-01-27T08:48:00+09:00', 'frozen_at': '2027-01-27T08:49:00+09:00',
+        'sample': ['000660'], 'symbols': {'000660': panel()['symbols']['005930']},
+    }
+    save(tmp_path, data, session=data['session'])
+    watch = {
+        'session': data['session'], 'advisory_only': True, 'panel_digest': digest(data),
+        'completed_at': '2027-01-27T09:08:00+09:00', 'signal': [],
+        'short': [{'symbol': '000660', 'status': 'abstain'}],
+    }
+    path = tmp_path / '2027-01-27-watch.json'
+    path.write_text(json.dumps({**watch, 'digest': digest(watch)}))
+    path.chmod(0o600)
+    now[0] = datetime(2027, 1, 29, 15, 18, tzinfo=quotes.KST)
+    market = _market_state('OPEN', now=now[0])
+    market.session_open_at = '2027-01-29T09:00:00+09:00'
+    market.session_close_at = '2027-01-29T15:30:00+09:00'
+    service._record_market_session(market, active=True)
+    monkeypatch.setattr(settings, 'kis_realtime_price_max_subscriptions', capacity)
+    assert asyncio.run(service._has_stream_targets())
+    asyncio.run(service._sync_subscriptions(socket, approval_key='test'))
+    assert [code for _, _, code in requests(socket)] == ['005930', '005930', '069500', '069500',
+                                                         '000660', '000660'][:capacity]
+    assert not service.subscription_snapshot()['subscribed_symbols']
 
 
 @pytest.mark.parametrize('invalid', [

@@ -86,7 +86,25 @@ def opening_symbols(root: Path, opening: datetime) -> tuple[str, ...]:
     return _with_benchmark(eligible, set(panel.get('fundamentals', {})))
 
 
-def _due(root: Path, entry: datetime, today: str, lane: str, horizon: int) -> tuple[str, ...]:
+def _complete_sample(watch: dict, panel: dict, eligible: tuple[str, ...]) -> bool:
+    # Abstentions carry no per-row clock or horizon. Require the complete monitor roster.
+    fundamentals = panel.get('fundamentals', {})
+    if not isinstance(fundamentals, dict):
+        return False
+    for lane in ('short', 'signal'):
+        expected = set(eligible) if lane == 'short' else set(eligible).intersection(fundamentals)
+        rows = watch.get(lane)
+        if (not isinstance(rows, list) or len(rows) != len(expected)
+                or not all(isinstance(row, dict) and isinstance(row.get('symbol'), str)
+                           and isinstance(row.get('status'), str) for row in rows)
+                or {row['symbol'] for row in rows} != expected):
+            return False
+    return True
+
+
+def _due(
+    root: Path, entry: datetime, today: str, lane: str, horizon: int,
+) -> tuple[list[str], list[str]]:
     panel, eligible = _panel(root, entry)
     watch = _read(root, f'{entry.date()}-watch.json', 256 << 10)
     completed = source_time(watch['completed_at'])
@@ -100,10 +118,22 @@ def _due(root: Path, entry: datetime, today: str, lane: str, horizon: int) -> tu
     if len(rows) != len(watch[lane]) or rows.keys() - set(eligible):
         raise ValueError('ambiguous watch membership')
     # Membership and both digests must be unambiguous before isolating bad maturities.
-    due = []
+    due: list[str] = []
+    controls: list[str] = []
+    complete = _complete_sample(watch, panel, eligible)
     invalid = 0
     for code, row in rows.items():
-        if row.get('status') != ('relative_watch' if signal else 'up_watch'):
+        status = row.get('status')
+        if status not in ('relative_watch' if signal else 'up_watch', 'no_long_view', 'abstain'):
+            continue
+        if signal and not isinstance(panel.get('fundamentals', {}).get(code), dict):
+            invalid += 1
+            continue
+        if status == 'abstain':
+            if complete and row.keys() == {'symbol', 'status'}:
+                controls.append(code)
+            else:
+                invalid += 1
             continue
         try:
             available = source_time(row.get('available_at'))
@@ -113,13 +143,22 @@ def _due(root: Path, entry: datetime, today: str, lane: str, horizon: int) -> tu
         if (row.get('last_session') != today or row.get('horizon_sessions') != horizon
                 or row.get('evidence_quality') != 'observed'
                 or not entry + timedelta(minutes=6) <= available <= completed
-                or (signal and (row.get('benchmark') != _BENCHMARK or code not in panel['fundamentals']))):
+                or (signal and row.get('benchmark') != _BENCHMARK)):
             invalid += 1
             continue
-        due.append(code)
+        if status == 'no_long_view':
+            proof = row.get('review_digest')
+            if (row.get('direction') != ('underperform' if signal else 'lower')
+                    or not isinstance(proof, str) or not re.fullmatch('[0-9a-f]{64}', proof)
+                    or row.get('with_news') is not bool(panel.get('news', {}).get(code))):
+                invalid += 1
+                continue
+            controls.append(code)
+        else:
+            due.append(code)
     if invalid:
         logger.warning('Skipping KRX exit rows lane=%s entry=%s invalid_rows=%d', lane, entry.date(), invalid)
-    return tuple(due)
+    return due, controls
 
 
 def closing_symbols(root: Path, opening: datetime, closing: datetime) -> tuple[str, ...]:
@@ -130,14 +169,19 @@ def closing_symbols(root: Path, opening: datetime, closing: datetime) -> tuple[s
     today = str(opening.date())
     if calendar.session_open(today) != opening or calendar.session_close(today) != closing:
         raise ValueError('event session mismatch')
-    due = {}
+    due, controls = {}, {}
     for lane, horizon in (('short', 3), ('signal', 20)):
         day = calendar.session_offset(today, 1 - horizon)
         entry = calendar.session_open(day).to_pydatetime().astimezone(opening.tzinfo)
         try:
-            due[lane] = _due(root, entry, today, lane, horizon)
+            due[lane], controls[lane] = _due(root, entry, today, lane, horizon)
         except (OSError, LookupError, TypeError, ValueError, RuntimeError, OverflowError, AttributeError) as exc:
-            logger.info('Skipping optional KRX exit lane=%s entry=%s (%s)', lane, day.date(), type(exc).__name__)
-            due[lane] = ()
-    symbols = tuple(dict.fromkeys(due['short'] + due['signal']))
-    return _with_benchmark(symbols, set(due['signal']))
+            level = logging.INFO if isinstance(exc, FileNotFoundError) else logging.WARNING
+            logger.log(level, 'Skipping optional KRX exit lane=%s entry=%s (%s)', lane, day.date(), type(exc).__name__)
+            due[lane], controls[lane] = [], []
+    # Assign both positive lanes and their benchmark before spending any slots on controls.
+    ordered: list[str] = []
+    for group in (due, controls):
+        symbols = tuple(group['short'] + group['signal'])
+        ordered.extend(_with_benchmark(symbols, set(group['signal'])))
+    return tuple(dict.fromkeys(ordered))

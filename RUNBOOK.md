@@ -1612,6 +1612,15 @@ path for that window.
   panel, mismatched watch digest or ambiguous membership skips its lane
   independently. After those checks, malformed or stale maturity rows are
   skipped individually and reported in `invalid_rows`.
+- Only spare pairs left after both positive lanes and their signal benchmark
+  can record comparison exits. A `no_long_view` needs the same observed
+  timing and horizon as a positive watch, the negative direction and its
+  review digest. An `abstain` contains just a symbol and status, so require
+  both complete sample lists in the sealed watch and determine maturity
+  from the entry session. Signal controls require panel financials and
+  share 069500. These observations never create positive watches or live
+  monitoring eligibility. The 15-minute entry cutoff still applies even
+  when fewer than three seconds remain after watch completion.
 
 Live subscriptions take priority. Pending removals still occupy capacity.
 A missing morning unsubscribe confirmation reserves its slot across windows

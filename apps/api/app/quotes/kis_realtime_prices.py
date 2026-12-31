@@ -2006,6 +2006,10 @@ class KISRealtimePriceService:
                         self._orderbooks.pop(symbol, None)
             subscribed = {(channel, symbol) for channel, symbols in channel_symbols.items() for symbol in symbols}
             subscribed.update(self._opening_channels)
+            # Keep the same priority when sending as when allocating the spare slots.
+            research_additions = sorted(
+                extra - subscribed, key=lambda key: (self._opening_symbols.index(key[1]), key[0]),
+            )
 
         for tr_id, symbol in sorted(subscribed - target - extra):
             if not self._recorded_market_session_is_active():
@@ -2026,7 +2030,7 @@ class KISRealtimePriceService:
 
         # Send live subscriptions first. Yield to any newer live roster before
         # starting a research pair or recycling an unconfirmed channel.
-        for tr_id, symbol in sorted(target - subscribed) + sorted(extra - subscribed, key=lambda key: (key[1], key[0])):
+        for tr_id, symbol in sorted(target - subscribed) + research_additions:
             research = (tr_id, symbol) in extra
             if research and (self._pending_unsubscriptions or revision != self._observation_revision
                              or not self._opening_window(_utc_now())):
