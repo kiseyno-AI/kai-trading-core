@@ -99,16 +99,26 @@ def _due(root: Path, entry: datetime, today: str, lane: str, horizon: int) -> tu
     rows = {row['symbol']: row for row in watch[lane]}
     if len(rows) != len(watch[lane]) or rows.keys() - set(eligible):
         raise ValueError('ambiguous watch membership')
+    # Membership and both digests must be unambiguous before isolating bad maturities.
     due = []
+    invalid = 0
     for code, row in rows.items():
-        if row['status'] != ('relative_watch' if signal else 'up_watch'):
+        if row.get('status') != ('relative_watch' if signal else 'up_watch'):
             continue
-        if (row['last_session'] != today or row['horizon_sessions'] != horizon
-                or row['evidence_quality'] != 'observed'
-                or not entry + timedelta(minutes=6) <= source_time(row['available_at']) <= completed
-                or (signal and (row['benchmark'] != _BENCHMARK or code not in panel['fundamentals']))):
-            raise ValueError('invalid exit observation')
+        try:
+            available = source_time(row.get('available_at'))
+        except (TypeError, ValueError, OverflowError):
+            invalid += 1
+            continue
+        if (row.get('last_session') != today or row.get('horizon_sessions') != horizon
+                or row.get('evidence_quality') != 'observed'
+                or not entry + timedelta(minutes=6) <= available <= completed
+                or (signal and (row.get('benchmark') != _BENCHMARK or code not in panel['fundamentals']))):
+            invalid += 1
+            continue
         due.append(code)
+    if invalid:
+        logger.warning('Skipping KRX exit rows lane=%s entry=%s invalid_rows=%d', lane, entry.date(), invalid)
     return tuple(due)
 
 

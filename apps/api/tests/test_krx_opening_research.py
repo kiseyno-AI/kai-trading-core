@@ -1,5 +1,7 @@
 import asyncio
 import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta
 from unittest.mock import Mock
 
@@ -8,6 +10,8 @@ import pytest
 from app.agent_cli.shadow import digest
 from app.core.settings import settings
 from app.quotes import kis_realtime_prices as quotes
+from app.quotes.opening_research import closing_symbols
+from app.quotes.research_tape import ResearchTape
 from tests.test_kis_realtime_price_service import (
     FakeKISRealtimePriceClient,
     FakeWebSocket,
@@ -166,18 +170,27 @@ def test_signal_benchmark_uses_a_spare_pair_during_a_late_start(stream, tmp_path
 
 
 @pytest.mark.parametrize('shared', [False, True])
-def test_halt_invalidates_a_recent_print_without_checkpointing_a_price(stream, shared):
+def test_halt_invalidates_a_recent_print_without_checkpointing_a_price(stream, shared, tmp_path):
     service, socket, now = stream
     assert asyncio.run(service._has_stream_targets())
     if shared:
         service.observe_monitored_symbols(['005930'], trigger='test')
     asyncio.run(service._sync_subscriptions(socket, approval_key='test'))
-    row = _price_fields(hhmmss='100001', business_date='20270104')
-    service.ingest_price_message(_message_for_rows([row]))
-    now[0] += timedelta(seconds=1)
-    halt = dict(row, STCK_CNTG_HOUR='100002', STCK_PRPR='', TRHT_YN='Y')
-    service.ingest_price_message(_message_for_rows([halt]))
-    assert [c.args[0]['halted'] for c in service._research_tape.offer.call_args_list] == [False, True]
+    tape = service._research_tape = ResearchTape(str(tmp_path))
+    tape.start()
+    try:
+        row = dict(_price_fields(hhmmss='100001', business_date='20270104'), CNTG_VOL='1')
+        service.ingest_price_message(_message_for_rows([row]))
+        now[0] += timedelta(seconds=1)
+        halt = dict(row, STCK_CNTG_HOUR='100002', STCK_PRPR='', TRHT_YN='Y', BIDP1='', ASKP1='')
+        service.ingest_price_message(_message_for_rows([halt]))
+    finally:
+        tape.stop()
+    with closing(sqlite3.connect(tmp_path / 'krx-2027-01-04.sqlite3')) as db:
+        assert db.execute('SELECT price, halted FROM observations ORDER BY rowid').fetchall() == [
+            (71500, 0), (None, 1),
+        ]
+        assert db.execute('SELECT close, trade_count FROM minute_bars').fetchall() == [(71500, 1)]
     if shared:
         assert service._pending_session_history[OPEN.date()]['005930'].as_of == OPEN + timedelta(seconds=1)
     else:
@@ -204,6 +217,19 @@ def test_due_signal_on_twentieth_session_shares_live_slots_and_reports_shortfall
     assert requests(socket)[0] == ('1', TRADE, '005930')
     assert set(requests(socket)[1:]) == {('1', BOOK, '005930'), ('1', BOOK, '069500'), ('1', TRADE, '069500')}
     assert service.subscription_snapshot()['subscribed_symbols'] == ['005930']
+    # A warm-up book or a subscription confirmation cannot substitute for a frame at the mark.
+    book = ['005930', '151800', '0'] + ['71600'] * 10 + ['71400'] * 10 + ['2'] * 10 + ['3'] * 10 + [''] * 20
+    asyncio.run(service._handle_message(socket, '0|H0STASP0|001|' + '^'.join(book)))
+    now[0] = now[0].replace(second=59)
+    trade = _price_fields(hhmmss='151859', business_date='20270129')
+    service.ingest_price_message(_message_for_rows([trade]))
+    now[0] += timedelta(seconds=1)
+    book[0:2] = ['069500', '151900']
+    asyncio.run(service._handle_message(socket, '0|H0STASP0|001|' + '^'.join(book)))
+    now[0] += timedelta(seconds=3)
+    for _ in range(2):
+        assert asyncio.run(service._has_stream_targets())
+    assert caplog.text.count('missing_trade_frames=1 missing_book_frames=1') == 1
 
 
 @pytest.mark.parametrize('condition', [
@@ -238,6 +264,30 @@ def test_exit_requires_a_matched_watch_and_calendar(stream, tmp_path, condition)
     assert not asyncio.run(service._has_stream_targets())
     asyncio.run(service._sync_subscriptions(socket, approval_key='test'))
     assert not socket.sent
+
+
+@pytest.mark.parametrize('invalid', [
+    {'last_session': '2027-01-05'}, {'horizon_sessions': 20}, {'evidence_quality': 'receipt_only'},
+    {'available_at': None}, {'available_at': 'stale'}, {'available_at': '2027-01-04T10:09:00+09:00'},
+])
+def test_bad_maturity_skips_only_its_row_after_watch_verification(stream, tmp_path, caplog, invalid):
+    path = save_watch(tmp_path)
+    watch = json.loads(path.read_text())
+    del watch['digest']
+    data = panel()
+    data['symbols']['000660'][0]['basis'] = 'document'
+    data['sample'][:2] = sorted(data['sample'][:2], key=lambda code: digest([data['session'], code]))
+    data['coverage']['original_documents'] = 2
+    save(tmp_path, data)
+    watch['panel_digest'] = digest(data)
+    watch['short'].insert(0, {**watch['short'][0], 'symbol': '000660', **invalid})
+    path.write_text(json.dumps({**watch, 'digest': digest(watch)}))
+    start = datetime(2027, 1, 6, 9, tzinfo=quotes.KST)
+    close = start.replace(hour=15, minute=30)
+    assert closing_symbols(tmp_path, start, close) == ('005930',)
+    assert 'lane=short entry=2027-01-04 invalid_rows=1' in caplog.text
+    path.write_text(path.read_text().replace('10:07:01', '10:07:02'))
+    assert closing_symbols(tmp_path, start, close) == ()
 
 
 def test_shared_watch_promoted_without_duplicate_registration_and_kept_on_expiry(stream):
@@ -348,7 +398,8 @@ def test_research_unsubscribe_timeout_does_not_disable_live_depth(stream):
     assert requests(socket)[5:] == [('1', TRADE, '035420')]
 
 
-def test_unconfirmed_morning_removal_stays_tape_only_when_exit_window_starts(stream, monkeypatch):
+@pytest.mark.parametrize('confirmed', [False, True])
+def test_retired_morning_frames_are_ignored_when_exit_window_starts(stream, monkeypatch, confirmed):
     service, socket, now = stream
     watcher = Mock()
     monkeypatch.setattr('app.agent_context.wait_price_observations.wait_price_observations', watcher)
@@ -360,6 +411,12 @@ def test_unconfirmed_morning_removal_stays_tape_only_when_exit_window_starts(str
     service._pending_unsubscriptions[TRADE, '005930'] = 0
     asyncio.run(service._sync_subscriptions(socket, approval_key='test'))
     assert (TRADE, '005930') in service._opening_uncertain
+    if confirmed:
+        for channel in (TRADE, BOOK):
+            asyncio.run(service._handle_message(socket, json.dumps({
+                'header': {'tr_id': channel, 'tr_key': '005930'},
+                'body': {'rt_cd': '0', 'msg_cd': 'OPSP0001'},
+            })))
     now[0] = OPEN.replace(hour=15, minute=18)
     market = _market_state('OPEN', now=now[0])
     market.session_open_at = OPEN.isoformat()
@@ -368,7 +425,9 @@ def test_unconfirmed_morning_removal_stays_tape_only_when_exit_window_starts(str
     assert asyncio.run(service._has_stream_targets())
     late = _message_for_rows([_price_fields(hhmmss='151800', business_date='20270104')])
     assert service.ingest_price_message(late) == []
-    assert not service._prices and not watcher.mock_calls
+    book = ['005930', '151800', '0'] + ['71600'] * 10 + ['71400'] * 10 + ['2'] * 10 + ['3'] * 10 + [''] * 20
+    asyncio.run(service._handle_message(socket, '0|H0STASP0|001|' + '^'.join(book)))
+    assert not service._prices and not service._orderbooks and not watcher.mock_calls
     service._research_tape.offer.assert_not_called()
 
 
@@ -433,11 +492,7 @@ def test_budget_for_30_originals_preserves_live_depth_and_broker_notice(stream, 
 
 @pytest.mark.parametrize('exit_due', [False, True])
 def test_empty_live_session_uses_one_socket_and_records_real_tape(stream, monkeypatch, tmp_path, exit_due):
-    import sqlite3
-    from contextlib import closing
     from unittest.mock import AsyncMock, MagicMock
-
-    from app.quotes.research_tape import ResearchTape
 
     service, socket, now = stream
     start = OPEN

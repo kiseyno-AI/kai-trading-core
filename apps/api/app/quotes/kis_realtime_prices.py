@@ -48,6 +48,7 @@ KST = ZoneInfo('Asia/Seoul')
 KIS_REALTIME_PRICE_TR_ID = 'H0STCNT0'
 KIS_REALTIME_ORDERBOOK_TR_ID = 'H0STASP0'
 KIS_REALTIME_ORDERBOOK_MAX_AGE = timedelta(seconds=2)
+_EVENT_MARK_WINDOW = timedelta(seconds=3)
 KIS_WAIT_ORDERBOOK_COVERAGE_MAX_AGE = timedelta(seconds=10)
 MONITORING_SESSION_CHECKPOINT_SECONDS = 2.0
 KIS_REALTIME_MAX_CHANNELS = 41
@@ -345,6 +346,7 @@ class KISRealtimePriceService:
         self._opening_uncertain: set[tuple[str, str]] = set()
         self._opening_rejected: set[str] = set()
         self._opening_shortfall = (0, 0)
+        self._missing_exit_frames: set[tuple[str, str]] | None = None
         self._opening_task: asyncio.Task[None] | None = None
         self._research_errors = 0
         self._research_excluded = 0
@@ -714,6 +716,7 @@ class KISRealtimePriceService:
         self._opening_until = None
         self._opening_symbols = ()
         self._event_symbols_today.clear()
+        self._missing_exit_frames = None
         if source_refresh_task is not None and not source_refresh_task.done():
             source_refresh_task.cancel()
             try:
@@ -755,6 +758,20 @@ class KISRealtimePriceService:
                 self._research_tape.offer(event)
             except Exception:
                 self._research_errors += 1
+                return
+            if not self._missing_exit_frames:
+                return
+            with self._state_lock:
+                pending, end = self._missing_exit_frames, self._opening_until
+                key = event['source'], event['symbol']
+                if not pending or not end or key not in pending:
+                    return
+                # A print up to three seconds before the first book can qualify.
+                start = end - _EVENT_MARK_WINDOW
+                if key[0] == KIS_REALTIME_PRICE_TR_ID:
+                    start -= _EVENT_MARK_WINDOW
+                if start <= event['observed_at'] <= event['received_at'] < end:
+                    pending.discard(key)
 
     async def _run_session_checkpoints(self) -> None:
         while not self._stop_requested:
@@ -1853,6 +1870,11 @@ class KISRealtimePriceService:
             if self._opening_at == start:
                 self._opening_symbols = symbols
                 self._event_symbols_today.update(symbols)
+                if start != opening and symbols:
+                    self._missing_exit_frames = {
+                        (channel, code) for code in symbols
+                        for channel in (KIS_REALTIME_PRICE_TR_ID, KIS_REALTIME_ORDERBOOK_TR_ID)
+                    }
                 logger.info('KRX event tape candidates=%d start=%s', len(symbols), start)
 
     async def _has_stream_targets(self) -> bool:
@@ -1865,6 +1887,15 @@ class KISRealtimePriceService:
             opening = _parse_iso_datetime(self._health.get('market_session_open_at'))
             closing = _parse_iso_datetime(self._health.get('market_session_close_at'))
             now = _utc_now()
+            pending = self._missing_exit_frames
+            if pending is not None and self._opening_until and now >= self._opening_until:
+                missing_trades = sum(channel == KIS_REALTIME_PRICE_TR_ID for channel, _ in pending)
+                logger.log(
+                    logging.WARNING if pending else logging.INFO,
+                    'KRX exit tape end=%s missing_trade_frames=%d missing_book_frames=%d',
+                    self._opening_until, missing_trades, len(pending) - missing_trades,
+                )
+                self._missing_exit_frames = None
             if not opening or not closing or not self._recorded_market_session_is_active(at=now):
                 return bool(live)
             opening = opening.astimezone(KST)
@@ -1872,7 +1903,7 @@ class KISRealtimePriceService:
             if now >= end:
                 # Warm up the socket a minute before the three-second exit observation.
                 exit_at = closing.astimezone(KST) - timedelta(minutes=11)
-                start, end = exit_at - timedelta(minutes=1), exit_at + timedelta(seconds=3)
+                start, end = exit_at - timedelta(minutes=1), exit_at + _EVENT_MARK_WINDOW
                 if not start <= now < end:
                     return bool(live)
             if start != self._opening_at:

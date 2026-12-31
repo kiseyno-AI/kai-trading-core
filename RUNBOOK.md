@@ -1609,7 +1609,9 @@ path for that window.
   sessions earlier. Register observed `up_watch` and `relative_watch` rows
   due today, including 069500 for signal comparisons. For a 2027-01-04 entry,
   these windows fall on January 6 and January 29. A missing or invalid
-  panel or mismatched watch skips its lane independently.
+  panel, mismatched watch digest or ambiguous membership skips its lane
+  independently. After those checks, malformed or stale maturity rows are
+  skipped individually and reported in `invalid_rows`.
 
 Live subscriptions take priority. Pending removals still occupy capacity.
 A missing morning unsubscribe confirmation reserves its slot across windows
@@ -1620,7 +1622,11 @@ monitoring checkpoint, WAIT observation or trading permission for these
 research-only symbols. Check the `KRX event tape` candidate count and
 `Skipping optional KRX` messages for missing inputs. Warnings distinguish
 `capacity_limited` pairs from `unavailable` pairs after rejections or depth
-fallback. Halt markers can invalidate a preceding trade, even
+fallback. After the exit window, check `missing_trade_frames` and
+`missing_book_frames` for symbols missing either channel at the mark. Trades
+can arrive up to three seconds before the mark. These counters measure
+incoming frames only. A subscription acknowledgment alone cannot clear them.
+Halt markers can invalidate a preceding trade, even
 without a new price. They never count as minute-bar trades or update the
 last-price checkpoint. Verify the tape separately. Registration cannot
 guarantee a recent print, fresh book or fill. Unset the panel directory
