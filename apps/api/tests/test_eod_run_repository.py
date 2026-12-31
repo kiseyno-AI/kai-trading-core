@@ -778,6 +778,67 @@ class OldestOutstandingAutoEODRecoveryDateTests(unittest.TestCase):
             self.assertIsNone(admission.target)
             self.assertFalse(admission.current_source_terminal_ready)
 
+    def test_history_passes_over_a_deferred_audit_without_clearing_the_debt(self) -> None:
+        from app.eod import historical_recovery
+        from tests.test_pipeline_gap_recovery import _ambiguous_audit_recheck
+
+        eod, retry, debt = _ambiguous_audit_recheck()
+        day = date.fromisoformat(eod['trade_date'])
+        latest = date(2026, 11, 3)
+        base = {'market': 'KRX', 'source': 'pykrx', 'trigger': 'auto_close_scheduler', 'symbols_total': 1}
+        with self.session_factory.begin() as session:
+            session.add(EODCollectionRun(
+                **base, id=77, trade_date=day, status='completed', symbols_succeeded=1,
+                run_metadata={**eod['run_metadata'], 'followup_stage_debt': debt},
+            ))
+            session.add(DailyPipelineRun(
+                market_date=day, id=retry['id'], trigger=retry['trigger'], status=retry['status'],
+                completed_at=datetime.fromisoformat(retry['updated_at']), run_metadata=retry['run_metadata'],
+            ))
+            session.add(EODCollectionRun(
+                **base, id=80, trade_date=latest, status='completed', symbols_succeeded=1,
+                run_metadata={'mode': 'daily_auto'},
+            ))
+            for run_id, gap in ((76, date(2026, 10, 29)), (79, date(2026, 11, 2))):
+                session.add(EODCollectionRun(
+                    **base, id=run_id, trade_date=gap, status='completed_with_errors',
+                    symbols_failed=1, run_metadata={'mode': 'daily_auto'},
+                ))
+
+        with (
+            patch('app.repositories.eod_run_repository.session_scope', self._session_scope),
+            patch.object(historical_recovery, '_window_open', return_value=True),
+            patch('app.eod.auto_pykrx._oldest_recovery_window_date') as lower,
+            patch('app.eod.pykrx_backfill.PYKRX_BACKFILL_SERVICE.run_daily_pipeline_if_due') as run,
+        ):
+            lower.return_value = day.isoformat()
+            historical_recovery.repair_one(latest.isoformat())
+            self.assertEqual(run.call_args.kwargs['recovery_eod_run_id'], 79)
+            lower.return_value = '2026-10-29'
+            run.reset_mock()
+            historical_recovery.repair_one(day.isoformat())
+            self.assertEqual(run.call_args.kwargs['recovery_eod_run_id'], 76)
+            self.assertEqual(load_oldest_outstanding_auto_eod_recovery_target(
+                on_or_after=day, on_or_before=day, numeric_only=True,
+            ), AutoEODRecoveryTarget(day.isoformat(), 77))
+
+            for change in ('transient', 'wrong_eod', 'other_work'):
+                metadata = deepcopy({**eod['run_metadata'], 'followup_stage_debt': debt})
+                ledger = metadata['followup_stage_debt']
+                if change == 'transient':
+                    first = ledger['proofs_by_stage']['fundamentals_daily_refresh'][0]
+                    del first['capture']['results'][0]['deferred_ambiguous_audit']
+                elif change == 'wrong_eod':
+                    ledger['eod_collection_run_id'] = 76
+                else:
+                    metadata['downstream_retry_symbols'] = ['000001']
+                with self.session_factory.begin() as session:
+                    session.get_one(EODCollectionRun, 77).run_metadata = metadata
+                with self.subTest(change=change):
+                    self.assertEqual(load_oldest_outstanding_auto_eod_recovery_target(
+                        on_or_after=day, on_or_before=latest, numeric_only=True, skip_deferred_audits=True,
+                    ), AutoEODRecoveryTarget(day.isoformat(), 77))
+
     def test_numeric_recovery_keeps_mixed_stage_debt_and_running_lineage(self) -> None:
         market_date = date(2026, 12, 16)
         lineage = self._persist_nonblocking_partial_recovery_lineage(

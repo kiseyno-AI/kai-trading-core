@@ -13,6 +13,7 @@ from app.eod.pykrx_backfill import (
     FOLLOWUP_STAGE_DEBT_SCHEMA_VERSION,
     FOLLOWUP_STAGE_PROOF_PUBLICATION_SCOPE_KEY,
     FOLLOWUP_STAGE_PROOF_RECOVERY_LINEAGE_KEY,
+    FOLLOWUP_STAGE_RECOVERY_LINEAGE_SCHEMA_VERSION,
     PykrxBackfillService,
     _advance_followup_stage_debt_state,
     _build_followup_stage_recovery_scope_outcome,
@@ -3888,11 +3889,7 @@ def test_stage_debt_rejects_globally_blocked_derived_successes() -> None:
     )
 
 
-@pytest.mark.parametrize('change', [
-    'none', 'archive', 'new_event', 'unmarked', 'other_debt', 'mixed_failure',
-    'run', 'missing_run', 'missing_basis', 'other_date', 'incomplete', 'write_failed', 'persisted',
-])
-def test_auto_recheck_stops_only_for_the_same_ambiguous_annual_filing(change: str) -> None:
+def _ambiguous_audit_recheck() -> tuple[dict, dict, dict]:
     stage = 'fundamentals_daily_refresh'
     symbol = SYMBOLS[1]
     proof = _exact_result(
@@ -3912,12 +3909,17 @@ def test_auto_recheck_stops_only_for_the_same_ambiguous_annual_filing(change: st
             },
         }]},
     )
+    proof = _stored_stage_proof(proof, publication_symbols=[symbol])
     prior = deepcopy(proof)
     prior['run_id'] = 21
     proof[FOLLOWUP_STAGE_PROOF_RECOVERY_LINEAGE_KEY] = {
+        'schema_version': FOLLOWUP_STAGE_RECOVERY_LINEAGE_SCHEMA_VERSION,
         'pipeline_run_id': 92, 'eod_collection_run_id': 77, 'stage_id': stage,
     }
     debt: dict = {
+        'schema_version': FOLLOWUP_STAGE_DEBT_SCHEMA_VERSION,
+        'market_date': '2026-10-30', 'eod_collection_run_id': 77,
+        'successful_by_stage': {}, 'terminal_by_stage': {}, 'recovery_progress_count': 0,
         'pending_by_stage': {stage: [symbol]}, 'proofs_by_stage': {stage: [prior, proof]},
         'recovery_attempts_by_stage': {stage: 1}, 'applied_recovery_pipeline_run_ids': [92],
     }
@@ -3929,8 +3931,26 @@ def test_auto_recheck_stops_only_for_the_same_ambiguous_annual_filing(change: st
     }
     eod: dict = {
         'id': 77, 'trade_date': '2026-10-30', 'status': 'completed', 'symbols_failed': 0,
-        'run_metadata': {'requested_symbols': SYMBOLS, 'followup_admission_scope_outcome': _parent_admission_outcome()},
+        'run_metadata': {
+            'mode': 'daily_auto', 'followup_recovery_required': True, 'requested_symbols': [symbol],
+            'followup_admission_scope_outcome': build_exact_symbol_scope_outcome(
+                manifest_version='auto_eod_followup_admission_scope_outcomes_v1',
+                selected_symbols=[symbol], successful_symbols=[symbol], retry_debt_symbols=[],
+            ),
+        },
     }
+    return eod, retry, debt
+
+
+@pytest.mark.parametrize('change', [
+    'none', 'archive', 'new_event', 'unmarked', 'other_debt', 'mixed_failure', 'split_debt',
+    'run', 'missing_run', 'missing_basis', 'changed_basis', 'other_date', 'incomplete', 'write_failed', 'persisted',
+])
+def test_auto_recheck_stops_only_for_the_same_ambiguous_annual_filing(change: str) -> None:
+    eod, retry, debt = _ambiguous_audit_recheck()
+    stage = 'fundamentals_daily_refresh'
+    symbol = SYMBOLS[1]
+    prior, proof = debt['proofs_by_stage'][stage]
     first = prior['capture']['results'][0]
     if change == 'archive':
         first['audit_diagnostics']['archive_sha256'] = 'b' * 64
@@ -3949,17 +3969,31 @@ def test_auto_recheck_stops_only_for_the_same_ambiguous_annual_filing(change: st
         del prior['run_id']
     elif change == 'missing_basis':
         del prior['fs_div']
+    elif change == 'changed_basis':
+        prior['fs_div'] = 'OFS'
     elif change == 'other_date':
         prior['market_date'] = '2026-10-29'
     elif change == 'incomplete':
         first['audit_diagnostics']['decoded_member_count'] = 0
     elif change == 'persisted':
         eod['run_metadata']['followup_stage_debt'] = deepcopy(debt)
+    split = None
+    if change == 'split_debt':
+        from tests.test_split_price_recovery import collection, persisted_recovery
+
+        split = persisted_recovery()
+        split.update(id=91, market_date=eod['trade_date'])
+        split['run_metadata']['reused_eod_collection_run_id'] = eod['id']
+        eod['run_metadata'] = {
+            **collection(True)['run_metadata'], 'split_price_recovery_pipeline_run_id': split['id'],
+            'followup_stage_debt': deepcopy(debt),
+        }
 
     service = PykrxBackfillService()
     module = 'app.eod.pykrx_backfill.'
     with (
         patch(module + 'daily_pipeline_run_state_service.get_latest_run_for_context', return_value=retry),
+        patch(module + 'daily_pipeline_run_state_service.get_run', return_value=split),
         patch(module + '_resolve_followup_stage_debt_state',
               return_value={'required': True, 'ready': True, 'state': debt}),
         patch.object(service, '_persist_followup_stage_debt_state',
@@ -3970,6 +4004,7 @@ def test_auto_recheck_stops_only_for_the_same_ambiguous_annual_filing(change: st
         result = service._resume_auto_daily_followups_if_due(
             market_date='2026-10-30', latest_available_trade_date='2026-10-30',
             latest_eod_run=eod, markets=('KOSPI', 'KOSDAQ'), numeric_only=True,
+            provider_admission_fence_owned=split is not None,
         )
         if change == 'write_failed':
             assert result['reason'] == 'followup_stage_debt_state_unavailable'

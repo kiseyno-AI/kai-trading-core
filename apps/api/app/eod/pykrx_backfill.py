@@ -4129,6 +4129,7 @@ def _repeated_ambiguous_audit(
     """Only defer an isolated failure after a separate recheck of the very same archive."""
     stage = 'fundamentals_daily_refresh'
     pending = state.get('pending_by_stage') or {}
+    # The validated ledger binds every proof to this session and EOD. The initial run has no recovery lineage.
     proofs = (state.get('proofs_by_stage') or {}).get(stage) or []
     if (
         set(pending) != {stage} or len(pending[stage]) != 1 or len(proofs) < 2
@@ -9424,11 +9425,12 @@ class PykrxBackfillService:
                 return result
             defer_audit = (
                 numeric_only and debt_stage_id == 'fundamentals_daily_refresh' and stage_debt_state is not None
-                and not price_retry_symbols and (not downstream_retry_symbols or split_source is not None)
+                and not price_retry_symbols and not downstream_retry_symbols
+                and not latest_eod_metadata.get('inherited_downstream_retry_symbols')
                 and _repeated_ambiguous_audit(stage_debt_state, pipeline_run, market_date)
             )
             stored_audit = (
-                defer_audit and split_source is None
+                defer_audit
                 and latest_eod_metadata.get(FOLLOWUP_STAGE_DEBT_METADATA_KEY) == stage_debt_state
             )
             if not reconciled_stage_debt_persisted and not stored_audit:

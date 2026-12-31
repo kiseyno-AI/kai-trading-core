@@ -41,8 +41,8 @@ def test_repair_one_older_numeric_target_with_exact_lineage(maintenance):
     _, _, _, inspect, dispatch = maintenance
     history.repair_one(LATEST)
     assert [call.kwargs for call in inspect.call_args_list] == [
-        {'on_or_after': '2026-12-14', 'on_or_before': '2026-12-17', 'numeric_only': True},
-        {'on_or_after': LATEST, 'on_or_before': LATEST, 'numeric_only': True},
+        {'on_or_after': '2026-12-14', 'on_or_before': '2026-12-17', 'numeric_only': True, 'skip_deferred_audits': True},
+        {'on_or_after': LATEST, 'on_or_before': LATEST, 'numeric_only': True, 'skip_deferred_audits': True},
     ]
     dispatch.assert_called_once_with(
         market_date='2026-12-14', recovery_eod_run_id=617, point_in_time_recovery=True,

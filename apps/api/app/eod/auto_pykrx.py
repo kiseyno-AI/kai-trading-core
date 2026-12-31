@@ -378,6 +378,10 @@ class AutoPykrxEODScheduler:
                     on_or_after=recovery_window_start_date,
                     on_or_before=recovery_window_latest_date,
                     numeric_only=True,
+                    **(
+                        {'skip_deferred_audits': True}
+                        if not recovery_only and market.state in {'WEEKEND', 'HOLIDAY'} else {}
+                    ),
                 )
             # Never dispatch outside this session, including stale caller evidence.
             if recovery_target and not (
@@ -622,9 +626,13 @@ class AutoPykrxEODScheduler:
             self._state.last_result = compact_daily_pipeline_result(result)
             self._state.last_status = _scheduled_pipeline_result_status(result)
             self._state.last_reason = result.get('reason') or result.get('status')
-            if not point_in_time_recovery and result.get('reason') in {
-                'already_completed', 'already_completed_with_errors',
-            }:
+            if (
+                not point_in_time_recovery
+                and result.get('reason') in {'already_completed', 'already_completed_with_errors'}
+            ) or (
+                result.get('reason') == 'followup_recovery_dart_audit_ambiguous'
+                and self._state.last_market_state in {'CLOSED', 'WEEKEND', 'HOLIDAY'}
+            ):
                 self._start_history_if_idle(market_date)
         except PykrxMarketUnavailable as exc:
             logger.warning('Deferring KRX daily start for %s: %s', market_date, exc)

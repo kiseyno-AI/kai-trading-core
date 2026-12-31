@@ -72,11 +72,16 @@ def test_stalled_or_failed_history_does_not_own_latest_status_or_preopen(failure
             market='KRX', state='PREOPEN', is_open=False, is_trading_day=True,
             server_time='2026-12-21T08:10:00+09:00', session_open_at=None, session_close_at=None,
         )
+
+        def discover(*, skip_deferred_audits=False, **kwargs):
+            assert kwargs['on_or_before'] == kwargs['on_or_after'] == previous.isoformat()
+            return None if skip_deferred_audits else AutoEODRecoveryTarget(previous.isoformat(), 625)
+
         with (
             patch.object(auto, 'async_get_market_state', return_value=weekend) as market,
             patch.object(auto, 'async_previous_krx_trading_date', return_value=previous),
             patch.object(auto, '_oldest_recovery_window_date', side_effect=AssertionError('history scan')),
-            patch.object(auto, 'load_oldest_outstanding_auto_eod_recovery_target', return_value=None) as discover,
+            patch.object(auto, 'load_oldest_outstanding_auto_eod_recovery_target', side_effect=discover),
             patch.object(auto, 'load_latest_eod_collection_run', return_value={
                 'id': 625, 'status': 'completed', 'symbols_failed': 0, 'symbols_total': 2772,
                 'symbols_succeeded': 2772, 'trigger': 'auto_close_scheduler',
@@ -90,22 +95,20 @@ def test_stalled_or_failed_history_does_not_own_latest_status_or_preopen(failure
             assert not scheduler.state.active_task and scheduler.state.last_reason == 'already_completed'
             await scheduler.schedule_daily_pipeline_if_due(expected_market_state='WEEKEND')
             market.return_value = preopen
-            discover.return_value = AutoEODRecoveryTarget(previous.isoformat(), 625)
             result = await scheduler.schedule_recovery_if_due(expected_market_state='PREOPEN')
             assert result == auto.RecoveryOnlyScheduleDisposition.DUE_STARTED
             await scheduler._task
             assert run.call_count == 1
             assert run.call_args.kwargs['recovery_eod_run_id'] == 625
             assert scheduler.state.last_status == 'completed'
-            assert all(c.kwargs['on_or_before'] == c.kwargs['on_or_after'] == '2026-12-18'
-                       for c in discover.call_args_list)
             await scheduler.stop()
             assert stopped.is_set()
 
     asyncio.run(check())
 
 
-def test_history_never_delays_next_close_or_replaces_its_backoff():
+@pytest.mark.parametrize('reason', ['already_completed', 'followup_recovery_dart_audit_ambiguous'])
+def test_history_never_delays_next_close_or_replaces_its_backoff(reason):
     async def check():
         started = asyncio.Event()
         release = asyncio.Event()
@@ -124,12 +127,13 @@ def test_history_never_delays_next_close_or_replaces_its_backoff():
             patch.object(auto, 'async_get_market_state', return_value=market),
             patch.object(auto, 'load_oldest_outstanding_auto_eod_recovery_target', return_value=None),
             patch.object(auto.PYKRX_BACKFILL_SERVICE, 'run_daily_pipeline_if_due', side_effect=[
-                {'triggered': False, 'reason': 'already_completed', 'existing_run': {'status': 'completed'}},
+                {'triggered': False, 'reason': reason, 'existing_run': {'status': 'completed'}},
                 RuntimeError('PyKRX universe snapshot is incomplete for requested markets: KOSPI.'),
             ]) as run,
         ):
             await scheduler.schedule_daily_pipeline_if_due(expected_market_state='CLOSED')
             await scheduler._task
+            assert scheduler.state.last_reason == reason
             await asyncio.wait_for(started.wait(), timeout=1)
             assert not scheduler.state.active_task
             await scheduler.schedule_daily_pipeline_if_due(expected_market_state='CLOSED')

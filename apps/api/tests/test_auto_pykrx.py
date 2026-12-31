@@ -26176,8 +26176,9 @@ class AutoPykrxEODSchedulerTests(IsolatedAsyncioTestCase):
                     latest_valid_trading_date=latest.trade_date,
                 )
 
-                def load_target(*, on_or_after, on_or_before, numeric_only):
+                def load_target(*, on_or_after, on_or_before, numeric_only, skip_deferred_audits):
                     self.assertTrue(numeric_only)
+                    self.assertTrue(skip_deferred_audits)
                     self.assertEqual(on_or_before, latest.trade_date)
                     return latest if on_or_after == latest.trade_date else old
 

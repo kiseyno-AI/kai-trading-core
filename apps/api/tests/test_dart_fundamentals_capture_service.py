@@ -3030,14 +3030,15 @@ class DartFundamentalsCaptureServiceTests(unittest.IsolatedAsyncioTestCase):
             'ambiguous_authority_evidence_count': 1,
         }
         success = self.mock_capture_dart_signals.return_value
-        for override, attempts in (
-            ({}, 1),
-            ({'truncated': True}, 3),
-            ({'archive_sha256': ''}, 3),
-            ({'decoded_member_count': 0}, 3),
-            ({'ambiguous_authority_evidence_count': False}, 3),
+        for override, status_written, attempts in (
+            ({}, True, 1),
+            ({}, False, 3),
+            ({'truncated': True}, True, 3),
+            ({'archive_sha256': ''}, True, 3),
+            ({'decoded_member_count': 0}, True, 3),
+            ({'ambiguous_authority_evidence_count': False}, True, 3),
         ):
-            with self.subTest(override=override):
+            with self.subTest(override=override, status_written=status_written):
                 repository = FakeCaptureRepository()
                 service = DartFundamentalsCaptureService(
                     client=FakeCaptureClient(), repository=repository,
@@ -3060,7 +3061,7 @@ class DartFundamentalsCaptureServiceTests(unittest.IsolatedAsyncioTestCase):
                     return success
 
                 self.mock_capture_dart_signals.side_effect = capture
-                with patch(
+                with patch.object(repository, 'mark_event_capture_failed', return_value=status_written), patch(
                     'app.dart.sync_service.dart_disclosure_sync_service.sync_disclosures_for_corporations',
                     return_value={'run_id': 77, 'status': 'completed', 'financial_report_events': 1},
                 ), patch(
@@ -3079,6 +3080,10 @@ class DartFundamentalsCaptureServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result['retry_debt_stock_codes'], ['222222'])
                 self.assertEqual(result['remaining_retryable_events'], 1)
                 self.assertEqual(result['capture']['remaining_retryable_event_ids_sample'], [7])
+                failed = next(row for row in result['capture']['results'] if row['event_id'] == 7)
+                self.assertEqual(failed.get('deferred_ambiguous_audit', False), attempts == 1)
+                if not status_written:
+                    self.assertIn('event status write skipped', failed['error'])
                 self.assertEqual(result['events_failed'], 1)
 
     async def test_daily_incremental_refresh_retries_failed_event_when_baseline_is_missing(self):
