@@ -2925,6 +2925,14 @@ def _followup_exact_result_authority(
             ):
                 return None
             reconstructed['preferred_not_applicable_stock_codes'] = list(preferred)
+        # A restart can reconcile a saved DART recheck before the EOD ledger has its proof.
+        if len(retry_debt) == 1 and result_summary.get('market_date') == market_date:
+            capture = result_summary.get('capture')
+            if isinstance(capture, Mapping) and 'results' in capture:
+                reconstructed['capture'] = {'results': capture['results']}
+                for key in ('run_id', 'fs_div', 'events_failed', 'partial_reasons'):
+                    if key in result_summary:
+                        reconstructed[key] = result_summary[key]
     for scalar_key in (
         'blocking_status',
         'full_signal_coverage_status',

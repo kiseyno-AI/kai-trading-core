@@ -3942,6 +3942,51 @@ def _ambiguous_audit_recheck() -> tuple[dict, dict, dict]:
     return eod, retry, debt
 
 
+@pytest.mark.parametrize('change', ['none', 'wrong_session', 'missing_capture'])
+def test_restart_reconciles_the_persisted_dart_recheck_before_deferring_audit(change: str) -> None:
+    eod, retry, debt = _ambiguous_audit_recheck()
+    stage = 'fundamentals_daily_refresh'
+    symbols = debt['pending_by_stage'][stage]
+    # The stage committed, but the EOD ledger still contains only the initial failure.
+    recheck = debt['proofs_by_stage'][stage].pop()
+    del recheck[FOLLOWUP_STAGE_PROOF_RECOVERY_LINEAGE_KEY]
+    del recheck[FOLLOWUP_STAGE_PROOF_PUBLICATION_SCOPE_KEY]
+    debt.update(recovery_attempts_by_stage={}, applied_recovery_pipeline_run_ids=[])
+    eod['run_metadata']['followup_stage_debt'] = debt
+    details = DailyPipelineStageService._build_stage_run_details(
+        stage_id=stage, result=recheck, market_date=eod['trade_date'],
+        invocation_symbols=symbols, publication_symbols=symbols,
+    )
+    assert 'exact_scope_outcome_proof' in details
+    if change == 'wrong_session':
+        details['result_summary']['market_date'] = '2026-10-29'
+    elif change == 'missing_capture':
+        del details['result_summary']['capture']
+    retry['stages'][stage]['details'] = details
+    module = 'app.eod.pykrx_backfill.'
+    with (
+        patch(module + 'daily_pipeline_run_state_service.get_latest_run_for_context', return_value=retry),
+        patch(module + 'update_eod_collection_run_progress') as save,
+        patch(module + 'daily_pipeline_run_state_service.count_runs', return_value=1),
+        patch('app.eod.daily_pipeline_stages.daily_pipeline_stage_service.run') as run,
+    ):
+        result = PykrxBackfillService()._resume_auto_daily_followups_if_due(
+            market_date=eod['trade_date'], latest_available_trade_date=eod['trade_date'],
+            latest_eod_run=eod, markets=('KOSPI', 'KOSDAQ'), numeric_only=True,
+        )
+    if change != 'none':
+        run.assert_called_once()
+        assert run.call_args.kwargs['symbols'] == symbols
+        return
+    run.assert_not_called()
+    assert result['reason'] == 'followup_recovery_dart_audit_ambiguous'
+    assert result['followup_recovery']['consumes_retry_budget'] is False
+    save.assert_called_once()
+    stored = save.call_args.kwargs['run_metadata']['followup_stage_debt']
+    assert stored['pending_by_stage'] == {stage: symbols}
+    assert stored['applied_recovery_pipeline_run_ids'] == [retry['id']]
+
+
 @pytest.mark.parametrize('change', [
     'none', 'archive', 'new_event', 'unmarked', 'other_debt', 'mixed_failure', 'split_debt',
     'run', 'missing_run', 'missing_basis', 'changed_basis', 'other_date', 'incomplete', 'write_failed', 'persisted',
