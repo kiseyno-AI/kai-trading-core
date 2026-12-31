@@ -374,7 +374,8 @@ the frozen input, saved review, opening prints and first subsequent book.
 It pairs the ask after watch completion with the first bid starting eleven
 minutes before the close of the inclusive third or twentieth session.
 Quotes need an active print and fresh depth within the three-second window.
-Report expired windows without evidence separately from pending outcomes.
+An unfinished entry window counts separately from a verified entry awaiting
+its exit. Expired windows without evidence remain missing.
 With no matured observations the mean is null. The signal comparison uses
 matched gross KODEX 200 changes. The stock net scenario includes assumed
 slippage beyond the observed spread. These are equal-weight horizon
@@ -399,6 +400,8 @@ times, amendments, historical constituents and depth are incomplete.
 * Prefer the precommitted limit control. Select and reserve before the next
   open at the reaction close. Model a fill at a strictly lower opening price,
   with no redeployment of unfilled reservations until the next session.
+  An opening print exactly at the limit counts as unfilled because queue
+  priority is unknown.
   The same-open diagnostic conditions on the opening price and assumes
   execution there. Compare the two before drawing conclusions.
 * Use independent 4,479,386 KRW accounts, integer sizing, 30% per name,

@@ -211,3 +211,32 @@ def test_only_a_newer_trade_can_clear_a_halt_before_depth(
     else:
         assert result['missing_evidence'] == {'entry_book': 1}
         assert result['matured'] == 0
+
+
+def test_entry_window_is_not_a_verified_pending_exit(tmp_path, archived_watch):
+    report = event_outcomes.evaluate(tmp_path, as_of=ENTRY)
+    assert report['short']['awaiting_entry_window'] == 1
+    assert report['short']['pending'] == report['short']['matured'] == 0
+
+
+def test_absent_opening_symbol_is_missing_evidence(tmp_path, archived_watch, monkeypatch):
+    depth(tmp_path, ENTRY, 10090, 10100)
+    monkeypatch.setattr(event_outcomes, 'opening_reactions', lambda *args: {})
+    result = event_outcomes.evaluate(tmp_path, as_of=EXIT)['short']
+    assert result['missing_evidence'] == {'review_or_opening_tape': 1}
+
+
+def test_writer_normalizes_receipt_zone_and_enforces_half_open_seconds(tmp_path, archived_watch):
+    from datetime import UTC
+
+    before = ENTRY - timedelta(microseconds=1)
+    after = ENTRY + timedelta(microseconds=1)
+    depth(tmp_path, before, 10080, 10090)
+    depth(tmp_path, after, 10090, 10100)
+    tape = tmp_path / 'tape'
+    with event_outcomes.read_closed_tape(tape / 'krx-2027-01-04.sqlite3') as db:
+        assert db.execute('SELECT MAX(received_at) FROM observations').fetchone()[0] == after.astimezone(UTC).isoformat()
+    assert not event_outcomes._books(tape, {'005930'}, ENTRY, after)
+    assert event_outcomes._books(tape, {'005930'}, ENTRY, after + timedelta(microseconds=1)) == {
+        '005930': (10090, 10100),
+    }

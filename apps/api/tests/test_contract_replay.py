@@ -116,7 +116,7 @@ def test_auction_sizing_does_not_know_the_open_or_reuse_a_missed_reservation():
     rows = [Opportunity(0, code, 10000, (), plan, None) for code in ('000001', '000002')]
     series = [(9900, 10100, 9800, 10000)] * 3
     # 30 units exhaust risk before the auction. Do not replace an unfilled order.
-    prices = {'000001': [(10100, 10100, 9900, 10000)] + series[1:], '000002': series}
+    prices = {'000001': [(10000, 10100, 9900, 10000)] + series[1:], '000002': series}
     result = simulate(rows, prices, 0, 3, 'short', 'current', 1010000, auction=True)
     assert result['buys'] == 0 and result['unfilled'] == 1
     # An opening gap below the stop is a purchase followed by a stop at the open.

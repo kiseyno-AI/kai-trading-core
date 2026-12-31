@@ -40,6 +40,8 @@ def _books(tape, symbols, start, end):
         with read_closed_tape(path) as db:
             if db is None:
                 return {}
+            # Tape v1 writes UTC datetime.isoformat() in research_tape._row,
+            # including +00:00 on exact seconds. Compare in that same encoding.
             rows = db.execute("""
                 SELECT symbol, source, observed_at, received_at, halted, bid, ask, bid_size, ask_size,
                        price, volume, cumulative_volume
@@ -96,18 +98,18 @@ def _outcomes(root, panel, watch, opening, available, as_of, result, returns, ex
                 continue
             code = row['symbol']
             if end > as_of:
-                lane['pending'] += 1
+                lane['awaiting_entry_window'] += 1
                 continue
             if code not in entries:
                 lane['missing_evidence']['entry_book'] += 1
                 continue
             try:
+                reaction = reactions[code]
                 _verified(root, panel, watch, code, name, available, reactions=reactions)
             except _INVALID:
                 lane['missing_evidence']['review_or_opening_tape'] += 1
                 continue
             bid, ask = entries[code]
-            reaction = reactions[code]
             anchor = reaction['last_price']
             outside = ask > anchor
             if name == 'short':
@@ -149,7 +151,8 @@ def evaluate(archive: Path, *, as_of: datetime) -> dict:
     for name, horizon in _HORIZONS.items():
         result[name] = {
             'horizon_sessions': horizon, 'watches': Counter(), 'missing_evidence': Counter(),
-            'outside_entry_limits': 0, 'pending': 0, 'mean_gross_pct': None, 'mean_net_pct': None,
+            'outside_entry_limits': 0, 'awaiting_entry_window': 0, 'pending': 0,
+            'mean_gross_pct': None, 'mean_net_pct': None,
         }
     for path in sorted(root.glob('*-watch.json')):
         try:
