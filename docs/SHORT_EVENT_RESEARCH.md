@@ -361,3 +361,58 @@ verified-history.sha256 together in the private event-monitor directory.
 The checksum detects a damaged or mismatched file pair. Both files belong
 to the same local trust boundary. The compiler makes no network calls or
 production DB changes. Missing references and conflicting prices stay blocked.
+
+## Read-only outcome checks
+
+Run from `apps/api` with the private physical research archive.
+
+    python -m app.analytics.event_outcomes --archive "$ARCHIVE"
+    python -m app.analytics.contract_replay --archive "$ARCHIVE"
+
+`event_outcomes` measures the direction of sealed long watches. It revalidates
+the frozen input, saved review, opening prints and first subsequent book.
+It pairs the ask after watch completion with the first bid starting eleven
+minutes before the close of the inclusive third or twentieth session.
+Quotes need an active print and fresh depth within the three-second window.
+Report expired windows without evidence separately from pending outcomes.
+With no matured observations the mean is null. The signal comparison uses
+matched gross KODEX 200 changes. The stock net scenario includes assumed
+slippage beyond the observed spread. These are equal-weight horizon
+observations without sizing, plan gates, stops, partial fills or order claims.
+
+`contract_replay` is a separate, delayed daily proxy on DART supply contracts.
+It reads `sector-leads-1220/research.sqlite3` and
+`verify-1220/prices/combined/historical_prices.sqlite3` in read-only mode.
+The historical input includes a local projection of
+[DartLab's DART search catalog](https://huggingface.co/datasets/eddmpython/dartlab-data/tree/22225a20cc9c2a7cc1ed7bd685066fe95f835bcd/dart/searchCatalog/allFilings)
+by eddmpython (CC BY 4.0). No source records ship with this tool.
+Coverage and filing dates reflect the archive. Exact original publication
+times, amendments, historical constituents and depth are incomplete.
+
+* Require a single issuer notice before the reaction session and 480
+  preceding continuous usable sessions. Test the price gates alone,
+  then separately require a close in the upper half of the reaction range
+  above the open, one below the open, or contract sales exposure of at
+  least 10% prorated for durations above 365 days. These exploratory rules
+  were studied on the same archive. Calendar splits restart in cash and
+  are not untouched holdouts.
+* Prefer the precommitted limit control. Select and reserve before the next
+  open at the reaction close. Model a fill at a strictly lower opening price,
+  with no redeployment of unfilled reservations until the next session.
+  The same-open diagnostic conditions on the opening price and assumes
+  execution there. Compare the two before drawing conclusions.
+* Use independent 4,479,386 KRW accounts, integer sizing, 30% per name,
+  1.5% total modeled stop risk, idle cash and daily marked equity. Give
+  stops priority, charge gaps, ignore entry-day targets and require the
+  full holding window to fit. Short controls separately vary calibration
+  of first-day targets and the median-low stop. A missing post-entry bar
+  or unexplained price break is stressed to zero and counted. The
+  [SNT Energy bonus issue](https://kind.krx.co.kr/external/2024/03/29/000263/20240329000348/11307.htm)
+  uses the [KRX ex-rights reference](https://kind.krx.co.kr/external/2024/04/15/000393/20240415001130/99301.htm).
+  Hold the extra shares until tradable, using the May 17 share-count change.
+  Other actions, dividends and queue priority are not reconstructed.
+* Reserve one tick plus the reference round-trip rate on target value.
+  Compare 50 bp extra on proceeds with unchanged selection rules and a
+  separate 50 bp increase in screening and sizing costs. Reinvestment can
+  change later fills in both cases. The output cannot authorize a trade,
+  establish an agent's contribution or certify the live strategy.
