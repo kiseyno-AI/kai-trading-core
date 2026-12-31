@@ -419,3 +419,38 @@ times, amendments, historical constituents and depth are incomplete.
   separate 50 bp increase in screening and sizing costs. Reinvestment can
   change later fills in both cases. The output cannot authorize a trade,
   establish an agent's contribution or certify the live strategy.
+
+## Matched, delayed agent comparisons
+
+For isolated research, `app.analytics.event_ablation.compare` accepts a frozen
+cohort of `Verdict(symbol, reaction_day, supported, positive, positive_with_news)`
+and whole-won OHLC arrays indexed by the same trading calendar. The reaction
+index is the last fully known session. Use a positive integer initial capital,
+the first permitted entry index as `start`, and an exclusive `end` covering all
+exits. Supply either paired news verdicts for every row or None throughout.
+Missing news must not be imputed as a negative view.
+
+The caller must establish the availability cutoff before inference. Preserve
+original filing identifiers and revision times privately. Exclude late data.
+Keep quotes and financial publications available by the cutoff separate from
+later historical reconstructions. Blind issuer and date, isolate each session,
+keep the same summary and reaction for the two deciders and show news only
+to the additional arm. No model or data provider runs inside this function.
+
+A includes every member of the matched numerical control. B requires a
+supported event summary. C and D each require that summary and their own
+positive direction. D does not depend on a positive C. The four hypothetical
+books start with equal cash. Compare the results to separate calls to
+`contract_replay.simulate(..., rule="current", auction=True)` on the same
+subsets for the price-screened proxy.
+
+This diagnostic isolates direction by holding for 3 or 20 sessions from the
+next open, without the price gate or protective exits. It sizes at 10% of
+prior equity with ten slots, reserves cash through the maximum comparable
+opening gap and buys integer shares in symbol order. Missing entry prints
+leave the slot unused for that day. A missing or discontinuous post-entry bar
+is stressed to zero. Daily marks use net liquidation value including reference
+costs. `extra_bps` adds slippage on **each** side. Empty arms return null.
+No fills, intraday path, distributions, corporate actions or order eligibility
+can be inferred from these daily estimates. Inspect unpriced and missed counts,
+selection frequency and exposure before interpreting a difference.
