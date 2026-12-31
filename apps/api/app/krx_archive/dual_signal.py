@@ -7,6 +7,8 @@ from .dual_account import LEVERAGED_FRACTION
 from .guard_signal import _cap
 from .sessions import xkrx
 
+MIN_FLOW_SESSIONS = 48
+
 
 def _forecast(f, vol, fit):
     shapes = {
@@ -46,7 +48,7 @@ def _forecast(f, vol, fit):
 def _leverage_stop(flows, prices, vol, prior):
     # Three scores require 60 previous samples and 20 prior turnover values.
     # Preserve the original minimum windows (30 and 15) on a short feed.
-    if not isinstance(flows, list) or len(flows) < 48:
+    if not isinstance(flows, list) or len(flows) < MIN_FLOW_SESSIONS:
         return "flow_unavailable"
     keys = ("foreign_futures", "foreign_spot", "turnover")
     # Reject corrupt input even when a later gap would hide the bad row.
@@ -64,7 +66,7 @@ def _leverage_stop(flows, prices, vol, prior):
             return "flow_unavailable"
         streak = streak + 1 if position == previous + 1 else 1
         previous = position
-    if previous != len(prices) - 1 or streak < 48:
+    if previous != len(prices) - 1 or streak < MIN_FLOW_SESSIONS:
         return "flow_unavailable"
     f = pd.DataFrame(flows[-min(83, streak):])
     turnover = f.turnover.shift().rolling(20, min_periods=15).mean()

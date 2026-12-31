@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from datetime import date, datetime, time
+from functools import cache
 from pathlib import Path
 
 import httpx
@@ -15,7 +16,7 @@ from app.internal.exact_repair_manifest import checkpoint_file_lock, write_check
 
 from .access import KST, now
 from .dual_account import accounts, plan, settle, validate
-from .dual_signal import signal
+from .dual_signal import MIN_FLOW_SESSIONS, signal
 from .forward_job import _next, _reserve
 from .guard_account import LOTS
 from .guard_signal import signal as baseline
@@ -84,43 +85,73 @@ def _marks(root, path, book, row, archive):
     return None
 
 
-def _refresh(root, path, book, source, cutoff):
-    from .dual_prices import read_flows
+def _prior_gap(book, source):
+    present = {row["date"] for row in book["flows"] + book.get("flow_repairs", [])}
+    days = xkrx().sessions_in_range(book["flows"][0]["date"], book["last"])
+    window = min(len(days), len(source["stocks"]))
+    for offset in range(-2, -window - 1, -1):
+        session = days[offset].date()
+        if session.isoformat() not in present:
+            return offset, session
+    return None
 
+
+def _needs_flow(book, source):
+    if book["flows"][-1]["date"] < book["last"]:
+        return True
+    gap = _prior_gap(book, source)
+    return gap is not None and gap[0] >= -MIN_FLOW_SESSIONS
+
+
+def _refresh(root, path, book, source, cutoff):
     stamp = now()
     # The final source often posts just after 07:00. Preserve the morning
     # request budget and prioritize the latest session over a missing prior row.
     offset = -1
     session = date.fromisoformat(book["last"])
-    if stamp.hour == 2:
-        # Heal a missing historical input only for subsequent, unfrozen signals.
-        present = {row["date"] for row in book["flows"] + book.get("flow_repairs", [])}
-        days = xkrx().sessions_in_range(book["flows"][0]["date"], book["last"])
-        window = min(len(days), len(source["stocks"]))
-        missing = [i for i in range(-window, -1) if days[i].date().isoformat() not in present]
-        if not missing:
+    morning = stamp.date() == cutoff.date() and stamp.hour == 7
+    if stamp.hour == 2 or (morning and book["flows"][-1]["date"] == book["last"]):
+        gap = _prior_gap(book, source)
+        if gap is None:
             return
-        offset = missing[-1]
-        session = days[offset].date()
-    elif stamp.hour < 22 and not (stamp.date() == cutoff.date() and stamp.hour == 7):
+        offset, session = gap
+    elif (stamp.hour < 22 and not morning) or book["flows"][-1]["date"] >= book["last"]:
         return
+    requests = [(offset, session)]
+    if offset == -1:
+        gap = _prior_gap(book, source)
+        if gap and gap[0] >= -MIN_FLOW_SESSIONS:
+            requests.append(gap)
     if not _reserve(root / "flow-attempts.json", stamp):
         return "backoff"
-    try:
-        row = read_flows(session, source["stocks"][offset])
-    except (ValueError, SQLAlchemyError, httpx.HTTPError):
+    _capture(path, book, source, requests)
+
+
+def _capture(path, book, source, requests):
+    from .dual_prices import read_flows, read_futures_archive
+
+    # Both sessions can be verified from the same response. Never cache across retries.
+    archive = cache(read_futures_archive)
+    rows = []
+    for offset, session in requests:
+        try:
+            row = read_flows(session, source["stocks"][offset], archive=archive)
+        except (ValueError, SQLAlchemyError, httpx.HTTPError):
+            break
+        if row["date"] != session.isoformat():
+            raise ValueError("wrong flow day")
+        rows.append(row)
+    if not rows:
         return
-    if row["date"] != session.isoformat():
-        raise ValueError("wrong flow day")
     if book.get("pending"):
         # The morning preview verifies the entire sequence used to freeze this signal.
-        book.setdefault("flow_repairs", []).append(row)
+        book.setdefault("flow_repairs", []).extend(rows)
     else:
-        book["flows"] = sorted(book["flows"] + [row], key=lambda f: f["date"])[-83:]
+        book["flows"] = sorted(book["flows"] + rows, key=lambda f: f["date"])[-83:]
     write_checkpoint(path, book)
 
 
-def _prepare(root, path, book, source, market, seed):
+def _prepare(root, path, book, source, market, seed, live):
     key = book["last"]
     cutoff = _opening(key)
     incoming = source.get("pending")
@@ -135,13 +166,13 @@ def _prepare(root, path, book, source, market, seed):
     if history[-1]["date"] != key or "closes" in history[-1]:
         return "waiting_observations"
     # The market feed is refreshed before freezing. A missed cutoff never becomes a retroactive fill.
-    if book["flows"][-1]["date"] < key:
+    if _needs_flow(book, source) and now() < cutoff.replace(hour=7, minute=45):
+        if idle_snapshot(live) is None:
+            return "core_busy"
         result = _refresh(root, path, book, source, cutoff)
-        final_read = cutoff.replace(hour=7, minute=30)
         # A slightly early retry may still be inside the provider backoff.
-        if result == "backoff":
-            final_read = cutoff.replace(hour=7, minute=45)
-        if book["flows"][-1]["date"] < key and now() < final_read:
+        final_read = cutoff.replace(hour=7, minute=45 if result == "backoff" else 30)
+        if _needs_flow(book, source) and now() < final_read:
             return "waiting_flow"
     fit = {name: np.asarray(val, dtype=float) for name, val in seed["fit"].items() if name != "last_train_day"}
     decision = signal(history, baseline(history, market["models"]), fit, book["state"], book["flows"])
@@ -200,9 +231,7 @@ def run(root: Path, upstream: Path, live: Path, seed_sha: str) -> str:
                 return status or "marked"
         if now() >= _opening(book["last"]):
             return "expired"
-        if book["flows"][-1]["date"] != book["last"] and idle_snapshot(live) is None:
-            return "core_busy"
-        return _prepare(root, path, book, source, market, seed)
+        return _prepare(root, path, book, source, market, seed, live)
 
 
 def main():
