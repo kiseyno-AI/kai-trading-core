@@ -337,11 +337,14 @@ class KISRealtimePriceService:
         self._session_history = session_history
         self._research_tape = research_tape
         self._opening_at: datetime | None = None
+        self._opening_until: datetime | None = None
         self._opening_symbols: tuple[str, ...] = ()
+        self._event_symbols_today: set[str] = set()
         self._opening_channels: set[tuple[str, str]] = set()
         self._opening_pending: set[tuple[str, str]] = set()
         self._opening_uncertain: set[tuple[str, str]] = set()
         self._opening_rejected: set[str] = set()
+        self._opening_shortfall = (0, 0)
         self._opening_task: asyncio.Task[None] | None = None
         self._research_errors = 0
         self._research_excluded = 0
@@ -708,7 +711,9 @@ class KISRealtimePriceService:
             opening_task.cancel()
             await asyncio.gather(opening_task, return_exceptions=True)
         self._opening_at = None
+        self._opening_until = None
         self._opening_symbols = ()
+        self._event_symbols_today.clear()
         if source_refresh_task is not None and not source_refresh_task.done():
             source_refresh_task.cancel()
             try:
@@ -1830,20 +1835,25 @@ class KISRealtimePriceService:
         with self._state_lock:
             return self._target_symbols_snapshot_locked()
 
-    async def _read_opening_panel(self, directory: str, opening: datetime) -> None:
+    async def _read_event_symbols(
+        self, directory: str, start: datetime, opening: datetime, closing: datetime,
+    ) -> None:
         try:
-            from app.quotes.opening_research import opening_symbols
+            from app.quotes.opening_research import closing_symbols, opening_symbols
 
-            symbols = await asyncio.wait_for(
-                asyncio.to_thread(opening_symbols, Path(directory), opening), timeout=3.0,
-            )
+            if start == opening:
+                read = asyncio.to_thread(opening_symbols, Path(directory), opening)
+            else:
+                read = asyncio.to_thread(closing_symbols, Path(directory), opening, closing)
+            symbols = await asyncio.wait_for(read, timeout=3.0)
         except (OSError, LookupError, TypeError, ValueError, RuntimeError, OverflowError, AttributeError, ImportError) as exc:
-            logger.warning('Skipping optional KRX opening panel (%s)', type(exc).__name__)
+            logger.warning('Skipping optional KRX event tape at %s (%s)', start, type(exc).__name__)
             return
         with self._state_lock:
-            if self._opening_at == opening:
+            if self._opening_at == start:
                 self._opening_symbols = symbols
-                logger.info('KRX opening tape candidates=%d session=%s', len(symbols), opening.date())
+                self._event_symbols_today.update(symbols)
+                logger.info('KRX event tape candidates=%d start=%s', len(symbols), start)
 
     async def _has_stream_targets(self) -> bool:
         live, _ = self._target_symbols_snapshot()
@@ -1853,16 +1863,26 @@ class KISRealtimePriceService:
             return bool(live)
         with self._state_lock:
             opening = _parse_iso_datetime(self._health.get('market_session_open_at'))
+            closing = _parse_iso_datetime(self._health.get('market_session_close_at'))
             now = _utc_now()
-            if (not opening or not opening <= now < opening + timedelta(minutes=5)
-                    or not self._recorded_market_session_is_active(at=now)):
+            if not opening or not closing or not self._recorded_market_session_is_active(at=now):
                 return bool(live)
             opening = opening.astimezone(KST)
-            if opening != self._opening_at:
-                self._opening_at = opening
+            start, end = opening, opening + timedelta(minutes=15)
+            if now >= end:
+                # Warm up the socket a minute before the three-second exit observation.
+                exit_at = closing.astimezone(KST) - timedelta(minutes=11)
+                start, end = exit_at - timedelta(minutes=1), exit_at + timedelta(seconds=3)
+                if not start <= now < end:
+                    return bool(live)
+            if start != self._opening_at:
+                if not self._opening_at or self._opening_at.date() != start.date():
+                    self._event_symbols_today.clear()
+                self._opening_at, self._opening_until = start, end
                 self._opening_symbols = ()
                 self._opening_rejected.clear()
-                self._opening_task = asyncio.create_task(self._read_opening_panel(directory, opening))
+                self._opening_shortfall = (0, 0)
+                self._opening_task = asyncio.create_task(self._read_event_symbols(directory, start, opening, closing))
         # Never wait on research storage before subscribing a live watch.
         if live:
             return True
@@ -1872,24 +1892,34 @@ class KISRealtimePriceService:
             return bool(self._opening_targets_locked(set()))
 
     def _opening_window(self, stamp: datetime) -> bool:
-        return self._opening_at is not None and self._opening_at <= stamp < self._opening_at + timedelta(minutes=5)
+        return (self._opening_at is not None and self._opening_until is not None
+                and self._opening_at <= stamp < self._opening_until)
 
     def _opening_targets_locked(self, live: set[tuple[str, str]]) -> set[tuple[str, str]]:
         now = _utc_now()
         extra: set[tuple[str, str]] = set()
-        if (not self._opening_symbols or not self._opening_window(now)
-                or self._orderbook_fallback_market_date == now.astimezone(KST).date()):
+        if not self._opening_symbols or not self._opening_window(now):
             return extra
         budget = KIS_REALTIME_MAX_CHANNELS - int(settings.kis_realtime_order_notice_enabled)
         spare = min(self._channel_limit(), budget) - len(live) - len(self._opening_uncertain)
+        fallback = self._orderbook_fallback_market_date == now.astimezone(KST).date()
+        limited = unavailable = 0
         for symbol in self._opening_symbols:
-            if symbol in self._opening_rejected or symbol in self._rejected_orderbook_symbols:
-                continue
             pair = {(KIS_REALTIME_PRICE_TR_ID, symbol), (KIS_REALTIME_ORDERBOOK_TR_ID, symbol)}
+            if (fallback or symbol in self._opening_rejected or symbol in self._rejected_orderbook_symbols
+                    or not pair.isdisjoint(self._opening_uncertain)):
+                unavailable += 1
+                continue
             missing = pair - live
             if len(missing) <= spare:
                 extra.update(missing)
                 spare -= len(missing)
+            else:
+                limited += 1
+        if self._opening_shortfall != (limited, unavailable):
+            self._opening_shortfall = (limited, unavailable)
+            if limited or unavailable:
+                logger.warning('KRX event tape capacity_limited=%d unavailable=%d', limited, unavailable)
         return extra
 
     def _quarantine_opening_channel_locked(self, key: tuple[str, str]) -> None:
@@ -2291,7 +2321,8 @@ class KISRealtimePriceService:
             self._health['metrics']['prices_ingested'] += len(ticks)
             self._health['last_price_received_at'] = _isoformat(received_at)
             for tick in ticks:
-                research = tick.symbol in self._opening_symbols and tick.symbol not in self._subscribed_symbols
+                # A morning removal may still be unconfirmed after the close roster replaces it.
+                research = tick.symbol in self._event_symbols_today and tick.symbol not in self._subscribed_symbols
                 if research:
                     # A stale frame can arrive after unsubscribe or before registration.
                     if ((KIS_REALTIME_PRICE_TR_ID, tick.symbol) not in self._opening_channels
@@ -2345,10 +2376,6 @@ class KISRealtimePriceService:
             (self._session_history is None and self._research_tape is None)
             or not self._health.get('market_session_active')
             or (not research_only and tick.symbol not in self._subscribed_symbols)
-            or tick.trade_halt
-            or tick.current_price is None
-            or not tick.current_price.is_finite()
-            or tick.current_price <= 0
         ):
             return False
         opened_at = _parse_iso_datetime(self._health.get('market_session_open_at'))
@@ -2361,6 +2388,15 @@ class KISRealtimePriceService:
             or tick.raw_fields.get('BSOP_DATE') != local.strftime('%Y%m%d')
             or tick.raw_fields.get('STCK_CNTG_HOUR') != local.strftime('%H%M%S')
         ):
+            return False
+        # A halt can invalidate the preceding print even when it carries no price.
+        # Record the marker on tape without changing the monitoring checkpoint.
+        if tick.trade_halt:
+            return self._research_tape is not None and (
+                tick.price_as_of <= tick.received_at
+                or self._research_accepts_clock_lead(tick.price_as_of - tick.received_at)
+            )
+        if tick.current_price is None or not tick.current_price.is_finite() or tick.current_price <= 0:
             return False
         # A backward host clock step can put real trades ahead of receipt.
         # Preserve both timestamps on tape only, never in the last-price checkpoint.
