@@ -56,3 +56,21 @@ def test_entry_budget_and_net_marks_include_fees_and_tax_in_both_horizons():
     assert before['D']['buys'] == before['A']['wins'] == 1
     assert 2.6 < before['D']['net_pct'] < 2.7
     assert after['D']['net_pct'] < before['D']['net_pct']
+
+
+def test_signal_drawdown_includes_intermediate_mark_and_holds_one_slot_until_close():
+    dates = [(1000, 1000, 1000, 1000)] * 22
+    dates[8] = (1000, 1000, 800, 800)
+    rows = [Verdict('000001', i, True, True, None) for i in (0, 1)]
+    result = compare(rows, {'000001': dates}, 'signal', start=1, end=22, capital=1_000_000)['A']
+    assert (result['buys'], result['missed']) == (1, 1)
+    assert -2.1 < result['mdd_pct'] < -2
+    assert -0.1 < result['net_pct'] < 0
+
+
+@pytest.mark.parametrize('change', [{'capital': True}, {'start': 4}, {'extra_bps': -1}, {'extra_bps': 1001}])
+def test_invalid_limits_do_not_produce_a_control(change):
+    kwargs = {'start': 1, 'end': 4, 'capital': 100_000, **change}
+    with pytest.raises(ValueError, match='invalid experiment'):
+        compare([Verdict('000001', 0, True, True, None)],
+                {'000001': [(100, 100, 100, 100)] * 4}, 'short', **kwargs)

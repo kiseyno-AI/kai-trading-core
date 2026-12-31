@@ -424,7 +424,10 @@ times, amendments, historical constituents and depth are incomplete.
 
 For isolated research, `app.analytics.event_ablation.compare` accepts a frozen
 cohort of `Verdict(symbol, reaction_day, supported, positive, positive_with_news)`
-and whole-won OHLC arrays indexed by the same trading calendar. The reaction
+and integer whole-won OHLC arrays indexed by the same trading calendar.
+Use the projection from `contract_replay.load_inputs`. Encode missing fields
+as integer zeros and retain any verified opening print. Never pass nulls,
+NaNs, or omit a calendar row. The reaction
 index is the last fully known session. Use a positive integer initial capital,
 the first permitted entry index as `start`, and an exclusive `end` covering all
 exits. Supply either paired news verdicts for every row or None throughout.
@@ -448,7 +451,10 @@ This diagnostic isolates direction by holding for 3 or 20 sessions from the
 next open, without the price gate or protective exits. It sizes at 10% of
 prior equity with ten slots, reserves cash through the maximum comparable
 opening gap and buys integer shares in symbol order. Missing entry prints
-leave the slot unused for that day. A missing or discontinuous post-entry bar
+leave the slot unused for that day. A scheduled close still occupies its
+slot at the open. A positive in-limit opening print counts as a purchase
+even if the rest of that bar is invalid. Using the close to reject such an
+entry would leak later information. A missing or discontinuous post-entry bar
 is stressed to zero. Daily marks use net liquidation value including reference
 costs. `extra_bps` adds slippage on **each** side. Empty arms return null.
 No fills, intraday path, distributions, corporate actions or order eligibility
