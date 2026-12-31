@@ -23,7 +23,24 @@ GET /eod/status
   "pykrx_auto": {
     "enabled": true,
     "label": "Current daily pipeline",
-    "scope": "automatic_daily_pipeline"
+    "scope": "automatic_daily_pipeline",
+    "last_status": "skipped",
+    "last_reason": "followup_recovery_dart_audit_ambiguous",
+    "last_result": {
+      "triggered": false,
+      "reason": "followup_recovery_dart_audit_ambiguous",
+      "market_date": "2026-04-14",
+      "followup_recovery": {
+        "status": "blocked",
+        "retry_scheduled": false,
+        "resume_from_stage": "fundamentals_daily_refresh",
+        "symbols": ["222222"],
+        "blocker": "unchanged_ambiguous_audit",
+        "stage_debt_preserved": true,
+        "attempt_started": false,
+        "consumes_retry_budget": false
+      }
+    }
   },
   "background_runner": {
     "enabled": true,
@@ -109,6 +126,11 @@ signal for the current automatic daily pipeline. Use `pykrx_auto` for the
 daily-pipeline scheduler and `background_runner` for process-local orchestration
 health. A runner with `status="stale"`, `staleness.is_stale=true`, or
 `task_alive=false` while enabled needs operator investigation.
+
+The example shows a separate recheck confirming the same ambiguous DART
+filing, archive and statement basis for the session's sole remaining numeric
+gap. The symbol stays unresolved. Off-hours maintenance may repair other dates
+while the scheduler preserves this result.
 
 `background_runner.daily_bar_reconciliation` is the next-day comparison of a
 up to 3,000 stored bars by default against KRX historical KOSPI and KOSDAQ

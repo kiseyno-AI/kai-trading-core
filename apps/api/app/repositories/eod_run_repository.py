@@ -1005,6 +1005,7 @@ def _load_eod_recovery_metadata(
         return
     keys = (
         'failed_symbols', 'unattempted_symbols', 'failed_symbols_count', 'unattempted_symbols_count',
+        'turnover_invalid_symbols',
         'downstream_retry_symbols', 'downstream_retry_symbols_count', 'followup_recovery_required',
         'inherited_downstream_retry_symbols', 'inherited_downstream_retry_symbols_count', 'followup_stage_debt',
         'daily_pipeline_run_id', 'markets', 'stage_progress',
@@ -1314,20 +1315,10 @@ def _count_auto_followup_recovery_attempts(
     )
 
 
-def _ordinary_followup_budget_available(
-    session: Any,
-    *,
-    eod_run: _EODRecoveryCandidate,
-    candidates: Sequence[_PipelineRecoveryCandidate],
-    attempts: int,
-) -> bool:
-    if attempts < _MAX_AUTO_FOLLOWUP_RECOVERY_RUNS_PER_EOD:
-        return True
-
-    # Only an otherwise exhausted lineage needs the detailed stage proofs.
+def _load_validated_followup_stage_debt(
+    session: Any, eod_run: _EODRecoveryCandidate,
+) -> dict[str, Any] | None:
     from app.eod.pykrx_backfill import (
-        FOLLOWUP_STAGE_PROOF_RECOVERY_LINEAGE_KEY,
-        _count_nonconsuming_stage_debt_progress_runs,
         _validated_followup_admission_partition,
         _validated_followup_stage_debt_state,
     )
@@ -1340,15 +1331,59 @@ def _ordinary_followup_budget_available(
         _recovery_fields(session, keys).where(EODCollectionRun.id == eod_run.id)
     ).mappings().one_or_none()
     if not proof or not proof['followup_stage_debt']:
-        return False
+        return None
     admission = _validated_followup_admission_partition(proof)
     if not admission or not admission['successful_stock_codes']:
-        return False
-    state = _validated_followup_stage_debt_state(
+        return None
+    return _validated_followup_stage_debt_state(
         proof['followup_stage_debt'], market_date=eod_run.trade_date.isoformat(),
         eod_collection_run_id=eod_run.id, parent_symbols=admission['successful_stock_codes'],
         publication_symbols=admission['selected_stock_codes'], require_pending=False, eod_metadata=proof,
     )
+
+
+def _only_deferred_audit_remains(
+    session: Any, eod: _EODRecoveryCandidate, pipeline: _PipelineRecoveryCandidate,
+) -> bool:
+    from app.eod.pykrx_backfill import _repeated_ambiguous_audit
+
+    # Fetch the full ledger only for a single failed DART recheck without other retry work.
+    stage = 'fundamentals_daily_refresh'
+    symbols = pipeline.run_metadata.get('symbols')
+    if (
+        pipeline.status != 'failed' or pipeline.completed_at is None
+        or pipeline.run_metadata.get('resolved_stages') != [stage]
+        or not isinstance(symbols, list) or len(symbols) != 1
+        or eod.run_metadata.get('pending_by_stage') != {stage: symbols}
+        or eod.symbols_failed or eod.symbols_total != eod.symbols_succeeded
+        or any(eod.run_metadata.get(key) for key in (
+            'failed_symbols', 'unattempted_symbols', 'turnover_invalid_symbols',
+            'failed_symbols_count', 'unattempted_symbols_count',
+            'downstream_retry_symbols', 'downstream_retry_symbols_count',
+            'inherited_downstream_retry_symbols', 'inherited_downstream_retry_symbols_count',
+        ))
+    ):
+        return False
+    state = _load_validated_followup_stage_debt(session, eod)
+    return state is not None and _repeated_ambiguous_audit(state, vars(pipeline), eod.trade_date.isoformat())
+
+
+def _ordinary_followup_budget_available(
+    session: Any,
+    *,
+    eod_run: _EODRecoveryCandidate,
+    candidates: Sequence[_PipelineRecoveryCandidate],
+    attempts: int,
+) -> bool:
+    if attempts < _MAX_AUTO_FOLLOWUP_RECOVERY_RUNS_PER_EOD:
+        return True
+
+    from app.eod.pykrx_backfill import (
+        FOLLOWUP_STAGE_PROOF_RECOVERY_LINEAGE_KEY,
+        _count_nonconsuming_stage_debt_progress_runs,
+    )
+
+    state = _load_validated_followup_stage_debt(session, eod_run)
     if not state or (
         attempts - _count_nonconsuming_stage_debt_progress_runs(state)
         >= _MAX_AUTO_FOLLOWUP_RECOVERY_RUNS_PER_EOD
@@ -2883,6 +2918,7 @@ def load_oldest_outstanding_auto_eod_recovery_target(
     on_or_after: str | date,
     on_or_before: str | date,
     numeric_only: bool = False,
+    skip_deferred_audits: bool = False,
 ) -> AutoEODRecoveryTarget | None:
     """Return the oldest recent automatic EOD lineage with retry evidence.
 
@@ -2890,6 +2926,7 @@ def load_oldest_outstanding_auto_eod_recovery_target(
     considered, so unrelated manual or historical work cannot hide a recovery
     candidate. Pipeline state and retry budgets are accepted only when their
     persisted EOD lineage matches exactly. Both date bounds are inclusive.
+    Only off-hours maintenance can pass over a proven deferred DART audit.
     """
 
     lower_bound = _normalize_trade_date(on_or_after)
@@ -3008,6 +3045,12 @@ def load_oldest_outstanding_auto_eod_recovery_target(
                 candidates=pipeline_candidates,
                 eod_run=eod_row,
             )
+            if (
+                numeric_only and skip_deferred_audits and not eod_has_price_recovery_scope
+                and latest_recovery is not None and latest_recovery is linked_pipeline
+                and _only_deferred_audit_remains(session, eod_row, latest_recovery)
+            ):
+                continue
             followup_attempts = _count_auto_followup_recovery_attempts(
                 candidates=pipeline_candidates,
                 eod_run=eod_row,

@@ -466,6 +466,7 @@ agent-sized plans remain compatible. See [quantity planning](CORE_QUANTITY_SIZIN
 
 ## EOD pipeline status notes
 
+- On `GET /eod/status`, `pykrx_auto.last_reason=followup_recovery_dart_audit_ambiguous` means a separate automatic recheck found the same ambiguous annual filing for the session's sole remaining numeric gap. `pykrx_auto.last_result.followup_recovery` reports `blocker=unchanged_ambiguous_audit`, `stage_debt_preserved=true`, `attempt_started=false` and `consumes_retry_budget=false`. Historical maintenance may continue on other dates.
 - Financial factor coverage excludes verified preferred shares from the applicable row denominator in both lightweight and detailed status reads. The five unsupported stages expose `not_applicable_count` and a symbol sample. A recorded same-date PyKRX universe refresh reports completion from its verified membership snapshot.
 - Daily DART results and inspection expose `snapshot_availability` with available, reused, refreshed, unavailable, and retry-debt counts. A valid previous snapshot remains usable when no newer filing is found.
 - DART `symbols_missing` is the initial gap, not a failure count. Normal provider no-data is informational. Daily next-open processing can finish successfully with no confidence-qualified execution candidates; per-item eligibility and dispatch authority remain separate from the pipeline status. See [status semantics](EOD_STATUS_SEMANTICS_CONTRACT.md).
@@ -847,6 +848,7 @@ before eligibility checks or queueing, even with `force=true`. Use
 - `direction=up`, `direction=down`, and `direction=both` let clients request gainers, losers, or the largest absolute movers for a stored market date. When `market_date` is omitted, the route uses the latest stored date available for the requested period.
 
 ## DART pipeline notes
+- `POST /disclosures/dart/fundamentals/daily/run-if-due` can return `capture.results[].deferred_ambiguous_audit=true` on a failed annual filing. Its archive decoded fully and the failure was saved. The event stays in `remaining_retryable_events` while the refresh retries other transient failures.
 - Practical lower bound for `fnlttSinglAcntAll` and `list.json` in this pipeline is 2015 onward. Open DART documents both the filing-search date range and the financial-statement `bsns_year` support as 2015 and later, so the DB `daily_price_bars` minimum of `2007-06-05` does not expand the usable fundamentals backfill window.
 - Ongoing machine-DB sync now persists only periodic financial-report events. Non-financial disclosures are still fetched from Open DART during polling, but the financial-report path is the one the capture and history workflow depends on.
 - `GET /disclosures/dart/fundamentals` and `GET /disclosures/dart/fundamentals/history` now expose `fundamental_context` alongside the raw statement/highlight payloads. That normalized block groups canonical BS/IS/CF facts, keeps missing-account handling explicit, derives common profitability, leverage/liquidity, and cash-flow quality metrics, and preserves receipt/report/fs-div/source metadata for downstream agents.

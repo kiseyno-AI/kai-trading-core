@@ -60,8 +60,9 @@ def repair_one(latest_session: str) -> None:
     upper = (date.fromisoformat(latest_session) - timedelta(days=1)).isoformat()
     if lower > upper:
         return
+    # Both lookups are off-hours only. PREOPEN admission still sees the unresolved filing.
     target = load_oldest_outstanding_auto_eod_recovery_target(
-        on_or_after=lower, on_or_before=upper, numeric_only=True,
+        on_or_after=lower, on_or_before=upper, numeric_only=True, skip_deferred_audits=True,
     )
     if target is None or not lower <= target.trade_date <= upper or target.eod_run_id <= 0:
         return
@@ -74,7 +75,7 @@ def repair_one(latest_session: str) -> None:
         or int(current.get('symbols_total') or 0) <= 0
         or current['symbols_total'] != current.get('symbols_succeeded')
         or load_oldest_outstanding_auto_eod_recovery_target(
-            on_or_after=latest_session, on_or_before=latest_session, numeric_only=True,
+            on_or_after=latest_session, on_or_before=latest_session, numeric_only=True, skip_deferred_audits=True,
         ) is not None
         or not _window_open(latest_session)
     ):

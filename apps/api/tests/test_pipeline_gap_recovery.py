@@ -13,6 +13,7 @@ from app.eod.pykrx_backfill import (
     FOLLOWUP_STAGE_DEBT_SCHEMA_VERSION,
     FOLLOWUP_STAGE_PROOF_PUBLICATION_SCOPE_KEY,
     FOLLOWUP_STAGE_PROOF_RECOVERY_LINEAGE_KEY,
+    FOLLOWUP_STAGE_RECOVERY_LINEAGE_SCHEMA_VERSION,
     PykrxBackfillService,
     _advance_followup_stage_debt_state,
     _build_followup_stage_recovery_scope_outcome,
@@ -3886,6 +3887,187 @@ def test_stage_debt_rejects_globally_blocked_derived_successes() -> None:
     assert resolution['reason'] == (
         'piotroski_filter_stage_debt_manifest_invalid'
     )
+
+
+def _ambiguous_audit_recheck() -> tuple[dict, dict, dict]:
+    stage = 'fundamentals_daily_refresh'
+    symbol = SYMBOLS[1]
+    proof = _exact_result(
+        selected=[symbol], successful=[], retry_debt=[symbol], status='failed',
+        version='dart_fundamentals_scope_outcomes_v1',
+    )
+    proof.update(
+        run_id=22, fs_div='CFS', remaining_retryable_events=1, events_failed=1,
+        partial_reasons=['symbol_failures', 'event_failures', 'remaining_retryable_events', 'scope_retry_debt'],
+        capture={'results': [{
+            'status': 'failed', 'stock_code': symbol, 'deferred_ambiguous_audit': True,
+            'event_id': 21, 'rcept_no': '20261030000001',
+            'audit_diagnostics': {
+                'version': 'dart_audit_archive_diagnostics_v1', 'archive_sha256': 'a' * 64,
+                'archive_size_bytes': 113, 'member_count': 1, 'decoded_member_count': 1,
+                'ambiguous_authority_evidence_count': 1, 'truncated': False,
+            },
+        }]},
+    )
+    proof = _stored_stage_proof(proof, publication_symbols=[symbol])
+    prior = deepcopy(proof)
+    prior['run_id'] = 21
+    proof[FOLLOWUP_STAGE_PROOF_RECOVERY_LINEAGE_KEY] = {
+        'schema_version': FOLLOWUP_STAGE_RECOVERY_LINEAGE_SCHEMA_VERSION,
+        'pipeline_run_id': 92, 'eod_collection_run_id': 77, 'stage_id': stage,
+    }
+    debt: dict = {
+        'schema_version': FOLLOWUP_STAGE_DEBT_SCHEMA_VERSION,
+        'market_date': '2026-10-30', 'eod_collection_run_id': 77,
+        'successful_by_stage': {}, 'terminal_by_stage': {}, 'recovery_progress_count': 0,
+        'pending_by_stage': {stage: [symbol]}, 'proofs_by_stage': {stage: [prior, proof]},
+        'recovery_attempts_by_stage': {stage: 1}, 'applied_recovery_pipeline_run_ids': [92],
+    }
+    retry = {
+        'id': 92, 'market_date': '2026-10-30', 'trigger': AUTO_FOLLOWUP_RECOVERY_TRIGGER,
+        'status': 'failed', 'updated_at': '2026-10-30T18:00:00+00:00',
+        'run_metadata': {'resolved_stages': [stage], 'symbols': [symbol], 'reused_eod_collection_run_id': 77},
+        'stages': {stage: {'status': 'failed', 'details': {'result_summary': proof}}},
+    }
+    eod: dict = {
+        'id': 77, 'trade_date': '2026-10-30', 'status': 'completed', 'symbols_failed': 0,
+        'run_metadata': {
+            'mode': 'daily_auto', 'followup_recovery_required': True, 'requested_symbols': [symbol],
+            'followup_admission_scope_outcome': build_exact_symbol_scope_outcome(
+                manifest_version='auto_eod_followup_admission_scope_outcomes_v1',
+                selected_symbols=[symbol], successful_symbols=[symbol], retry_debt_symbols=[],
+            ),
+        },
+    }
+    return eod, retry, debt
+
+
+@pytest.mark.parametrize('change', ['none', 'wrong_session', 'missing_capture'])
+def test_restart_reconciles_the_persisted_dart_recheck_before_deferring_audit(change: str) -> None:
+    eod, retry, debt = _ambiguous_audit_recheck()
+    stage = 'fundamentals_daily_refresh'
+    symbols = debt['pending_by_stage'][stage]
+    # The stage committed, but the EOD ledger still contains only the initial failure.
+    recheck = debt['proofs_by_stage'][stage].pop()
+    del recheck[FOLLOWUP_STAGE_PROOF_RECOVERY_LINEAGE_KEY]
+    del recheck[FOLLOWUP_STAGE_PROOF_PUBLICATION_SCOPE_KEY]
+    debt.update(recovery_attempts_by_stage={}, applied_recovery_pipeline_run_ids=[])
+    eod['run_metadata']['followup_stage_debt'] = debt
+    details = DailyPipelineStageService._build_stage_run_details(
+        stage_id=stage, result=recheck, market_date=eod['trade_date'],
+        invocation_symbols=symbols, publication_symbols=symbols,
+    )
+    assert 'exact_scope_outcome_proof' in details
+    if change == 'wrong_session':
+        details['result_summary']['market_date'] = '2026-10-29'
+    elif change == 'missing_capture':
+        del details['result_summary']['capture']
+    retry['stages'][stage]['details'] = details
+    module = 'app.eod.pykrx_backfill.'
+    with (
+        patch(module + 'daily_pipeline_run_state_service.get_latest_run_for_context', return_value=retry),
+        patch(module + 'update_eod_collection_run_progress') as save,
+        patch(module + 'daily_pipeline_run_state_service.count_runs', return_value=1),
+        patch('app.eod.daily_pipeline_stages.daily_pipeline_stage_service.run') as run,
+    ):
+        result = PykrxBackfillService()._resume_auto_daily_followups_if_due(
+            market_date=eod['trade_date'], latest_available_trade_date=eod['trade_date'],
+            latest_eod_run=eod, markets=('KOSPI', 'KOSDAQ'), numeric_only=True,
+        )
+    if change != 'none':
+        run.assert_called_once()
+        assert run.call_args.kwargs['symbols'] == symbols
+        return
+    run.assert_not_called()
+    assert result['reason'] == 'followup_recovery_dart_audit_ambiguous'
+    assert result['followup_recovery']['consumes_retry_budget'] is False
+    save.assert_called_once()
+    stored = save.call_args.kwargs['run_metadata']['followup_stage_debt']
+    assert stored['pending_by_stage'] == {stage: symbols}
+    assert stored['applied_recovery_pipeline_run_ids'] == [retry['id']]
+
+
+@pytest.mark.parametrize('change', [
+    'none', 'archive', 'new_event', 'unmarked', 'other_debt', 'mixed_failure', 'split_debt',
+    'run', 'missing_run', 'missing_basis', 'changed_basis', 'other_date', 'incomplete', 'write_failed', 'persisted',
+])
+def test_auto_recheck_stops_only_for_the_same_ambiguous_annual_filing(change: str) -> None:
+    eod, retry, debt = _ambiguous_audit_recheck()
+    stage = 'fundamentals_daily_refresh'
+    symbol = SYMBOLS[1]
+    prior, proof = debt['proofs_by_stage'][stage]
+    first = prior['capture']['results'][0]
+    if change == 'archive':
+        first['audit_diagnostics']['archive_sha256'] = 'b' * 64
+    elif change == 'new_event':
+        first['event_id'] += 1
+    elif change == 'unmarked':
+        del first['deferred_ambiguous_audit']
+    elif change == 'other_debt':
+        debt['pending_by_stage']['piotroski_filter'] = [SYMBOLS[0]]
+        debt['recovery_attempts_by_stage']['piotroski_filter'] = 2
+    elif change == 'mixed_failure':
+        proof['partial_reasons'].append('sync_failed')
+    elif change == 'run':
+        prior['run_id'] = proof['run_id']
+    elif change == 'missing_run':
+        del prior['run_id']
+    elif change == 'missing_basis':
+        del prior['fs_div']
+    elif change == 'changed_basis':
+        prior['fs_div'] = 'OFS'
+    elif change == 'other_date':
+        prior['market_date'] = '2026-10-29'
+    elif change == 'incomplete':
+        first['audit_diagnostics']['decoded_member_count'] = 0
+    elif change == 'persisted':
+        eod['run_metadata']['followup_stage_debt'] = deepcopy(debt)
+    split = None
+    if change == 'split_debt':
+        from tests.test_split_price_recovery import collection, persisted_recovery
+
+        split = persisted_recovery()
+        split.update(id=91, market_date=eod['trade_date'])
+        split['run_metadata']['reused_eod_collection_run_id'] = eod['id']
+        eod['run_metadata'] = {
+            **collection(True)['run_metadata'], 'split_price_recovery_pipeline_run_id': split['id'],
+            'followup_stage_debt': deepcopy(debt),
+        }
+
+    service = PykrxBackfillService()
+    module = 'app.eod.pykrx_backfill.'
+    with (
+        patch(module + 'daily_pipeline_run_state_service.get_latest_run_for_context', return_value=retry),
+        patch(module + 'daily_pipeline_run_state_service.get_run', return_value=split),
+        patch(module + '_resolve_followup_stage_debt_state',
+              return_value={'required': True, 'ready': True, 'state': debt}),
+        patch.object(service, '_persist_followup_stage_debt_state',
+                     return_value={'updated': change != 'write_failed'}) as persist,
+        patch(module + 'daily_pipeline_run_state_service.count_runs', return_value=1) as count,
+        patch('app.eod.daily_pipeline_stages.daily_pipeline_stage_service.run') as run,
+    ):
+        result = service._resume_auto_daily_followups_if_due(
+            market_date='2026-10-30', latest_available_trade_date='2026-10-30',
+            latest_eod_run=eod, markets=('KOSPI', 'KOSDAQ'), numeric_only=True,
+            provider_admission_fence_owned=split is not None,
+        )
+        if change == 'write_failed':
+            assert result['reason'] == 'followup_stage_debt_state_unavailable'
+            run.assert_not_called()
+            return
+        if change not in ('none', 'persisted'):
+            run.assert_called_once()
+            assert run.call_args.kwargs['symbols'] == [symbol]
+            return
+        assert result['reason'] == 'followup_recovery_dart_audit_ambiguous'
+        assert result['followup_recovery']['retry_scheduled'] is False
+        if change == 'persisted':
+            persist.assert_not_called()
+        else:
+            persist.assert_called_once_with(latest_eod_run=eod, split_source=None, state=debt)
+        assert debt['pending_by_stage'] == {stage: [symbol]}
+        run.assert_not_called()
+        count.assert_not_called()
 
 
 def test_recovery_runs_dart_debt_then_exact_derived_debt() -> None:
