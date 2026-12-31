@@ -1589,22 +1589,57 @@ for write errors, rejected rows, duplicates and drops. Archive closed files
 offline according to available space. Unset the path and restart when idle to disable.
 
 Optionally set `KRX_OPENING_PANEL_DIR` to the private absolute directory
-containing the event observer's `YYYY-MM-DD-panel.json`. With the live tape
-enabled, Core reads that day's file once after KIS confirms the open. Only
-the frozen sample's single original filings with verified issuers qualify.
-A missing, invalid, stale or late panel skips this collection. For the first
-five minutes from the calendar open (10:00–10:05 KST on 2027-01-04), the
-existing quote consumer can start even with no live watches. It uses spare
-KIS slots for matched trade and depth registrations, sharing existing ones.
+containing the event observer's `YYYY-MM-DD-panel.json` and
+`YYYY-MM-DD-watch.json` files. Keep both through the twentieth session.
+With the live tape enabled and KIS confirming a regular session, the existing
+quote consumer can start even without live watches. It reads the files once
+per window and uses spare slots for trade and depth pairs, sharing existing
+registrations. When idle, it uses the usual websocket approval and startup
+path for that window.
+
+- From the calendar open until 15 minutes after it (10:00–10:15 KST on
+  2027-01-04), follow single original filings with verified issuers in the
+  frozen sample. The first five minutes supply the opening reaction. Continued
+  coverage allows the offline review to check the first book after watch
+  completion against a recent print. Include 069500 when the panel has
+  eligible signal candidates.
+- From 12 minutes before the close, warm up for the three seconds beginning
+  11 minutes before the close (15:18:00–15:19:03 KST for a 15:30 close).
+  Use the exchange calendar to select the entry sessions two and nineteen
+  sessions earlier. Register observed `up_watch` and `relative_watch` rows
+  due today, including 069500 for signal comparisons. For a 2027-01-04 entry,
+  these windows fall on January 6 and January 29. A missing or invalid
+  panel, mismatched watch digest or ambiguous membership skips its lane
+  independently. After those checks, malformed or stale maturity rows are
+  skipped individually and reported in `invalid_rows`.
+- Only spare pairs left after both positive lanes and their signal benchmark
+  can record comparison exits. A `no_long_view` needs the same observed
+  timing and horizon as a positive watch, the negative direction and its
+  review digest. An `abstain` contains just a symbol and status, so require
+  both complete sample lists in the sealed watch and determine maturity
+  from the entry session. Signal controls require panel financials and
+  share 069500. These observations never create positive watches or live
+  monitoring eligibility. The 15-minute entry cutoff still applies even
+  when fewer than three seconds remain after watch completion.
+
 Live subscriptions take priority. Pending removals still occupy capacity.
-A missing research unsubscribe confirmation reserves its slot until a late
-acknowledgment or disconnect. Core only resets the socket over such a slot
+A missing morning unsubscribe confirmation reserves its slot across windows
+until acknowledgment or disconnect. Core only resets the socket over such a slot
 if a live watch would otherwise lose coverage.
-There is no additional socket, REST quote polling, dashboard membership,
+There is no second concurrent socket, REST quote polling, dashboard membership,
 monitoring checkpoint, WAIT observation or trading permission for these
-research-only symbols. Check the startup candidate count and tape directly.
-There is no guarantee of sufficient prints or a fresh book. Unset the panel
-directory and restart to return to passive recording.
+research-only symbols. Check the `KRX event tape` candidate count and
+`Skipping optional KRX` messages for missing inputs. Warnings distinguish
+`capacity_limited` pairs from `unavailable` pairs after rejections or depth
+fallback. After the exit window, check `missing_trade_frames` and
+`missing_book_frames` for symbols missing either channel at the mark. Trades
+can arrive up to three seconds before the mark. These counters measure
+incoming frames only. A subscription acknowledgment alone cannot clear them.
+Halt markers can invalidate a preceding trade, even
+without a new price. They never count as minute-bar trades or update the
+last-price checkpoint. Verify the tape separately. Registration cannot
+guarantee a recent print, fresh book or fill. Unset the panel directory
+and restart to return to passive recording.
 
 Read `observations` offline using read-only SQLite. Compare both exchange
 and receipt timestamps against the decision cutoff. Multi-symbol `rest` records keep available displayed quantities with receipt
