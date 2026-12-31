@@ -58,7 +58,10 @@ def read_disclosures(archive: Path, session: date, cutoff: datetime) -> dict:
         rows = db.execute(query, params).mappings().all()
     if len(rows) > 15000:
         raise ValueError('unexpected DART session size')
-    return disclosure_panel(archive / 'daily', session, cutoff, map(dict, rows))
+    from app.analytics.event_receipts import supplement
+
+    observed = supplement(archive / 'event-receipts', archive, session, cutoff, list(map(dict, rows)))
+    return disclosure_panel(archive / 'daily', session, cutoff, observed)
 
 
 def _sample(panel: dict) -> list[str]:
@@ -142,41 +145,84 @@ def _reactions(archive, root, session, panel, now):
     return reactions
 
 
-def _control(root, prefix, packet, strategy, frozen_digest, now, deadline):
-    """Reconstruct the original two prompts locally. No agent execution or market refresh."""
-    control = strict_json(_read(root / (prefix + '-review.json'), 256 << 10))
-    stored = strict_json(_read(root / (prefix + '-summary.json'), 128 << 10))
-    packet['reaction'] = control['reaction']
-    result, calls = control['result'], control['calls']
-    if (control['strategy'] != strategy or control['with_news'] is not False
-            or control['frozen_digest'] != frozen_digest or control['input_digest'] != digest(packet)
-            or len(calls) != 2 or stored['call'] != calls[0] or stored['summary'] != result['summary']
-            or any(control[k] != packet[k] for k in ('session', 'symbol', 'cutoff'))
-            or any(stored[k] != control[k] for k in (
-                'session', 'symbol', 'cutoff', 'frozen_digest', 'input_digest', 'started_at'))
-            or not deadline - timedelta(minutes=9) <= source_time(control['started_at'])
-            <= source_time(stored['completed_at']) <= source_time(control['completed_at']) <= now < deadline):
-        raise ValueError('inconsistent control')
-    replies = iter(zip(calls, [stored['summary'], result['decision']], strict=True))
-
-    def saved_reply(role, prompt, schema):
-        saved, reply = next(replies)
-        if saved['role'] != role or saved['prompt_digest'] != digest(prompt):
-            raise ValueError('control prompt changed')
-        return reply
-
-    if evaluate(packet, saved_reply, strategy=strategy) != result:
-        raise ValueError('control result changed')
-    return control
-
-
-def _review(root, archive, panel, symbol, now, deadline, strategy, with_news):
+def _review_input(panel, symbol, strategy):
     identity = {'session': panel['session'], 'symbol': symbol, 'cutoff': panel['cutoff']}
-    session = date.fromisoformat(panel['session'])
-    prefix = f'{session}-{symbol}' + ('-signal' if strategy == 'signal' else '')
+    prefix = f'{panel["session"]}-{symbol}' + ('-signal' if strategy == 'signal' else '')
     packet = dict(**identity, events=panel['symbols'][symbol])
     if strategy == 'signal':
         packet['fundamentals'] = panel.get('fundamentals', {}).get(symbol)
+    return identity, prefix, packet
+
+
+def verified_review(root: Path, panel: dict, symbol: str, strategy: str, now: datetime,
+                    *, with_news: bool = False) -> dict:
+    """Replay a completed decision against an already verified frozen panel. Never call an agent."""
+    _private(root)
+    if (strategy not in ('short', 'signal') or symbol not in panel['sample']
+            or not KRX_SHORT_CODE_PATTERN.fullmatch(symbol) or now.utcoffset() is None):
+        raise ValueError('invalid review identity')
+    session = date.fromisoformat(panel['session'])
+    opening = xkrx().session_open(str(session)).to_pydatetime()
+    if (panel['session'] != str(session)
+            or not opening - timedelta(minutes=30) <= source_time(panel['cutoff'])
+            <= source_time(panel['frozen_at']) < opening):
+        raise ValueError('invalid review cutoff')
+    identity, prefix, packet = _review_input(panel, symbol, strategy)
+    name = prefix + ('-news' if with_news else '') + '-review'
+    review = strict_json(_read(root / (name + '.json'), 256 << 10))
+    claim = strict_json(_read(root / (name + '.reserved'), 4096))
+    keys = ['input_digest', 'frozen_digest', 'started_at']
+    if with_news:
+        keys.append('control_digest')
+    if claim != {k: review[k] for k in keys}:
+        raise ValueError('unmatched review reservation')
+    result, calls = review['result'], review['calls']
+    packet['reaction'] = review['reaction']
+    started, completed = source_time(review['started_at']), source_time(review['completed_at'])
+    if (review['strategy'] != strategy or review['with_news'] is not with_news
+            or any(review[k] != v for k, v in identity.items())
+            or review['frozen_digest'] != digest(panel)
+            or not opening + timedelta(minutes=6) <= started <= completed < opening + timedelta(minutes=15)
+            or completed > now):
+        raise ValueError('inconsistent review')
+    if with_news:
+        control = verified_review(root, panel, symbol, strategy, started)
+        if (review['control_digest'] != digest(control) or review['reaction'] != control['reaction']
+                or result['summary'] != control['result']['summary'] or len(calls) != 1):
+            raise ValueError('unmatched news review')
+        packet['news'] = panel['news'][symbol]
+        calls = [control['calls'][0], calls[0]]
+    else:
+        stored = strict_json(_read(root / (prefix + '-summary.json'), 128 << 10))
+        if (len(calls) != 2 or stored['call'] != calls[0] or stored['summary'] != result['summary']
+                or stored['advisory_only'] is not True
+                or any(stored[k] != review[k] for k in (
+                    *identity, 'frozen_digest', 'input_digest', 'started_at'))
+                or not started <= source_time(stored['completed_at']) <= completed):
+            raise ValueError('inconsistent summary')
+    if review['input_digest'] != digest(packet):
+        raise ValueError('review inputs changed')
+    replies = iter(zip(calls, [result['summary'], result['decision']], strict=True))
+
+    def saved_reply(role, prompt, schema):
+        saved, reply = next(replies)
+        proof = saved['proof']
+        fingerprint = proof.get('fingerprint') or {}
+        if (saved['role'] != role or saved['prompt_digest'] != digest(prompt)
+                or proof.get('provider') != 'openai' or proof.get('model') != ANALYST_MODEL.removeprefix('openai/')
+                or any(type(fingerprint.get(k)) is not int or fingerprint[k] <= 0
+                       for k in ('rollout_size', 'rollout_mtime_ns'))):
+            raise ValueError('unverified review call')
+        return reply
+
+    if digest(evaluate(packet, saved_reply, strategy=strategy, with_news=with_news)) != digest(result):
+        raise ValueError('review result changed')
+    return review
+
+
+def _review(root, archive, panel, symbol, now, deadline, strategy, with_news, *, reactions=None):
+    identity, prefix, packet = _review_input(panel, symbol, strategy)
+    session = date.fromisoformat(panel['session'])
     name = prefix + ('-news' if with_news else '') + '-review'
     if (root / (name + '.reserved')).exists():
         return {'status': 'already_attempted'}
@@ -187,13 +233,16 @@ def _review(root, archive, panel, symbol, now, deadline, strategy, with_news):
         if not path.exists():
             return {'status': 'no_control'}
         try:
-            control = _control(root, prefix, packet, strategy, claim['frozen_digest'], now, deadline)
+            control = verified_review(root, panel, symbol, strategy, now)
         except (OSError, TypeError, KeyError, ValueError, IndexError, OverflowError, AttributeError):
             return {'status': 'unverified_control'}
         claim['control_digest'] = digest(control)
+        packet['reaction'] = control['reaction']
         packet['news'] = panel.get('news', {}).get(symbol, [])
     else:
-        packet['reaction'] = _reactions(archive, root, session, panel, now)[symbol]
+        if reactions is None:
+            reactions = _reactions(archive, root, session, panel, now)
+        packet['reaction'] = reactions[symbol]
     claim['input_digest'] = digest(packet)
     try:
         publish(root / (name + '.reserved'), claim)
@@ -202,7 +251,9 @@ def _review(root, archive, panel, symbol, now, deadline, strategy, with_news):
     calls = []
 
     def respond(role, prompt, schema):
-        if not now <= access.now() < deadline:
+        stamp = access.now()
+        remaining = int((deadline - stamp).total_seconds())
+        if stamp < now or remaining <= 0:
             raise ValueError('expired review')
         if with_news and role in ('event-summarizer', 'fundamental-event-summarizer'):
             first = control['calls'][0]
@@ -210,7 +261,7 @@ def _review(root, archive, panel, symbol, now, deadline, strategy, with_news):
                 raise ValueError('unmatched control summary')
             return control['result']['summary']
         output, usage, proof = execute_observed(
-            prompt, expected_model=ANALYST_MODEL, schema=schema, effort='high', timeout=180
+            prompt, expected_model=ANALYST_MODEL, schema=schema, effort='high', timeout=min(180, remaining)
         )
         calls.append({'role': role, 'prompt_digest': digest(prompt), 'usage': usage, 'proof': proof})
         return output

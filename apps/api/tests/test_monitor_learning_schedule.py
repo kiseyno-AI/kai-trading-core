@@ -137,7 +137,11 @@ class MonitorLearningRunnerTests(unittest.IsolatedAsyncioTestCase):
         ):
             runner._running = True
             await asyncio.wait_for(runner._run_loop(), timeout=2)
-            await asyncio.gather(*runner._blocking_step_tasks.values(), return_exceptions=True)
+            # A finished task can still have its logging callback queued. Wait behind it.
+            if task := runner._blocking_step_tasks.get('monitor_learning'):
+                finalized = asyncio.Event()
+                task.add_done_callback(lambda _: finalized.set())
+                await asyncio.wait_for(finalized.wait(), timeout=2)
 
         market.assert_awaited_once()
         self.assertIsNone(runner._last_tick_error)

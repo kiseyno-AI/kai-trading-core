@@ -100,6 +100,19 @@ def test_signal_uses_its_own_horizon_and_cash_evidence_even_for_a_flat_open(tmp_
     assert len(prompts) == 4
 
 
+def _short_responder(prompts):
+    def reply(prompt, *, schema, expected_model, **kwargs):
+        extra = {'news_use': 'repeat', 'news_quote': '조건 일부 미공개', 'news_id': news()['evidence_id']}
+        first = 'quote' in schema['properties']
+        role = 'event-summarizer' if first else 'short-event-decider'
+        choices = extra if 'news_id' in schema['properties'] else {}
+        proof = {'provider': 'openai', 'model': expected_model.removeprefix('openai/'),
+                 'fingerprint': {'rollout_size': 4096, 'rollout_mtime_ns': 123456789}}
+        return responses(prompts, second=choices)(role, prompt, schema), {}, proof
+
+    return reply
+
+
 def test_frozen_news_reuses_exact_control_inputs_and_runs_only_one_more_decider(tmp_path, monkeypatch):
     tmp_path.chmod(0o700)
     now = [datetime(2026, 12, 28, 8, 40, tzinfo=KST)]
@@ -119,14 +132,7 @@ def test_frozen_news_reuses_exact_control_inputs_and_runs_only_one_more_decider(
     monkeypatch.setattr(job, '_reactions', lambda *a: {CODE: REACTION})
     prompts: list = []
 
-    def reply(prompt, *, schema, expected_model, **kwargs):
-        extra = {'news_use': 'repeat', 'news_quote': '조건 일부 미공개', 'news_id': news()['evidence_id']}
-        first = 'quote' in schema['properties']
-        role = 'event-summarizer' if first else 'short-event-decider'
-        choices = extra if 'news_id' in schema['properties'] else {}
-        return responses(prompts, second=choices)(role, prompt, schema), {}, {}
-
-    monkeypatch.setattr(job, 'execute_observed', reply)
+    monkeypatch.setattr(job, 'execute_observed', _short_responder(prompts))
     args = (tmp_path, tmp_path, DAY)
     assert job.run('freeze', *args, context=True)['coverage']['news_symbols'] == 1
     monkeypatch.setattr(job, '_stored_news', lambda *a: pytest.fail('reloaded news'))
@@ -151,6 +157,47 @@ def test_frozen_news_reuses_exact_control_inputs_and_runs_only_one_more_decider(
     paired = json.loads((tmp_path / f'{DAY}-{CODE}-news-review.json').read_bytes())
     assert paired['control_digest'] == job.digest(json.loads(saved))
     assert paired['result']['decision']['news_use'] == 'repeat'
+
+
+def test_verify_completed_pair_rechecks_each_claim_and_prompt_without_rerunning_agents(tmp_path, monkeypatch):
+    tmp_path.chmod(0o700)
+    at = datetime(2026, 12, 28, 9, 7, tzinfo=KST)
+    monkeypatch.setattr(job.access, 'now', lambda: at)
+    panel = {'session': str(DAY), 'cutoff': packet()['cutoff'], 'frozen_at': packet()['cutoff'],
+             'symbols': {CODE: [EVENT]}, 'sample': [CODE], 'news': {CODE: [news()]}, 'coverage': {}}
+    job.publish(tmp_path / f'{DAY}-panel.json', {'panel': panel, 'digest': job.digest(panel)})
+    monkeypatch.setattr(job, '_reactions', lambda *a: {CODE: REACTION})
+
+    monkeypatch.setattr(job, 'execute_observed', _short_responder([]))
+    for paired in (False, True):
+        assert job.run('review', tmp_path, tmp_path, DAY, CODE, with_news=paired)['status'] == 'hypothesis'
+    monkeypatch.setattr(job, 'execute_observed', lambda *a, **kw: pytest.fail('reran agent'))
+    args = (tmp_path, panel, CODE, 'short')
+    after = at.replace(hour=12)
+    with pytest.raises(ValueError):
+        job.verified_review(*args, at.replace(minute=6))
+    for suffix in ('review.json', 'news-review.json', 'summary.json', 'review.reserved', 'news-review.reserved'):
+        path = tmp_path / f'{DAY}-{CODE}-{suffix}'
+        saved = json.loads(path.read_bytes())
+        paired = suffix.startswith('news')
+        if 'calls' in saved:
+            assert job.verified_review(*args, after, with_news=paired) == saved
+        changes = [(saved, 'input_digest')]
+        if 'calls' in saved:
+            call = saved['calls'][-1]
+            changes.extend([(call['proof'], 'model'), (call['proof'], 'provider'), (call['proof'], 'fingerprint'),
+                            (call, 'role'), (call, 'prompt_digest'), (saved['result'], 'direction'),
+                            (saved, 'cutoff'), (saved, 'completed_at')])
+        if paired:
+            changes.append((saved, 'control_digest'))
+        for obj, key in changes:
+            original = obj[key]
+            obj[key] = at.replace(minute=15).isoformat() if key == 'completed_at' else None
+            path.write_text(json.dumps(saved))
+            with pytest.raises(ValueError):
+                job.verified_review(*args, after, with_news=paired)
+            obj[key] = original
+        path.write_text(json.dumps(saved))
 
 
 @pytest.mark.parametrize('elapsed,expected', [(1, False), (3, True)])

@@ -171,3 +171,16 @@ def test_explicit_fallback_never_downgrades_a_completed_archive(archive, capsys)
     assert daily.main([*args, '--filings-only']) == 0
     assert json.loads(capsys.readouterr().out)['status'] == 'full_archive_exists'
     assert journal.read_bytes() == original and calls == []
+
+
+def test_scheduled_fallback_ignores_broker_inputs_only_for_blocked_plan(archive, capsys):
+    live, root, args, calls = archive
+    configured = [*args, '--allow-filings-fallback', '--symbols', str(root / 'unused')]
+    assert daily.main(configured) == 0
+    assert json.loads(capsys.readouterr().out)['scope'] == 'filings_only'
+    assert calls == ['dart'] + ['documents'] * 20
+    state = json.loads(live.read_bytes())
+    state['runs'][0]['stages'][0]['status'] = 'completed'
+    live.write_text(json.dumps(state))
+    with pytest.raises(FileNotFoundError):
+        daily.main(configured)
