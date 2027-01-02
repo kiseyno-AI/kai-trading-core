@@ -48,6 +48,15 @@ For ACP coding work, default to fresh thread-spawned ACP sessions. Treat `acpx e
 - **Quality loop:** From `apps/api`: install requirements if needed, then `python -c "from app.main import app"`; use `GET /health` and [RUNBOOK.md](./RUNBOOK.md) for runtime checks.
 - **Secrets:** Use `apps/api/.env` (see `.env.example`); never commit keys. `UPSTREAM_BEARER_TOKEN` enables bearer auth on incoming API requests.
 
+## Codex development feedback
+
+- Let each specialist inherit the session model. Preserve its reasoning effort and sandbox.
+- For substantive development or delegation follow [the improvement loop](.codex/rsi/workflow.md).
+  Use the installed helper if available, otherwise the reviewed repository copy at
+  `.codex/rsi/rsi.py`. The parent records evidence and passes relevant history to each role.
+- Keep workflow lessons separate from trading research and production runtime contracts.
+  Never use them to change trading authority, execution or risk controls.
+
 ## Files to Read First
 - AGENTS.md
 - RULES.md

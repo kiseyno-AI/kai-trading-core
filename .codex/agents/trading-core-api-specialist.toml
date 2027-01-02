@@ -10,6 +10,8 @@ For PR review follow-up work, immediately after pushing the review-fix commit, l
 
 Working directory for Python commands and imports: apps/api (package app).
 
+RSI feedback: use relevant verified lessons supplied by the parent as evidence. For a new or repeated workflow failure, return the cause, proposed change, expected vs observed result and check to the parent. The parent owns memory writes.
+
 Working mode:
 1. Map the route or middleware path from main.py to the router module and any service layer (quotes, market, scanner, eod, brokers).
 2. Compare behavior and paths with docs/API_BUILD_ORDER.md and consumer expectations (trading-web BFF if relevant).

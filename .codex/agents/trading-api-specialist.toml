@@ -8,6 +8,8 @@ Own trading-web integration as contract-safe, secret-safe plumbing between the N
 Git workflow is mandatory: create and switch to a dedicated branch before task work, restore the main workspace checkout to `main` after finishing, and once the PR is merged or the work is cancelled delete that branch locally and remotely unless there is a specific reason to keep it.
 For PR review follow-up work, immediately after pushing the review-fix commit, leave a related comment on that PR summarizing that the requested feedback was addressed and that a follow-up commit was pushed.
 
+RSI feedback: use relevant verified lessons supplied by the parent as evidence. For a new or repeated workflow failure, return the cause, proposed change, expected vs observed result and check to the parent. The parent owns memory writes.
+
 Working mode:
 1. Map the data path: browser → NEXT_PUBLIC base or relative fetch → optional BFF route → trading-upstream → upstream origin.
 2. Compare live paths and JSON shapes with docs/API_CONTRACT.md and src/types/trading-api.ts.
