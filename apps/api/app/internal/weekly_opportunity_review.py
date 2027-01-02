@@ -49,12 +49,21 @@ def verified_audits(doc: dict, week_start: date) -> list[dict]:
         if (not week_start <= day <= week_start + timedelta(days=4)
                 or first.date() != day or last.date() != day or first > last
                 or type(row['count']) is not int or row['count'] < 1
-                or not _code(event) or (reason is not None and not _code(reason)) or key in seen):
+                or not _code(event) or (reason is not None and not _code(reason)) or key in seen
+                or (row['count'] == 1 and first != last)):
             raise ValueError('Invalid or duplicate weekly Exec audit group')
         seen.add(key)
         total += row['count']
-    if total > 100_000:
-        raise ValueError('Audit limit exceeded')
+        if total > 100_000:
+            raise ValueError('Audit limit exceeded')
+        if 'event_times' in row:
+            stamps = row['event_times']
+            if (not isinstance(stamps, list) or len(stamps) != row['count']
+                    or not all(isinstance(stamp, str) for stamp in stamps)):
+                raise ValueError('Invalid Exec audit timestamps')
+            times = [_aware(stamp) for stamp in stamps]
+            if times[0] != first or times[-1] != last or times != sorted(times):
+                raise ValueError('Inconsistent Exec audit timestamps')
     return rows
 
 

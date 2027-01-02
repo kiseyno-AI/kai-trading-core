@@ -74,6 +74,24 @@ retries reuse the first report. Keep earlier evidence when investigating revisio
   rules before observing later weeks, purge overlapping outcomes, preserve failed
   trials, and require separate validation before any strategy or contract change.
 
+## Audit timing around a simulated entry
+
+For each matched Exec audit group, `entry_timing` counts occurrences relative
+to the paper ledger's same-day ask receipt. The role and carry summaries expose
+these counts by event type in `exec_event_entry_timing`. A watch touch alone
+leaves every occurrence in `no_entry_ask`. Equal timestamps use `same_time`
+and cannot establish event order.
+
+Legacy groups provide a count and two endpoints. An interval strictly on
+one side of the receipt puts every occurrence on that side (`before` or
+`after`). When a range reaches or crosses the receipt, only its two endpoints
+are known and any intervening occurrences remain `unresolved`. Optional v1
+`event_times` must be aware, ordered, count-matched and bounded by the exact
+endpoints. Core preserves duplicates and records the times in KST.
+
+These are descriptive counts. They do not establish authority at the ask,
+attribute a missed trade or change either replay population.
+
 ## Prospective WAIT experiment
 
 The separate shadow command freezes one question before observing outcomes.
