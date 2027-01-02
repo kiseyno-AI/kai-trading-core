@@ -1,6 +1,6 @@
-import unittest
 import os
-from datetime import datetime, timedelta, timezone
+import unittest
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from app.core.settings import settings
-from app.integrations.dart.client import DartAPIError, DartClient
+from app.integrations.dart.client import DartAPIError, DartClient, DartLookupError
 
 
 class FakeResponse:
@@ -541,6 +541,58 @@ class DartClientTests(unittest.IsolatedAsyncioTestCase):
                 'persistent_cache',
             )
 
+    async def test_previous_session_miss_waits_for_normal_ttl_refresh(self):
+        market_date = date(2026, 12, 15)
+        fetched = datetime(2026, 12, 14, 14, 59, 59, tzinfo=UTC)
+        updated = self._CORP_CODE_XML.replace(
+            b'</result>',
+            b'<list><corp_code>02040710</corp_code><corp_name>IPO</corp_name>'
+            b'<stock_code>0227D0</stock_code><modify_date>20261215</modify_date></list></result>',
+        )
+        client = TestableDartClient({'status': '000'}, content=updated)
+        client._krx_stock_name_loader = lambda codes: {code: 'IPO' for code in codes if code == '0227D0'}
+        with TemporaryDirectory() as directory:
+            cache = Path(directory) / 'corp-codes.xml'
+            cache.write_bytes(self._CORP_CODE_XML)
+            os.utime(cache, (fetched.timestamp(), fetched.timestamp()))
+            with (
+                patch.object(settings, 'dart_corp_code_cache_file', str(cache)),
+                patch.object(settings, 'dart_corp_code_cache_ttl_seconds', 86400),
+                patch('app.integrations.dart.client.datetime', wraps=datetime) as clock,
+                patch.object(client, '_request', wraps=client._request) as request,
+            ):
+                clock.now.return_value = fetched + timedelta(seconds=1)  # Midnight in Seoul.
+                initial = await client.lookup_corp_codes_for_stocks(
+                    stock_codes=['005930', '0227D0'], market_date=market_date,
+                )
+                self.assertEqual([item['stock_code'] for item in initial['resolved']], ['005930'])
+                self.assertEqual(initial['unsupported_stock_codes'], [])
+                self.assertEqual(initial['conflicting_mappings'], [{
+                    'stock_code': '0227D0', 'corp_codes': [], 'reason': 'corp_list_predates_market_date',
+                }])
+                with self.assertRaisesRegex(DartLookupError, 'Unverified mapping'):
+                    await client.lookup_corp_code(stock_code='0227D0', market_date=market_date)
+                prior = await client.lookup_corp_codes_for_stocks(
+                    stock_codes=['0227D0'], market_date=date(2026, 12, 14),
+                )
+                self.assertEqual(prior['unsupported_stock_codes'], ['0227D0'])
+                request.assert_not_awaited()
+
+                clock.now.return_value = fetched + timedelta(seconds=86217)
+                pending = await client.lookup_corp_codes_for_stocks(
+                    stock_codes=['0227D0'], market_date=market_date,
+                )
+                self.assertEqual(pending['unsupported_stock_codes'], [])
+                request.assert_not_awaited()
+                clock.now.return_value = fetched + timedelta(seconds=86400, microseconds=1)
+                refreshed = await client.lookup_corp_codes_for_stocks(
+                    stock_codes=['0227D0', '999999'], market_date=market_date,
+                )
+                request.assert_awaited_once_with('/corpCode.xml', {})
+                self.assertEqual(refreshed['resolved'][0]['corp_code'], '02040710')
+                self.assertEqual(refreshed['unsupported_stock_codes'], ['999999'])
+                self.assertEqual(refreshed['conflicting_mappings'], [])
+
     async def test_resolves_missing_master_codes_only_when_company_overview_confirms_them(self):
         names = {
             '0162D0': '동원파츠',
@@ -585,7 +637,8 @@ class DartClientTests(unittest.IsolatedAsyncioTestCase):
             batch = await client.lookup_corp_codes_for_stocks(
                 stock_codes=['005930', *names],
             )
-            single = await client.lookup_corp_code(stock_code='0162D0')
+            client._corp_codes_source_fetched_at = datetime(2026, 12, 14, tzinfo=UTC)
+            single = await client.lookup_corp_code(stock_code='0162D0', market_date=date(2026, 12, 15))
             client._corp_codes_authoritative = False
             stale = await client.lookup_corp_codes_for_stocks(stock_codes=['0162D0'])
 
@@ -610,6 +663,26 @@ class DartClientTests(unittest.IsolatedAsyncioTestCase):
             [call.args[0] for call in overview.await_args_list],
             ['00784184', '00000001', '00000002', '00000005', '00784184'],
         )
+
+    async def test_previous_day_fallback_after_fetch_error_cannot_confirm_absence(self):
+        client = DartClient()
+        cache = [{'stock_code': '005930', 'corp_code': '00126380', 'corp_name': 'Samsung'}]
+        fetched = datetime(2026, 12, 14, 14, 59, 59, tzinfo=UTC)
+        with (
+            patch('app.integrations.dart.client.datetime', wraps=datetime) as clock,
+            patch.object(settings, 'dart_corp_code_cache_ttl_seconds', 86400),
+            patch.object(client, '_load_persisted_corp_code_snapshot', side_effect=[None, (cache, fetched)]),
+            patch.object(client, '_request', side_effect=DartAPIError('maintenance')) as request,
+        ):
+            clock.now.return_value = fetched + timedelta(seconds=1)
+            result = await client.lookup_corp_codes_for_stocks(
+                stock_codes=['005930', '0227D0'], market_date=date(2026, 12, 15),
+            )
+        request.assert_awaited_once_with('/corpCode.xml', {})
+        self.assertEqual(result['mapping_authority']['source'], 'persistent_fallback')
+        self.assertEqual([item['stock_code'] for item in result['resolved']], ['005930'])
+        self.assertEqual(result['unsupported_stock_codes'], [])
+        self.assertEqual([item['stock_code'] for item in result['conflicting_mappings']], ['0227D0'])
 
     async def test_stale_persisted_corp_list_keeps_all_mappings_retryable(self):
         with TemporaryDirectory() as directory:

@@ -9,10 +9,11 @@ import tempfile
 from urllib.parse import unquote
 import zipfile
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -278,12 +279,20 @@ class DartClient:
             'authoritative': self._corp_codes_authoritative,
         }
 
+    def _can_confirm_absence(self, market_date: date | None) -> bool:
+        """A TTL-valid list can still predate a new KRX listing."""
+        fetched = self._corp_codes_source_fetched_at
+        return market_date is None or (
+            fetched is not None and fetched.astimezone(ZoneInfo('Asia/Seoul')).date() >= market_date
+        )
+
     async def lookup_corp_code(
         self,
         *,
         corp_code: str | None = None,
         stock_code: str | None = None,
         corp_name: str | None = None,
+        market_date: date | None = None,
     ) -> dict[str, str]:
         if corp_code:
             corp = await self._find_corp(lambda item: item['corp_code'] == corp_code)
@@ -298,6 +307,7 @@ class DartClient:
                 if corp['stock_code'] == normalized_stock_code:
                     return corp
             if self._corp_codes_authoritative:
+                can_confirm_absence = self._can_confirm_absence(market_date)
                 recovered, conflicts = await self._recover_missing_stock_mappings(
                     corp_codes, [normalized_stock_code],
                 )
@@ -307,6 +317,11 @@ class DartClient:
                     raise DartLookupError(
                         f'Unverified mapping for stock_code {normalized_stock_code}: '
                         f'{conflicts[0]["reason"]}'
+                    )
+                if not can_confirm_absence:
+                    raise DartLookupError(
+                        f'Unverified mapping for stock_code {normalized_stock_code}: '
+                        'corp list does not cover requested session'
                     )
             raise DartLookupError(f'Unknown stock_code: {normalized_stock_code}')
 
@@ -323,6 +338,7 @@ class DartClient:
         self,
         *,
         stock_codes: list[str],
+        market_date: date | None = None,
     ) -> dict[str, Any]:
         normalized_stock_codes = list(
             dict.fromkeys(
@@ -370,7 +386,11 @@ class DartClient:
             if stock_code not in resolved_by_stock
             and stock_code not in candidates_by_stock
         ]
-        if self._corp_codes_authoritative:
+        # Snapshot the authority and session check without an await between them.
+        # The existing overview fallback may then yield while another lookup refreshes the cache.
+        authority = self.corp_code_mapping_authority()
+        if authority['authoritative']:
+            can_confirm_absence = self._can_confirm_absence(market_date)
             recovered, fallback_conflicts = await self._recover_missing_stock_mappings(
                 corp_codes, absent_stock_codes,
             )
@@ -378,7 +398,13 @@ class DartClient:
             conflicting_mappings.extend(fallback_conflicts)
             attempted = recovered.keys() | {item['stock_code'] for item in fallback_conflicts}
             absent_stock_codes = [code for code in absent_stock_codes if code not in attempted]
-        if not self._corp_codes_authoritative:
+            if not can_confirm_absence:
+                conflicting_mappings.extend(
+                    {'stock_code': code, 'corp_codes': [], 'reason': 'corp_list_predates_market_date'}
+                    for code in absent_stock_codes
+                )
+                absent_stock_codes = []
+        else:
             conflicting_mappings.extend(
                 {
                     'stock_code': stock_code,
@@ -414,15 +440,11 @@ class DartClient:
                 }
                 for stock_code in normalized_stock_codes
                 if stock_code in resolved_by_stock
-                and self._corp_codes_authoritative
+                and authority['authoritative']
             ],
-            'unsupported_stock_codes': [
-                stock_code
-                for stock_code in absent_stock_codes
-                if self._corp_codes_authoritative
-            ],
+            'unsupported_stock_codes': absent_stock_codes if authority['authoritative'] else [],
             'conflicting_mappings': conflicting_mappings,
-            'mapping_authority': self.corp_code_mapping_authority(),
+            'mapping_authority': authority,
         }
 
     async def _recover_missing_stock_mappings(
