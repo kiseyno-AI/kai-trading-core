@@ -86,14 +86,36 @@ def _plan_snapshot(rows: list[dict], watch: dict) -> dict | None:
     }
 
 
+def _entry_timing(event: dict, entry: dict, day: str) -> dict[str, int]:
+    """Count event occurrences around the paper ask, never infer active authority."""
+    count = event['count']
+    receipt = entry.get('price_received_at') if entry.get('kind') == 'ask' else None
+    at = _aware(receipt) if receipt else None
+    if at is None or at.date().isoformat() != day:
+        return {'no_entry_ask': count}
+    first, last = _aware(event['first_at']), _aware(event['last_at'])
+    if last < at:
+        return {'before': count}
+    if first > at:
+        return {'after': count}
+    if first == last:
+        return {'same_time': count}
+    times = [_aware(t) for t in event['event_times']] if 'event_times' in event else [first, last]
+    counts = Counter('before' if t < at else 'after' if t > at else 'same_time' for t in times)
+    if count > len(times):
+        counts['unresolved'] = count - len(times)
+    return dict(counts)
+
+
 def review_cases(*, week_start: date, sessions: list[dict], execution: dict, plans, audits) -> list[dict]:
     plan_index, audit_index = defaultdict(list), defaultdict(list)
     for row in plans:
         plan_index[(_identity(row), row['market_date'])].append(row)
     for row in audits:
-        audit_index[(_identity(row), row['market_date'])].append({
-            k: row[k] for k in ('event_type', 'reason_code', 'first_at', 'last_at', 'count')
-        })
+        event = {k: row[k] for k in ('event_type', 'reason_code', 'first_at', 'last_at', 'count')}
+        if 'event_times' in row:
+            event['event_times'] = [_aware(t).isoformat() for t in row['event_times']]
+        audit_index[(_identity(row), row['market_date'])].append(event)
     watches, ledger = _cohort(sessions, week_start)
     cases = []
     for key in sorted(watches.keys() | ledger.keys(), key=int):
@@ -119,11 +141,15 @@ def review_cases(*, week_start: date, sessions: list[dict], execution: dict, pla
                 entry.get('kind') == 'ask' and entry.get('price_received_at')
                 and _aware(plan['as_of']) <= _aware(entry['price_received_at'])
             )
+        events = [
+            {**event, 'entry_timing': _entry_timing(event, entry, day)}
+            for event in audit_index[index]
+        ]
         cases.append({
             'decision_snapshot_id': key, 'decision_agent_name': role, 'symbol': symbol,
             'market_date': day, 'cohort': cohort, 'touch': _touch(watch) if watch else 'missing_watch',
             'confidence_score_10': _score(row.get('confidence_score_10')),
-            'plan': plan, 'exec_events': audit_index[index],
+            'plan': plan, 'exec_events': events,
             'paper': outcome, 'paper_return_pct': pct, 'comparison': comparison, **actual,
         })
     return cases
@@ -171,6 +197,7 @@ def _paper_result(row: dict | None, week_start: date) -> tuple[str, float | None
 
 def _summary(cases: list[dict], floor: float) -> dict:
     retrospective: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    timing: defaultdict[str, Counter[str]] = defaultdict(Counter)
     events: Counter[str] = Counter()
     decisions: Counter[str] = Counter()
     for case in cases:
@@ -181,6 +208,7 @@ def _summary(cases: list[dict], floor: float) -> dict:
             tags.add('wait:' + plan['wait_reason'])
         decisions.update({e['event_type'] for e in case['exec_events']})
         for event in case['exec_events']:
+            timing[event['event_type']].update(event['entry_timing'])
             events[event['event_type']] += event['count']
             if event['event_type'] == 'live_watch_buy_submission_veto':
                 tags.add('veto:' + (event['reason_code'] or 'unknown'))
@@ -200,6 +228,7 @@ def _summary(cases: list[dict], floor: float) -> dict:
         'plan_known_by_ask': sum((c['plan'] or {}).get('known_by_ask') is True for c in cases),
         'blocking_codes': dict(Counter(code for c in cases for code in (c['plan'] or {}).get('blocking_codes', []))),
         'exec_event_counts': dict(events), 'exec_event_decisions': dict(decisions),
+        'exec_event_entry_timing': {key: dict(value) for key, value in timing.items()},
         'retrospective_flags': {key: dict(value) for key, value in retrospective.items()},
     }
 
