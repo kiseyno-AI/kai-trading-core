@@ -23,18 +23,35 @@ previous instruction file and remove only the installed copies, keeping local hi
 
 ## Storage and verification
 
-The tool stores trials and append-only judgments under
-`$CODEX_HOME/rsi/state/history.sqlite3` (default `~/.codex`). Keep this directory
-outside Git. It uses a digest of the common Git directory to share lessons across
-linked worktrees. Separate clones and non-Git working directories have separate histories.
-Thread identifiers are hashed for local attribution. This is logical filtering within one
-user account, not a security boundary. Use only sanitized summaries.
+Keep `$CODEX_HOME/rsi/state/history.sqlite3` outside Git (default home `~/.codex`).
+The tool hashes the common Git directory, `CODEX_THREAD_ID` and task key separately
+for local attribution. Linked worktrees share project identity. Separate clones and
+non-Git directories have distinct histories. All writes require a thread ID.
 
-`recall` checks user, project and role model pins against the local catalog, then returns up to eight
-recent outcomes, prioritizing this session. It uses the newest judgment per role and
-issue. Pending trials are excluded. `history ROLE ISSUE` includes up to 20 events
-and pending trials. The parent supplies verification evidence and reverts failed edits.
-The tool never executes recommendations or changes source, model, trust or account settings.
+- New trials, including `team` trials, are private to the originating project and
+  session. `recall ROLE` includes the role and team. `history ROLE ISSUE` shows up to
+  20 trials and judgments, including pending trials. Only the source session can
+  judge or share a new trial. Legacy trials remain project-wide.
+- After a pass, `share ID project --lesson SUMMARY` or `share ID global --lesson SUMMARY`
+  publishes only the trial ID, role, issue, scope and a manually sanitized summary to
+  other sessions within this project or across projects on this machine. These
+  sessions receive the summary in recall without access to the underlying history.
+  `share ID session` or a failed recheck withdraws the summary.
+- `recall` checks user, project and role model pins against the local catalog. It
+  returns up to eight judged results. For a given role and issue, private lessons
+  take precedence over project records, then external summaries. Latest judgment
+  wins within a scope. Pending trials are excluded.
+- The parent records measured task results as described in [workflow.md](workflow.md).
+  The `outcome` table stores one row per project, session and task with owning role,
+  result, rework count, short check evidence and UTC creation time. Identical retries
+  return `duplicate`. Conflicting retries fail without changing the first result.
+  Dashboard rates describe recorded samples only. Missing evidence remains unknown.
+
+The original `trial` and `judgment` tables are unchanged. The first write adds the
+`trial_scope` and `outcome` tables. Use the current CLI for all sessions before
+writing private lessons. Older tools cannot enforce these visibility rules. This
+is logical filtering inside one local account. Keep all text sanitized, including
+labels. The tool never executes recommendations or changes source or settings.
 
 Run `python3 -m unittest discover -s .codex/rsi -v` at the repository root. For a live
 smoke check request one short, tool-free reply per named role and verify each actual

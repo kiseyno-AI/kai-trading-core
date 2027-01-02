@@ -12,7 +12,8 @@ Skip the loop for simple answers, diagnostics that prohibit tools and isolated r
    On unavailable-model errors, stop retrying that model. Retry once with the same
    role's instructions and inherited model when supported. Verify an actual answer and
    disclose substitutions. A created thread or successful tool call alone proves nothing.
-3. For a new, recurring or regressed workflow failure, inspect `history ROLE ISSUE`.
+3. For a new, recurring or regressed workflow failure, or a repeatable improvement
+   to a session's specialist practice, inspect `history ROLE ISSUE`.
    Propose one reversible change with a failing baseline and a measurable target.
    Use the original role name, `team` for shared process changes, or `harness-reviewer`
    for mistakes in the improvement method itself. Record the candidate before testing.
@@ -32,6 +33,29 @@ Skip the loop for simple answers, diagnostics that prohibit tools and isolated r
    candidate, judge it `fail` and preserve why. For a later regression judge the
    original ID `fail` again to withdraw the recommendation. Inconclusive trials
    stay pending. Never treat a recorded result as authorization to edit files.
+
+6. New lessons stay in this session and project. When the improvement is verified
+   and useful across sessions, share a separately sanitized one-line takeaway via
+   `python3 ~/.codex/rsi/rsi.py share ID project --lesson SUMMARY`. Review the role
+   and issue labels too. Use `global` only with explicit cross-project authorization.
+   Use `share ID session` to withdraw the summary. Never share a private transcript.
+
+## Measured task results
+
+The parent records one result after final verification of each substantive coding task,
+even when no trial was needed. Work from one owning project. Run
+`python3 ~/.codex/rsi/rsi.py outcome parent TASK RESULT --rework N --check EVIDENCE`.
+Quote summaries as one argument. Use a stable turn ID or unique short task slug,
+unchanged for retries. Count corrective passes after an attempted solution missed its
+acceptance check. Planned red tests and infrastructure-only retries do not count.
+
+- `first_pass` requires verified acceptance with zero corrective passes.
+- `reworked` requires verified acceptance after at least one corrective pass.
+- `unresolved` records a confirmed outstanding failure at handoff.
+
+Name the check and its result. A completed turn alone is insufficient. Skip unknown
+measurements, read-only tasks, child runs and missing thread IDs. Never fabricate
+outcomes or count a single request separately for each repository or agent.
 
 Store short sanitized facts and check names only. No raw prompts, transcripts, secrets,
 customer/account data, trading details or proprietary code. No direct edits to memory

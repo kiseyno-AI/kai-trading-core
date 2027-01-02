@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -55,6 +56,20 @@ class ImprovementLoop(unittest.TestCase):
         if ok:
             return result["id"]
 
+    def test_unshared_trials_stay_in_one_session_and_project(self):
+        trial = self.propose()
+        self.cli("judge", trial, "pass", "--observed", "READY", "--check", "role smoke")
+        self.assertEqual(self.cli("recall")["use"][0]["scope"], "session")
+        self.project = self.home
+        self.assertFalse(self.cli("recall")["use"])
+        self.project = self.home / "core"
+        for thread in ("two", ""):
+            self.env["CODEX_THREAD_ID"] = thread
+            self.assertFalse(self.cli("recall")["use"])
+            self.assertFalse(self.cli("history", "quant-analyst", "role-model"))
+            self.cli("judge", trial, "fail", "--observed", "error", "--check", "probe", ok=False)
+        self.propose(ok=False)
+
     def test_failed_recheck_withdraws_a_previously_successful_change(self):
         trial = self.propose()
         self.assertFalse(self.cli("recall", "quant-analyst")["use"])
@@ -97,6 +112,7 @@ class ImprovementLoop(unittest.TestCase):
         )
         trial = self.propose()
         self.cli("judge", trial, "pass", "--observed", "READY", "--check", "role smoke")
+        self.cli("share", trial, "project", "--lesson", "Use the selected model")
         self.env["CODEX_THREAD_ID"] = "two"
         self.project = work
         self.assertEqual(self.cli("recall", "quant-analyst")["use"][0]["id"], trial)
@@ -104,6 +120,37 @@ class ImprovementLoop(unittest.TestCase):
         self.project = self.home
         self.assertFalse(self.cli("recall")["use"])
         self.cli("judge", trial, "fail", "--observed", "error", "--check", "probe", ok=False)
+
+    def test_only_sanitized_verified_advice_can_travel_across_projects(self):
+        trial = self.propose()
+        exchange = ("share", trial, "global", "--lesson", "Check model availability")
+        self.cli(*exchange, ok=False)
+        self.cli("judge", trial, "pass", "--observed", "READY", "--check", "role smoke")
+        self.cli(*exchange)
+        root = self.project
+        self.project = self.home
+        self.env["CODEX_THREAD_ID"] = "two"
+        self.assertEqual(
+            self.cli("recall")["use"],
+            [
+                {
+                    "id": trial,
+                    "role": "quant-analyst",
+                    "issue": "role-model",
+                    "scope": "global",
+                    "change": "Check model availability",
+                }
+            ],
+        )
+        self.assertFalse(self.cli("history", "quant-analyst", "role-model"))
+        self.project = root
+        self.cli(*exchange, ok=False)
+        self.cli("judge", trial, "fail", "--observed", "timeout", "--check", "repeat", ok=False)
+        self.env["CODEX_THREAD_ID"] = "one"
+        self.cli("judge", trial, "fail", "--observed", "timeout", "--check", "repeat")
+        self.cli(*exchange, ok=False)
+        self.env["CODEX_THREAD_ID"] = "two"
+        self.assertFalse(self.cli("recall")["use"] or self.cli("recall")["avoid"])
 
     def test_unsupported_pin_is_flagged_before_launch_and_clears_after_repair(self):
         cache = Path(self.env["CODEX_HOME"]) / "models_cache.json"
@@ -119,10 +166,14 @@ class ImprovementLoop(unittest.TestCase):
         role.write_text('name = "quant-analyst"\n')
         self.assertFalse(self.cli("recall")["warnings"])
 
-    def test_review_retains_prior_failures_and_session_attribution(self):
+    def test_legacy_project_review_retains_prior_failures_and_session_attribution(self):
         trial = self.propose()
         self.cli("judge", trial, "fail", "--observed", "wrong model", "--check", "spawn")
+        # Legacy installations had trial and judgment only. A read must not migrate them.
+        with sqlite3.connect(Path(self.env["CODEX_HOME"]) / "rsi/state/history.sqlite3") as db:
+            db.execute("DROP TABLE IF EXISTS trial_scope")
         self.env["CODEX_THREAD_ID"] = "two"
+        self.assertEqual(self.cli("recall")["avoid"][0]["id"], trial)
         self.cli("judge", trial, "pass", "--observed", "READY", "--check", "real reply")
         review = self.cli("history", "quant-analyst", "role-model")
         self.assertEqual([row["result"] for row in review], ["pass", "fail"])
@@ -168,3 +219,59 @@ class ImprovementLoop(unittest.TestCase):
         (home / "config.toml").write_text('model = "working"\n')
         config.write_text('model_reasoning_effort = "high"\n')
         self.assertFalse(self.cli("recall")["warnings"])
+
+    def test_task_outcomes_require_evidence_and_count_once_per_session_task(self):
+        args = ("outcome", "parent", "task-27", "first_pass", "--rework", "0", "--check", "API gates")
+        self.assertEqual(self.cli(*args)["status"], "recorded")
+        self.assertEqual(self.cli(*args)["status"], "duplicate")
+        self.cli(*args[:-1], "other evidence", ok=False)
+        self.cli("outcome", "parent", "task-27", "reworked", "--rework", 1, "--check", "retry", ok=False)
+        self.env["CODEX_THREAD_ID"] = "two"
+        self.assertEqual(self.cli(*args)["status"], "recorded")
+        for task, result, count in (("task-28", "reworked", 2), ("task-29", "unresolved", 0)):
+            info = self.cli("outcome", "parent", task, result, "--rework", count, "--check", "API gates")
+            self.assertEqual(info["status"], "recorded")
+        # The dashboard reads this public contract, which exposes only digests for task and session.
+        with sqlite3.connect(Path(self.env["CODEX_HOME"]) / "rsi/state/history.sqlite3") as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT result, count(*), sum(rework) FROM outcome GROUP BY result ORDER BY result"
+                ).fetchall(),
+                [("first_pass", 2, 0), ("reworked", 1, 2), ("unresolved", 1, 0)],
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT count(distinct session), count(distinct task), count(distinct project) FROM outcome"
+                ).fetchone(),
+                (2, 3, 1),
+            )
+            self.assertFalse(
+                db.execute(
+                    "SELECT 1 FROM outcome WHERE task LIKE 'task-%' OR session IN ('one','two')"
+                ).fetchone()
+            )
+
+    def test_outcome_rejects_missing_or_inconsistent_measurements(self):
+        for result, n in (("first_pass", 1), ("reworked", 0), ("unresolved", -1), ("completed", 0)):
+            self.cli("outcome", "parent", "run", result, "--rework", n, "--check", "suite", ok=False)
+        self.cli("outcome", "parent", "run", "first_pass", "--rework", 0, ok=False)
+        self.env.pop("CODEX_THREAD_ID")
+        self.cli("outcome", "parent", "run", "first_pass", "--rework", 0, "--check", "suite", ok=False)
+
+    def test_external_advice_cannot_displace_private_failure_or_be_reshared(self):
+        trial = self.propose()
+        self.cli("judge", trial, "fail", "--observed", "blocked", "--check", "local")
+        source = self.project
+        self.project = self.home
+        advice = self.propose()
+        self.cli("judge", advice, "pass", "--observed", "READY", "--check", "other")
+        self.cli("share", advice, "global", "--lesson", "Try a valid model")
+        self.project = source
+        memory = self.cli("recall")
+        self.assertFalse(memory["use"])
+        self.assertEqual(memory["avoid"][0]["id"], trial)
+        self.cli("share", advice, "project", "--lesson", "Send this onward", ok=False)
+        self.project = self.home
+        self.cli("share", advice, "session")
+        self.env["CODEX_THREAD_ID"] = "two"
+        self.assertFalse(self.cli("recall")["use"])
