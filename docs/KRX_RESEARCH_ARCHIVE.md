@@ -445,3 +445,15 @@ retroactive orders. Price marks commit before next-signal computation and
 unverified turnover cannot substitute for missing timing evidence. Stop the
 separate OS job to suspend the study. No production startup, trading, agent,
 or daily pipeline changes are required.
+
+## Forward ETF quote comparison
+
+Run `python -B -m app.krx_archive.forward_trial --source "$ARCHIVE" --dest "$PRIVATE_TRIAL" --seed-sha "$DUAL_SHA" --credentials "$PRIVATE_ENV"` from the pinned release's apps/api. Use a new private 0700 directory and the existing paper dual seed digest. The only upstream files used are dual-etf and dual-observations seeds and ledgers. No account reads, new subscriptions, OAuth issuance, order submission, funding changes, or changes to the upstream paper jobs.
+
+Schedule after the overnight paper refresh and again before the open. Invoke at the XKRX open and 11 minutes before the close (normally 15:19 KST), and again after nightly marks. A late invocation cannot create a retroactive fill. The last minute before the closing auction is a continuous-market comparison proxy. Do not treat it as the closing print. An invocation in the first 25 seconds reserves the active window once. The archive GET uses the shared limiter and existing KIS token only. Up to five three-symbol batches per active window, spaced four seconds apart, are common across arms. No timer or credentials are added to the API process.
+
+Four independent price-return books each start at KRW 10M, split evenly between the two five-lot models with the half cap. The arms are baseline, two-session discretionary sale review, extra ordinary share in model two when funded below its original allocation, and both. There is no additional three-session restoration. Emergency and risk exits cannot wait. A missed signal clears deferred reviews. A missed window never sells or spends missing inventory.
+
+In trial.json, current holds the frozen signal, target shares, per-lot audit and window evidence. A limit at the initial best price competes for the smaller displayed size across two fresh snapshots in order of model then plan. Depth is shared within each arm. Require confirmed leveraged sales, then other sales, then plain/bond purchases, then leveraged purchases. Unfilled remainders expire at the window. Each stage reserves funds at its own limits before any fills. No queue position, exchange fill, dividends, tax on distributions or real account P&L is inferred. Fills include displayed spread and modeled buy/sell fees of 0.3505814/0.3345972 bp, without adding historical slippage.
+
+Read history[].marks per arm and combined model NAV, maximum drawdown and fees. Check history[].audit and windows[].results for differences, unfilled, blocked and missing observations. Ignore performance claims after cumulative_complete becomes false. Interrupted windows, absent signals and missing required quotes remain gaps. No OHLC backfills. Preserve the original trial when starting any new cohort. Stop the separate scheduler to stop observation.
