@@ -1,14 +1,19 @@
 """Local, project-scoped memory for tested changes to Codex workflows (Python 3.11+)."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import re
 import sqlite3
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
+
+from current_turn import context, thread_state
+from routing import KINDS, route
 
 HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
 if not HOME.is_absolute():
@@ -29,11 +34,24 @@ def summary(value):
     return value
 
 
+def task_ref(value):
+    return value if re.fullmatch(r"@[0-9a-f]{24}", value) else label(value)
+
+
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     recall = commands.add_parser("recall", help="Get the latest results for this project")
     recall.add_argument("role", nargs="?", type=label)
+    recall.add_argument("--kind", choices=KINDS)
+    begin = commands.add_parser("begin", help="Track the current parent task and assign its roles")
+    begin.add_argument("--task", type=label)
+    begin.add_argument("--kind", choices=KINDS)
+    verify = commands.add_parser("verify", help="Run an explicit final acceptance check after --")
+    verify.add_argument("task", type=task_ref)
+    verify.add_argument("--check", type=label, required=True)
+    verify.add_argument("--role", type=label, default="parent")
+    verify.add_argument("--rework", type=int, default=0)
     history = commands.add_parser("history", help="Review recent trials for one role and issue")
     history.add_argument("role", type=label)
     history.add_argument("issue", type=label)
@@ -54,16 +72,28 @@ def arguments():
     share.add_argument("--lesson", type=summary)
     outcome = commands.add_parser("outcome", help="Record a measured parent task once")
     outcome.add_argument("role", type=label)
-    outcome.add_argument("task", type=label)
+    outcome.add_argument("task", type=task_ref)
     outcome.add_argument("result", choices=("first_pass", "reworked", "unresolved"))
     outcome.add_argument("--rework", type=int, required=True)
     outcome.add_argument("--check", type=summary, required=True)
-    args = parser.parse_args()
-    if args.action == "outcome":
-        if not 0 <= args.rework < 2**31:
-            parser.error("Supply a non-negative rework count below 2^31")
-        if args.result != "unresolved" and (args.result == "first_pass") != (args.rework == 0):
-            parser.error("Use first_pass for zero rework or reworked for one or more fixes")
+    argv = sys.argv[1:]
+    command = []
+    if argv[:1] == ["verify"] and "--" in argv:
+        split = argv.index("--")
+        argv, command = argv[:split], argv[split + 1 :]
+    args = parser.parse_args(argv)
+    if args.action in ("verify", "outcome") and not 0 <= args.rework < 2**31:
+        parser.error("Supply a non-negative rework count below 2^31")
+    if args.action == "verify":
+        if not command:
+            parser.error("Supply an acceptance command after --")
+        args.command = command
+    if (
+        args.action == "outcome"
+        and args.result != "unresolved"
+        and (args.result == "first_pass") != (args.rework == 0)
+    ):
+        parser.error("Use first_pass for zero rework or reworked for one or more fixes")
     if args.action == "share" and (args.scope == "session") == bool(args.lesson):
         parser.error("Supply --lesson only when sharing to project or global")
     return args
@@ -89,6 +119,24 @@ def project_paths():
     return digest(str(Path(common).resolve())), Path(root)
 
 
+def settings_at(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+        raise ValueError
+    return tomllib.loads(path.read_text())
+
+
+def inherited_roles(root):
+    roles = set()
+    for path in (root / ".codex/agents").glob("*.toml"):
+        try:
+            settings = settings_at(path)
+            if "model" not in settings:
+                roles.add(label(settings["name"]))
+        except (OSError, ValueError, KeyError, TypeError, argparse.ArgumentTypeError):
+            continue
+    return roles
+
+
 def model_warnings(root):
     """Advisory only. A local catalog can be stale or missing."""
     try:
@@ -103,9 +151,7 @@ def model_warnings(root):
         files.extend(sorted((directory / "agents").glob("*.toml")))
         for path in files:
             try:
-                if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
-                    raise ValueError
-                settings = tomllib.loads(path.read_text())
+                settings = settings_at(path)
                 if "model" in settings and settings["model"] not in available:
                     name = scope if path == config else label(settings["name"])
                     model = label(settings["model"])
@@ -151,8 +197,103 @@ def recall(db, project, role, session):
     return result
 
 
+def assignment(db, project, session, root, thread, args):
+    roles = inherited_roles(root)
+    core = {"quant-analyst", "trading_core_api_specialist"} <= roles
+    active, inferred, recent = context(HOME, thread, classify_active=core and not args.kind)
+    turn = digest(active) if active else None
+    kind = args.kind or inferred
+    scope = (project, session)
+    tracking = db is not None and db.execute("SELECT 1 FROM sqlite_master WHERE name='work'").fetchone()
+    if tracking and turn and not args.kind:
+        assigned = db.execute(
+            "SELECT kind FROM work WHERE project=? AND session=? AND turn=?", (*scope, turn)
+        ).fetchone()
+        if assigned:
+            kind = assigned[0]
+    plan = {}
+    if args.action == "begin":
+        if not turn and not args.task:
+            raise SystemExit("No active user turn. Supply a unique --task label.")
+        task = digest(args.task or f"turn-{turn}")
+        key = (*scope, task)
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM outcome WHERE project=? AND session=? AND task=?", key).fetchone():
+            raise SystemExit("This task already has a final outcome")
+        db.execute(
+            """INSERT INTO work(project,session,task,kind,turn) VALUES (?,?,?,?,?)
+               ON CONFLICT DO NOTHING""",
+            (*key, kind, turn),
+        )
+        row = db.execute(
+            "SELECT kind,turn FROM work WHERE project=? AND session=? AND task=?", key
+        ).fetchone()
+        if row is None or row != (kind, turn):
+            raise SystemExit("This turn or task already has a different assignment. Check recall.")
+        plan["task"] = "@" + task
+
+    pending = []
+    checks: list[dict] = []
+    kinds: dict[str, dict[str, int]] = {}
+    scores: dict[str, tuple[int, int]] = {}
+    missing = {digest(item) for item in recent}
+    if tracking:
+        missing.difference_update(
+            row[0] for row in db.execute("SELECT turn FROM work WHERE session=?", (session,))
+        )
+        for task, category, failures, failed, role, result, rework, evidence in db.execute(
+            """SELECT task,kind,failures,last_failed,role,result,rework,evidence FROM work
+               LEFT JOIN outcome USING(project,session,task)
+               WHERE project=? AND session=? ORDER BY outcome.rowid DESC,work.rowid DESC""",
+            scope,
+        ):
+            if not result:
+                pending.append(
+                    {
+                        "task": "@" + task,
+                        "kind": category,
+                        "failed_checks": failures,
+                        "last_failed": failed,
+                    }
+                )
+                continue
+            stats = kinds.setdefault(category, {"total": 0, "first": 0, "rework": 0, "unresolved": 0})
+            stats["total"] += 1
+            stats["first"] += result == "first_pass"
+            stats["rework"] += rework
+            stats["unresolved"] += result == "unresolved"
+            if category == kind and len(checks) < 3:
+                checks.append({"role": role, "result": result, "check": evidence, "last_failed": failed})
+            if category == kind and role in roles:
+                wins, total = scores.get(role, (0, 0))
+                scores[role] = (wins + (result == "first_pass"), total + 1)
+    plan.update(
+        kind=kind,
+        route=route(kind, roles, scores),
+        profile={
+            "kinds": kinds,
+            "recent": checks,
+            "pending": len(pending),
+            "open": pending[:8],
+            "unlinked_candidates": len(missing),
+        },
+    )
+    return plan
+
+
+def work_key(project, session, task):
+    return (project, session, task[1:] if task.startswith("@") else digest(task))
+
+
 def record_outcome(db, project, session, args):
-    key = (project, session, digest(args.task))
+    key = work_key(project, session, args.task)
+    work = db.execute(
+        "SELECT failures FROM work WHERE project=? AND session=? AND task=?", key
+    ).fetchone()
+    if not work and args.task.startswith("@"):
+        raise SystemExit("No matching task in this project and session")
+    if work and args.rework < work[0] - (args.result == "unresolved"):
+        raise SystemExit("Include preceding corrections in --rework")
     values = (args.role, args.result, args.rework, args.check)
     inserted = db.execute(
         """
@@ -171,6 +312,36 @@ def record_outcome(db, project, session, args):
     return {"status": "duplicate"}
 
 
+def verify(db, project, session, args):
+    key = work_key(project, session, args.task)
+    row = db.execute(
+        """SELECT failures FROM work LEFT JOIN outcome USING(project,session,task)
+           WHERE project=? AND session=? AND task=? AND outcome.task IS NULL""",
+        key,
+    ).fetchone()
+    if not row:
+        raise SystemExit("No open task in this project and session. Check recall.")
+    # Never hold a ledger write lock during the user's command or parse its output.
+    try:
+        status = subprocess.run(args.command, check=False, umask=args.original_umask).returncode
+    except OSError as error:
+        raise SystemExit(
+            f"Cannot start acceptance command ({type(error).__name__}). Task stays open."
+        ) from None
+    if status:
+        if status == 1:
+            db.execute(
+                """UPDATE work SET failures=failures+1,last_failed=? WHERE project=? AND session=? AND task=?""",
+                (args.check, *key),
+            )
+            db.commit()
+        raise SystemExit(status if status > 0 else 128 - status)
+    args.rework = max(args.rework, row[0])
+    args.result = "reworked" if args.rework else "first_pass"
+    args.check += " passed"
+    return record_outcome(db, project, session, args)
+
+
 def run(args):
     project, root = project_paths()
     thread = os.environ.get("CODEX_THREAD_ID", "").strip()
@@ -179,7 +350,12 @@ def run(args):
         if not DB.exists():
             if args.action == "history":
                 return []
-            return {"use": [], "avoid": [], "warnings": model_warnings(root)}
+            return {
+                "use": [],
+                "avoid": [],
+                "warnings": model_warnings(root),
+                **assignment(None, project, session, root, thread, args),
+            }
         db = sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True)
         db.row_factory = sqlite3.Row
         # Readers can use the original two-table ledger without migrating or writing it.
@@ -199,10 +375,16 @@ def run(args):
                 (project, args.role, args.issue, session),
             )
             return [dict(row) for row in rows]
-        return {**recall(db, project, args.role, session), "warnings": model_warnings(root)}
+        return {
+            **recall(db, project, args.role, session),
+            "warnings": model_warnings(root),
+            **assignment(db, project, session, root, thread, args),
+        }
 
     if not session:
         raise SystemExit("No CODEX_THREAD_ID. Skipping private memory writes.")
+    if thread_state(HOME, thread) == "blocked":
+        raise SystemExit("Child and archived threads cannot record parent work")
     DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with sqlite3.connect(DB) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS trial (
@@ -222,8 +404,24 @@ def run(args):
             evidence TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY(project,session,task)
         )""")
-        if args.action == "outcome":
-            return record_outcome(db, project, session, args)
+        db.execute("""CREATE TABLE IF NOT EXISTS work (
+            project TEXT NOT NULL, session TEXT NOT NULL, task TEXT NOT NULL,
+            kind TEXT NOT NULL, turn TEXT, failures INTEGER NOT NULL DEFAULT 0, last_failed TEXT,
+            PRIMARY KEY(project,session,task), UNIQUE(session,turn)
+        )""")
+        if args.action == "begin":
+            return assignment(db, project, session, root, thread, args)
+        if args.action in ("verify", "outcome"):
+            # Keep other sessions writable during long checks. The OS releases this lock on exit.
+            with DB.with_name(f"{session}.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise SystemExit("Another final check is active in this session") from None
+                with db:
+                    if args.action == "verify":
+                        return verify(db, project, session, args)
+                    return record_outcome(db, project, session, args)
         if args.action == "trial":
             row = db.execute(
                 """
@@ -275,8 +473,10 @@ def run(args):
 
 
 if __name__ == "__main__":
-    os.umask(0o077)
+    original_umask = os.umask(0o077)
     try:
-        print(json.dumps(run(arguments()), ensure_ascii=False))
+        args = arguments()
+        args.original_umask = original_umask
+        print(json.dumps(run(args), ensure_ascii=False))
     except (OSError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
         raise SystemExit(f"Local workflow memory unavailable ({type(exc).__name__})") from None
