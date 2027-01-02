@@ -149,3 +149,22 @@ class ImprovementLoop(unittest.TestCase):
         self.env["CODEX_HOME"] = str(self.project / "local-codex")
         self.propose(ok=False)
         self.assertFalse((self.project / "local-codex").exists())
+
+    def test_detects_unsupported_parent_defaults_without_printing_config(self):
+        config = self.project / ".codex" / "config.toml"
+        config.parent.mkdir()
+        home = Path(self.env["CODEX_HOME"])
+        home.mkdir()
+        (home / "models_cache.json").write_text('{"models":[{"slug":"working"}]}')
+        (home / "config.toml").write_text('model = "old"\n')
+        config.write_text('model = "retired"\n[tools]\nprivate = "sensitive"\n')
+        self.assertCountEqual(
+            self.cli("recall")["warnings"],
+            [
+                "user: model old absent from cache",
+                "project: model retired absent from cache",
+            ],
+        )
+        (home / "config.toml").write_text('model = "working"\n')
+        config.write_text('model_reasoning_effort = "high"\n')
+        self.assertFalse(self.cli("recall")["warnings"])

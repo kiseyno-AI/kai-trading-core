@@ -30,7 +30,7 @@ linked worktrees. Separate clones and non-Git working directories have separate 
 Thread identifiers are hashed for local attribution. This is logical filtering within one
 user account, not a security boundary. Use only sanitized summaries.
 
-`recall` checks explicit model pins against the local catalog, then returns up to eight
+`recall` checks user, project and role model pins against the local catalog, then returns up to eight
 recent outcomes, prioritizing this session. It uses the newest judgment per role and
 issue. Pending trials are excluded. `history ROLE ISSUE` includes up to 20 events
 and pending trials. The parent supplies verification evidence and reverts failed edits.

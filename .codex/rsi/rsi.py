@@ -79,18 +79,21 @@ def model_warnings(root):
     except (OSError, ValueError, TypeError, KeyError):
         return ["No local model catalog. Verify explicit role models before use."]
     warnings = []
-    for directory in sorted({HOME / "agents", root / ".codex" / "agents"}):
-        for path in sorted(directory.glob("*.toml")):
+    for scope, directory in (("user", HOME), ("project", root / ".codex")):
+        config = directory / "config.toml"
+        files = [config] if config.exists() else []
+        files.extend(sorted((directory / "agents").glob("*.toml")))
+        for path in files:
             try:
                 if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
                     raise ValueError
-                role = tomllib.loads(path.read_text())
-                if "model" in role and role["model"] not in available:
-                    name = label(role["name"])
-                    model = label(role["model"])
+                settings = tomllib.loads(path.read_text())
+                if "model" in settings and settings["model"] not in available:
+                    name = scope if path == config else label(settings["name"])
+                    model = label(settings["model"])
                     warnings.append(f"{name}: model {model} absent from cache")
             except (OSError, ValueError, KeyError, TypeError, argparse.ArgumentTypeError):
-                warnings.append("Could not check a role file. Inspect the project configuration.")
+                warnings.append(f"Could not check a {scope} Codex configuration file.")
     return warnings[:12]
 
 
