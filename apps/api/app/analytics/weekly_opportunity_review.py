@@ -141,13 +141,15 @@ def review_cases(*, week_start: date, sessions: list[dict], execution: dict, pla
                 entry.get('kind') == 'ask' and entry.get('price_received_at')
                 and _aware(plan['as_of']) <= _aware(entry['price_received_at'])
             )
-        for event in audit_index[index]:
-            event['entry_timing'] = _entry_timing(event, entry, day)
+        events = [
+            {**event, 'entry_timing': _entry_timing(event, entry, day)}
+            for event in audit_index[index]
+        ]
         cases.append({
             'decision_snapshot_id': key, 'decision_agent_name': role, 'symbol': symbol,
             'market_date': day, 'cohort': cohort, 'touch': _touch(watch) if watch else 'missing_watch',
             'confidence_score_10': _score(row.get('confidence_score_10')),
-            'plan': plan, 'exec_events': audit_index[index],
+            'plan': plan, 'exec_events': events,
             'paper': outcome, 'paper_return_pct': pct, 'comparison': comparison, **actual,
         })
     return cases

@@ -82,7 +82,9 @@ these counts by event type in `exec_event_entry_timing`. A watch touch alone
 leaves every occurrence in `no_entry_ask`. Equal timestamps use `same_time`
 and cannot establish event order.
 
-Legacy groups provide a count and two endpoints. An interval strictly on
+Legacy groups provide a count and two endpoints. For a single occurrence
+the endpoints must denote the same instant. Conflicting endpoints invalidate
+the audit export even when the content hash is valid. An interval strictly on
 one side of the receipt puts every occurrence on that side (`before` or
 `after`). When a range reaches or crosses the receipt, only its two endpoints
 are known and any intervening occurrences remain `unresolved`. Optional v1
